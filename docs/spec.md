@@ -237,8 +237,10 @@ Requirement IDs are stable: never renumber, only deprecate.
   listable from the UI via the agent. Dataset names MUST be validated
   (ZFS-safe per component, no traversal, no snapshot `@`), and creation MUST
   only set a safe property subset (`compression`, `quota`, `recordsize`,
-  `atime`, `copies`, `readonly`) so a request cannot place a dataset outside
-  the pool (e.g. `mountpoint=/`).
+  `atime`, `copies`, `readonly`, `special_small_blocks`) so a request cannot
+  place a dataset outside the pool (e.g. `mountpoint=/`). `special_small_blocks`
+  MUST be `0`/`none` or a power of two from 512 bytes to 1M. *(tests:
+  `zfs::dataset::tests::special_small_blocks_must_be_a_power_of_two`)*
 - **FR-STO-08** — A pool MUST be growable from the UI by attaching disks
   (`zpool add`). The API MUST refuse a disk that is not a whole disk the node
   reported as usable (so the system disk and a mistyped path are rejected) and
@@ -315,6 +317,47 @@ Requirement IDs are stable: never renumber, only deprecate.
   schedule's `lastResult` MUST be derived from the pool's `scan` line once the
   scrub finishes (ok only with zero errors). The UI MUST expose the schedule's
   last/next run and result on the pool page.
+- **FR-STO-12** — A pool with a top-level RAIDZ vdev MUST be expandable by
+  attaching ONE whole disk to that vdev (OpenZFS 2.4 `zpool attach <pool>
+  <raidzN-M> <disk>`, RAIDZ expansion). The agent MUST name an existing
+  top-level `raidzN-M` read from `zpool status` (never a caller-supplied
+  attach target), MUST run `zpool` argv-only, and MUST apply the FR-STO-08
+  disk guards (whole disk under `/dev`, not in any pool even exported, not
+  mounted or held). The API route (`POST /api/volumes/zfs/{pool}/raidz/expand`)
+  MUST require `confirm` equal to the disk path, MUST record an audit event
+  (automatic for the owner mutation), and MUST answer `409` while a
+  scrub/resilver **or another RAIDZ expansion** is running. The agent MUST
+  parse the `expand:` block of `zpool status` into the pool status model
+  (`copied`, `total`, `percent`, `rate`, `remaining`) and the UI MUST show the
+  expansion and its progress on the pool page together with a warning that the
+  expansion cannot be undone. *(tests:
+  `zfs::operations::tests::parse_expand_reads_an_in_progress_block`,
+  `zfs::operations::tests::parse_expand_reads_a_completed_block`,
+  `zfs::topology::tests::attach_blocker_*`,
+  `zfs_agent::raidz_expand_requires_the_typed_confirmation`,
+  `zfs_agent::raidz_expand_is_refused_while_an_expansion_runs`,
+  `zfs_agent::raidz_expand_builds_the_attach_argv`)*
+- **FR-STO-13** — A pool MUST accept a hot spare (`zpool add <pool> spare
+  <disk>`) and MUST remove an idle spare (`zpool remove <pool> <disk>`). The
+  routes MUST refuse a non-spare on removal and MUST refuse removing a spare
+  that is currently `INUSE`, MUST apply the FR-STO-08 disk guards, and MUST
+  expose a hot spare in the pool's device tree. **This node runs no ZED**
+  (Talos's `siderolabs/zfs` extension ships no `zfs event daemon`), so a spare
+  MUST NOT be advertised as auto-activated: the UI and the API response MUST
+  say the spare is not activated automatically and that a failed disk is
+  replaced manually with `zpool replace`. Auto-failover MUST NOT be claimed
+  without evidence. *(tests: `zfs::topology::tests::spare_members_*`,
+  `zfs_agent::spare_add_and_remove_go_through_the_agent`)*
+- **FR-STO-14** — A pool MAY be given a mirrored **special (metadata) vdev**
+  (`zpool add <pool> special mirror <d1> <d2>`). Only a mirror of exactly two
+  disks MUST be accepted; a single-disk special vdev MUST be refused. When the
+  pool's data vdevs tolerate more than one failure, the request MUST require
+  `confirm` equal to the pool name before the mirror (which tolerates one) is
+  added. The UI MUST warn, before the operation, that a special vdev on a RAIDZ
+  pool can never be removed and that losing it loses the pool. Dataset creation
+  MUST accept `special_small_blocks` (FR-STO-07). *(tests:
+  `zfs::topology::tests::data_tolerance_is_the_worst_data_vdev`,
+  `zfs_agent::special_vdev_requires_a_mirror_and_a_typed_confirm`)*
 
 ### 3.1.1 Disk health (`FR-DHK`)
 
@@ -2825,6 +2868,9 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
 | `/api/volumes/zfs` | GET | Pools (live via agent) |
 | `/api/volumes/zfs/import` | POST | Import existing pool |
 | `/api/volumes/zfs/{pool}` | GET, DELETE | Pool health / destroy |
+| `/api/volumes/zfs/{pool}/raidz/expand` | POST | Attach one disk to a RAIDZ vdev (`?confirm=<disk>` in the body; `409` while a scrub/resilver/expansion runs) (FR-STO-12) |
+| `/api/volumes/zfs/{pool}/spares` | POST, DELETE | Add / remove (`?disk=`) a hot spare (not auto-activated: no ZED) (FR-STO-13) |
+| `/api/volumes/zfs/{pool}/special` | POST | Add a mirrored special vdev (two disks; typed confirm on RAIDZ2/3) (FR-STO-14) |
 | `/api/volumes/zfs/{pool}/scrub` | POST | Start a scrub now (`202`; `409` when a scrub/resilver is running) (FR-STO-11) |
 | `/api/storage/schedules` | GET, POST, DELETE | Snapshot and scrub schedules: list / create-or-update / delete (`?id=`) (FR-STO-10/11) |
 | `/api/replication/send` | POST | Local ZFS replication `{source, destination, snapshot?, recursive?, pruneKeep?}` → `202 {"jobId"}` (FR-REP) |

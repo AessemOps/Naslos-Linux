@@ -1,0 +1,568 @@
+//! Pool topology changes beyond `zpool add <vdev>`: RAIDZ expansion
+//! (OpenZFS 2.3+, FR-STO-12), hot spares (FR-STO-13) and a mirrored special
+//! (metadata) vdev (FR-STO-14).
+//!
+//! Every operation reuses the `add_vdev` guards — the pool must exist, the
+//! disk must be a whole disk that resolves under `/dev`, it must belong to no
+//! pool (active or exported) and it must not be mounted or held — and runs
+//! `zpool` argv-only through the host runner. The pool's own vdev layout is
+//! read from `zpool status`, never from a request string, so a caller cannot
+//! name an arbitrary attach target.
+
+use super::devices::{args2, disk_in_use, validate_pool_name};
+use super::operations::parse_pool_health_with_groups;
+use super::types::{PoolDevice, PoolHealth};
+use super::{ZfsClient, ZPOOL_BIN};
+use crate::invalid;
+use crate::zfs::validation::{ZfsError, ZfsResult};
+
+/// A disk count a mirror needs. The special vdev is mirror-only here because
+/// a single-disk special vdev turns the pool's metadata into one point of
+/// failure (FR-STO-14).
+pub const SPECIAL_MIRROR_DISKS: usize = 2;
+
+/// Failures a top-level vdev can tolerate: the parity/disk count minus one.
+pub fn vdev_tolerance(name: &str, children: usize) -> u8 {
+    let lowered = name.to_ascii_lowercase();
+    if lowered.starts_with("mirror") {
+        return children.saturating_sub(1).min(u8::MAX as usize) as u8;
+    }
+    if lowered.starts_with("raidz3") {
+        return 3;
+    }
+    if lowered.starts_with("raidz2") {
+        return 2;
+    }
+    if lowered.starts_with("raidz") {
+        return 1;
+    }
+    // A single-disk (stripe) vdev tolerates no failure.
+    0
+}
+
+/// The pool's data-vdev tolerance: the worst-case tolerance among its
+/// top-level data vdevs. A pool with a RAIDZ2 vdev is treated as RAIDZ2 even
+/// when it also has a stripe vdev, so the special mirror is compared against
+/// the strongest data vdev.
+pub fn data_tolerance(config: &[PoolDevice]) -> u8 {
+    let Some(pool_row) = config.first() else {
+        return 0;
+    };
+    pool_row
+        .devices
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|vdev| {
+            let children = vdev
+                .devices
+                .as_deref()
+                .map(<[PoolDevice]>::len)
+                .unwrap_or(0);
+            vdev_tolerance(&vdev.name, children)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The top-level RAIDZ vdevs of a pool (`raidz1-0`, `raidz2-0`, …).
+pub fn raidz_vdevs(health: &PoolHealth) -> Vec<String> {
+    let Some(pool_row) = health.config.first() else {
+        return Vec::new();
+    };
+    pool_row
+        .devices
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|vdev| vdev.name.to_ascii_lowercase().starts_with("raidz"))
+        .map(|vdev| vdev.name.clone())
+        .collect()
+}
+
+/// Whether `zpool status` reports a scrub or resilver in progress.
+pub fn scrub_or_resilver_running(scan: &str) -> bool {
+    let lowered = scan.to_ascii_lowercase();
+    lowered.contains("scrub in progress") || lowered.contains("resilver in progress")
+}
+
+/// Why an attach-class mutation must wait, if the pool is busy.
+///
+/// The API refuses these too; the agent repeats the check so a direct agent
+/// call cannot start a second reflow or a resilver race (defense in depth).
+pub fn attach_blocker(health: &PoolHealth) -> Option<String> {
+    if let Some(expand) = health.expand.as_ref() {
+        if expand.in_progress {
+            let vdev = if expand.vdev.is_empty() {
+                "a RAIDZ vdev".to_string()
+            } else {
+                expand.vdev.clone()
+            };
+            return Some(format!(
+                "a RAIDZ expansion of {vdev} is in progress ({}); wait for it to finish",
+                if expand.percent.is_empty() {
+                    expand.state.clone()
+                } else {
+                    format!("{}% done", expand.percent)
+                }
+            ));
+        }
+    }
+    if scrub_or_resilver_running(&health.scan) {
+        return Some(
+            "a scrub or resilver is running; wait for it to finish before changing the vdev layout"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// The `spares` group's members from `zpool status`.
+///
+/// In the real output the auxiliary groups (`spares`, `special`, `cache`,
+/// `logs`) sit at the pool row's own indentation, so with `keep_groups` they
+/// are top-level siblings of the pool row rather than its children.
+pub fn spare_members(health: &PoolHealth) -> Vec<String> {
+    health
+        .config
+        .iter()
+        .filter(|vdev| vdev.name.eq_ignore_ascii_case("spares"))
+        .flat_map(|vdev| vdev.devices.clone().unwrap_or_default())
+        .map(|member| member.name)
+        .collect()
+}
+
+/// Whether a group with this name (e.g. `special`) already exists at the top
+/// level.
+pub fn has_vdev_group(health: &PoolHealth, group: &str) -> bool {
+    health
+        .config
+        .iter()
+        .any(|vdev| vdev.name.eq_ignore_ascii_case(group))
+}
+
+/// Whether the spare group marks its member as currently in use.
+fn spare_in_use(health: &PoolHealth, disk: &str) -> bool {
+    health
+        .config
+        .iter()
+        .filter(|vdev| vdev.name.eq_ignore_ascii_case("spares"))
+        .flat_map(|vdev| vdev.devices.clone().unwrap_or_default())
+        .any(|member| member.name == disk && member.state.eq_ignore_ascii_case("INUSE"))
+}
+
+impl ZfsClient {
+    /// The pool's `zpool status`, parsed with its auxiliary vdev groups so the
+    /// spare list and the `special` group are visible. A failed status read
+    /// fails closed.
+    pub(crate) async fn topology_health(&self, pool: &str) -> ZfsResult<PoolHealth> {
+        let out = self
+            .host_exec(ZPOOL_BIN, &args2("status", pool))
+            .await
+            .map_err(|e| {
+                ZfsError::Other(format!(
+                    "reading pool {pool} status before a vdev change: {}: {}",
+                    e.output.trim(),
+                    e.message
+                ))
+            })?;
+        Ok(parse_pool_health_with_groups(pool, &out))
+    }
+
+    /// Attach ONE whole disk to an existing top-level RAIDZ vdev (OpenZFS
+    /// RAIDZ expansion, FR-STO-12).
+    ///
+    /// `vdev` names a top-level `raidzN-M` from `zpool status`; when empty the
+    /// pool must have exactly one RAIDZ vdev. The expansion is irreversible in
+    /// the sense that it cannot be undone (`zpool attach` adds a disk and
+    /// reflows data; there is no detach), so the API requires a typed
+    /// confirmation before calling this.
+    pub async fn expand_raidz_vdev(
+        &self,
+        pool: &str,
+        vdev: &str,
+        disk: &str,
+        force: bool,
+    ) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("disk path is required".into()));
+        }
+        if vdev.trim().is_empty() {
+            return Err(ZfsError::Validation("a raidz vdev is required".into()));
+        }
+
+        // The pool has to exist first.
+        if self
+            .host_exec(ZPOOL_BIN, &args2("list", pool))
+            .await
+            .is_err()
+        {
+            return Err(invalid!("pool {:?} not found", pool));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let members = self.pool_members_strict().await?;
+        let importable = self.importable_members().await?;
+        let clean =
+            self.normalize_disk_set_for_host(std::slice::from_ref(&disk.to_string()), &members)?;
+        let dev = &clean[0];
+        if let Some(owner) = importable.get(dev) {
+            return Err(invalid!(
+                "disk {} belongs to exported pool {:?}; import or destroy that pool first",
+                dev,
+                owner
+            ));
+        }
+        if let Some(reason) = disk_in_use(&self.host_root, dev) {
+            return Err(crate::conflict!(
+                "refusing to add {dev} to pool {pool}: {reason}"
+            ));
+        }
+
+        let health = self.topology_health(pool).await?;
+        if let Some(reason) = attach_blocker(&health) {
+            return Err(crate::conflict!("{reason}"));
+        }
+        let candidates = raidz_vdevs(&health);
+        if !candidates.iter().any(|candidate| candidate == vdev.trim()) {
+            return Err(invalid!(
+                "pool {pool} has no top-level raidz vdev {:?} (found: {})",
+                vdev,
+                if candidates.is_empty() {
+                    "none".to_string()
+                } else {
+                    candidates.join(", ")
+                }
+            ));
+        }
+
+        let mut argv: Vec<String> = vec!["attach".into()];
+        if force {
+            argv.push("-f".into());
+        }
+        argv.push(pool.to_string());
+        argv.push(vdev.trim().to_string());
+        argv.push(dev.clone());
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "expanding {} in pool {pool} with {dev}: {}: {}",
+                vdev.trim(),
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Add one whole disk as a hot spare (`zpool add <pool> spare <disk>`).
+    ///
+    /// Talos's `siderolabs/zfs` extension ships no ZED, so the spare is NOT
+    /// auto-activated on a fault: the operator replaces the failed disk by
+    /// hand (FR-STO-13). The operation itself is still supported.
+    pub async fn add_spare(&self, pool: &str, disk: &str, force: bool) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("disk path is required".into()));
+        }
+        if self
+            .host_exec(ZPOOL_BIN, &args2("list", pool))
+            .await
+            .is_err()
+        {
+            return Err(invalid!("pool {:?} not found", pool));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let members = self.pool_members_strict().await?;
+        let importable = self.importable_members().await?;
+        let clean =
+            self.normalize_disk_set_for_host(std::slice::from_ref(&disk.to_string()), &members)?;
+        let dev = &clean[0];
+        if let Some(owner) = importable.get(dev) {
+            return Err(invalid!(
+                "disk {} belongs to exported pool {:?}; import or destroy that pool first",
+                dev,
+                owner
+            ));
+        }
+        if let Some(reason) = disk_in_use(&self.host_root, dev) {
+            return Err(crate::conflict!(
+                "refusing to add {dev} as a spare to pool {pool}: {reason}"
+            ));
+        }
+
+        let health = self.topology_health(pool).await?;
+        if health.expand.as_ref().is_some_and(|e| e.in_progress) {
+            return Err(crate::conflict!(
+                "a RAIDZ expansion is in progress on pool {pool}; add the spare after it finishes"
+            ));
+        }
+
+        let mut argv: Vec<String> = vec!["add".into()];
+        if force {
+            argv.push("-f".into());
+        }
+        argv.push(pool.to_string());
+        argv.push("spare".into());
+        argv.push(dev.clone());
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "adding spare {dev} to pool {pool}: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Remove an idle hot spare (`zpool remove <pool> <spare>`).
+    ///
+    /// Only a member of the `spares` group may be removed, and only while it
+    /// is idle: removing a spare that is currently serving a failed disk would
+    /// tear the standing replacement out of the pool.
+    pub async fn remove_spare(&self, pool: &str, disk: &str) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("spare disk is required".into()));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        let spares = spare_members(&health);
+        let matches: Vec<&String> = spares
+            .iter()
+            .filter(|spare| {
+                *spare == disk
+                    || spare.trim_start_matches("/dev/") == disk.trim_start_matches("/dev/")
+            })
+            .collect();
+        if matches.is_empty() {
+            return Err(invalid!(
+                "disk {} is not a spare of pool {pool} (spares: {})",
+                disk,
+                if spares.is_empty() {
+                    "none".to_string()
+                } else {
+                    spares.join(", ")
+                }
+            ));
+        }
+        if spare_in_use(&health, disk) {
+            return Err(crate::conflict!(
+                "spare {disk} is currently in use for a failed disk; replace the failed disk first"
+            ));
+        }
+
+        match self
+            .host_exec(ZPOOL_BIN, &args(&["remove", pool, disk]))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "removing spare {disk} from pool {pool}: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Add a mirrored special (metadata) vdev: `zpool add <pool> special
+    /// mirror <d1> <d2>` (FR-STO-14).
+    ///
+    /// If the pool's data vdevs tolerate more than one failure, the special
+    /// mirror has less redundancy than the data; that is allowed only with
+    /// `confirm` equal to the pool name. On a RAIDZ pool the special vdev can
+    /// never be removed and losing it loses the pool; the API and UI state
+    /// that before the call.
+    pub async fn add_special_vdev(
+        &self,
+        pool: &str,
+        disks: &[String],
+        confirm: &str,
+    ) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        if disks.len() != SPECIAL_MIRROR_DISKS {
+            return Err(invalid!(
+                "a special vdev must be a mirror of exactly {SPECIAL_MIRROR_DISKS} disks, got {}",
+                disks.len()
+            ));
+        }
+        if self
+            .host_exec(ZPOOL_BIN, &args2("list", pool))
+            .await
+            .is_err()
+        {
+            return Err(invalid!("pool {:?} not found", pool));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        if let Some(reason) = attach_blocker(&health) {
+            return Err(crate::conflict!("{reason}"));
+        }
+        if has_vdev_group(&health, "special") {
+            return Err(invalid!(
+                "pool {pool} already has a special vdev; ZFS allows only one"
+            ));
+        }
+        let tolerance = data_tolerance(&health.config);
+        if tolerance > 1 && confirm.trim() != pool {
+            return Err(invalid!(
+                "the data vdevs of {pool} tolerate {tolerance} disk failures but the special mirror tolerates only one; losing the special vdev loses the pool. Repeat the pool name to confirm"
+            ));
+        }
+
+        let members = self.pool_members_strict().await?;
+        let importable = self.importable_members().await?;
+        let clean = self.normalize_disk_set_for_host(disks, &members)?;
+        for dev in &clean {
+            if let Some(owner) = importable.get(dev) {
+                return Err(invalid!(
+                    "disk {} belongs to exported pool {:?}; import or destroy that pool first",
+                    dev,
+                    owner
+                ));
+            }
+            if let Some(reason) = disk_in_use(&self.host_root, dev) {
+                return Err(crate::conflict!(
+                    "refusing to add {dev} to pool {pool}: {reason}"
+                ));
+            }
+        }
+
+        let mut argv: Vec<String> = vec!["add".into(), pool.to_string()];
+        argv.push("special".into());
+        argv.push("mirror".into());
+        argv.extend(clean);
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "adding a special mirror to pool {pool}: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+}
+
+/// `[a, b]` as `Vec<String>` (kept local so the module does not depend on the
+/// private helpers of `operations`).
+fn args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(name: &str, state: &str, children: &[&str]) -> PoolDevice {
+        PoolDevice {
+            name: name.to_string(),
+            state: state.to_string(),
+            devices: if children.is_empty() {
+                None
+            } else {
+                Some(
+                    children
+                        .iter()
+                        .map(|c| PoolDevice {
+                            name: c.to_string(),
+                            state: "ONLINE".to_string(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                )
+            },
+            ..Default::default()
+        }
+    }
+
+    fn health(config: Vec<PoolDevice>) -> PoolHealth {
+        PoolHealth {
+            name: "tank".to_string(),
+            config,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tolerance_matches_the_parity_of_each_vdev_type() {
+        assert_eq!(vdev_tolerance("raidz1-0", 4), 1);
+        assert_eq!(vdev_tolerance("raidz2-0", 6), 2);
+        assert_eq!(vdev_tolerance("raidz3-0", 8), 3);
+        assert_eq!(vdev_tolerance("raidz2-1", 1), 2);
+        assert_eq!(vdev_tolerance("mirror-0", 2), 1);
+        assert_eq!(vdev_tolerance("mirror-1", 3), 2);
+        assert_eq!(vdev_tolerance("sdb", 0), 0);
+    }
+
+    #[test]
+    fn raidz_vdevs_lists_top_level_raidz_groups_only() {
+        let h = health(vec![device(
+            "tank",
+            "ONLINE",
+            &["/dev/sdb", "raidz2-0", "raidz1-1", "mirror-0"],
+        )]);
+        // Children listed without nested devices are leaves; the raidz rows
+        // are still top-level vdevs by name.
+        assert_eq!(raidz_vdevs(&h), vec!["raidz2-0", "raidz1-1"]);
+    }
+
+    #[test]
+    fn data_tolerance_is_the_worst_data_vdev() {
+        let h = health(vec![device("tank", "ONLINE", &["mirror-0", "raidz3-0"])]);
+        // Children have no leaves in this fixture; tolerance still comes from
+        // the vdev names, so RAIDZ3 wins.
+        assert_eq!(data_tolerance(&h.config), 3);
+    }
+
+    #[test]
+    fn attach_blocker_reports_expansion_then_scan() {
+        let mut h = health(vec![device("tank", "ONLINE", &["raidz2-0"])]);
+        assert!(attach_blocker(&h).is_none());
+        h.expand = Some(crate::zfs::types::PoolExpand {
+            vdev: "raidz2-0".to_string(),
+            state: "in progress".to_string(),
+            in_progress: true,
+            percent: "8.30".to_string(),
+            ..Default::default()
+        });
+        let reason = attach_blocker(&h).expect("expansion blocks");
+        assert!(reason.contains("raidz2-0"), "{reason}");
+        assert!(reason.contains("8.30%"), "{reason}");
+
+        h.expand = None;
+        h.scan = "resilver in progress since Sun Jan  4 01:00:00 2026".to_string();
+        let reason = attach_blocker(&h).expect("resilver blocks");
+        assert!(reason.contains("scrub or resilver"), "{reason}");
+    }
+
+    #[test]
+    fn spare_members_are_read_from_the_spares_group() {
+        // In real output the group rows are top-level siblings of the pool row.
+        let spare = PoolDevice {
+            name: "sdf".to_string(),
+            state: "AVAIL".to_string(),
+            ..Default::default()
+        };
+        let h = health(vec![
+            device("tank", "ONLINE", &["raidz1-0"]),
+            PoolDevice {
+                name: "spares".to_string(),
+                devices: Some(vec![spare]),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(spare_members(&h), vec!["sdf"]);
+        assert!(!spare_in_use(&h, "sdf"));
+        assert!(has_vdev_group(&h, "spares"));
+        assert!(!has_vdev_group(&h, "special"));
+    }
+}

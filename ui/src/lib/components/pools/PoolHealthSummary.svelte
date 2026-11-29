@@ -27,6 +27,19 @@
     errors: string;
     config: PoolDevice[];
     ioStats: PoolIOStats;
+    expand?: PoolExpand;
+  }
+
+  interface PoolExpand {
+    vdev: string;
+    state: string;
+    inProgress: boolean;
+    copied: string;
+    total: string;
+    percent: string;
+    rate: string;
+    remaining: string;
+    detail: string;
   }
 
   export let health: PoolHealth;
@@ -55,6 +68,45 @@
     <div class="text-2xl font-bold text-naslos-link">{health.config.length}</div>
   </div>
 </div>
+
+{#if health.expand}
+  <div class="card mt-6" data-testid="raidz-expansion">
+    <h2 class="mb-2 text-xl font-bold">
+      RAIDZ expansion {health.expand.inProgress ? 'in progress' : 'completed'}
+    </h2>
+    <p class="text-sm text-gray-400">
+      {#if health.expand.vdev}
+        <span class="font-mono">{health.expand.vdev}</span> ·
+      {/if}
+      {health.expand.detail}
+    </p>
+    {#if health.expand.inProgress}
+      {#if health.expand.percent}
+        <div class="mt-3 h-2 w-full overflow-hidden rounded bg-naslos-border">
+          <div
+            class="h-full bg-naslos-primary transition-all"
+            style="width: {health.expand.percent}%"
+          ></div>
+        </div>
+      {/if}
+      <div class="mt-2 flex flex-wrap gap-4 text-sm text-gray-300">
+        {#if health.expand.copied || health.expand.total}
+          <span>Copied {health.expand.copied} of {health.expand.total}</span>
+        {/if}
+        {#if health.expand.percent}<span>{health.expand.percent}% done</span>{/if}
+        {#if health.expand.rate}<span>{health.expand.rate}</span>{/if}
+        {#if health.expand.remaining}<span>{health.expand.remaining} remaining</span>{/if}
+      </div>
+      <p class="mt-2 text-xs text-gray-500">
+        The pool stays usable while it reflows. Do not remove the new disk or reboot the node.
+      </p>
+    {:else}
+      <p class="mt-2 text-xs text-gray-500">
+        The vdev now has its new width. Capacity shows up as the reflow completes.
+      </p>
+    {/if}
+  </div>
+{/if}
 
 {#if health.ioStats && (health.ioStats.readOps || health.ioStats.writeOps)}
   <div class="card mt-6">

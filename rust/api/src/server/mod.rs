@@ -163,6 +163,18 @@ fn owner_routes() -> Router<Arc<AppState>> {
             post(zfs::pool_devices_post),
         )
         .route(
+            "/api/volumes/zfs/{pool}/raidz/expand",
+            post(zfs::pool_raidz_expand_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/spares",
+            post(zfs::pool_spares_post).delete(zfs::pool_spares_delete),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/special",
+            post(zfs::pool_special_post),
+        )
+        .route(
             "/api/volumes/zfs/{pool}",
             get(zfs::pool_detail_get).delete(zfs::pool_detail_delete),
         )

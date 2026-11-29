@@ -41,6 +41,11 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   import at boot, a topology advisor (mirror / RAIDZ1 / RAIDZ2), best-practice
   tuning (`ashift=12`, `compression=zstd`, `xattr=sa`, `acltype=posixacl`,
   `atime=off`), and discovery of pools already on disk via `zpool import`.
+- **Grow a pool without rebuilding it.** Widen a RAIDZ vdev by one disk
+  (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
+  replacement only — Talos has no ZED, so a spare is not auto-activated), and
+  add a mirrored special (metadata) vdev with a `special_small_blocks`
+  dataset option.
 - **Encryption at rest.** Raw-key ZFS native encryption is created with the
   dataset: the API generates the 32-byte key into a Secret in `naslos-keys`,
   and an administrator explicitly unlocks after boot (no auto-unlock).

@@ -377,11 +377,31 @@ pub fn validate_dataset_create_options(options: &HashMap<String, String>) -> Res
                     return Err("copies must be 1, 2 or 3".into());
                 }
             }
+            "special_small_blocks" => validate_special_small_blocks(value)?,
             // Shape validated by `dataset_encryption::validate_create_options`
             // above; the agent owns `keylocation` and the key itself.
             "encryption" | "keyformat" => {}
             _ => return Err(format!("unsupported dataset option {key:?}")),
         }
+    }
+    Ok(())
+}
+
+/// `special_small_blocks` (FR-STO-14): `0`/`none` or a power of two from 512
+/// bytes to 1 MiB. Mirrors the agent so a bad value is refused with a 400
+/// before the agent is called.
+pub fn validate_special_small_blocks(raw: &str) -> Result<(), String> {
+    let value = raw.trim();
+    if value.is_empty() || value == "0" || value == "none" {
+        return Ok(());
+    }
+    let bytes = parse_size_bytes(value).ok_or_else(|| {
+        format!("invalid special_small_blocks {value:?}: use 0/none or a size such as 32K")
+    })?;
+    if !(512..=1024 * 1024).contains(&bytes) || !bytes.is_power_of_two() {
+        return Err(format!(
+            "special_small_blocks {value:?} must be a power of two from 512 bytes to 1M"
+        ));
     }
     Ok(())
 }
@@ -820,6 +840,281 @@ async fn require_pool(state: &AppState, name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("pool {name:?} not found"))
+    }
+}
+
+// ---- Topology changes: RAIDZ expansion, spares, special vdev --------------
+
+/// Read `zpool status` and refuse when a reflow, scrub or resilver is already
+/// running. Fails closed when the pool health cannot be read.
+// The Err variant is an axum `Response` (>128 bytes); the handlers return it
+// directly, so a Box would ripple through every call site.
+#[allow(clippy::result_large_err)]
+async fn ensure_pool_idle(state: &AppState, pool: &str) -> Result<(), Response> {
+    let client = match agent(state) {
+        Ok(c) => c,
+        Err(resp) => return Err(resp),
+    };
+    let health = match client.pool_health(pool).await {
+        Ok(h) => h,
+        Err(e) => return Err(write_agent_error(&e)),
+    };
+    if let Some(expand) = health.expand.as_ref().filter(|exp| exp.in_progress) {
+        let vdev = if expand.vdev.is_empty() {
+            "a RAIDZ vdev".to_string()
+        } else {
+            expand.vdev.clone()
+        };
+        return Err(json(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": format!(
+                    "a RAIDZ expansion of {vdev} is already in progress on this pool; wait for it to finish"
+                )
+            }),
+        ));
+    }
+    if crate::server::storage_schedules::scrub_in_progress(&health.scan) {
+        return Err(json(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "a scrub or resilver is running on this pool; wait for it to finish before changing its vdev layout"
+            }),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+struct ExpandRaidzBody {
+    /// The top-level `raidzN-M` to expand. Empty selects the pool's only RAIDZ
+    /// vdev; a pool with several RAIDZ vdevs must name one.
+    #[serde(default)]
+    vdev: String,
+    #[serde(default)]
+    disk: String,
+    /// Must repeat the disk path; the expansion cannot be undone.
+    #[serde(default)]
+    confirm: String,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST /api/volumes/zfs/{pool}/raidz/expand` — attach one disk to an
+/// existing RAIDZ vdev (FR-STO-12).
+///
+/// `confirm` must equal the disk path: adding a disk to a RAIDZ vdev starts a
+/// data reflow and there is no `zpool detach` for it.
+pub async fn pool_raidz_expand_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: ExpandRaidzBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let disk = req.disk.trim().to_string();
+    if !disk.starts_with("/dev/") {
+        return bad_request(&format!(
+            "disk {disk:?} must be an absolute path under /dev"
+        ));
+    }
+    if req.confirm.trim() != disk {
+        return bad_request(
+            "expanding a RAIDZ vdev cannot be undone; repeat the disk path in confirm",
+        );
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    if let Err(resp) = ensure_pool_idle(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client
+        .expand_raidz_vdev(&pool, req.vdev.trim(), &disk, req.force)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "started raidz expansion of {} in pool {} with {}",
+                logsafe::field(req.vdev.trim()),
+                logsafe::field(&pool),
+                logsafe::field(&disk)
+            );
+            json(
+                StatusCode::ACCEPTED,
+                serde_json::json!({
+                    "status": "raidz expansion started", "pool": pool,
+                    "vdev": req.vdev.trim(), "disk": disk
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SpareBody {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST /api/volumes/zfs/{pool}/spares` — add a hot spare (FR-STO-13).
+///
+/// Talos's ZFS extension ships no ZED, so the spare is NOT activated
+/// automatically; a failed disk must be replaced by hand.
+pub async fn pool_spares_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: SpareBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let disk = req.disk.trim().to_string();
+    if !disk.starts_with("/dev/") {
+        return bad_request(&format!(
+            "disk {disk:?} must be an absolute path under /dev"
+        ));
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.add_pool_spare(&pool, &disk, req.force).await {
+        Ok(()) => {
+            tracing::info!(
+                "added spare {} to pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::CREATED,
+                serde_json::json!({
+                    "status": "spare added", "pool": pool, "disk": disk,
+                    // No ZED on Talos: the spare is a manual replacement.
+                    "autoActivated": false
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `DELETE /api/volumes/zfs/{pool}/spares?disk=<path>` — remove an idle hot
+/// spare (FR-STO-13).
+pub async fn pool_spares_delete(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let disk = query.get("disk").map(|d| d.trim()).unwrap_or_default();
+    if !disk.starts_with("/dev/") {
+        return bad_request("a spare disk path under /dev is required");
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.remove_pool_spare(&pool, disk).await {
+        Ok(()) => {
+            tracing::info!(
+                "removed spare {} from pool {}",
+                logsafe::field(disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "spare removed", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SpecialBody {
+    #[serde(default)]
+    disks: Vec<String>,
+    /// Repeat the pool name when the data vdevs tolerate more than one
+    /// failure (the special mirror tolerates only one).
+    #[serde(default)]
+    confirm: String,
+}
+
+/// `POST /api/volumes/zfs/{pool}/special` — add a mirrored special vdev
+/// (FR-STO-14).
+///
+/// Only a mirror of exactly two disks is accepted. When the data vdevs
+/// tolerate more than one failure, `confirm` must equal the pool name, because
+/// the special mirror has less redundancy than the data and losing it loses
+/// the pool.
+pub async fn pool_special_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: SpecialBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if req.disks.len() != 2 {
+        return bad_request("a special vdev must be a mirror of exactly two disks");
+    }
+    for disk in &req.disks {
+        if !disk.trim().starts_with("/dev/") {
+            return bad_request(&format!(
+                "disk {disk:?} must be an absolute path under /dev"
+            ));
+        }
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    if let Err(resp) = ensure_pool_idle(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client
+        .add_pool_special(&pool, &req.disks, req.confirm.trim())
+        .await
+    {
+        Ok(()) => {
+            tracing::info!("added a special mirror to pool {}", logsafe::field(&pool));
+            json(
+                StatusCode::CREATED,
+                serde_json::json!({
+                    "status": "special vdev added", "pool": pool, "disks": req.disks
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
     }
 }
 

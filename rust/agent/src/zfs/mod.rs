@@ -9,6 +9,7 @@ pub mod encryption;
 pub mod operations;
 pub mod runner;
 pub mod smart;
+pub mod topology;
 pub mod types;
 pub mod validation;
 pub mod zvol;
@@ -18,8 +19,9 @@ pub use devices::validate_pool_name;
 pub use runner::{join_host, RealRunner, Runner};
 pub use smart::{DiskHealth, DiskHealthReport, SmartClient, SmartInfo};
 pub use types::{
-    Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice, PoolHealth,
-    PoolIOStats, SendStreamOptions, SnapshotInfo, SnapshotSchedule, ZfsDiskHealth, Zvol,
+    Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand,
+    PoolHealth, PoolIOStats, SendStreamOptions, SnapshotInfo, SnapshotSchedule, ZfsDiskHealth,
+    Zvol,
 };
 pub use validation::{ZfsError, ZfsResult};
 

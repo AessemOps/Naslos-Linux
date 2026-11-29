@@ -116,6 +116,7 @@ pub(crate) fn is_dataset_option_key(k: &str) -> bool {
             | "atime"
             | "copies"
             | "readonly"
+            | "special_small_blocks"
             | "encryption"
             | "keyformat"
     )
@@ -203,10 +204,62 @@ pub fn validate_dataset_options(
                 "1" | "2" | "3" => {}
                 _ => return Err(ZfsError::Validation("copies must be 1, 2 or 3".into())),
             },
+            "special_small_blocks" => validate_special_small_blocks(value)?,
             _ => {}
         }
     }
     Ok(())
+}
+
+/// `special_small_blocks` is `0`/`none` or a power of two from 512 bytes to
+/// 1 MiB (FR-STO-14). A value that is not a size would reach `zfs set` and
+/// fail with a message that leaks the exact command line; refuse it here.
+pub fn validate_special_small_blocks(raw: &str) -> ZfsResult<()> {
+    let value = raw.trim();
+    if value.is_empty() || value == "0" || value == "none" {
+        return Ok(());
+    }
+    if !matches_size(value) {
+        return Err(invalid!(
+            "invalid special_small_blocks {:?}: use 0/none or a size such as 32K",
+            value
+        ));
+    }
+    let bytes =
+        size_bytes(value).ok_or_else(|| invalid!("invalid special_small_blocks {:?}", value))?;
+    if !(512..=1024 * 1024).contains(&bytes) || !bytes.is_power_of_two() {
+        return Err(invalid!(
+            "special_small_blocks {:?} must be a power of two from 512 bytes to 1M",
+            value
+        ));
+    }
+    Ok(())
+}
+
+/// A validated ZFS size (`10G`, `1.5T`, `4096`) in bytes.
+pub(crate) fn size_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if !matches_size(s) {
+        return None;
+    }
+    let (number, unit) = match s.as_bytes().last() {
+        Some(b'K') => (&s[..s.len() - 1], 1024u64),
+        Some(b'M') => (&s[..s.len() - 1], 1024u64.pow(2)),
+        Some(b'G') => (&s[..s.len() - 1], 1024u64.pow(3)),
+        Some(b'T') => (&s[..s.len() - 1], 1024u64.pow(4)),
+        Some(b'P') => (&s[..s.len() - 1], 1024u64.pow(5)),
+        Some(b'E') => (&s[..s.len() - 1], 1024u64.pow(6)),
+        _ => (s, 1),
+    };
+    let value: f64 = number.parse().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let bytes = value * unit as f64;
+    if bytes >= u64::MAX as f64 || bytes.fract() != 0.0 {
+        return None;
+    }
+    Some(bytes as u64)
 }
 
 /// Validate a full dataset path: an existing-looking pool plus one or more
@@ -1012,6 +1065,26 @@ pub(crate) fn strings(items: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn special_small_blocks_must_be_a_power_of_two() {
+        for ok in ["0", "none", "512", "4K", "32K", "1M"] {
+            validate_special_small_blocks(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in ["3", "500", "48K", "2M", "32k", "-1", "1.5K", "abc"] {
+            assert!(
+                validate_special_small_blocks(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn special_small_blocks_is_an_allowed_dataset_option() {
+        let mut options = std::collections::HashMap::new();
+        options.insert("special_small_blocks".to_string(), "32K".to_string());
+        validate_dataset_options(&options).expect("special_small_blocks is allowed");
+    }
 
     #[test]
     fn existing_dataset_path_allows_leading_dot() {

@@ -8,6 +8,7 @@
   import PoolDatasetsCard from '$lib/components/pools/PoolDatasetsCard.svelte';
   import PoolHealthSummary from '$lib/components/pools/PoolHealthSummary.svelte';
   import PoolSchedulesCard from '$lib/components/pools/PoolSchedulesCard.svelte';
+  import PoolTopologyModal from '$lib/components/pools/PoolTopologyModal.svelte';
   import PoolZvolsCard from '$lib/components/pools/PoolZvolsCard.svelte';
   import ResizeZvolModal from '$lib/components/pools/ResizeZvolModal.svelte';
   import ScheduleModal from '$lib/components/pools/ScheduleModal.svelte';
@@ -32,6 +33,17 @@
       devices?: Array<{ name: string; state: string; read: string; write: string; cksum: string }>;
     }>;
     ioStats: { readOps: string; writeOps: string; readBW: string; writeBW: string };
+    expand?: {
+      vdev: string;
+      state: string;
+      inProgress: boolean;
+      copied: string;
+      total: string;
+      percent: string;
+      rate: string;
+      remaining: string;
+      detail: string;
+    };
   }
 
   interface Dataset {
@@ -102,6 +114,24 @@
   let scheduleTarget = '';
   let scheduleExisting: StorageSchedule | null = null;
   let showAddDriveModal = false;
+  let topologyMode: 'expand' | 'spare' | 'special' | null = null;
+
+  // The pool's top-level RAIDZ vdevs and data-vdev tolerance, from the health
+  // snapshot. The server repeats every check; these only drive the dialog.
+  $: raidzVdevs = (health?.config[0]?.devices ?? [])
+    .filter((d) => d.name.toLowerCase().startsWith('raidz'))
+    .map((d) => d.name);
+  $: hasSpecial = (health?.config[0]?.devices ?? []).some(
+    (d) => d.name.toLowerCase() === 'special'
+  );
+  $: dataTolerance = Math.max(0, ...(health?.config[0]?.devices ?? []).map((d) => {
+    const n = d.name.toLowerCase();
+    if (n.startsWith('raidz3')) return 3;
+    if (n.startsWith('raidz2')) return 2;
+    if (n.startsWith('raidz')) return 1;
+    if (n.startsWith('mirror')) return 1;
+    return 0;
+  }));
 
   // SvelteKit reuses this component when the route param changes, so the
   // pool name must stay reactive; a captured `const` kept showing (and
@@ -133,6 +163,7 @@
     resizeZvol = null;
     showScheduleModal = false;
     showAddDriveModal = false;
+    topologyMode = null;
   }
 
   async function loadHealth(background = false) {
@@ -410,6 +441,21 @@
     <div slot="actions" class="flex flex-wrap gap-2">
       <Button variant="secondary" loading={scrubRunning} on:click={runScrubNow}>Scrub Now</Button>
       <Button variant="secondary" on:click={() => (showAddDriveModal = true)}>Add Drive</Button>
+      <Button
+        variant="secondary"
+        disabled={raidzVdevs.length === 0}
+        on:click={() => (topologyMode = 'expand')}
+      >
+        Expand RAIDZ vdev by one disk
+      </Button>
+      <Button variant="secondary" on:click={() => (topologyMode = 'spare')}>Add Hot Spare</Button>
+      <Button
+        variant="secondary"
+        disabled={hasSpecial}
+        on:click={() => (topologyMode = 'special')}
+      >
+        Add Special Vdev
+      </Button>
       <Button on:click={() => (showDatasetModal = true)}>New Dataset</Button>
     </div>
   </PageHeader>
@@ -537,6 +583,21 @@
       void loadSchedules();
     }}
     on:remove={(e) => removeSchedule(e.detail)}
+  />
+{/if}
+
+{#if topologyMode}
+  <PoolTopologyModal
+    {poolName}
+    mode={topologyMode}
+    {raidzVdevs}
+    {dataTolerance}
+    {hasSpecial}
+    onClose={() => (topologyMode = null)}
+    onDone={() => {
+      topologyMode = null;
+      void loadHealth(true);
+    }}
   />
 {/if}
 

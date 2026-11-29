@@ -6,7 +6,8 @@ use super::devices::{
     vdev_label, vdev_minimum_disks, whole_disk_path,
 };
 use super::types::{
-    ImportablePool, Pool, PoolConfig, PoolDevice, PoolHealth, PoolIOStats, ZfsDiskHealth,
+    ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand, PoolHealth, PoolIOStats,
+    ZfsDiskHealth,
 };
 use super::{args, ZfsClient, WIPEFS_BIN, ZFS_BIN, ZPOOL_BIN};
 use crate::invalid;
@@ -835,6 +836,16 @@ pub fn parse_pool_health(name: &str, out: &str) -> PoolHealth {
     parse_pool_health_with(name, out, false)
 }
 
+/// Like [`parse_pool_health`], but keeps the auxiliary vdev groups
+/// (`spares`, `special`, `cache`, `logs`) and their counter-less members.
+///
+/// The topology mutations need the spare list and the data vdevs; the pool
+/// page's own `config` must stay free of group rows, so this is a separate
+/// entry point rather than a serialized field.
+pub fn parse_pool_health_with_groups(name: &str, out: &str) -> PoolHealth {
+    parse_pool_health_with(name, out, true)
+}
+
 /// Like [`parse_pool_health`], but optionally keeps the non-leaf group rows
 /// (`cache`, `logs`, `spares`, `special`, `dedup`) so disk membership can
 /// attribute a member to its group instead of the pool row.
@@ -886,12 +897,30 @@ fn parse_pool_health_with(name: &str, out: &str, keep_groups: bool) -> PoolHealt
             // Group rows (`cache`, `logs`, `spares`, `special`, `dedup`) have no
             // counters. Disk membership keeps them so its members are
             // attributed to the group vdev; the pool page does not.
-            if keep_groups && fields.len() == 1 && is_vdev_group(fields[0]) {
+            if !keep_groups {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if fields.len() == 1 && is_vdev_group(fields[0]) {
                 entries.push((
-                    line.len() - line.trim_start().len(),
+                    indent,
                     PoolDevice {
                         name: fields[0].to_string(),
                         ..Default::default()
+                    },
+                ));
+            } else if fields.len() >= 2 {
+                // A spare member is `sdf AVAIL` (or `INUSE`); a counter-less
+                // auxiliary member has only its name and state.
+                entries.push((
+                    indent,
+                    PoolDevice {
+                        name: fields[0].to_string(),
+                        state: fields[1].to_string(),
+                        read: fields.get(2).copied().unwrap_or("0").to_string(),
+                        write: fields.get(3).copied().unwrap_or("0").to_string(),
+                        cksum: fields.get(4).copied().unwrap_or("0").to_string(),
+                        devices: None,
                     },
                 ));
             }
@@ -910,7 +939,120 @@ fn parse_pool_health_with(name: &str, out: &str, keep_groups: bool) -> PoolHealt
 
     let mut index = 0;
     health.config = build_device_tree(&entries, &mut index, 0);
+    health.expand = parse_expand(out);
     health
+}
+
+/// Parse the `expand:` block of `zpool status` (OpenZFS RAIDZ expansion).
+///
+/// The block starts at a top-level `expand:` line and continues on indented
+/// lines until the next top-level section (`config:`, `errors:`). Both forms
+/// are recognised:
+///
+/// ```text
+/// expand: expansion of raidz2-0 in progress since Sun Nov  17  18:48:14  2024
+///         1.48T / 17.9T copied at 171M/s, 8.30% done, 1 days 03:56:00 to go
+/// expand: expanded raidz1-1 copied 10.8T in 17:02:49, on Sat Apr 26 13:27:08 2025
+/// ```
+pub fn parse_expand(out: &str) -> Option<PoolExpand> {
+    let mut lines = out.lines();
+    let mut block: Vec<&str> = Vec::new();
+    for line in lines.by_ref() {
+        let Some(rest) = line.trim().strip_prefix("expand:") else {
+            continue;
+        };
+        block.push(rest.trim());
+        for cont in lines.by_ref() {
+            let trimmed = cont.trim();
+            if trimmed.is_empty() || (!cont.starts_with(' ') && !cont.starts_with('\t')) {
+                break;
+            }
+            block.push(trimmed);
+        }
+        break;
+    }
+    if block.is_empty() {
+        return None;
+    }
+    Some(parse_expand_block(&block.join(" ")))
+}
+
+/// Parse the joined text of one `expand:` block.
+fn parse_expand_block(text: &str) -> PoolExpand {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let in_progress = text.contains(" in progress");
+    let state = if in_progress {
+        "in progress"
+    } else if text.starts_with("expanded") {
+        "completed"
+    } else {
+        ""
+    };
+
+    // `expansion of raidz2-0 in progress` / `expanded raidz1-1 copied`.
+    let vdev = if let Some(rest) = text.strip_prefix("expansion of ") {
+        rest.split_whitespace().next().unwrap_or("").to_string()
+    } else if let Some(rest) = text.strip_prefix("expanded ") {
+        rest.split_whitespace().next().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+
+    // `1.48T / 17.9T copied` — the token before a bare `/` is the copied
+    // amount, the token after it the size being reflowed.
+    let mut copied = String::new();
+    let mut total = String::new();
+    if let Some(i) = words.iter().position(|w| *w == "/") {
+        if i > 0 {
+            copied = words[i - 1].to_string();
+        }
+        if let Some(next) = words.get(i + 1) {
+            total = next.to_string();
+        }
+    }
+    // Completed form: `expanded raidz1-1 copied 10.8T in 17:02:49`.
+    if copied.is_empty() {
+        if let Some(i) = words.iter().position(|w| *w == "copied") {
+            if let Some(next) = words.get(i + 1) {
+                if *next != "in" {
+                    copied = next.to_string();
+                }
+            }
+        }
+    }
+
+    let percent = words
+        .iter()
+        .find_map(|w| w.strip_suffix('%'))
+        .filter(|p| p.chars().any(|c| c.is_ascii_digit()))
+        .unwrap_or("")
+        .to_string();
+    let rate = words
+        .iter()
+        .find(|w| w.trim_end_matches(',').ends_with("/s"))
+        .map(|w| w.trim_end_matches(',').to_string())
+        .unwrap_or_default();
+    let remaining = words
+        .iter()
+        .position(|w| *w == "done,")
+        .map(|i| {
+            let rest = &words[i + 1..];
+            let end = rest.iter().position(|w| *w == "to").unwrap_or(rest.len());
+            rest[..end].join(" ")
+        })
+        .unwrap_or_default();
+
+    PoolExpand {
+        vdev,
+        state: state.to_string(),
+        in_progress,
+        copied,
+        total,
+        percent,
+        rate,
+        remaining,
+        detail: text.to_string(),
+    }
 }
 
 /// Rebuild the indented `zpool status` config rows into the device tree. The
@@ -991,6 +1133,35 @@ pub fn parse_io_stats(out: &str, pool_name: &str) -> PoolIOStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_expand_reads_an_in_progress_block() {
+        let out = "  pool: tank\n state: ONLINE\nexpand: expansion of raidz2-0 in progress since Sun Nov 17 18:48:14 2024\n\t1.48T / 17.9T copied at 171M/s, 8.30% done, 1 days 03:56:00 to go\nconfig:\n\tNAME STATE\n\ttank ONLINE\n\nerrors: No known data errors\n";
+        let expand = parse_expand(out).expect("expand block");
+        assert_eq!(expand.vdev, "raidz2-0");
+        assert!(expand.in_progress);
+        assert_eq!(expand.copied, "1.48T");
+        assert_eq!(expand.total, "17.9T");
+        assert_eq!(expand.percent, "8.30");
+        assert_eq!(expand.rate, "171M/s");
+        assert_eq!(expand.remaining, "1 days 03:56:00");
+    }
+
+    #[test]
+    fn parse_expand_reads_a_completed_block() {
+        let out = "  pool: tank\n state: ONLINE\nexpand: expanded raidz1-1 copied 10.8T in 17:02:49, on Sat Apr 26 13:27:08 2025\nconfig:\n\tNAME STATE\n\ttank ONLINE\n\n";
+        let expand = parse_expand(out).expect("expand block");
+        assert_eq!(expand.vdev, "raidz1-1");
+        assert_eq!(expand.state, "completed");
+        assert!(!expand.in_progress);
+        assert_eq!(expand.copied, "10.8T");
+        assert!(expand.percent.is_empty());
+    }
+
+    #[test]
+    fn parse_expand_returns_none_without_the_block() {
+        assert!(parse_expand("  pool: tank\n state: ONLINE\nconfig:\n\n").is_none());
+    }
 
     #[test]
     fn io_stats_are_read_from_the_pool_row() {
