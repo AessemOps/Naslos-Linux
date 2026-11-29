@@ -169,6 +169,22 @@ impl Server {
                 "/api/v1/snapshot-properties/{*dataset}",
                 get(handlers::snapshot_properties_get).put(handlers::snapshot_properties_put),
             )
+            // Per-user / per-group quotas, addressed by numeric POSIX id
+            // (FR-QUO). Names are resolved by the API; the agent has no NSS.
+            // The bare trailing-slash URL gets the same explicit 400 as the
+            // sibling dataset prefix routes (matchit's {*rest} needs a segment).
+            .route(
+                "/api/v1/quotas/",
+                get(handlers::quotas_empty)
+                    .put(handlers::quotas_empty)
+                    .delete(handlers::quotas_empty),
+            )
+            .route(
+                "/api/v1/quotas/{*dataset}",
+                get(handlers::quotas_get)
+                    .put(handlers::quotas_put)
+                    .delete(handlers::quotas_delete),
+            )
             .route("/api/v1/rollback/", post(handlers::rollback_post_empty))
             .route("/api/v1/rollback/{*dataset}", post(handlers::rollback_post))
             .route(

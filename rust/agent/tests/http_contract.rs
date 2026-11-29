@@ -64,6 +64,15 @@ fn post_json(uri: &str, body: &str) -> Request<Body> {
         .unwrap()
 }
 
+fn delete_auth(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
 fn put_json(uri: &str, body: &str) -> Request<Body> {
     Request::builder()
         .method("PUT")
@@ -298,6 +307,23 @@ async fn bare_trailing_slash_route_is_bad_request_not_not_found() {
         StatusCode::BAD_REQUEST,
         "route did not match"
     );
+
+    // The quota prefix follows the same contract for all three verbs.
+    for request in [
+        get_auth("/api/v1/quotas/"),
+        put_json(
+            "/api/v1/quotas/",
+            r#"{"kind":"user","id":1001,"bytes":1024}"#,
+        ),
+        delete_auth("/api/v1/quotas/?kind=user&id=1001"),
+    ] {
+        let resp = server.router().oneshot(request).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "route did not match"
+        );
+    }
 }
 
 #[tokio::test]

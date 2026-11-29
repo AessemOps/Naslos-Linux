@@ -613,6 +613,7 @@ executable tests.
   API validation refusals)* An iSCSI target export is `[OPEN]`; the iSCSI
   spike, privilege/network review and go/no-go gates are in
   [iscsi.md](iscsi.md).
+
 ### 3.1.5 Local replication and cloud backup (`FR-REP`)
 
 Local replication copies a ZFS dataset to another dataset on the **same node**
@@ -809,6 +810,72 @@ rsync and provider **file sync** remain `[OPEN]` below.
   source key. *(ui/tests/replication.spec.ts: pair validation, a job reaching
   `succeeded`, the history result, the encrypted-source path; the API refusals
   are covered by the Rust tests above)*
+
+### 3.1.6 Per-user and per-group quotas (`FR-QUO`)
+
+The Talos host and the privileged agent have **no NSS/LDAP name resolution**.
+A per-user/per-group quota MUST therefore be set and read by numeric POSIX id,
+never by name: the agent runs only
+`zfs set userquota@<uid>=<bytes> <dataset>`,
+`zfs set groupquota@<gid>=<bytes> <dataset>`, and reads
+`zfs userspace -Hp -n -o type,name,used,quota <dataset>` /
+`zfs groupspace …`. The API, which has the directory, resolves LDAP names to
+`uidNumber`/the node's stable per-name gid and back for display.
+
+- **FR-QUO-01** — The agent MUST set and clear a per-user quota with
+  `zfs set userquota@<uid>=<bytes>` and a per-group quota with
+  `zfs set groupquota@<gid>=<bytes>` (clear = `none`). The property (including
+  `@<id>=<value>`) MUST be one argv element and the dataset another; no shell
+  string is built. The dataset MUST pass the same path validation as every
+  other dataset operation and the id MUST be numeric. *(rust/agent/tests/
+  zfs_quota.rs: `setting_a_user_quota_is_one_property_argv_element`,
+  `setting_a_group_quota_uses_groupquota`, `clearing_a_quota_sets_none`,
+  `quota_operations_refuse_an_invalid_dataset_name`; rust/agent/src/zfs/
+  quota.rs: `property_values_are_numeric_and_discrete`)*
+- **FR-QUO-02** — The agent MUST report per-id usage and quota from
+  `zfs userspace`/`groupspace -Hp -n`, parsing numeric ids and treating `-` as
+  "no quota". A malformed line MUST be skipped rather than failing the listing,
+  and a missing dataset MUST be a validation error (`400`). *(rust/agent/src/
+  zfs/quota.rs: `parses_userspace_output_with_numeric_ids`,
+  `parses_without_a_type_column_and_skips_garbage`,
+  `duplicate_ids_collapse_to_the_largest_usage_and_quota`; rust/agent/tests/
+  zfs_quota.rs: `reading_quotas_runs_userspace_then_groupspace`,
+  `a_missing_dataset_is_a_validation_error`)*
+- **FR-QUO-03** — A quota MUST NOT target root (id `0`) or an id in the node's
+  system range (below `1000`). The API MUST additionally refuse an id that is
+  not a current directory identity (so a quota cannot be parked on an arbitrary
+  uid/gid), while clearing MUST still accept a numeric id the directory no
+  longer has. *(rust/agent/src/zfs/quota.rs: `quota_ids_are_validated`; rust/
+  agent/tests/zfs_quota.rs:
+  `quota_operations_refuse_root_and_system_ids_without_a_command`; rust/api/src/
+  server/quotas.rs: `quota_ids_refuse_root_and_the_system_range`)*
+- **FR-QUO-04** — `GET /api/datasets/quotas?dataset=` MUST list both spaces,
+  resolving each numeric id to its directory name (with `known:false` and a
+  placeholder for an id the directory no longer has) and rendering human sizes.
+  `PUT /api/datasets/quotas` MUST accept
+  `{dataset, kind: "user"|"group", name|id, size}` with a human size, and
+  `DELETE /api/datasets/quotas?dataset=` MUST accept `&kind=&name=` or
+  `&kind=&id=`. All MUST be owner-gated and audited like the other dataset
+  routes, and MUST refuse a zvol (`409`). *(rust/api/tests/zfs_quotas.rs:
+  `a_bad_dataset_name_is_refused_before_the_agent`,
+  `a_zvol_cannot_take_a_per_user_quota`,
+  `kind_and_size_are_validated_before_the_directory_is_read`,
+  `delete_requires_a_kind_and_an_identity`; rust/api/src/server/quotas.rs:
+  `sizes_parse_to_exact_bytes`, `sizes_refuse_zero_fractions_and_junk`,
+  `names_resolve_case_insensitively`,
+  `ids_map_back_to_names_and_stale_ids_stay_visible`; rust/api/src/identity/
+  quotas.rs: `parses_uid_and_uid_number_pairs`,
+  `skips_entries_missing_a_number_or_with_junk`)*
+- **FR-QUO-05** — The pool page MUST offer per-user/per-group quotas for a
+  dataset: list usage and quota with human sizes, set a quota for a directory
+  user or group, and clear one. `[OPEN]` for a Playwright row: the live suite
+  has no quota spec yet (see §7).
+- **FR-QUO-06** — Setting or clearing a quota MUST be serialized with the
+  dataset's other mutations and MUST NOT modify `quota` (the dataset-level
+  property, FR-STO-07) or any other ZFS property.
+- **FR-QUO-07** — Object-count quotas (`userobjquota`/`groupobjquota`) are
+  `[OPEN]`: the UI and API expose only byte quotas (FR-QUO-04).
+
 ### 3.2 Identity & SSO (`FR-IDN`)
 
 - **FR-IDN-01** — Users and groups MUST be stored in OpenLDAP under
@@ -2827,6 +2894,7 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
 | `/api/volumes/zfs/{pool}` | GET, DELETE | Pool health / destroy |
 | `/api/volumes/zfs/{pool}/scrub` | POST | Start a scrub now (`202`; `409` when a scrub/resilver is running) (FR-STO-11) |
 | `/api/storage/schedules` | GET, POST, DELETE | Snapshot and scrub schedules: list / create-or-update / delete (`?id=`) (FR-STO-10/11) |
+| `/api/datasets/quotas?dataset=` | GET, PUT, DELETE | Per-user/per-group quotas by directory name or numeric id (FR-QUO): list usage/quotas, set `{dataset,kind,name\|id,size}`, clear (`?dataset=&kind=&name=\|id=`) |
 | `/api/replication/send` | POST | Local ZFS replication `{source, destination, snapshot?, recursive?, pruneKeep?}` → `202 {"jobId"}` (FR-REP) |
 | `/api/replication/jobs` | GET | Local replication jobs (running + recent finished) (FR-REP-01/06) |
 | `/api/replication/jobs/{id}` | GET, DELETE | Job detail incl. progress / cancel a running job (FR-REP-01/06) |
@@ -2914,6 +2982,7 @@ operator and read-only users receive `403` on owner routes.
 | `/api/v1/datasets/{pool}` | GET, POST | List / create datasets |
 | `/api/v1/snapshots/{pool}` | GET, POST, DELETE | List (add `?paths=true` for full `dataset@snap` paths) / create (optional `recursive`) / destroy one snapshot (`?name=`) (FR-STO-10) |
 | `/api/v1/snapshot-properties/{dataset}` | GET, PUT | List snapshots as `{path, schedule}` from `user:naslos:schedule` / record the owning schedule (`{name, schedule, recursive}`); only that fixed property, argv-only (FR-STO-10) |
+| `/api/v1/quotas/{dataset}` | GET, PUT, DELETE | Per-user/per-group usage and quotas by numeric POSIX id (FR-QUO). GET returns `{dataset, users:[{id,usedBytes,quotaBytes}], groups:[…]}`; PUT `{kind:"user"\|"group", id, bytes}`; DELETE `?kind=&id=` clears (`none`). Names never reach the agent |
 | `/api/v1/zfs/send/{dataset}` | GET | Stream `zfs send`; optional `to`, `from`, `raw`, `recursive=true`, `estimate=true` (FR-BUD-12, FR-REP-03) |
 | `/api/v1/zfs/receive/{dataset}` | POST | Stream a body into `zfs receive`; optional `force=true` (FR-BUD-12; replication sets it only for a full send and never for an incremental) |
 | `/api/v1/zfs/snapshots/{dataset}` | GET | Snapshots as `{dataset, name, guid, created}`; `?recursive=false` lists only the dataset's own snapshots (FR-BUD, FR-REP-03) |
@@ -2978,6 +3047,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `storage-schedules.spec.ts` — schedules | FR-STO-10/11 (create/edit/remove a snapshot schedule on a dataset, scrub schedule validation, API refusals; no user snapshot is touched) |
 | `replication.spec.ts` — replication page | FR-REP-10 (identical pair refused in the browser, nested pairs and the retention bound refused by the API, a job to a terminal result, the history row, and the encrypted-source free-path/raw hint with a mocked API; throwaway datasets only) |
 | `zvols.spec.ts` — block volumes on the pool page | FR-ZVOL-04 (create → resize → typed-confirm destroy, API validation refusals; a throwaway zvol only) |
+| Per-user/per-group quotas (no live spec yet) | FR-QUO-01…04 covered by the Rust agent/API tests listed in §3.1.6; FR-QUO-05 has no Playwright row yet (`[OPEN]`; the live drill would set and clear a quota for a throwaway directory identity only) |
 | `disk-health.spec.ts` — per-disk inventory | FR-DHK-02/03/04 (API/UI shape, SMART-unavailable path) |
 | `dashboard.spec.ts` — auto-refresh | FR-MET-08 (5 s re-render without reload) |
 | `dashboard.spec.ts` — CPU detail | FR-MET-11/12 (model, load averages, one bar per core, unavailable-temperature note) |

@@ -691,6 +691,7 @@ fn md4(data: &[u8]) -> [u8; 16] {
 // Person/group operations that share the Op machinery are in `identity_ops.rs`
 // to keep this file readable.
 mod ops;
+mod quotas;
 
 #[cfg(test)]
 mod tests {

@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { api, ApiError } from '$lib/api';
   import AddDriveModal from '$lib/components/pools/AddDriveModal.svelte';
+  import DatasetQuotasModal from '$lib/components/pools/DatasetQuotasModal.svelte';
   import NewDatasetModal from '$lib/components/pools/NewDatasetModal.svelte';
   import NewZvolModal from '$lib/components/pools/NewZvolModal.svelte';
   import PoolDatasetsCard from '$lib/components/pools/PoolDatasetsCard.svelte';
@@ -96,6 +97,7 @@
 
   let showDatasetModal = false;
   let showZvolModal = false;
+  let quotasDataset = '';
   let resizeZvol: Zvol | null = null;
   let showScheduleModal = false;
   let scheduleKind: 'snapshot' | 'scrub' = 'snapshot';
@@ -130,6 +132,7 @@
     scrubError = false;
     showDatasetModal = false;
     showZvolModal = false;
+    quotasDataset = '';
     resizeZvol = null;
     showScheduleModal = false;
     showAddDriveModal = false;
@@ -458,6 +461,7 @@
         on:unlock={(e) => unlockDataset(e.detail)}
         on:lock={(e) => lockDataset(e.detail)}
         on:schedule={(e) => openScheduleForDataset(e.detail)}
+        on:quotas={(e) => (quotasDataset = e.detail)}
       />
 
       <PoolZvolsCard
@@ -500,6 +504,10 @@
       void loadDatasets();
     }}
   />
+{/if}
+
+{#if quotasDataset}
+  <DatasetQuotasModal dataset={quotasDataset} onClose={() => (quotasDataset = '')} />
 {/if}
 
 {#if showZvolModal}

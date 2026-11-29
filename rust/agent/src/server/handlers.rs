@@ -6,6 +6,7 @@ use super::error::{
 };
 use super::AppState;
 use crate::shares::Config;
+use crate::zfs::quota::QuotaKind;
 use crate::zfs::validation::ZfsError;
 use crate::zfs::{
     validate_pool_name, DiskHealth, DiskHealthReport, PoolConfig, SendStreamOptions, SmartInfo,
@@ -1230,6 +1231,116 @@ pub async fn zfs_receive(
             write_error(StatusCode::UNPROCESSABLE_ENTITY, e)
         }
     }
+}
+
+// ---- Per-user / per-group quotas (FR-QUO) --------------------------------
+
+#[derive(Default, Deserialize)]
+struct QuotaMutationRequest {
+    /// `user` or `group`.
+    #[serde(default)]
+    kind: String,
+    /// Numeric POSIX id. Names are resolved by the API, never here.
+    #[serde(default)]
+    id: u32,
+    /// Exact quota in bytes. Omitted, `null` or `0` is refused; clear a quota
+    /// with DELETE instead.
+    #[serde(default)]
+    bytes: Option<u64>,
+}
+
+/// `GET /api/v1/quotas/{*dataset}` — per-user and per-group usage/quotas.
+pub async fn quotas_get(
+    State(state): State<Arc<AppState>>,
+    Path(dataset): Path<String>,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    match zfs.all_quotas(&dataset).await {
+        Ok((users, groups)) => json_response(
+            StatusCode::OK,
+            &json!({ "dataset": dataset, "users": users, "groups": groups }),
+        ),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `PUT /api/v1/quotas/{*dataset}` — set a numeric quota.
+pub async fn quotas_put(
+    State(state): State<Arc<AppState>>,
+    Path(dataset): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let req: QuotaMutationRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let Some(kind) = QuotaKind::parse(&req.kind) else {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "kind must be \"user\" or \"group\"",
+        );
+    };
+    let Some(bytes) = req.bytes.filter(|b| *b > 0) else {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "bytes must be a positive quota; use DELETE to clear it",
+        );
+    };
+    match zfs.set_quota(&dataset, kind, req.id, bytes).await {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &json!({
+                "status": "quota set",
+                "dataset": dataset,
+                "kind": kind.as_str(),
+                "id": req.id,
+                "bytes": bytes,
+            }),
+        ),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `DELETE /api/v1/quotas/{*dataset}?kind=user&id=<uid>` — clear a quota.
+pub async fn quotas_delete(
+    State(state): State<Arc<AppState>>,
+    Path(dataset): Path<String>,
+    Query(query): Query<QueryMap>,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let Some(kind) = query.get("kind").and_then(|k| QuotaKind::parse(k)) else {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "kind must be \"user\" or \"group\"",
+        );
+    };
+    let Some(Ok(id)) = query.get("id").map(|v| v.trim().parse::<u32>()) else {
+        return write_error(StatusCode::BAD_REQUEST, "id must be a numeric POSIX id");
+    };
+    match zfs.clear_quota(&dataset, kind, id).await {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &json!({
+                "status": "quota cleared",
+                "dataset": dataset,
+                "kind": kind.as_str(),
+                "id": id,
+            }),
+        ),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `/api/v1/quotas/` (empty dataset segment).
+pub async fn quotas_empty() -> Response {
+    write_error(StatusCode::BAD_REQUEST, "dataset is required")
 }
 
 pub async fn zfs_snapshots(

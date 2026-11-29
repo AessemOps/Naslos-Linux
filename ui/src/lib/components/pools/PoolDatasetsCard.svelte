@@ -36,6 +36,7 @@
     unlock: string;
     lock: string;
     schedule: string;
+    quotas: string;
   }>();
 
   function scheduleFor(name: string): StorageSchedule | undefined {
@@ -98,6 +99,14 @@
                 </Button>
               {/if}
             {/if}
+            <Button
+              variant="secondary"
+              size="sm"
+              on:click={() => dispatch('quotas', ds.name)}
+              title="Per-user and per-group quotas for this dataset"
+            >
+              Quotas
+            </Button>
             {#if ds.name !== poolName}
               <Button
                 variant="secondary"
