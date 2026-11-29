@@ -322,7 +322,10 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   reserved gid, a mask narrower than the group class, or classes that do not
   match the preset;
 - `parse_getfacl`, which parses `getfacl -p -n` output strictly (numeric ids
-  only, `rwx` fields only) and `infer_preset`;
+  only, `rwx` fields only) and `infer_preset`. It tolerates the advisory
+  `\t#effective:…` suffix `getfacl` appends to a mask-narrowed entry, so a
+  masked file stays readable; the agent-side parser in §7.2 does the same and
+  additionally passes `-E` so the suffix is not emitted in the first place;
 - effective-permission resolution with mask capping and named-user/named-group
   precedence, and `validate_for_service_account` (FR-ACL-02);
 - unit tests for parsing, masks, preset inference, effective access and lockout
@@ -330,8 +333,11 @@ effective-access preview are live; FR-ACL-06..09 stay open.
 
 ### 7.2 The agent (`rust/agent/src/shares/acl.rs`)
 
-- `read_acl`: `getfacl -p -n --absolute-names`, `stat` mode/directory flag, and
-  the dataset's `acltype`/`xattr` from `zfs get`;
+- `read_acl`: `getfacl -p -n -E --absolute-names` (`-E`/`--no-effective`
+  suppresses the advisory `#effective:` comments a mask-narrowed entry would
+  carry), `stat` mode/directory flag, and the dataset's `acltype`/`xattr` from
+  `zfs get`. Its `parse_getfacl` also strips the suffix, so output captured
+  either way parses identically;
 - `write_acl`: `setfacl --set` for access entries and `setfacl --default --set`
   for default entries, `-R -P` only for a directory when recursive (never
   following symlinks);
