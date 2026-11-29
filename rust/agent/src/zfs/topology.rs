@@ -10,7 +10,6 @@
 //! name an arbitrary attach target.
 
 use super::devices::{args2, disk_in_use, validate_pool_name};
-use super::operations::parse_pool_health_with_groups;
 use super::types::{PoolDevice, PoolHealth};
 use super::{ZfsClient, ZPOOL_BIN};
 use crate::invalid;
@@ -119,36 +118,47 @@ pub fn attach_blocker(health: &PoolHealth) -> Option<String> {
 
 /// The `spares` group's members from `zpool status`.
 ///
-/// In the real output the auxiliary groups (`spares`, `special`, `cache`,
-/// `logs`) sit at the pool row's own indentation, so with `keep_groups` they
-/// are top-level siblings of the pool row rather than its children.
+/// `parse_pool_health` splits the `spares` group out of `config` into
+/// `PoolHealth.spares`; this is the flat name list.
 pub fn spare_members(health: &PoolHealth) -> Vec<String> {
     health
-        .config
+        .spares
         .iter()
-        .filter(|vdev| vdev.name.eq_ignore_ascii_case("spares"))
-        .flat_map(|vdev| vdev.devices.clone().unwrap_or_default())
-        .map(|member| member.name)
+        .map(|member| member.name.clone())
         .collect()
 }
 
 /// Whether a group with this name (e.g. `special`) already exists at the top
 /// level.
 pub fn has_vdev_group(health: &PoolHealth, group: &str) -> bool {
-    health
-        .config
-        .iter()
-        .any(|vdev| vdev.name.eq_ignore_ascii_case(group))
+    if group.eq_ignore_ascii_case("special") {
+        return health.special.is_some();
+    }
+    if group.eq_ignore_ascii_case("spares") || group.eq_ignore_ascii_case("spare") {
+        return !health.spares.is_empty();
+    }
+    false
 }
 
-/// Whether the spare group marks its member as currently in use.
-fn spare_in_use(health: &PoolHealth, disk: &str) -> bool {
-    health
-        .config
-        .iter()
-        .filter(|vdev| vdev.name.eq_ignore_ascii_case("spares"))
-        .flat_map(|vdev| vdev.devices.clone().unwrap_or_default())
-        .any(|member| member.name == disk && member.state.eq_ignore_ascii_case("INUSE"))
+/// The last path component of a disk name (`/dev/sdf` -> `sdf`), so a spare
+/// reported bare by `zpool status` matches the caller's `/dev/sdf` (and vice
+/// versa) without being fooled by a different alias of the same node.
+fn disk_basename(disk: &str) -> &str {
+    let disk = disk.trim();
+    match disk.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => name,
+        _ => disk,
+    }
+}
+
+/// Whether `zpool status` marks this spare as currently in use by a failed
+/// disk. Both spellings (`sdf`, `/dev/sdf`, `/dev/disk/by-id/...`) compare by
+/// their final component.
+pub fn spare_in_use(health: &PoolHealth, disk: &str) -> bool {
+    let want = disk_basename(disk);
+    health.spares.iter().any(|member| {
+        disk_basename(&member.name) == want && member.state.eq_ignore_ascii_case("INUSE")
+    })
 }
 
 impl ZfsClient {
@@ -166,7 +176,7 @@ impl ZfsClient {
                     e.message
                 ))
             })?;
-        Ok(parse_pool_health_with_groups(pool, &out))
+        Ok(super::operations::parse_pool_health(pool, &out))
     }
 
     /// Attach ONE whole disk to an existing top-level RAIDZ vdev (OpenZFS
@@ -188,9 +198,6 @@ impl ZfsClient {
         let disk = disk.trim();
         if disk.is_empty() {
             return Err(ZfsError::Validation("disk path is required".into()));
-        }
-        if vdev.trim().is_empty() {
-            return Err(ZfsError::Validation("a raidz vdev is required".into()));
         }
 
         // The pool has to exist first.
@@ -226,31 +233,52 @@ impl ZfsClient {
             return Err(crate::conflict!("{reason}"));
         }
         let candidates = raidz_vdevs(&health);
-        if !candidates.iter().any(|candidate| candidate == vdev.trim()) {
-            return Err(invalid!(
-                "pool {pool} has no top-level raidz vdev {:?} (found: {})",
-                vdev,
-                if candidates.is_empty() {
-                    "none".to_string()
-                } else {
-                    candidates.join(", ")
+        // An empty `vdev` selects the pool's only RAIDZ vdev; a pool with
+        // several RAIDZ vdevs must name one, so the caller never guesses wrong.
+        let target = if vdev.trim().is_empty() {
+            match candidates.as_slice() {
+                [only] => only.clone(),
+                [] => {
+                    return Err(invalid!(
+                        "pool {pool} has no top-level raidz vdev to expand"
+                    ))
                 }
-            ));
-        }
+                many => {
+                    return Err(invalid!(
+                        "pool {pool} has several raidz vdevs ({}); name one to expand",
+                        many.join(", ")
+                    ))
+                }
+            }
+        } else {
+            let named = vdev.trim();
+            if !candidates.iter().any(|candidate| candidate == named) {
+                return Err(invalid!(
+                    "pool {pool} has no top-level raidz vdev {:?} (found: {})",
+                    named,
+                    if candidates.is_empty() {
+                        "none".to_string()
+                    } else {
+                        candidates.join(", ")
+                    }
+                ));
+            }
+            named.to_string()
+        };
 
         let mut argv: Vec<String> = vec!["attach".into()];
         if force {
             argv.push("-f".into());
         }
         argv.push(pool.to_string());
-        argv.push(vdev.trim().to_string());
+        argv.push(target.clone());
         argv.push(dev.clone());
 
         match self.host_exec(ZPOOL_BIN, &argv).await {
             Ok(_) => Ok(()),
             Err(e) => Err(ZfsError::Other(format!(
                 "expanding {} in pool {pool} with {dev}: {}: {}",
-                vdev.trim(),
+                target,
                 e.output.trim(),
                 e.message
             ))),
@@ -259,9 +287,10 @@ impl ZfsClient {
 
     /// Add one whole disk as a hot spare (`zpool add <pool> spare <disk>`).
     ///
-    /// Talos's `siderolabs/zfs` extension ships no ZED, so the spare is NOT
-    /// auto-activated on a fault: the operator replaces the failed disk by
-    /// hand (FR-STO-13). The operation itself is still supported.
+    /// The `siderolabs/zfs` extension ships the `zed` binary but starts no ZED
+    /// service (only `ext-zfs-service`), so the spare is NOT auto-activated on
+    /// a fault: the operator replaces the failed disk by hand (FR-STO-13). The
+    /// operation itself is still supported.
     pub async fn add_spare(&self, pool: &str, disk: &str, force: bool) -> ZfsResult<()> {
         validate_pool_name(pool)?;
         let disk = disk.trim();
@@ -335,14 +364,17 @@ impl ZfsClient {
         let _guard = self.mutation_lock.lock().await;
         let health = self.topology_health(pool).await?;
         let spares = spare_members(&health);
-        let matches: Vec<&String> = spares
+        // Resolve the caller's path to the canonical device node so an alias
+        // (`/dev/disk/by-id/...`) or a bare node matches the `zpool status`
+        // member, and hand `zpool remove` the node it actually printed.
+        let canonical = super::devices::canonical_dev(&self.host_root, disk)
+            .unwrap_or_else(|_| disk.to_string());
+        let want = disk_basename(&canonical);
+        let member = spares
             .iter()
-            .filter(|spare| {
-                *spare == disk
-                    || spare.trim_start_matches("/dev/") == disk.trim_start_matches("/dev/")
-            })
-            .collect();
-        if matches.is_empty() {
+            .find(|spare| disk_basename(spare) == want)
+            .cloned();
+        let Some(member) = member else {
             return Err(invalid!(
                 "disk {} is not a spare of pool {pool} (spares: {})",
                 disk,
@@ -352,15 +384,15 @@ impl ZfsClient {
                     spares.join(", ")
                 }
             ));
-        }
-        if spare_in_use(&health, disk) {
+        };
+        if spare_in_use(&health, &member) {
             return Err(crate::conflict!(
-                "spare {disk} is currently in use for a failed disk; replace the failed disk first"
+                "spare {member} is currently in use for a failed disk; replace the failed disk first"
             ));
         }
 
         match self
-            .host_exec(ZPOOL_BIN, &args(&["remove", pool, disk]))
+            .host_exec(ZPOOL_BIN, &args(&["remove", pool, &member]))
             .await
         {
             Ok(_) => Ok(()),
@@ -544,25 +576,53 @@ mod tests {
         assert!(reason.contains("scrub or resilver"), "{reason}");
     }
 
+    fn spare(name: &str, state: &str) -> PoolDevice {
+        PoolDevice {
+            name: name.to_string(),
+            state: state.to_string(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn spare_members_are_read_from_the_spares_group() {
-        // In real output the group rows are top-level siblings of the pool row.
-        let spare = PoolDevice {
-            name: "sdf".to_string(),
-            state: "AVAIL".to_string(),
-            ..Default::default()
-        };
-        let h = health(vec![
-            device("tank", "ONLINE", &["raidz1-0"]),
-            PoolDevice {
-                name: "spares".to_string(),
-                devices: Some(vec![spare]),
-                ..Default::default()
-            },
-        ]);
+        let mut h = health(vec![device("tank", "ONLINE", &["raidz1-0"])]);
+        h.spares = vec![spare("sdf", "AVAIL")];
         assert_eq!(spare_members(&h), vec!["sdf"]);
         assert!(!spare_in_use(&h, "sdf"));
         assert!(has_vdev_group(&h, "spares"));
         assert!(!has_vdev_group(&h, "special"));
+    }
+
+    #[test]
+    fn an_in_use_spare_is_detected_across_dev_aliases() {
+        let mut h = health(vec![device("tank", "ONLINE", &["raidz1-0"])]);
+        // `zpool status` prints the bare node; the caller passes `/dev/sdf`.
+        h.spares = vec![spare("sdf", "INUSE")];
+        // `zpool status` may print the bare node while the caller passes the
+        // `/dev/` path; both compare by final component.
+        assert!(spare_in_use(&h, "/dev/sdf"));
+        assert!(spare_in_use(&h, "sdf"));
+
+        // An available spare of the same node is not "in use".
+        h.spares = vec![spare("sdf", "AVAIL")];
+        assert!(!spare_in_use(&h, "/dev/sdf"));
+        assert!(!spare_in_use(&h, "sdf"));
+
+        // A different node is never matched.
+        h.spares = vec![spare("sdf", "INUSE")];
+        assert!(!spare_in_use(&h, "/dev/sda"));
+    }
+
+    #[test]
+    fn has_vdev_group_reads_the_dedicated_special_and_spares_fields() {
+        let mut h = health(vec![device("tank", "ONLINE", &["raidz2-0"])]);
+        assert!(!has_vdev_group(&h, "special"));
+        h.special = Some(PoolDevice {
+            name: "special".to_string(),
+            devices: Some(vec![spare("mirror-1", "ONLINE")]),
+            ..Default::default()
+        });
+        assert!(has_vdev_group(&h, "special"));
     }
 }

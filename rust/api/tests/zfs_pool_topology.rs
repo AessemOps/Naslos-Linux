@@ -1,6 +1,6 @@
 //! Pool topology routes (FR-STO-12/13/14): the API validates the disk paths,
 //! the typed confirmation and the busy-pool guard before it calls the agent,
-//! and the ZED-less spare response never claims auto-activation.
+//! and the spare response never claims auto-activation (no ZED service).
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path};
@@ -278,6 +278,24 @@ async fn raidz_expand_forwards_to_the_agent_when_valid() {
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(requests[0].starts_with("expand tank"), "{requests:?}");
     assert!(requests[0].contains("/dev/sdd"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn raidz_expand_forwards_an_omitted_vdev_for_auto_selection() {
+    // `vdev` is optional: an empty value lets the agent pick the pool's only
+    // RAIDZ vdev, so the API must not reject the request before that.
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/raidz/expand",
+        Some(json!({ "disk": "/dev/sdd", "confirm": "/dev/sdd" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("expand tank"), "{requests:?}");
 }
 
 #[tokio::test]

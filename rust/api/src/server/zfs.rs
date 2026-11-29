@@ -971,7 +971,8 @@ struct SpareBody {
 
 /// `POST /api/volumes/zfs/{pool}/spares` — add a hot spare (FR-STO-13).
 ///
-/// Talos's ZFS extension ships no ZED, so the spare is NOT activated
+/// The siderolabs/zfs extension ships the `zed` binary but starts no ZED
+/// service (only its pool-import service runs), so the spare is NOT activated
 /// automatically; a failed disk must be replaced by hand.
 pub async fn pool_spares_post(
     State(state): State<Arc<AppState>>,
@@ -1009,7 +1010,7 @@ pub async fn pool_spares_post(
                 StatusCode::CREATED,
                 serde_json::json!({
                     "status": "spare added", "pool": pool, "disk": disk,
-                    // No ZED on Talos: the spare is a manual replacement.
+                    // No ZED service runs: the spare is a manual replacement.
                     "autoActivated": false
                 }),
             )

@@ -408,7 +408,7 @@ pub async fn pool_spare_post(
                     "status": "spare added",
                     "pool": pool,
                     "disk": req.disk,
-                    // Talos's zfs extension has no ZED, so this spare is not
+                    // No ZED service runs on Talos (only ext-zfs-service), so this spare is not
                     // auto-activated (FR-STO-13).
                     "autoActivated": false
                 }),

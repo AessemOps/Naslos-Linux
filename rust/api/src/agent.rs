@@ -198,6 +198,13 @@ pub struct PoolHealth {
     /// reported an `expand:` block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expand: Option<PoolExpand>,
+    /// The pool's `special` (metadata) vdev, when it has one. `config` holds
+    /// only data vdevs, so the UI reads this to disable "Add Special Vdev".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special: Option<PoolDevice>,
+    /// The pool's hot spares, each with its `AVAIL`/`INUSE` state (FR-STO-13).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spares: Vec<PoolDevice>,
 }
 
 /// The `expand:` block of `zpool status` (mirrors the agent's `PoolExpand`).

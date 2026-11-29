@@ -413,13 +413,15 @@ The node runs OpenZFS 2.4.4, which supports RAIDZ expansion:
 ### Hot spare — NOT auto-activated on this node
 
 `zpool add <pool> spare <disk>` adds a hot spare to the `spares` group and
-`zpool remove <pool> <disk>` removes an idle one. **Talos's `siderolabs/zfs`
-extension ships no ZED** (`zfs event daemon`): the extension installs only the
-kernel modules and the userland tools, and its `zfs-service` just imports pools
-at boot. There is no `zed` process and no `zpool.replace` ebuild hook.
+`zpool remove <pool> <disk>` removes an idle one. The `siderolabs/zfs`
+extension **ships the `zed` binary but no service starts it**: `talosctl ls
+/usr/local/sbin` lists `zed`, yet only `ext-zfs-service` runs (its `zfs-service`
+process just imports pools at boot and exports them at shutdown), and neither
+`talosctl processes` nor `talosctl services` shows any ZED. With no ZED running,
+nothing acts on a `statechange` event, so a spare is **never activated
+automatically** when a disk fails.
 
-Consequently a spare is **never activated automatically** when a disk fails.
-After a failure, replace the failed disk by hand:
+Consequently replace the failed disk by hand after a failure:
 
 ```bash
 # in the agent pod, on the node
@@ -427,8 +429,11 @@ zpool status <pool>                     # note the FAULTED/REMOVED disk
 zpool replace <pool> <failed-disk> <spare>
 ```
 
-Do not describe a spare here as automatic failover; without ZED it is not. A
-spare marked `INUSE` in `zpool status` is serving a failed disk and cannot be
+To confirm the state on a node: `talosctl get extensions` shows the `zfs`
+extension (2.4.4), `talosctl ls /usr/local/sbin` shows `zed`, and
+`talosctl processes` / `talosctl services` show only `ext-zfs-service` — no
+`zed` process. Do not describe a spare as automatic failover on this platform.
+A spare marked `INUSE` in `zpool status` is serving a failed disk and cannot be
 removed until that disk is replaced.
 
 ### Special (metadata) vdev

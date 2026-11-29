@@ -8,6 +8,7 @@
   import PoolDatasetsCard from '$lib/components/pools/PoolDatasetsCard.svelte';
   import PoolHealthSummary from '$lib/components/pools/PoolHealthSummary.svelte';
   import PoolSchedulesCard from '$lib/components/pools/PoolSchedulesCard.svelte';
+  import PoolSparesCard from '$lib/components/pools/PoolSparesCard.svelte';
   import PoolTopologyModal from '$lib/components/pools/PoolTopologyModal.svelte';
   import PoolZvolsCard from '$lib/components/pools/PoolZvolsCard.svelte';
   import ResizeZvolModal from '$lib/components/pools/ResizeZvolModal.svelte';
@@ -44,6 +45,8 @@
       remaining: string;
       detail: string;
     };
+    special?: { name: string; state: string; devices?: Array<{ name: string; state: string }> };
+    spares?: Array<{ name: string; state: string }>;
   }
 
   interface Dataset {
@@ -115,15 +118,15 @@
   let scheduleExisting: StorageSchedule | null = null;
   let showAddDriveModal = false;
   let topologyMode: 'expand' | 'spare' | 'special' | null = null;
+  let spareBusy = false;
 
   // The pool's top-level RAIDZ vdevs and data-vdev tolerance, from the health
   // snapshot. The server repeats every check; these only drive the dialog.
   $: raidzVdevs = (health?.config[0]?.devices ?? [])
     .filter((d) => d.name.toLowerCase().startsWith('raidz'))
     .map((d) => d.name);
-  $: hasSpecial = (health?.config[0]?.devices ?? []).some(
-    (d) => d.name.toLowerCase() === 'special'
-  );
+  $: hasSpecial = !!health?.special;
+  $: spares = health?.spares ?? [];
   $: dataTolerance = Math.max(0, ...(health?.config[0]?.devices ?? []).map((d) => {
     const n = d.name.toLowerCase();
     if (n.startsWith('raidz3')) return 3;
@@ -399,6 +402,32 @@
     }
   }
 
+  async function removeSpare(disk: string) {
+    if (
+      !(await confirmAction({
+        title: 'Remove hot spare',
+        message: `Remove ${disk} from ${poolName}? The disk becomes free; a failed disk is then replaced by hand.`,
+        confirmLabel: 'Remove spare',
+        tone: 'danger'
+      }))
+    ) {
+      return;
+    }
+    spareBusy = true;
+    actionError = '';
+    try {
+      await api(
+        `/api/volumes/zfs/${encodeURIComponent(poolName)}/spares?disk=${encodeURIComponent(disk)}`,
+        { method: 'DELETE' }
+      );
+      await loadHealth(true);
+    } catch (e) {
+      actionError = message(e, 'Could not remove the spare.');
+    } finally {
+      spareBusy = false;
+    }
+  }
+
   async function runScrubNow() {
     scrubRunning = true;
     scrubMessage = '';
@@ -504,6 +533,14 @@
         on:unlock={(e) => unlockDataset(e.detail)}
         on:lock={(e) => lockDataset(e.detail)}
         on:schedule={(e) => openScheduleForDataset(e.detail)}
+      />
+
+      <PoolSparesCard
+        {spares}
+        {poolName}
+        busy={spareBusy}
+        onAdd={() => (topologyMode = 'spare')}
+        on:remove={(e) => removeSpare(e.detail.name)}
       />
 
       <PoolZvolsCard

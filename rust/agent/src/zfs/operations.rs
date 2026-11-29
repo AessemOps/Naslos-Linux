@@ -740,7 +740,7 @@ impl ZfsClient {
             };
             // Group rows are needed to label a cache/log member, but they must
             // not appear in the pool page's `PoolHealth.config`.
-            let health = parse_pool_health_with(&pool.name, &out, true);
+            let health = parse_pool_health_with_groups(&pool.name, &out);
             for dev in &health.config {
                 self.collect_disk_health(&pool.name, dev, None, &mut map);
             }
@@ -832,18 +832,52 @@ fn state_severity(state: &str) -> u8 {
 }
 
 /// Parse the fields of `zpool status` (everything before the I/O stats).
+///
+/// The auxiliary group rows (`spares`, `special`, `cache`, `logs`, `dedup`)
+/// are split out of `config`: the pool page's data-vdev tree must stay free of
+/// them, while `special` and the `spares` members are exposed as their own
+/// fields (FR-STO-13/14).
 pub fn parse_pool_health(name: &str, out: &str) -> PoolHealth {
-    parse_pool_health_with(name, out, false)
+    let mut health = parse_pool_health_with(name, out, true);
+    split_vdev_groups(&mut health);
+    health
 }
 
-/// Like [`parse_pool_health`], but keeps the auxiliary vdev groups
-/// (`spares`, `special`, `cache`, `logs`) and their counter-less members.
-///
-/// The topology mutations need the spare list and the data vdevs; the pool
-/// page's own `config` must stay free of group rows, so this is a separate
-/// entry point rather than a serialized field.
+/// Parse with the auxiliary groups left in `config`, for the disk-health map
+/// that attributes a cache/log member to its group, and for the topology
+/// operations that read the raw tree.
 pub fn parse_pool_health_with_groups(name: &str, out: &str) -> PoolHealth {
     parse_pool_health_with(name, out, true)
+}
+
+/// Split the auxiliary group rows (`spares`, `special`, `cache`, `logs`,
+/// `dedup`) out of `config` into the dedicated fields.
+///
+/// `config` is the pool page's data-vdev tree and must not contain group rows,
+/// but the page needs to know whether a `special` vdev and which spares exist
+/// (to disable "Add Special Vdev" and to offer spare removal).
+fn split_vdev_groups(health: &mut PoolHealth) {
+    let mut kept = Vec::with_capacity(health.config.len());
+    // cache/logs/dedup members used to render as children of the pool row;
+    // keep that shape so the page's device list does not lose them.
+    let mut folded: Vec<PoolDevice> = Vec::new();
+    for dev in health.config.drain(..) {
+        if dev.name.eq_ignore_ascii_case("spares") || dev.name.eq_ignore_ascii_case("spare") {
+            health.spares.extend(dev.devices.unwrap_or_default());
+        } else if dev.name.eq_ignore_ascii_case("special") {
+            health.special = Some(dev);
+        } else if is_vdev_group(&dev.name) {
+            folded.extend(dev.devices.unwrap_or_default());
+        } else {
+            kept.push(dev);
+        }
+    }
+    if let Some(pool_row) = kept.first_mut() {
+        if !folded.is_empty() {
+            pool_row.devices.get_or_insert_with(Vec::new).extend(folded);
+        }
+    }
+    health.config = kept;
 }
 
 /// Like [`parse_pool_health`], but optionally keeps the non-leaf group rows

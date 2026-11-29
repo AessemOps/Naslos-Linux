@@ -198,17 +198,64 @@ fn parse_pool_health_carries_the_expansion_progress() {
 }
 
 #[test]
-fn topology_health_keeps_the_spares_and_special_groups() {
-    let health = parse_pool_health_with_groups("tank", &status(true, true));
-    assert_eq!(spare_members(&health), vec!["sdf"]);
-    let groups: Vec<&str> = health.config.iter().map(|d| d.name.as_str()).collect();
-    assert!(groups.contains(&"spares"), "{groups:?}");
-    assert!(groups.contains(&"special"), "{groups:?}");
-    // The pool page's own config must stay free of the group rows.
+fn the_spares_and_special_groups_are_exposed_beside_the_data_tree() {
+    // The pool detail response: `config` keeps the data tree only, and the
+    // `special` vdev / `spares` members are exposed as their own fields.
     let page = parse_pool_health("tank", &status(true, true));
+    assert!(page.special.is_some(), "special vdev exposed");
+    assert_eq!(spare_members(&page), vec!["sdf"]);
     let page_groups: Vec<&str> = page.config.iter().map(|d| d.name.as_str()).collect();
     assert!(!page_groups.contains(&"spares"), "{page_groups:?}");
     assert!(!page_groups.contains(&"special"), "{page_groups:?}");
+
+    // The raw variant keeps the group rows so disk health can attribute a
+    // cache/log member to its group.
+    let raw = parse_pool_health_with_groups("tank", &status(true, true));
+    let raw_groups: Vec<&str> = raw.config.iter().map(|d| d.name.as_str()).collect();
+    assert!(raw_groups.contains(&"spares"), "{raw_groups:?}");
+    assert!(raw_groups.contains(&"special"), "{raw_groups:?}");
+}
+
+#[tokio::test]
+async fn expand_raidz_selects_the_only_vdev_when_none_is_named() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdf"]);
+
+    c.expand_raidz_vdev("tank", "", "/dev/sdf", false)
+        .await
+        .expect("auto-selected the only raidz vdev");
+
+    let recorded = calls.lock().unwrap().clone();
+    let attach = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("attach"))
+        .expect("a zpool attach ran");
+    assert_eq!(attach[2], "raidz2-0", "auto-selected vdev: {attach:?}");
+}
+
+#[tokio::test]
+async fn remove_spare_refuses_an_in_use_spare_by_dev_path() {
+    let host = FakeHost::new();
+    let mut out = status(true, false);
+    out = out.replace("sdf         AVAIL", "sdf         INUSE");
+    let runner = make_runner(&out);
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    // The caller passes `/dev/sdf`; `zpool status` printed the bare node.
+    let err = c
+        .remove_spare("tank", "/dev/sdf")
+        .await
+        .expect_err("an INUSE spare must not be removed");
+    assert!(matches!(err, ZfsError::Conflict(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("remove")));
 }
 
 #[test]
@@ -343,12 +390,9 @@ async fn remove_spare_only_removes_a_real_idle_spare() {
     c.remove_spare("tank", "/dev/sdf").await.expect("remove");
     let recorded = calls.lock().unwrap().clone();
     assert!(
-        recorded.iter().any(|a| a
-            == &vec![
-                "remove".to_string(),
-                "tank".to_string(),
-                "/dev/sdf".to_string()
-            ]),
+        recorded
+            .iter()
+            .any(|a| a == &vec!["remove".to_string(), "tank".to_string(), "sdf".to_string()]),
         "{recorded:?}"
     );
 

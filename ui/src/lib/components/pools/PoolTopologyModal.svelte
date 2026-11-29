@@ -137,8 +137,9 @@
     </div>
   {:else if mode === 'spare'}
     <div role="alert" class="callout callout-warn">
-      This Talos node runs no ZFS event daemon (ZED). A hot spare is
-      <strong>NOT activated automatically</strong> when a disk fails. After a
+      The `siderolabs/zfs` extension ships the ZED binary but starts no ZED
+      service. A hot spare is <strong>NOT activated automatically</strong> when a
+      disk fails. After a
       failure, replace the failed disk by hand with
       <code class="font-mono text-xs">zpool replace &lt;pool&gt; &lt;failed&gt; &lt;spare&gt;</code>.
     </div>

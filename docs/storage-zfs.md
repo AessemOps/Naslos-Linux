@@ -318,7 +318,8 @@ procedure are in [operations.md](operations.md#changing-a-pools-vdev-layout)):
 RAIDZ expansion is permanent (`zpool detach` is refused for an expanded RAIDZ
 vdev) and reflows data in the background; `zpool status`'s `expand:` block is
 parsed into `PoolHealth.expand` and shown on the pool page. **A hot spare is not
-auto-activated**: the Talos `siderolabs/zfs` extension ships no ZED, so a failed
+auto-activated**: the `siderolabs/zfs` extension ships the `zed` binary but no
+service starts it (only `ext-zfs-service`, which imports pools, runs), so a failed
 disk is replaced by hand with `zpool replace`. A special vdev must be a two-disk
 mirror and, on a RAIDZ pool, can never be removed — losing it loses the pool.
 

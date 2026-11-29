@@ -136,6 +136,15 @@ pub struct PoolHealth {
     /// RAIDZ expansion progress, when the pool reports an `expand:` block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expand: Option<PoolExpand>,
+    /// The top-level `special` (metadata) vdev group, when the pool has one.
+    /// `config` keeps only data vdevs, so the pool page needs this explicitly
+    /// to know whether the "Add Special Vdev" action is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special: Option<PoolDevice>,
+    /// The pool's hot spares (members of the `spares` group), each with its
+    /// `AVAIL`/`INUSE` state. Empty when the pool has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spares: Vec<PoolDevice>,
 }
 
 /// The `expand:` block of `zpool status` (OpenZFS RAIDZ expansion).
