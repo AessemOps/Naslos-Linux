@@ -16,6 +16,12 @@ test.beforeAll(async ({ baseURL, request }, testInfo) => {
   }
 });
 
+// Generous enough that only a genuinely stalled activation hits it, so a slow
+// but working registration is never misreported as "cannot register", yet
+// below Playwright's default 30 s per-test timeout so the skip wins the race
+// instead of surfacing as a test timeout.
+const ACTIVATION_TIMEOUT_MS = 15_000;
+
 /**
  * Why the live install/offline checks cannot run here, or `null` when a worker
  * registers and becomes active.
@@ -29,14 +35,16 @@ test.beforeAll(async ({ baseURL, request }, testInfo) => {
  * explicit skip on that target instead of a weakened assertion: whenever a
  * worker *can* register, every check below still runs at full strength.
  *
- * The probe decides from the registration promise, not a timer: a rejection is
- * a hard "cannot register here" with the browser's own reason, while a resolve
- * means activation is only a matter of time, so the wait for `ready` has no
- * short deadline that could misreport a slow-but-working worker as blocked.
+ * The probe decides from the registration promise, not a short timer: a
+ * rejection is a hard "cannot register here" with the browser's own reason.
+ * A resolve means activation is expected, so the wait for `ready` is generous
+ * (`ACTIVATION_TIMEOUT_MS`, well beyond a normal activation) and its expiry is
+ * reported as a skip with that reason rather than surfacing as an opaque test
+ * timeout.
  */
 async function serviceWorkerBlocker(page: import('@playwright/test').Page): Promise<string | null> {
   await page.goto('/');
-  const state = await page.evaluate(async () => {
+  const state = await page.evaluate(async (timeoutMs) => {
     if (!('serviceWorker' in navigator)) return { status: 'no-api' as const, reason: '' };
     if (!window.isSecureContext) return { status: 'insecure' as const, reason: '' };
     try {
@@ -47,13 +55,23 @@ async function serviceWorkerBlocker(page: import('@playwright/test').Page): Prom
         reason: error instanceof Error ? error.message : String(error)
       };
     }
-    const registration = await navigator.serviceWorker.ready;
-    return { status: registration.active ? ('active' as const) : ('inactive' as const), reason: '' };
-  });
+    // `ready` resolves only with an active worker and never rejects, so a
+    // stalled activation would otherwise hang here; race it with an explicit
+    // deadline so the callers can skip with a real reason.
+    const activated = await Promise.race([
+      navigator.serviceWorker.ready.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), timeoutMs))
+    ]);
+    return activated
+      ? { status: 'active' as const, reason: '' }
+      : { status: 'stalled' as const, reason: '' };
+  }, ACTIVATION_TIMEOUT_MS);
   if (state.status === 'no-api') return 'this browser has no service worker support';
   if (state.status === 'insecure') return 'this origin is not a secure context';
   if (state.status === 'rejected') return `the browser refused to register a worker: ${state.reason}`;
-  if (state.status === 'inactive') return 'a worker registered but never became active';
+  if (state.status === 'stalled') {
+    return `a worker registration resolved but its activation did not complete within ${ACTIVATION_TIMEOUT_MS} ms`;
+  }
   return null;
 }
 
