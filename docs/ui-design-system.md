@@ -92,17 +92,31 @@ and same-origin:
   never caches navigation responses, and uses network-first navigation with
   `ui/static/offline.html` only when the network fails.
 - Registration happens in `+layout.svelte` on mount and only when
-  `import.meta.env.PROD` is set, so the dev server and HMR are unaffected. A
-  registration failure is silent.
-- `InstallApp.svelte` lives in the sidebar footer next to `ThemeToggle`. It
-  shows an **Install app** action after `beforeinstallprompt`, calls `prompt()`,
-  disappears after `appinstalled`, and hides entirely in standalone mode. iOS
-  Safari (no `beforeinstallprompt`) gets a short Share → Add to Home Screen
+  `import.meta.env.PROD` is set, so the dev server and HMR are unaffected. It is
+  best-effort and quiet: the attempt is skipped outside a secure context, a
+  rejected registration is a `console.debug` line (never an error or an
+  unhandled rejection), and no page shows a console error when it fails. A
+  browser refuses to register a worker from an origin whose TLS certificate it
+  does not accept (the normal self-signed LAN certificate) and logs its own
+  "An SSL certificate error occurred when fetching the script." diagnostic
+  before page code sees the rejection, so PWA installability and the offline
+  fallback are unavailable on that origin, though the app itself is unaffected.
+  `+layout.svelte` publishes an active worker to `$lib/stores/pwa`
+  (`serviceWorkerActive`), so the e2e suite can tell "no worker here" apart
+  from "the worker is broken".
+- `InstallApp.svelte` lives in the sidebar footer next to `ThemeToggle`. The
+  **Install app** button renders only once a service worker is active (a prompt
+  is meaningless without one) and not in standalone mode; it shows after
+  `beforeinstallprompt`, calls `prompt()`, and disappears after `appinstalled`.
+  iOS Safari (no `beforeinstallprompt`) gets a short Share → Add to Home Screen
   note instead of a dead button.
 - `ui/nginx.conf` serves `sw.js`, the manifest and `offline.html` with explicit
   MIME types and `Cache-Control: no-cache, must-revalidate` so a deploy is
   picked up. `ui/tests/pwa.spec.ts` covers the manifest, icons, service-worker
-  type, page metadata and install affordance.
+  type, page metadata, the quiet-failure contract and the install affordance;
+  `ui/tests/console.ts` drops Chromium's own untrusted-certificate line from
+  the "page logs no console error" assertions, since no page code can suppress
+  it.
 
 ### z-index scale
 

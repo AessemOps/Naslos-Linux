@@ -1,10 +1,8 @@
 import { test, expect } from '@playwright/test';
+import { collectConsoleErrors } from './console';
 
 test('disk health page renders the API inventory and SMART state', async ({ page }) => {
-  const consoleErrors: string[] = [];
-  page.on('console', (msg) => {
-    if (msg.type() === 'error') consoleErrors.push(msg.text());
-  });
+  const consoleErrors = collectConsoleErrors(page);
 
   const res = await page.request.get('/api/disks/health');
   expect(res.ok(), await res.text()).toBeTruthy();

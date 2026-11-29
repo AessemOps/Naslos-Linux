@@ -1,15 +1,20 @@
 import { test, expect } from '@playwright/test';
+import { collectConsoleErrors } from './console';
 
 // FR-VMT: the virtual machines page. The suite capability-skips: a node whose
 // supervisor is missing (a pre-0.4 deployment, or the feature wired off) must
 // render the page with its message, not crash, and every live-VM assertion is
 // gated on /api/virt/capabilities answering with real capabilities.
 
+// The page owns one <h1> "Virtual Machines" (docs/ui-design-system.md: one h1
+// per route, headings descend). The empty state below is an <h2> "No virtual
+// machines yet", which Playwright's case-insensitive substring name match also
+// selects, so the page-title assertion is pinned to the level-1 heading.
+const pageTitle = (page: import('@playwright/test').Page) =>
+  page.getByRole('heading', { level: 1, name: 'Virtual Machines', exact: true });
+
 test('virtual machines page renders and reports the node capabilities', async ({ page }) => {
-  const consoleErrors: string[] = [];
-  page.on('console', (msg) => {
-    if (msg.type() === 'error') consoleErrors.push(msg.text());
-  });
+  const consoleErrors = collectConsoleErrors(page);
 
   const res = await page.request.get('/api/virt/capabilities');
   if (res.status() === 404) {
@@ -21,7 +26,7 @@ test('virtual machines page renders and reports the node capabilities', async ({
     // The supervisor is disabled or unreachable: the page must render with
     // its unavailable state instead of crashing.
     await page.goto('/vms');
-    await expect(page.getByRole('heading', { name: 'Virtual Machines' })).toBeVisible();
+    await expect(pageTitle(page)).toBeVisible();
     expect(
       consoleErrors.filter((line) => !line.includes('Failed to load resource')),
       consoleErrors.join('\n')
@@ -34,7 +39,7 @@ test('virtual machines page renders and reports the node capabilities', async ({
   expect(Array.isArray(caps.nics)).toBeTruthy();
 
   await page.goto('/vms');
-  await expect(page.getByRole('heading', { name: 'Virtual Machines' })).toBeVisible();
+  await expect(pageTitle(page)).toBeVisible();
   await expect(page.getByText('Loading virtual machines…')).toBeHidden({ timeout: 10_000 });
 
   if (!caps.kvm) {
