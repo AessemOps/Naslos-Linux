@@ -10,13 +10,17 @@ useDefault = true
 
 # Intentional public test fixtures and one historical plan whose prose trips the
 # generic-api-key heuristic ("privileged/RBAC"). Neither contains a credential:
-# the nthash is the published hash of "password".
+# the nthash is the published hash of "password". The two `buddy/` files are the
+# throwaway Ed25519 keys of the ssh-key 0.6 -> 0.7 compatibility test; see
+# `.gitleaks.toml` for their provenance.
 [[allowlists]]
 description = "test fixtures and false positives"
 paths = [
   '''^ui/tests/totp\.spec\.ts$''',
   '''^api/internal/identity/nthash_test\.go$''',
   '''^\.kilo/plans/1789420724996-security-audit\.md$''',
+  '''^rust/api/testdata/buddy/keygen_ed25519$''',
+  '''^rust/api/testdata/buddy/identity_ssh_key_0\.6\.json$''',
 ]
 
 # FR-UPD prose tripped the generic-api-key heuristic ("API image digest,

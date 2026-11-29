@@ -68,7 +68,7 @@ adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
 | bytes | 1 | MIT | https://github.com/tokio-rs/bytes |
 | chrono | 0.4 | MIT OR Apache-2.0 | https://github.com/chronotope/chrono |
 | clap | 4 | MIT OR Apache-2.0 | https://github.com/clap-rs/clap |
-| ed25519-dalek | 2 | BSD-3-Clause | https://github.com/dalek-cryptography/ed25519-dalek |
+| ed25519-dalek | 3 | BSD-3-Clause | https://github.com/dalek-cryptography/ed25519-dalek |
 | flate2 | 1 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
 | futures | 0.3 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
 | http | 1 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
@@ -91,7 +91,7 @@ adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
 | serde / serde_json | 1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_yaml | 0.9 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-yaml |
 | sha1 / sha2 | 0.11 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
-| ssh-key | 0.6 | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH |
+| ssh-key | 0.7 (0.7.0-rc.12, pinned; ed25519-dalek 3) | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH |
 | subtle | 2 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
 | tempfile | 3 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | thiserror | 2 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
