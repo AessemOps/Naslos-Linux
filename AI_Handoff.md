@@ -402,6 +402,12 @@ retrying or using the browser path worked around it. Worth watching.
 
 ### Open items
 
+- **RUSTSEC-2026-0620 (curve25519-dalek AVX-512 bug; fix on
+  `fix/rustsec-2026-0620-curve25519`, unmerged):** lock to `curve25519-dalek`
+  5.1.0 and `ssh-key` to the pinned 0.7.0-rc.12 (drops the 4.1.3 path;
+  identities verified compatible). Move to `ssh-key` 0.7 stable when released
+  (docs/buddy-backup.md §2.2). No advisory ignore added.
+
 - **PWA install support (implemented on `feature/pwa-install`, needs a
   release):** the UI now ships `manifest.webmanifest`, maskable/Apple icons, a
   same-origin service worker (network-first navigations with `/offline.html`;
