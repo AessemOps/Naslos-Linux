@@ -122,24 +122,26 @@ retrying or using the browser path worked around it. Worth watching.
   `bootstrap/vm/` points at `.38`; the `vm` names (`bootstrap/vm/*`,
   `values-vm.yaml`, `install-vm`, `deploy-vm.sh`) are historical paths for the
   single node, not a VM.
-- **Deployed release:** Helm `naslos` chart **`naslos-0.7.73`**, revision 84
-  (2026-11-29, `make install-vm VM_IP=<node-ip>` from `master` at the 0.7.73
-  digest pins, commit `2464239`), every image digest-pinned by
-  `values-vm.yaml`. Verified: all 8 running images (api `ced208a7…`, ui
-  `b6a07d1e…`, agent `82e6351c…`, vmd `24ca738e…`, samba `8254b556…`, nfs
-  `c33fe5a8…`, terminal `b263e211…`, openldap `ff1c14cb…`) equal the pins,
-  every `naslos`/`naslos-privileged` pod Running, `/api/health` ok. Revision 83
-  ran 0.7.72 earlier the same day; revision 82 ran 0.7.71.
-- **Live drills on 0.7.72/0.7.73 (2026-11-29):**
+- **Deployed release:** Helm `naslos` chart **`naslos-0.7.74`**, revision 85
+  (2026-11-29, `make install-vm VM_IP=<node-ip>` from `master` at the 0.7.74
+  digest pins, commit `a8c6b18`), every image digest-pinned by
+  `values-vm.yaml`. Verified: all 8 running images (api `f2f5db13…`, ui
+  `c9224f55…`, agent `3da6eefd…`, vmd `c6e07ab8…`, samba `19b887af…`, nfs
+  `8255e5c7…`, terminal `08db2626…`, openldap `049d5a49…`) equal the pins,
+  every `naslos`/`naslos-privileged` pod Running, `/api/health` ok, `getfacl`
+  2.3.2 in the agent and `swtpm` 0.7.1 in vmd. Revision 84 ran 0.7.73,
+  revision 83 ran 0.7.72 and revision 82 ran 0.7.71, all the same day.
+- **Live drills (2026-11-29):**
 
   | Drill | Result |
   | --- | --- |
   | RAIDZ expansion + spare + special mirror (FR-STO-12/13/14) on a throwaway file-backed pool (the node has no free disk; topology changes run by hand, API/UI reporting + refusals checked; pool destroyed after) | PASS |
   | Per-user/group quotas (FR-QUO) on a test dataset | PASS |
-  | ACL editor (FR-ACL-03/04/05) | FAIL on 0.7.72 (`acltype` reported as `posix`, #306) → PASS on 0.7.73 for preset, numeric access+default entries, recursive apply with confirmation, inheritance, effective-access preview and the FR-ACL-02 service-account guard; a file whose mask narrows its group entries could not be opened (`#effective:` getfacl suffix) → fixed in #308, unreleased |
+  | ACL editor (FR-ACL-03/04/05) | FAIL on 0.7.72 (`acltype` reported as `posix`, #306) → PASS on 0.7.73 for preset, numeric access+default entries, recursive apply with confirmation, inheritance, effective-access preview and the FR-ACL-02 service-account guard; a file whose mask narrows its group entries could not be opened (`#effective:` getfacl suffix) → fixed in #308; re-drilled on 0.7.74, all PASS (masked file GET 200, preview reports the masked `r--`, recursive apply over the masked file 200, plain files unchanged) |
   | VM TPM 2.0 + disk import/export (FR-VMT-13/14) | PASS |
   | Windows 11 (UEFI + Secure Boot + TPM, NAT) from the ISO in `/var/mnt/Data/vms/isos/` | PASS: Setup passed the hardware check and reached "Installing Windows 11"; VM deleted, ISO kept |
-  | Full Playwright, clean run on 0.7.73 | 125 passed / 3 failed / 23 skipped (2.6 min); the 3 failures (Chromium's untrusted-certificate diagnostic on the PWA worker fetch, the offline-fallback spec without an active worker, a heading locator whose default substring match also hit the "No virtual machines yet" `<h2>`; the page has one `<h1>`) → fixed in #309, unreleased |
+  | Full Playwright on 0.7.73 | 125 passed / 3 failed / 23 skipped (2.6 min); the 3 failures (Chromium's untrusted-certificate diagnostic on the PWA worker fetch, the offline-fallback spec without an active worker, a heading locator whose default substring match also hit the "No virtual machines yet" `<h2>`; the page has one `<h1>`) → fixed in #309 |
+  | Full Playwright on 0.7.74 | **127 passed / 0 failed / 26 skipped** (2.4 min) |
 
   Two earlier full runs (113 failed) were harness-induced: the drill's own
   scripted logins tripped Authelia's TOTP rate limit and the shared
@@ -157,16 +159,18 @@ retrying or using the browser path worked around it. Worth watching.
   `version GLIBC_2.38 not found` (the node had been running an older drill
   build). `vmd/Dockerfile` now pins `rust:1.100-slim-bookworm`; the 0.7.62 vmd
   image (`7a223872…`) starts cleanly and revision 77 ran it.
-- **Latest release:** `v0.7.73` (2026-11-29), deployed (revision 84);
-  `naslos-install-pack-0.7.73.tar.gz` (+ `.sha256`) is attached with every
-  image digest-pinned, and the `Naslos-Installer` `naslos-release` run for
-  `naslos-v0.7.73` completed successfully. `v0.7.72` (2026-11-29, release
-  `343f614`, pins `f1410e4`) and its installer rebuild succeeded too. CI on the
-  0.7.73 pin commit `2464239` was red only in `supply-chain`, because
-  RUSTSEC-2026-0620 was published between the release-commit run (green) and
-  the pin-commit run; the released images were built from the green commit and
-  are not affected (stable rustc, no AVX-512 backend), so the install went
-  ahead. #307 fixed the advisory on `master`. **0.7.67 was skipped:** its first run pushed the `:0.7.67`
+- **Latest release:** `v0.7.74` (2026-11-29), deployed (revision 85);
+  `naslos-install-pack-0.7.74.tar.gz` (+ `.sha256`) is attached with every
+  image digest-pinned (pin commit `a8c6b18`, CI green), and the
+  `Naslos-Installer` run for `naslos-v0.7.74` succeeded. Also released and
+  deployed the same day: `v0.7.73` (release `2422f4f`, pins `2464239`) and
+  `v0.7.72` (release `343f614`, pins `f1410e4`), both with their packs attached
+  and installer rebuilds succeeded. CI on the 0.7.73 pin commit `2464239` was
+  red only in `supply-chain`, because RUSTSEC-2026-0620 was published between
+  the release-commit run (green) and the pin-commit run; the released images
+  were built from the green commit and are not affected (stable rustc, no
+  AVX-512 backend), so that install went ahead. #307 fixed the advisory on
+  `master`, and 0.7.74 ships it. **0.7.67 was skipped:** its first run pushed the `:0.7.67`
   images, then the pack guard rejected a stale inline
   `openldap.image: …@sha256:` pin; a release bump must turn it back into the
   `:X.Y.Z` tag with the other pins. Tag only after CI on the release commit
@@ -207,6 +211,14 @@ retrying or using the browser path worked around it. Worth watching.
   probe's invalid `insecureSkipTLSVerify`, and moved the Buddy store to
   `/var/mnt/ssd-storage/naslos-buddy`.
 - **Release notes since 0.3.7:**
+  - `0.7.74` (2026-11-29) — the ACL editor tolerates `getfacl` `#effective:`
+    comments and reads with `-E` (agent and API parsers), so mask-narrowed
+    files open and the access preview reports the masked permission (#308);
+    the PWA service worker stays quiet on an untrusted certificate and Install
+    shows only with an active worker, with the Playwright console filter
+    limited to Chromium's own certificate diagnostic (#309); clears
+    RUSTSEC-2026-0620 (`curve25519-dalek` 5.1.0, `ssh-key` pinned to
+    `0.7.0-rc.12`, OpenSSH interop tests) (#307).
   - `0.7.73` (2026-11-29) — the ACL editor accepts OpenZFS 2.x's reported
     `acltype=posix` (`posixacl` is only an input alias), so it no longer
     refuses every dataset (#306).
@@ -423,22 +435,15 @@ retrying or using the browser path worked around it. Worth watching.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Update check:** current deployed `0.7.73`, the latest release.
+- **Update check:** current deployed `0.7.74`, the latest release.
 
 ### Open items
 
-- **Merged on `master`, not yet released (candidate 0.7.74):**
-  - #307 RUSTSEC-2026-0620: `curve25519-dalek` 5.1.0 and `ssh-key` pinned to
-    `=0.7.0-rc.12` (drops the 4.1.3 path). `rust/api/tests/buddy_interop.rs`
-    proves OpenSSH compatibility against `ssh-keygen` and a 0.6-written Buddy
-    identity. Move to `ssh-key` 0.7 stable when released (docs/buddy-backup.md
-    §2.2). No advisory ignore added.
-  - #308 the ACL editor reads `getfacl -E` and tolerates `#effective:`
-    suffixes (agent and API parsers), so mask-narrowed files open.
-  - #309 PWA worker registration is quiet on an untrusted certificate and the
-    Install action shows only with an active worker; Playwright filters only
-    Chromium's own certificate diagnostic; the VM page title assertion is
-    pinned to the level-1 heading.
+- **`ssh-key` 0.7 release candidate (in 0.7.74, #307):** `ssh-key` is pinned to
+  `=0.7.0-rc.12` to clear RUSTSEC-2026-0620 (`curve25519-dalek` 5.1.0).
+  `rust/api/tests/buddy_interop.rs` proves OpenSSH compatibility against
+  `ssh-keygen` and a 0.6-written Buddy identity. Move to `ssh-key` 0.7 stable
+  when released (docs/buddy-backup.md §2.2). No advisory ignore added.
 - **Design only, not implemented:** GPU support (`docs/gpu.md`, Intel/AMD and
   NVIDIA; needs a new Talos schematic and a lockstep installer release) and the
   VM LAN bridge (`docs/vm-lan-bridge.md`, FR-VMT-04; lockout risk on the
