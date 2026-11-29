@@ -80,12 +80,13 @@ What each outcome implies:
 | Finding | Consequence |
 | --- | --- |
 | Intel iGPU (Skylake or newer) | Best case. `siderolabs/i915` + `siderolabs/intel-ucode`, QSV/VAAPI with `renderD128`. No discrete-GPU prerequisites. |
-| Intel Arc / Xe2 discrete (Battlemage, Lunar Lake) | `i915` **or** `xe` KMD depending on generation; Arc discrete additionally wants `siderolabs/mei`. Userspace driver in the app image must match the host KMD (`i915` vs `xe`), so the chart default device string matters. |
+| Intel Arc **discrete** (Alchemist/DG2, Battlemage) | `xe` KMD for Battlemage and `i915` for Alchemist-generation parts; Arc discrete additionally wants `siderolabs/mei`. Userspace driver in the app image must match the host KMD (`i915` vs `xe`), so the chart default device string matters. |
+| Intel **integrated** Xe2 (Lunar Lake) | `xe` KMD, **no `mei`** — only the discrete Arc boards need MEI. Same KMD/UMD matching rule as above. Meteor Lake shipped on `i915` and gained `xe` later, so let the discovery step report the bound KMD rather than inferring it from the generation. |
 | AMD (RDNA/RDNA2+) | `siderolabs/amdgpu` + `siderolabs/amd-ucode`; VAAPI only (no `amdgpu` QSV); weaker tone-mapping support than Intel. |
 | NVIDIA consumer (GeForce/RTX) | `nvidia-open-gpu-kernel-modules-<track>` + `nvidia-container-toolkit-<track>`, `nvidia.com/gpu`, NVENC subject to the consumer session cap (see §10, R5). |
 | NVIDIA datacenter (NVLink, A/H series) | Same extensions plus `nvidia-fabricmanager-<track>` at the matching driver version; not expected on a NAS appliance. |
 | No GPU / non-GPU BMC video | Feature degrades to "unavailable" everywhere (§9). Do not add extensions. |
-| Two GPUs of different vendors | Supported by design (one resource name each), but sharing policy and the `renderD128`/`renderD129` ordering trap apply (§10 R7, §5.5). |
+| Two GPUs of different vendors | Supported by design (one resource name each), but sharing policy and the `renderD128`/`renderD129` ordering trap apply (§4.4, §10 R7; discovery in §5.1). |
 
 **Do not** choose the schematic before this inventory exists: adding `i915` to
 the image changes the schematic id for every node in the fleet even if the
@@ -97,8 +98,9 @@ hardware is AMD.
 
 ### 3.1 Required system extensions
 
-All of these are official, Sidero-maintained (`core` tier), and pinned per
-Talos release by the Image Factory.
+All of these are official Sidero-maintained extensions, pinned per Talos release
+by the Image Factory. Every row is `core` **except `siderolabs/zfs`, which is
+`extra`** — the tier is recorded per row in the table below.
 
 | Extension | Tier | Provides | Needed for |
 | --- | --- | --- | --- |
@@ -114,12 +116,32 @@ Talos release by the Image Factory.
 | `siderolabs/nvidia-fabricmanager-<track>` | core | Fabric Manager | NVLink datacenter cards only |
 | `siderolabs/zfs` | extra | ZFS | already in the schematic |
 
-`<track>` is one of `production`, `lts`, `new-feature`. At the time of writing
-the pinned driver versions are `production = 595.112.13`, `lts = 620.70.10`,
-`new-feature = 615.71.10`. **Kernel-module and toolkit extensions must be the
-same driver version and the same track**; the kernel-module extension is
-versioned `<driver>-<talos-release>` and the toolkit `<driver>`. Mixing them is
-the most common "GPU present, `nvidia-smi` works, NVENC fails" failure.
+`<track>` is a branch, not a version ordering: `production` and `lts` are
+**parallel** long-lived branches (and `new-feature` exists only on some Talos
+lines). For Talos **v1.14.6** the Image Factory resolves exactly two NVIDIA
+tracks, and these are the authoritative pins:
+
+| Extension | v1.14.6 reference |
+| --- | --- |
+| `nvidia-open-gpu-kernel-modules-production` | `595.112.07-v1.14.6` |
+| `nvidia-container-toolkit-production` | `595.112.07-v1.19.1` |
+| `nvidia-fabricmanager-production` | `595.112.07` |
+| `nvidia-open-gpu-kernel-modules-lts` | `580.196.07-v1.14.6` |
+| `nvidia-container-toolkit-lts` | `580.196.07-v1.19.1` |
+| `nvidia-fabricmanager-lts` | `580.196.07` |
+
+There is **no `new-feature` track on v1.14.6** — the `nvidia-*-new-feature`
+extensions exist on `main`/v1.15 only, so a doc example lifted from `main`
+would name an extension the v1.14.6 schematic cannot install. Source:
+`https://factory.talos.dev/version/v1.14.6/extensions/official` (the same
+listing `talosctl image factory schematic render` resolves against). Note that
+`lts` here (580.x) is **older** than `production` (595.x); pick the branch the
+hardware needs, do not read it as "newest".
+
+**Kernel-module and toolkit extensions must be the same driver version and the
+same track**; the kernel-module extension is versioned
+`<driver>-<talos-release>` and the toolkit `<driver>`. Mixing them is the most
+common "GPU present, `nvidia-smi` works, NVENC fails" failure.
 
 Notes that matter for the design:
 
@@ -150,20 +172,29 @@ name in six files besides the schematic that produces it:
 | `docs/bootstrap.md` | the documented ISO/installer URLs |
 | `docs/installer-contract.md` | `metadata.json` example and §6 ISO block |
 
-Proposed schematic shape (documented here only; not applied):
+Proposed schematic shape (documented here only; not applied). The block below
+shows the **Intel integrated variant** — it is what §2 should produce only after
+`talosctl get pcidevices` confirms an Intel GPU. Every GPU extension is
+commented out until that inventory exists; `zfs` is the only line that is
+unconditional today:
 
 ```yaml
 customization:
   systemExtensions:
     officialExtensions:
       - siderolabs/zfs
-      # Intel CPU microcode is unconditional; the GPU modules are not.
-      - siderolabs/intel-ucode
-      - siderolabs/i915
-      # - siderolabs/xe                 # only for Xe2+ parts
-      # - siderolabs/mei                # only for Intel Arc discrete
-      # - siderolabs/amdgpu
+      # GPU stack: uncomment the block §2 selects, and nothing else.
+      # --- Intel integrated, i915-era (Skylake..Alder Lake) ---
+      # - siderolabs/intel-ucode
+      # - siderolabs/i915
+      # --- Intel xe-era (Lunar Lake iGPU, Battlemage discrete) ---
+      # - siderolabs/intel-ucode
+      # - siderolabs/xe
+      # - siderolabs/mei                # Battlemage discrete only
+      # --- AMD ---
       # - siderolabs/amd-ucode
+      # - siderolabs/amdgpu
+      # --- NVIDIA (v1.14.6 has production + lts, no new-feature) ---
       # - siderolabs/nvidia-open-gpu-kernel-modules-production
       # - siderolabs/nvidia-container-toolkit-production
 ```
@@ -579,8 +610,11 @@ That weakens a KSPP hardening default (the upstream README itself warns about
 this). Consequences for the design:
 
 - It must be **conditional on the NVIDIA path**, never in the base schematic or
-  the Intel/AMD overlays, and it must be called out in `CREDITS.md`/the release
-  notes as a deliberate hardening relaxation.
+  the Intel/AMD overlays, and it must be called out in the **release notes** and
+  the security review (this section; a proposed `FR-GPU` MUST in §11) as a
+  deliberate hardening relaxation. `CREDITS.md` is a third-party licence index
+  and is not where a sysctl change belongs — its GPU entries are the driver and
+  plugin attributions in §6.4.
 - If the runtime path is replaced by CDI/NRI (v1.15 direction) the requirement
   may disappear; re-check it at every Talos bump rather than carrying it
   forever.
@@ -781,16 +815,21 @@ verbatim. **None is implemented and `docs/spec.md` is not edited here.**
   registered via `CRICustomizationConfig`; the platform MUST NOT make the NVIDIA
   runtime the node default, and MUST reject a GPU install whose RuntimeClass is
   absent. **[OPEN]**
-- **FR-GPU-07** — Every GPU surface MUST degrade to "unavailable" without
+- **FR-GPU-07** — The NVIDIA-only `net.core.bpf_jit_harden=1` sysctl that the
+  `nvidia-container-cli` path needs MUST be applied by a `SysctlConfig` document
+  only on a node that installs the NVIDIA extensions, MUST NOT appear in the
+  base schematic or the Intel/AMD variants, and MUST be recorded in the release
+  notes as a deliberate relaxation of a KSPP default. **[OPEN]**
+- **FR-GPU-08** — Every GPU surface MUST degrade to "unavailable" without
   breaking unrelated features: discovery, the catalog entry, the install dialog
   and the drawer. A chart MUST render without a GPU resource when the platform
   feature is off. **[OPEN]**
-- **FR-GPU-08** — The audit log and the app record MUST record the granted GPU
+- **FR-GPU-09** — The audit log and the app record MUST record the granted GPU
   vendor, resource and shared flag for every install/upgrade. **[OPEN]**
-- **FR-GPU-09** — The change that adds GPU extensions MUST update `CREDITS.md`
+- **FR-GPU-10** — The change that adds GPU extensions MUST update `CREDITS.md`
   (extensions, firmware licences, the NVIDIA EULA and the device-plugin images)
   in the same commit. **[OPEN]**
-- **FR-GPU-10** — A host GPU MUST be owned by exactly one consumer class:
+- **FR-GPU-11** — A host GPU MUST be owned by exactly one consumer class:
   app-visible (device plugin) or VM-bound (`FR-VMT-15` passthrough). Moving a
   device between the two MUST be an explicit, audited operator action, and
   `GET /api/gpu` MUST report the current owner. **[OPEN]**
@@ -808,8 +847,9 @@ verbatim. **None is implemented and `docs/spec.md` is not edited here.**
 4. **Device plugin or DRA?** Kubernetes 1.37 has DRA GA and an Intel DRA driver
    exists, but DRA on Talos needs writable CDI spec dirs and a driver deployment;
    device plugins are the conservative, documented path for this release.
-5. **NVIDIA track**: `production` (595.x) vs `lts` (620.x) vs `new-feature`
-   (615.x). Must be pinned per release and recorded in `CREDITS.md`.
+5. **NVIDIA track**: `production` (595.112.07) vs `lts` (580.196.07) on
+   v1.14.6 — parallel branches, with no `new-feature` track on this Talos line
+   (§3.1). Must be pinned per release and recorded in `CREDITS.md`.
 6. **Do we need DCGM/GPU metrics?** If yes, the GPU Operator trade-off (§4.2)
    reopens; otherwise `nvidia-smi`/`intel_gpu_top` remain drill-only.
 7. **Should the hardware card trigger a Talos upgrade prompt** when a GPU is
@@ -855,10 +895,15 @@ Talos (v1.14 docs, extensions, kernel):
 - Talos extension catalog and per-extension packages/digests:
   <https://github.com/siderolabs/extensions>
   - `drm/i915`, `drm/xe`, `drm/amdgpu`, `drm/…`, `drivers/mei`
-  - `nvidia-gpu/nvidia-modules/{production,lts,new-feature}`
-  - `nvidia-gpu/nonfree/kmod-nvidia/{production,lts,new-feature}`
-  - `nvidia-gpu/nvidia-container-toolkit/{production,lts,new-feature}`
+  - `nvidia-gpu/nvidia-modules/{production,lts}` (v1.14.6; `new-feature` is
+    `main`-only)
+  - `nvidia-gpu/nonfree/kmod-nvidia/{production,lts}`
+  - `nvidia-gpu/nvidia-container-toolkit/{production,lts}`
   - `firmware/intel-ucode`, `firmware/amd-ucode`
+- Image Factory's resolved extension listing for Talos v1.14.6 (authoritative
+  per-track NVIDIA pins, and proof that no `new-feature` track is published for
+  this release):
+  <https://factory.talos.dev/version/v1.14.6/extensions/official>
 - Talos kernel build config (`CONFIG_DRM_I915=m`, `CONFIG_DRM_AMDGPU=m`,
   `CONFIG_DRM_XE=m`):
   <https://github.com/siderolabs/pkgs/blob/release-1.14/kernel/build/config-amd64>
