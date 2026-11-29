@@ -62,7 +62,11 @@ tokio-rustls = "0.26"
 webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 sha1 = "0.11"
-ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "alloc", "rand_core", "std"] }
+# Pinned to the 0.7 release candidate: 0.6.x depends on ed25519-dalek 2, which
+# pins curve25519-dalek 4.x and is affected by RUSTSEC-2026-0620 (fixed only in
+# curve25519-dalek >= 5.1.0). 0.7 on ed25519-dalek 3 is wire-compatible for the
+# OpenSSH Ed25519 identities we read/write. Track the 0.7 stable release.
+ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["ed25519", "alloc", "rand_core", "std"] }
 sha2 = "0.11"
 tempfile = "3"
 serde_json = "1"
