@@ -731,6 +731,10 @@ fn normalise_entries(mut entries: Vec<PosixAclEntry>) -> Vec<PosixAclEntry> {
 /// truncated or unparsable permission field instead of guessing. Names (rather
 /// than numbers) are refused: the node runs `getfacl --numeric`, so a name
 /// would mean the caller did not request numeric output.
+///
+/// A per-entry `#effective:` suffix (printed when the mask is narrower than an
+/// entry) is tolerated and ignored, matching the agent-side parser, so output
+/// captured with or without `getfacl -E` parses to the same entry set.
 pub fn parse_getfacl(output: &str) -> Result<ParsedAcl, AclError> {
     let mut access: Vec<PosixAclEntry> = Vec::new();
     let mut default: Vec<PosixAclEntry> = Vec::new();
@@ -826,7 +830,22 @@ impl ParsedAcl {
     }
 }
 
+/// Strip the advisory `#effective:` comment `getfacl` appends to an entry when
+/// the mask is narrower than the entry's own bits (`group::r-x\t#effective:r--`).
+///
+/// The comment restates what the mask entry already says, so dropping it keeps
+/// the parsed set identical whether the output was captured with or without
+/// `getfacl -E`. Without this, a masked entry (the normal state of a file under
+/// a read-only default ACL) is refused as an unparsable permission field.
+fn strip_effective_comment(body: &str) -> &str {
+    match body.find('#') {
+        Some(idx) => body[..idx].trim_end(),
+        None => body.trim_end(),
+    }
+}
+
 fn parse_entry(body: &str) -> Result<PosixAclEntry, AclError> {
+    let body = strip_effective_comment(body);
     let parts: Vec<&str> = body.split(':').collect();
     if parts.len() != 3 {
         return Err(AclError::UnknownPreset(format!(
@@ -1087,6 +1106,67 @@ default:other::---
 
         assert!(parse_getfacl("").is_err());
         assert!(parse_getfacl("# file: /x\n").is_err());
+    }
+
+    /// A mask-narrowed entry carries an advisory `#effective:` suffix. Both
+    /// shapes must parse to the same set, otherwise the editor cannot read a
+    /// file under a read-only default ACL. Regression for FR-ACL-03.
+    #[test]
+    fn getfacl_parser_tolerates_the_effective_comment() {
+        let with_comments = "\
+# file: /var/mnt/tank/media/note.txt
+# owner: 10001
+# group: 10000
+user::rw-
+group::r-x\t#effective:r--
+group:23585:r-x\t#effective:r--
+mask::r--
+other::---
+default:user::rwx
+default:group::r-x\t#effective:r--
+default:mask::r-x
+default:other::---
+";
+        let without_comments = "\
+# file: /var/mnt/tank/media/note.txt
+# owner: 10001
+# group: 10000
+user::rw-
+group::r-x
+group:23585:r-x
+mask::r--
+other::---
+default:user::rwx
+default:group::r-x
+default:mask::r-x
+default:other::---
+";
+        let a = parse_getfacl(with_comments).expect("effective comments must parse");
+        let b = parse_getfacl(without_comments).expect("plain output must parse");
+        assert_eq!(a, b);
+        assert_eq!(
+            a.access
+                .iter()
+                .find(|e| e.tag == PosixTag::Group(23585))
+                .map(|e| e.permissions),
+            Some(PosixPermission::READ_EXECUTE)
+        );
+        let default = a.default.expect("default entries");
+        assert_eq!(default.len(), 4);
+        assert!(default.iter().all(|e| matches!(
+            e.tag,
+            PosixTag::UserObj | PosixTag::GroupObj | PosixTag::Mask | PosixTag::Other
+        )));
+    }
+
+    /// The suffix strip must not weaken strictness: a real name, a `+` suffix
+    /// or a truncated field is still refused, and a mid-line `#` does not make
+    /// a bad tag acceptable.
+    #[test]
+    fn getfacl_parser_stays_strict_after_stripping_the_comment() {
+        assert!(parse_getfacl("# file: /x\nuser::rwx+#effective:rwx\n").is_err());
+        assert!(parse_getfacl("# file: /x\ngroup:staff:r-x\t#effective:r--\n").is_err());
+        assert!(parse_getfacl("# file: /x\ngroup::r-\t#effective:r--\n").is_err());
     }
 
     #[test]
