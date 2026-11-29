@@ -79,10 +79,10 @@ What each outcome implies:
 
 | Finding | Consequence |
 | --- | --- |
-| Intel iGPU (Skylake or newer) | Best case. `siderolabs/i915` + `siderolabs/intel-ucode`, QSV/VAAPI with `renderD128`. No discrete-GPU prerequisites. |
+| Intel iGPU (Skylake or newer) | Best case. `siderolabs/i915`, QSV/VAAPI with `renderD128`. No discrete-GPU prerequisites. (Microcode comes from the CPU row in §3.1, not from the GPU branch.) |
 | Intel Arc **discrete** (Alchemist/DG2, Battlemage) | `xe` KMD for Battlemage and `i915` for Alchemist-generation parts; Arc discrete additionally wants `siderolabs/mei`. Userspace driver in the app image must match the host KMD (`i915` vs `xe`), so the chart default device string matters. |
 | Intel **integrated** Xe2 (Lunar Lake) | `xe` KMD, **no `mei`** — only the discrete Arc boards need MEI. Same KMD/UMD matching rule as above. Meteor Lake shipped on `i915` and gained `xe` later, so let the discovery step report the bound KMD rather than inferring it from the generation. |
-| AMD (RDNA/RDNA2+) | `siderolabs/amdgpu` + `siderolabs/amd-ucode`; VAAPI only (no `amdgpu` QSV); weaker tone-mapping support than Intel. |
+| AMD (RDNA/RDNA2+) | `siderolabs/amdgpu`; VAAPI only (no AMD QSV); weaker tone-mapping support than Intel. Microcode is selected by the CPU vendor (§3.1), independently of the GPU. |
 | NVIDIA consumer (GeForce/RTX) | `nvidia-open-gpu-kernel-modules-<track>` + `nvidia-container-toolkit-<track>`, `nvidia.com/gpu`, NVENC subject to the consumer session cap (see §10, R5). |
 | NVIDIA datacenter (NVLink, A/H series) | Same extensions plus `nvidia-fabricmanager-<track>` at the matching driver version; not expected on a NAS appliance. |
 | No GPU / non-GPU BMC video | Feature degrades to "unavailable" everywhere (§9). Do not add extensions. |
@@ -118,30 +118,26 @@ by the Image Factory. Every row is `core` **except `siderolabs/zfs`, which is
 
 `<track>` is a branch, not a version ordering: `production` and `lts` are
 **parallel** long-lived branches (and `new-feature` exists only on some Talos
-lines). For Talos **v1.14.6** the Image Factory resolves exactly two NVIDIA
-tracks, and these are the authoritative pins:
+lines). The three NVIDIA families also use different reference forms, so the
+full v1.14.6 pin is:
 
-| Extension | v1.14.6 reference |
-| --- | --- |
-| `nvidia-open-gpu-kernel-modules-production` | `595.112.07-v1.14.6` |
-| `nvidia-container-toolkit-production` | `595.112.07-v1.19.1` |
-| `nvidia-fabricmanager-production` | `595.112.07` |
-| `nvidia-open-gpu-kernel-modules-lts` | `580.196.07-v1.14.6` |
-| `nvidia-container-toolkit-lts` | `580.196.07-v1.19.1` |
-| `nvidia-fabricmanager-lts` | `580.196.07` |
+| Extension family | Reference form | v1.14.6 (`production`) | v1.14.6 (`lts`) |
+| --- | --- | --- | --- |
+| `nvidia-open-gpu-kernel-modules-<track>` / `nonfree-kmod-nvidia-<track>` | `<driver>-<talos-release>` | `595.112.07-v1.14.6` | `580.196.07-v1.14.6` |
+| `nvidia-container-toolkit-<track>` | `<driver>-v<toolkit-version>` | `595.112.07-v1.19.1` | `580.196.07-v1.19.1` |
+| `nvidia-fabricmanager-<track>` | `<driver>` | `595.112.07` | `580.196.07` |
 
 There is **no `new-feature` track on v1.14.6** — the `nvidia-*-new-feature`
-extensions exist on `main`/v1.15 only, so a doc example lifted from `main`
-would name an extension the v1.14.6 schematic cannot install. Source:
+extensions exist on `main`/v1.15 only, so an example lifted from `main` would
+name an extension the v1.14.6 schematic cannot install. Source:
 `https://factory.talos.dev/version/v1.14.6/extensions/official` (the same
 listing `talosctl image factory schematic render` resolves against). Note that
 `lts` here (580.x) is **older** than `production` (595.x); pick the branch the
 hardware needs, do not read it as "newest".
 
-**Kernel-module and toolkit extensions must be the same driver version and the
-same track**; the kernel-module extension is versioned
-`<driver>-<talos-release>` and the toolkit `<driver>`. Mixing them is the most
-common "GPU present, `nvidia-smi` works, NVENC fails" failure.
+**The kernel-module and toolkit extensions must be the same driver version and
+the same track.** Mixing tracks or driver versions across the three families is
+the most common "GPU present, `nvidia-smi` works, NVENC fails" failure.
 
 Notes that matter for the design:
 
@@ -174,25 +170,28 @@ name in six files besides the schematic that produces it:
 
 Proposed schematic shape (documented here only; not applied). The block below
 shows the **Intel integrated variant** — it is what §2 should produce only after
-`talosctl get pcidevices` confirms an Intel GPU. Every GPU extension is
-commented out until that inventory exists; `zfs` is the only line that is
-unconditional today:
+`talosctl get pcidevices` confirms an Intel GPU. Only `zfs` is unconditional
+today.
+
+Two independent choices, and keeping them separate matters: **microcode follows
+the CPU vendor, the GPU block follows the GPU vendor.** They can differ — an
+AMD CPU with an NVIDIA card gets `amd-ucode` and no Intel microcode:
 
 ```yaml
 customization:
   systemExtensions:
     officialExtensions:
       - siderolabs/zfs
-      # GPU stack: uncomment the block §2 selects, and nothing else.
-      # --- Intel integrated, i915-era (Skylake..Alder Lake) ---
-      # - siderolabs/intel-ucode
+      # 1. Microcode: from the CPU vendor in `talosctl get processors`.
+      # - siderolabs/intel-ucode       # Intel CPU
+      # - siderolabs/amd-ucode         # AMD CPU
+      # 2. GPU stack: uncomment the block §2 selects, and nothing else.
+      # --- Intel i915-era (Skylake..Alder Lake) ---
       # - siderolabs/i915
       # --- Intel xe-era (Lunar Lake iGPU, Battlemage discrete) ---
-      # - siderolabs/intel-ucode
       # - siderolabs/xe
-      # - siderolabs/mei                # Battlemage discrete only
-      # --- AMD ---
-      # - siderolabs/amd-ucode
+      # - siderolabs/mei                # Intel discrete Arc (Alchemist, Battlemage) only
+      # --- AMD GPU ---
       # - siderolabs/amdgpu
       # --- NVIDIA (v1.14.6 has production + lts, no new-feature) ---
       # - siderolabs/nvidia-open-gpu-kernel-modules-production
@@ -444,7 +443,7 @@ Mirror the existing preflight pattern (`GET /api/virt/capabilities` →
 {
   "available": true,
   "sampledAt": "2026-11-29T00:00:00Z",
-  "extensions": { "i915": "20261124-v1.14.6", "intel-ucode": "20261110" },
+  "extensions": { "i915": "20261019-v1.14.6", "intel-ucode": "20260812" },
   "schematic": "4dd8…",
   "drivers": [{ "kernelModule": "i915", "loaded": true }],
   "devices": [
