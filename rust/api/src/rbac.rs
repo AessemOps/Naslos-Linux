@@ -159,6 +159,10 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/volumes/zfs/{pool}/health", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/scrub", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/devices", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/raidz/expand", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/spares", ADMIN),
+    route!("DELETE", "/api/volumes/zfs/{pool}/spares", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/special", ADMIN),
     route!("GET", "/api/volumes/zfs/{pool}", ADMIN),
     route!("DELETE", "/api/volumes/zfs/{pool}", ADMIN),
     // Storage schedules, replication, datasets and zvols.
@@ -460,6 +464,7 @@ fn is_action_verb(segment: &str) -> bool {
             | "check"
             | "disable"
             | "enable"
+            | "expand"
             | "force-stop"
             | "import"
             | "password"

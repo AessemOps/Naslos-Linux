@@ -9,6 +9,8 @@
   import PoolDatasetsCard from '$lib/components/pools/PoolDatasetsCard.svelte';
   import PoolHealthSummary from '$lib/components/pools/PoolHealthSummary.svelte';
   import PoolSchedulesCard from '$lib/components/pools/PoolSchedulesCard.svelte';
+  import PoolSparesCard from '$lib/components/pools/PoolSparesCard.svelte';
+  import PoolTopologyModal from '$lib/components/pools/PoolTopologyModal.svelte';
   import PoolZvolsCard from '$lib/components/pools/PoolZvolsCard.svelte';
   import ResizeZvolModal from '$lib/components/pools/ResizeZvolModal.svelte';
   import ScheduleModal from '$lib/components/pools/ScheduleModal.svelte';
@@ -33,6 +35,32 @@
       devices?: Array<{ name: string; state: string; read: string; write: string; cksum: string }>;
     }>;
     ioStats: { readOps: string; writeOps: string; readBW: string; writeBW: string };
+    expand?: {
+      vdev: string;
+      state: string;
+      inProgress: boolean;
+      copied: string;
+      total: string;
+      percent: string;
+      rate: string;
+      remaining: string;
+      detail: string;
+    };
+    special?: {
+      name: string;
+      state: string;
+      read: string;
+      write: string;
+      cksum: string;
+      devices?: Array<{
+        name: string;
+        state: string;
+        read: string;
+        write: string;
+        cksum: string;
+      }>;
+    };
+    spares?: Array<{ name: string; state: string }>;
   }
 
   interface Dataset {
@@ -104,6 +132,24 @@
   let scheduleTarget = '';
   let scheduleExisting: StorageSchedule | null = null;
   let showAddDriveModal = false;
+  let topologyMode: 'expand' | 'spare' | 'special' | null = null;
+  let spareBusy = false;
+
+  // The pool's top-level RAIDZ vdevs and data-vdev tolerance, from the health
+  // snapshot. The server repeats every check; these only drive the dialog.
+  $: raidzVdevs = (health?.config[0]?.devices ?? [])
+    .filter((d) => d.name.toLowerCase().startsWith('raidz'))
+    .map((d) => d.name);
+  $: hasSpecial = !!health?.special;
+  $: spares = health?.spares ?? [];
+  $: dataTolerance = Math.max(0, ...(health?.config[0]?.devices ?? []).map((d) => {
+    const n = d.name.toLowerCase();
+    if (n.startsWith('raidz3')) return 3;
+    if (n.startsWith('raidz2')) return 2;
+    if (n.startsWith('raidz')) return 1;
+    if (n.startsWith('mirror')) return 1;
+    return 0;
+  }));
 
   // SvelteKit reuses this component when the route param changes, so the
   // pool name must stay reactive; a captured `const` kept showing (and
@@ -136,6 +182,7 @@
     resizeZvol = null;
     showScheduleModal = false;
     showAddDriveModal = false;
+    topologyMode = null;
   }
 
   async function loadHealth(background = false) {
@@ -371,6 +418,32 @@
     }
   }
 
+  async function removeSpare(disk: string) {
+    if (
+      !(await confirmAction({
+        title: 'Remove hot spare',
+        message: `Remove ${disk} from ${poolName}? The disk becomes free; a failed disk is then replaced by hand.`,
+        confirmLabel: 'Remove spare',
+        tone: 'danger'
+      }))
+    ) {
+      return;
+    }
+    spareBusy = true;
+    actionError = '';
+    try {
+      await api(
+        `/api/volumes/zfs/${encodeURIComponent(poolName)}/spares?disk=${encodeURIComponent(disk)}`,
+        { method: 'DELETE' }
+      );
+      await loadHealth(true);
+    } catch (e) {
+      actionError = message(e, 'Could not remove the spare.');
+    } finally {
+      spareBusy = false;
+    }
+  }
+
   async function runScrubNow() {
     scrubRunning = true;
     scrubMessage = '';
@@ -413,6 +486,21 @@
     <div slot="actions" class="flex flex-wrap gap-2">
       <Button variant="secondary" loading={scrubRunning} on:click={runScrubNow}>Scrub Now</Button>
       <Button variant="secondary" on:click={() => (showAddDriveModal = true)}>Add Drive</Button>
+      <Button
+        variant="secondary"
+        disabled={raidzVdevs.length === 0}
+        on:click={() => (topologyMode = 'expand')}
+      >
+        Expand RAIDZ vdev by one disk
+      </Button>
+      <Button variant="secondary" on:click={() => (topologyMode = 'spare')}>Add Hot Spare</Button>
+      <Button
+        variant="secondary"
+        disabled={hasSpecial}
+        on:click={() => (topologyMode = 'special')}
+      >
+        Add Special Vdev
+      </Button>
       <Button on:click={() => (showDatasetModal = true)}>New Dataset</Button>
     </div>
   </PageHeader>
@@ -462,6 +550,14 @@
         on:lock={(e) => lockDataset(e.detail)}
         on:schedule={(e) => openScheduleForDataset(e.detail)}
         on:quotas={(e) => (quotasDataset = e.detail)}
+      />
+
+      <PoolSparesCard
+        {spares}
+        {poolName}
+        busy={spareBusy}
+        onAdd={() => (topologyMode = 'spare')}
+        on:remove={(e) => removeSpare(e.detail.name)}
       />
 
       <PoolZvolsCard
@@ -545,6 +641,21 @@
       void loadSchedules();
     }}
     on:remove={(e) => removeSchedule(e.detail)}
+  />
+{/if}
+
+{#if topologyMode}
+  <PoolTopologyModal
+    {poolName}
+    mode={topologyMode}
+    {raidzVdevs}
+    {dataTolerance}
+    {hasSpecial}
+    onClose={() => (topologyMode = null)}
+    onDone={() => {
+      topologyMode = null;
+      void loadHealth(true);
+    }}
   />
 {/if}
 

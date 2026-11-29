@@ -1,0 +1,567 @@
+//! RAIDZ expansion, hot spares and the mirrored special vdev (FR-STO-12/13/14).
+//!
+//! A dispatching runner answers each `zpool` call by its subcommand, so a test
+//! can assert on the whole command sequence without depending on call order.
+
+mod common;
+
+use async_trait::async_trait;
+use common::FakeHost;
+use naslos_agent::zfs::operations::{
+    parse_expand, parse_pool_health, parse_pool_health_with_groups,
+};
+use naslos_agent::zfs::runner::{RunError, Runner};
+use naslos_agent::zfs::topology::{
+    attach_blocker, data_tolerance, raidz_vdevs, spare_members, vdev_tolerance,
+};
+use naslos_agent::zfs::{ZfsClient, ZfsError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// Answers `zpool` commands by mapping the first two argv words to a canned
+/// reply; every command is recorded for assertions.
+struct DispatchRunner {
+    calls: Arc<Mutex<Vec<Vec<String>>>>,
+    replies: HashMap<String, Result<String, String>>,
+}
+
+impl DispatchRunner {
+    fn new(replies: &[(&str, &str)]) -> Self {
+        let mut map = HashMap::new();
+        for (key, value) in replies {
+            map.insert(
+                key.to_string(),
+                match value.strip_prefix("ERR:") {
+                    Some(msg) => Err(msg.to_string()),
+                    None => Ok(value.to_string()),
+                },
+            );
+        }
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            replies: map,
+        }
+    }
+
+    fn calls(&self) -> Arc<Mutex<Vec<Vec<String>>>> {
+        self.calls.clone()
+    }
+
+    fn key(args: &[String]) -> String {
+        args.iter()
+            .take(3)
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+#[async_trait]
+impl Runner for DispatchRunner {
+    async fn run(&self, bin: &str, args: &[String]) -> Result<String, RunError> {
+        assert!(bin.ends_with("zpool"), "unexpected binary {bin}");
+        self.calls.lock().unwrap().push(args.to_vec());
+        let key = Self::key(args);
+        for (prefix, value) in &self.replies {
+            if key.starts_with(prefix.as_str()) {
+                return match value {
+                    Ok(out) => Ok(out.clone()),
+                    Err(msg) => Err(RunError {
+                        output: msg.clone(),
+                        message: "exit status 1".to_string(),
+                    }),
+                };
+            }
+        }
+        Ok(String::new())
+    }
+}
+
+fn make_client(host: &FakeHost, runner: Arc<DispatchRunner>) -> ZfsClient {
+    ZfsClient::new(runner, host.root.clone())
+}
+
+/// Create the /dev nodes a test needs beyond `FakeHost`'s fixed set.
+fn seed(host: &FakeHost, names: &[&str]) {
+    for name in names {
+        std::fs::write(host.root.join("dev").join(name), b"").unwrap();
+    }
+}
+
+/// A healthy RAIDZ2 pool. `with_spare` adds an idle spare; `with_special`
+/// adds an existing special mirror.
+fn status(with_spare: bool, with_special: bool) -> String {
+    let mut out = String::from(
+        "  pool: tank
+ state: ONLINE
+  scan: scrub repaired 0B in 00:01:23 with 0 errors on Sun Nov 17 02:00:00 2024
+config:
+
+\tNAME          STATE     READ WRITE CKSUM
+\ttank          ONLINE       0     0     0
+\t  raidz2-0    ONLINE       0     0     0
+\t    sdb       ONLINE       0     0     0
+\t    sdc       ONLINE       0     0     0
+\t    sdd       ONLINE       0     0     0
+\t    sde       ONLINE       0     0     0
+",
+    );
+    if with_spare {
+        out.push_str("\tspares\n\t  sdf         AVAIL\n");
+    }
+    if with_special {
+        out.push_str(
+            "\tspecial\n\t  mirror-1    ONLINE       0     0     0\n\t    sdd       ONLINE       0     0     0\n\t    sde       ONLINE       0     0     0\n",
+        );
+    }
+    out.push_str("\nerrors: No known data errors\n");
+    out
+}
+
+/// A status while an expansion reflows.
+fn expanding_status() -> String {
+    "  pool: tank
+ state: ONLINE
+  scan: scrub repaired 0B in 00:01:23 with 0 errors on Sun Nov 17 02:00:00 2024
+expand: expansion of raidz2-0 in progress since Sun Nov 17 18:48:14 2024
+\t1.48T / 17.9T copied at 171M/s, 8.30% done, 1 days 03:56:00 to go
+config:
+
+\tNAME          STATE     READ WRITE CKSUM
+\ttank          ONLINE       0     0     0
+\t  raidz2-0    ONLINE       0     0     0
+\t    sdb       ONLINE       0     0     0
+\t    sdc       ONLINE       0     0     0
+\t    sdd       ONLINE       0     0     0
+\t    sde       ONLINE       0     0     0
+
+errors: No known data errors
+"
+    .to_string()
+}
+
+fn replies(pool_status: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("list -H", "tank\t10T\t1T\t9T\tONLINE\n".to_string()),
+        ("list tank", String::new()),
+        ("status -L", pool_status.to_string()),
+        ("status tank", pool_status.to_string()),
+        ("import", String::new()),
+    ]
+}
+
+fn make_runner(pool_status: &str) -> Arc<DispatchRunner> {
+    let owned = replies(pool_status);
+    let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    Arc::new(DispatchRunner::new(&borrowed))
+}
+
+#[test]
+fn expansion_block_is_parsed_from_an_in_progress_status() {
+    let expand = parse_expand(&expanding_status()).expect("expand block");
+    assert_eq!(expand.vdev, "raidz2-0");
+    assert_eq!(expand.state, "in progress");
+    assert!(expand.in_progress);
+    assert_eq!(expand.copied, "1.48T");
+    assert_eq!(expand.total, "17.9T");
+    assert_eq!(expand.percent, "8.30");
+    assert_eq!(expand.rate, "171M/s");
+    assert_eq!(expand.remaining, "1 days 03:56:00");
+}
+
+#[test]
+fn a_completed_expansion_is_parsed_without_progress_counters() {
+    let status = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n\nexpand: expanded raidz1-0 copied 10.8T in 17:02:49, on Sat Apr 26 13:27:08 2025\n\nerrors: No known data errors\n";
+    let expand = parse_expand(status).expect("expand block");
+    assert_eq!(expand.vdev, "raidz1-0");
+    assert_eq!(expand.state, "completed");
+    assert!(!expand.in_progress);
+    assert_eq!(expand.copied, "10.8T");
+    assert!(expand.percent.is_empty());
+    assert!(expand.rate.is_empty());
+}
+
+#[test]
+fn no_expand_block_leaves_the_field_unset() {
+    assert!(parse_expand(&status(false, false)).is_none());
+    let health = parse_pool_health("tank", &status(false, false));
+    assert!(health.expand.is_none());
+}
+
+#[test]
+fn parse_pool_health_carries_the_expansion_progress() {
+    let health = parse_pool_health("tank", &expanding_status());
+    let expand = health.expand.expect("expand in the pool model");
+    assert_eq!(expand.vdev, "raidz2-0");
+    assert!(expand.in_progress);
+    assert_eq!(expand.percent, "8.30");
+}
+
+#[test]
+fn the_spares_and_special_groups_are_exposed_beside_the_data_tree() {
+    // The pool detail response: `config` keeps the data tree only, and the
+    // `special` vdev / `spares` members are exposed as their own fields.
+    let page = parse_pool_health("tank", &status(true, true));
+    assert!(page.special.is_some(), "special vdev exposed");
+    assert_eq!(spare_members(&page), vec!["sdf"]);
+    let page_groups: Vec<&str> = page.config.iter().map(|d| d.name.as_str()).collect();
+    assert!(!page_groups.contains(&"spares"), "{page_groups:?}");
+    assert!(!page_groups.contains(&"special"), "{page_groups:?}");
+
+    // The raw variant keeps the group rows so disk health can attribute a
+    // cache/log member to its group.
+    let raw = parse_pool_health_with_groups("tank", &status(true, true));
+    let raw_groups: Vec<&str> = raw.config.iter().map(|d| d.name.as_str()).collect();
+    assert!(raw_groups.contains(&"spares"), "{raw_groups:?}");
+    assert!(raw_groups.contains(&"special"), "{raw_groups:?}");
+}
+
+#[tokio::test]
+async fn expand_raidz_selects_the_only_vdev_when_none_is_named() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdf"]);
+
+    c.expand_raidz_vdev("tank", "", "/dev/sdf", false)
+        .await
+        .expect("auto-selected the only raidz vdev");
+
+    let recorded = calls.lock().unwrap().clone();
+    let attach = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("attach"))
+        .expect("a zpool attach ran");
+    assert_eq!(attach[2], "raidz2-0", "auto-selected vdev: {attach:?}");
+}
+
+#[tokio::test]
+async fn remove_spare_refuses_an_in_use_spare_by_dev_path() {
+    let host = FakeHost::new();
+    let mut out = status(true, false);
+    out = out.replace("sdf         AVAIL", "sdf         INUSE");
+    let runner = make_runner(&out);
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    // The caller passes `/dev/sdf`; `zpool status` printed the bare node.
+    let err = c
+        .remove_spare("tank", "/dev/sdf")
+        .await
+        .expect_err("an INUSE spare must not be removed");
+    assert!(matches!(err, ZfsError::Conflict(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("remove")));
+}
+
+#[test]
+fn raidz_vdevs_and_tolerance_come_from_the_status() {
+    let health = parse_pool_health("tank", &status(false, false));
+    assert_eq!(raidz_vdevs(&health), vec!["raidz2-0"]);
+    assert_eq!(data_tolerance(&health.config), 2);
+    assert_eq!(vdev_tolerance("raidz1-0", 3), 1);
+}
+
+#[test]
+fn attach_blocker_waits_for_an_expansion_then_a_scan() {
+    let reason = attach_blocker(&parse_pool_health("tank", &expanding_status()))
+        .expect("expansion blocks an attach");
+    assert!(reason.contains("raidz2-0"), "{reason}");
+    assert!(reason.contains("8.30%"), "{reason}");
+
+    let scrub = "  pool: tank\n state: ONLINE\n  scan: scrub in progress since Sun Jan  4 01:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n\nerrors: No known data errors\n";
+    let reason = attach_blocker(&parse_pool_health("tank", scrub)).expect("scrub blocks");
+    assert!(reason.contains("scrub or resilver"), "{reason}");
+
+    assert!(attach_blocker(&parse_pool_health("tank", &status(false, false))).is_none());
+}
+
+#[tokio::test]
+async fn expand_raidz_attaches_to_the_named_vdev_argv_only() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdf"]);
+    c.expand_raidz_vdev("tank", "raidz2-0", "/dev/sdf", false)
+        .await
+        .expect("expand");
+
+    let recorded = calls.lock().unwrap().clone();
+    let attach = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("attach"))
+        .expect("a zpool attach ran");
+    assert_eq!(
+        attach,
+        &vec![
+            "attach".to_string(),
+            "tank".to_string(),
+            "raidz2-0".to_string(),
+            "/dev/sdf".to_string()
+        ],
+        "the disk and vdev must be separate argv entries, not one string"
+    );
+}
+
+#[tokio::test]
+async fn expand_raidz_refuses_an_unknown_vdev_without_running_attach() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdf"]);
+    let err = c
+        .expand_raidz_vdev("tank", "raidz3-9", "/dev/sdf", false)
+        .await
+        .expect_err("only an existing top-level raidz vdev may be expanded");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.first().map(String::as_str) == Some("attach")),
+        "a bad vdev must not reach zpool attach"
+    );
+}
+
+#[tokio::test]
+async fn expand_raidz_refuses_while_an_expansion_is_in_progress() {
+    let host = FakeHost::new();
+    let runner = make_runner(&expanding_status());
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdf"]);
+    let err = c
+        .expand_raidz_vdev("tank", "raidz2-0", "/dev/sdf", false)
+        .await
+        .expect_err("a second expansion must wait");
+    assert!(matches!(err, ZfsError::Conflict(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("attach")));
+}
+
+#[tokio::test]
+async fn add_spare_uses_the_spare_subcommand() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdf"]);
+    c.add_spare("tank", "/dev/sdf", false)
+        .await
+        .expect("add spare");
+
+    let recorded = calls.lock().unwrap().clone();
+    let add = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("add"))
+        .expect("a zpool add ran");
+    assert_eq!(
+        add,
+        &vec![
+            "add".to_string(),
+            "tank".to_string(),
+            "spare".to_string(),
+            "/dev/sdf".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn remove_spare_only_removes_a_real_idle_spare() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(true, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.remove_spare("tank", "/dev/sdf").await.expect("remove");
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|a| a == &vec!["remove".to_string(), "tank".to_string(), "sdf".to_string()]),
+        "{recorded:?}"
+    );
+
+    // A disk that is not in the spares group is refused.
+    let host = FakeHost::new();
+    let other = make_runner(&status(true, false));
+    let calls = other.calls();
+    let c = make_client(&host, other);
+    let err = c
+        .remove_spare("tank", "/dev/sdg")
+        .await
+        .expect_err("not a spare");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("remove")));
+}
+
+#[tokio::test]
+async fn remove_spare_matches_the_alias_zpool_status_printed() {
+    // An imported pool records `/dev/disk/by-id/...` in the spare's label; the
+    // caller passes the bare node. The basename match must still find it.
+    let host = FakeHost::new();
+    seed(&host, &["sdf"]);
+    // The label resolves to the real node, as it does on a live node.
+    std::fs::create_dir_all(host.root.join("dev/disk/by-id")).unwrap();
+    std::os::unix::fs::symlink("../../sdf", host.root.join("dev/disk/by-id/ata-WDC_XYZ")).unwrap();
+    let out = status(true, false).replace(
+        "\t  sdf         AVAIL",
+        "\t  /dev/disk/by-id/ata-WDC_XYZ  AVAIL",
+    );
+    let runner = make_runner(&out);
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.remove_spare("tank", "sdf")
+        .await
+        .expect("remove by basename");
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|a| a
+            == &vec![
+                "remove".to_string(),
+                "tank".to_string(),
+                "/dev/disk/by-id/ata-WDC_XYZ".to_string()
+            ]),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn remove_spare_matches_a_bare_node_when_the_caller_uses_an_alias() {
+    // The reverse of the imported-pool case: `zpool status` prints `sdf` and
+    // the caller passes the by-id label. Resolving both to the real node must
+    // still find the member, and `zpool remove` gets the printed name.
+    let host = FakeHost::new();
+    seed(&host, &["sdf"]);
+    std::fs::create_dir_all(host.root.join("dev/disk/by-id")).unwrap();
+    std::os::unix::fs::symlink("../../sdf", host.root.join("dev/disk/by-id/ata-WDC_XYZ")).unwrap();
+    let runner = make_runner(&status(true, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.remove_spare("tank", "/dev/disk/by-id/ata-WDC_XYZ")
+        .await
+        .expect("remove by alias");
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|a| a == &vec!["remove".to_string(), "tank".to_string(), "sdf".to_string()]),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn add_special_requires_a_two_disk_mirror() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    let err = c
+        .add_special_vdev("tank", &["/dev/sdf".to_string()], "")
+        .await
+        .expect_err("one disk is not a mirror");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.contains(&"special".to_string())));
+}
+
+#[tokio::test]
+async fn add_special_needs_the_pool_name_when_the_data_tolerates_two_failures() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdg", "sdh"]);
+    let disks = ["/dev/sdg".to_string(), "/dev/sdh".to_string()];
+    let err = c
+        .add_special_vdev("tank", &disks, "")
+        .await
+        .expect_err("RAIDZ2 data needs a typed confirm");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("tolerate 2 disk failures"),
+        "{err}"
+    );
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.contains(&"special".to_string())));
+}
+
+#[tokio::test]
+async fn add_special_refuses_when_one_already_exists() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, true));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdg", "sdh"]);
+    let disks = ["/dev/sdg".to_string(), "/dev/sdh".to_string()];
+    let err = c
+        .add_special_vdev("tank", &disks, "tank")
+        .await
+        .expect_err("a pool has at most one special vdev");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.contains(&"special".to_string())));
+}
+
+#[tokio::test]
+async fn add_special_builds_the_special_mirror_argv() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdg", "sdh"]);
+    let disks = ["/dev/sdg".to_string(), "/dev/sdh".to_string()];
+    c.add_special_vdev("tank", &disks, "tank")
+        .await
+        .expect("special mirror");
+
+    let recorded = calls.lock().unwrap().clone();
+    let add = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("add"))
+        .expect("a zpool add ran");
+    assert_eq!(
+        add,
+        &vec![
+            "add".to_string(),
+            "tank".to_string(),
+            "special".to_string(),
+            "mirror".to_string(),
+            "/dev/sdg".to_string(),
+            "/dev/sdh".to_string()
+        ]
+    );
+}

@@ -304,11 +304,32 @@ design:
 Both the API and the agent check these, so the guardrails hold even when the UI
 is bypassed.
 
+### Widening, spares and a special vdev
+
+Three further topology changes are on the pool page (details and the operator
+procedure are in [operations.md](operations.md#changing-a-pools-vdev-layout)):
+
+| Action | Command | Route |
+| --- | --- | --- |
+| Expand a RAIDZ vdev by one disk | `zpool attach <pool> <raidzN-M> <disk>` | `POST /api/volumes/zfs/{pool}/raidz/expand` |
+| Add / remove a hot spare | `zpool add <pool> spare <disk>` / `zpool remove <pool> <disk>` | `POST` / `DELETE /api/volumes/zfs/{pool}/spares` |
+| Add a mirrored special vdev | `zpool add <pool> special mirror <d1> <d2>` | `POST /api/volumes/zfs/{pool}/special` |
+
+RAIDZ expansion is permanent (`zpool detach` is refused for an expanded RAIDZ
+vdev) and reflows data in the background; `zpool status`'s `expand:` block is
+parsed into `PoolHealth.expand` and shown on the pool page. **A hot spare is not
+auto-activated**: the `siderolabs/zfs` extension ships the `zed` binary but no
+service starts it (only `ext-zfs-service`, which imports pools, runs), so a failed
+disk is replaced by hand with `zpool replace`. A special vdev must be a two-disk
+mirror and, on a RAIDZ pool, can never be removed — losing it loses the pool.
+
 ### AGENT-side dataset/device endpoints
 
 - `GET/POST /api/v1/datasets/{pool}`, `DELETE /api/v1/datasets/{pool}/{name…}?recursive=true`
 - `GET/POST/PUT/DELETE /api/v1/zvols` (list `?pool=`, create, resize, destroy; FR-ZVOL)
 - `GET/POST /api/v1/pools/{pool}/devices` (list disks that are free / attach a vdev)
+- `POST /api/v1/pools/{pool}/raidz/expand`, `POST|DELETE /api/v1/pools/{pool}/spares`,
+  `POST /api/v1/pools/{pool}/special` (FR-STO-12/13/14)
 
 ## Storage classes & app data
 

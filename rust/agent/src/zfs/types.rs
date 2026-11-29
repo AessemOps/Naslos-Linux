@@ -133,6 +133,59 @@ pub struct PoolHealth {
     pub config: Vec<PoolDevice>,
     #[serde(rename = "ioStats")]
     pub io_stats: PoolIOStats,
+    /// RAIDZ expansion progress, when the pool reports an `expand:` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand: Option<PoolExpand>,
+    /// The top-level `special` (metadata) vdev group, when the pool has one.
+    /// `config` keeps only data vdevs, so the pool page needs this explicitly
+    /// to know whether the "Add Special Vdev" action is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special: Option<PoolDevice>,
+    /// The pool's hot spares (members of the `spares` group), each with its
+    /// `AVAIL`/`INUSE` state. Empty when the pool has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spares: Vec<PoolDevice>,
+}
+
+/// The `expand:` block of `zpool status` (OpenZFS RAIDZ expansion).
+///
+/// In progress:
+/// ```text
+/// expand: expansion of raidz2-0 in progress since Sun Nov  17  18:48:14  2024
+///         1.48T / 17.9T copied at 171M/s, 8.30% done, 1 days 03:56:00 to go
+/// ```
+/// Completed:
+/// ```text
+/// expand: expanded raidz1-0 copied 165M in 00:00:02, on Sat Nov 23 02:31:43 2024
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolExpand {
+    /// The expanded vdev name, e.g. `raidz2-0`.
+    #[serde(default)]
+    pub vdev: String,
+    /// `in progress` or `completed`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, rename = "inProgress")]
+    pub in_progress: bool,
+    /// Bytes copied so far (`1.48T`); empty when the line does not report it.
+    #[serde(default)]
+    pub copied: String,
+    /// Bytes still to reflow (`17.9T`); empty for a completed expansion.
+    #[serde(default)]
+    pub total: String,
+    /// Percentage done without the `%`: `8.30`.
+    #[serde(default)]
+    pub percent: String,
+    /// Reflow rate (`171M/s`).
+    #[serde(default)]
+    pub rate: String,
+    /// Estimated time remaining (`1 days 03:56:00`).
+    #[serde(default)]
+    pub remaining: String,
+    /// Everything after `expand:` on the same and continuation lines.
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// A single device in the pool config tree.

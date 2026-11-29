@@ -1,5 +1,9 @@
 //! Test double for the host runner: records command lines and replays canned
 //! responses, plus a fake `/host` tree with real-looking devices.
+//!
+//! Shared by several test binaries; a binary that only needs the fake host
+//! (not `FakeRunner`) must not trip `dead_code`.
+#![allow(dead_code)]
 
 use async_trait::async_trait;
 use naslos_agent::zfs::runner::{RunError, Runner};

@@ -11,6 +11,7 @@
   let name = '';
   let compression = 'lz4';
   let quota = '';
+  let specialSmallBlocks = '';
   let encrypted = false;
   let saving = false;
   let error = '';
@@ -22,6 +23,11 @@
       const options: Record<string, string> = {};
       if (compression) options.compression = compression;
       if (quota.trim()) options.quota = quota.trim();
+      // Only meaningful when the pool has a special vdev; 0/none is the
+      // default and is left off the request.
+      if (specialSmallBlocks.trim()) {
+        options.special_small_blocks = specialSmallBlocks.trim();
+      }
       if (encrypted) {
         // Raw-key custody (FR-ENC): the API generates the key into a Secret;
         // the browser never handles it.
@@ -80,6 +86,20 @@
         type="text"
         bind:value={quota}
         placeholder="e.g. 500G"
+        class="input w-full"
+      />
+    </FormField>
+
+    <FormField
+      label="Special small blocks"
+      id="pool-field-4"
+      hint="Optional. Send blocks at or below this size to the pool's special vdev (e.g. 32K). Leave empty when the pool has no special vdev."
+    >
+      <input
+        id="pool-field-4"
+        type="text"
+        bind:value={specialSmallBlocks}
+        placeholder="e.g. 32K"
         class="input w-full"
       />
     </FormField>

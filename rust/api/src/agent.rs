@@ -217,6 +217,40 @@ pub struct PoolHealth {
     pub config: Vec<PoolDevice>,
     #[serde(default, rename = "ioStats")]
     pub io_stats: PoolIoStats,
+    /// RAIDZ expansion progress (FR-STO-12), absent unless `zpool status`
+    /// reported an `expand:` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand: Option<PoolExpand>,
+    /// The pool's `special` (metadata) vdev, when it has one. `config` holds
+    /// only data vdevs, so the UI reads this to disable "Add Special Vdev".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special: Option<PoolDevice>,
+    /// The pool's hot spares, each with its `AVAIL`/`INUSE` state (FR-STO-13).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spares: Vec<PoolDevice>,
+}
+
+/// The `expand:` block of `zpool status` (mirrors the agent's `PoolExpand`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolExpand {
+    #[serde(default)]
+    pub vdev: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, rename = "inProgress")]
+    pub in_progress: bool,
+    #[serde(default)]
+    pub copied: String,
+    #[serde(default)]
+    pub total: String,
+    #[serde(default)]
+    pub percent: String,
+    #[serde(default)]
+    pub rate: String,
+    #[serde(default)]
+    pub remaining: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -652,6 +686,73 @@ impl Client {
             .json(&serde_json::json!({
                 "disks": disks, "topology": topology, "force": force
             })),
+        )
+        .await
+    }
+
+    /// Attach one disk to an existing top-level RAIDZ vdev (FR-STO-12).
+    pub async fn expand_raidz_vdev(
+        &self,
+        pool: &str,
+        vdev: &str,
+        disk: &str,
+        force: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/raidz/expand"),
+            )
+            .json(&serde_json::json!({
+                "vdev": vdev, "disk": disk, "force": force
+            })),
+        )
+        .await
+    }
+
+    /// Add a hot spare (`zpool add <pool> spare <disk>`, FR-STO-13).
+    pub async fn add_pool_spare(
+        &self,
+        pool: &str,
+        disk: &str,
+        force: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/spares"),
+            )
+            .json(&serde_json::json!({ "disk": disk, "force": force })),
+        )
+        .await
+    }
+
+    /// Remove an idle hot spare (`zpool remove <pool> <disk>`, FR-STO-13).
+    pub async fn remove_pool_spare(&self, pool: &str, disk: &str) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::DELETE,
+                &format!("/api/v1/pools/{pool}/spares"),
+            )
+            .json(&serde_json::json!({ "disk": disk })),
+        )
+        .await
+    }
+
+    /// Add a mirrored special vdev (`zpool add <pool> special mirror …`,
+    /// FR-STO-14).
+    pub async fn add_pool_special(
+        &self,
+        pool: &str,
+        disks: &[String],
+        confirm: &str,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/special"),
+            )
+            .json(&serde_json::json!({ "disks": disks, "confirm": confirm })),
         )
         .await
     }

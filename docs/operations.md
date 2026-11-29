@@ -418,6 +418,67 @@ If the page shows `SMART is unavailable on this node`, check the agent pod logs
 for a smartctl error and confirm the image contains `/app/smartctl`. A real
 SATA/NVMe disk should report a health status; a virtio disk will not.
 
+## Changing a pool's vdev layout
+
+The pool page (`/pools/<name>`) offers three topology changes beyond "Add
+Drive". Each starts from the page header and states its consequences before it
+runs; all of them are refused while a scrub or resilver is running.
+
+### Expand a RAIDZ vdev by one disk
+
+The node runs OpenZFS 2.4.4, which supports RAIDZ expansion:
+`zpool attach <pool> <raidzN-M> <disk>` widens one top-level RAIDZ vdev.
+
+- The disk is added **permanently**. `zpool detach` is refused for a RAIDZ
+  expansion, so there is no way to shrink the vdev again. Take a backup first.
+- The pool stays usable while data reflows in the background; this can take
+  hours or days on a large pool. The pool page shows the `expand:` progress
+  (`8.30% done`, rate, time remaining) parsed from `zpool status`.
+- The API requires `confirm` equal to the disk path, and returns `409` while
+  any expansion, scrub or resilver is in flight.
+- Capacity grows only as the reflow completes; a nearly full pool can take
+  longer.
+
+### Hot spare — NOT auto-activated on this node
+
+`zpool add <pool> spare <disk>` adds a hot spare to the `spares` group and
+`zpool remove <pool> <disk>` removes an idle one. The `siderolabs/zfs`
+extension **ships the `zed` binary but no service starts it**: `talosctl ls
+/usr/local/sbin` lists `zed`, yet only `ext-zfs-service` runs (its `zfs-service`
+process just imports pools at boot and exports them at shutdown), and neither
+`talosctl processes` nor `talosctl services` shows any ZED. With no ZED running,
+nothing acts on a `statechange` event, so a spare is **never activated
+automatically** when a disk fails.
+
+Consequently replace the failed disk by hand after a failure:
+
+```bash
+# in the agent pod, on the node
+zpool status <pool>                     # note the FAULTED/REMOVED disk
+zpool replace <pool> <failed-disk> <spare>
+```
+
+To confirm the state on a node: `talosctl get extensions` shows the `zfs`
+extension (2.4.4), `talosctl ls /usr/local/sbin` shows `zed`, and
+`talosctl processes` / `talosctl services` show only `ext-zfs-service` — no
+`zed` process. Do not describe a spare as automatic failover on this platform.
+A spare marked `INUSE` in `zpool status` is serving a failed disk and cannot be
+removed until that disk is replaced.
+
+### Special (metadata) vdev
+
+`zpool add <pool> special mirror <d1> <d2>` moves metadata (and, with
+`special_small_blocks`, small blocks) onto a dedicated mirrored vdev. Only a
+mirror of exactly two disks is accepted; a single-disk special vdev would make
+metadata a single point of failure.
+
+- **On a RAIDZ pool a special vdev can never be removed, and losing it loses
+  the whole pool.** If the data vdevs tolerate more than one failure (RAIDZ2/3)
+  the API additionally requires `confirm` equal to the pool name, because the
+  two-disk mirror tolerates fewer failures than the data.
+- Set the block threshold per dataset with `special_small_blocks` (for example
+  `32K`) when creating a dataset; `0`/`none` disables it.
+
 ## Troubleshooting
 
 ### Cannot log in via web
