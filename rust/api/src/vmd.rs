@@ -565,11 +565,11 @@ impl Client {
             .stream_http
             .request(reqwest::Method::GET, self.url(&path))
             .bearer_auth(&self.token)
-            // The vmd side converts before it sends the first header; a
-            // multi-GB disk can take far longer than the per-read timeout.
-            // This bound covers the conversion + headers, then each body read
-            // is bounded by the client's read timeout.
-            .timeout(CONVERT_TIMEOUT)
+            // No per-request `.timeout()` here: it would cap the *whole*
+            // transfer (headers + body), truncating a large download on a slow
+            // link. vmd bounds its conversion at one hour before the first
+            // header, and `stream_http`'s `read_timeout` bounds each body read,
+            // so a stalled transfer still fails while a slow one completes.
             .send()
             .await
             .map_err(|e| VmdError {

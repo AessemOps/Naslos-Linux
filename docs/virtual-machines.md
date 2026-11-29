@@ -269,14 +269,17 @@ boots straight to SSH.
   the full one-hour conversion (not the 3-minute JSON deadline).
 - **Space:** the staging copy is written **inside the VM dataset** (a rename
   across ZFS datasets is `EXDEV`, so it must share the destination), whose
-  quota equals `disk.sizeGB`. An import needs roughly the source's allocated
-  size; a replace-import or an export of a nearly-full disk needs a second
-  copy alongside the existing `disk.qcow2`. Both preflight the dataset's free
-  space (`statvfs`, which reports the remaining quota) and refuse early with
-  **507 Insufficient Storage** and a clear "grow the dataset" message rather
-  than failing mid-conversion with `ENOSPC`. The converted file is `fsync`ed
-  and its directory synced before the atomic rename, so a crash cannot leave a
-  truncated disk in place of the previous one.
+  quota equals `disk.sizeGB`. `statvfs` reports the dataset's *remaining*
+  quota, so the preflight compares the converted copy's estimated size
+  (`qemu-img info` `actual-size` for import, the current `disk.qcow2` size for
+  export) against it directly — the existing disk is already excluded, not
+  added again. Both refuse early with **507 Insufficient Storage** and a clear
+  message rather than failing mid-conversion with `ENOSPC`. On import the
+  converted file is `fsync`ed **before** the atomic rename, and the dataset
+  directory is `fsync`ed **after** it (a directory sync only makes the rename
+  durable once it has happened; a post-rename sync failure is logged, not
+  fatal), so a crash cannot leave a truncated disk in place of the previous
+  one.
 - **Export download** is a plain browser navigation to the route (streamed to
   disk), never a buffered `Blob`: a multi-GiB disk would exhaust the tab.
 

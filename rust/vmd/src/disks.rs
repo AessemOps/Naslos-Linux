@@ -309,25 +309,16 @@ pub async fn import_disk(
     // Space preflight: the staged conversion is written inside the VM dataset
     // (a rename across ZFS datasets is EXDEV, so staging must share the
     // destination dataset), and that dataset's quota is the declared disk
-    // size. A fresh import needs `actual-size`; a replace-import also keeps
-    // the existing `disk.qcow2` until the rename. Refuse early with a clear
-    // message instead of a half-written conversion and ENOSPC.
-    let existing_bytes = if exists {
-        tokio::fs::metadata(&disk)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    // qcow2 and raw conversions may be somewhat larger than the source's
-    // allocated bytes; a 10% margin covers metadata and alignment.
-    let needed = info.actual_size.saturating_mul(11) / 10 + existing_bytes;
+    // size. `free` from `statvfs` is the dataset's *remaining* quota, so the
+    // existing `disk.qcow2` (a replace-import) is already accounted for and
+    // must not be added again. Refuse only when the converted copy cannot fit
+    // (`actual-size` is a good estimate of the output); a source that fills
+    // its declared disk is still importable when the copy fits the remainder.
     let free = free_bytes(&dir).await?;
-    if needed > free {
+    if info.actual_size > free {
         return Err(format!(
-            "not enough free space in the VM dataset to import: the conversion needs about {} GiB ({} GiB free; the dataset quota equals the {} GiB disk). Grow the disk dataset or import into a larger VM",
-            needed.div_ceil(1 << 30),
+            "not enough free space in the VM dataset to import: the conversion needs about {} GiB but only {} GiB is free in the {} GiB dataset (the existing disk already occupies part of the quota). Import a smaller image or recreate the VM with a larger disk",
+            info.actual_size.div_ceil(1 << 30),
             free.div_ceil(1 << 30),
             declared_gb
         ));
@@ -415,19 +406,17 @@ pub async fn export_disk(
     if !refuse_symlink(&disk, "the VM disk").await? {
         return Err(format!("VM {name:?} has no disk to export"));
     }
-    // Space preflight: the exported copy is staged inside the same quota'd
-    // dataset, so a nearly-full disk cannot also hold a second copy. Fail
-    // clearly instead of mid-conversion with ENOSPC.
+    // Space preflight: `free` is the dataset's remaining quota, already
+    // excluding the existing disk, so compare the copy against it directly.
     let disk_bytes = tokio::fs::metadata(&disk)
         .await
         .map(|m| m.len())
         .unwrap_or(0);
     let free = free_bytes(&dir).await?;
-    let needed = disk_bytes.saturating_mul(11) / 10;
-    if needed > free {
+    if disk_bytes > free {
         return Err(format!(
-            "not enough free space in the VM dataset to export: the copy needs about {} GiB ({} GiB free)",
-            needed.div_ceil(1 << 30),
+            "not enough free space in the VM dataset to export: the copy needs about {} GiB but only {} GiB is free (the disk already occupies part of the quota). Export from a larger VM or grow the dataset",
+            disk_bytes.div_ceil(1 << 30),
             free.div_ceil(1 << 30)
         ));
     }
