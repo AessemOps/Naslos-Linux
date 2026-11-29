@@ -271,3 +271,167 @@ async fn write_acl_refuses_an_nfsv4_dataset_before_running_setfacl() {
         "setfacl must not run"
     );
 }
+
+/// `getfacl` appends a `#effective:` comment to an entry whose own bits are
+/// wider than the mask, and `-E` suppresses it. Both shapes must parse to the
+/// same entry set, and the read must ask for `-E` so a masked tree (the normal
+/// state under a read-only default ACL) is readable at all. Regression for the
+/// FR-ACL-03 masked-file defect.
+#[tokio::test]
+async fn read_acl_tolerates_the_effective_comment_and_requests_no_effective() {
+    use std::sync::Arc;
+
+    // The exact shape a file created under a read-only default ACL prints: the
+    // group entries are wider than the mask.
+    let with_comments = "\
+# file: /var/mnt/tank/media/note.txt
+# owner: 10001
+# group: 10000
+user::rw-
+group::r-x\t#effective:r--
+group:23585:r-x\t#effective:r--
+mask::r--
+other::---
+";
+    // The same file with `-E`: no comments, identical permissions.
+    let without_comments = "\
+# file: /var/mnt/tank/media/note.txt
+# owner: 10001
+# group: 10000
+user::rw-
+group::r-x
+group:23585:r-x
+mask::r--
+other::---
+";
+
+    for (label, text) in [
+        ("with #effective", with_comments),
+        ("with -E", without_comments),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+        std::fs::write(root.path().join("var/mnt/tank/media/note.txt"), b"x").unwrap();
+        let acl_runner = Arc::new(common::FakeRunner::new(&[text]));
+        let zfs_runner = Arc::new(common::FakeRunner::new(&[
+            "tank\t/var/mnt/tank\ton\n",
+            "acltype\tposix\nxattr\tsa\n",
+        ]));
+        let c = SharesClient::new(root.path())
+            .with_runner(zfs_runner)
+            .with_acl_runner(acl_runner.clone());
+
+        let view = c
+            .read_acl("/var/mnt/tank/media/note.txt")
+            .await
+            .unwrap_or_else(|e| panic!("{label}: masked file must parse: {e}"));
+        assert!(view.acl_supported, "{label}: {}", view.acl_support_error);
+        assert_eq!(view.access.len(), 5, "{label}");
+        // The mask stays the effective truth; the wider group bits are kept.
+        let mask = view
+            .access
+            .iter()
+            .find(|e| e.tag == "mask")
+            .unwrap_or_else(|| panic!("{label}: mask entry"));
+        assert!(mask.read && !mask.write && !mask.execute, "{label}");
+        let group = view
+            .access
+            .iter()
+            .find(|e| e.tag == "group" && e.id == Some(23585))
+            .unwrap_or_else(|| panic!("{label}: named group"));
+        assert!(group.read && !group.write && group.execute, "{label}");
+
+        let calls = acl_runner.calls().lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{label}: {calls:?}");
+        assert!(
+            calls[0].contains("getfacl -p -n -E --absolute-names"),
+            "{label}: the read must suppress effective comments: {calls:?}"
+        );
+    }
+}
+
+/// A default (inheritable) block can carry the same `#effective:` comments;
+/// they must be tolerated there too and not leak into the parsed label.
+#[test]
+fn parse_getfacl_tolerates_effective_comments_on_default_entries() {
+    use naslos_agent::shares::acl::parse_getfacl;
+
+    let output = "\
+# file: /var/mnt/tank/media
+# owner: 10001
+# group: 10000
+user::rwx
+group::r-x\t#effective:r--
+mask::r--
+other::---
+default:user::rwx
+default:group::r-x\t#effective:r--
+default:group:23585:r-x\t#effective:r--
+default:mask::r--
+default:other::---
+";
+    let view = parse_getfacl(output).expect("default block with effective comments");
+    let default = view.default.as_ref().expect("default entries");
+    assert_eq!(default.len(), 5);
+    assert_eq!(default[1].label(), "group::r-x");
+    assert_eq!(default[2].label(), "group:23585:r-x");
+    assert!(default.iter().all(|e| !e.label().contains('#')));
+}
+
+/// The `setfacl` argv is unchanged by this fix: the write still uses the short
+/// `--set` form with the exact entries, and never grows a `-E` (a getfacl
+/// option) or a shell string.
+#[test]
+fn setfacl_argv_is_unchanged_by_the_effective_fix() {
+    use naslos_agent::shares::acl::{access_setfacl_args, default_setfacl_args, AclEntry};
+
+    let access = vec![
+        AclEntry {
+            tag: "user".into(),
+            id: None,
+            read: true,
+            write: true,
+            execute: true,
+        },
+        AclEntry {
+            tag: "group".into(),
+            id: Some(23585),
+            read: true,
+            write: true,
+            execute: true,
+        },
+    ];
+    assert_eq!(
+        access_setfacl_args(&access, "/var/mnt/tank/media", false),
+        vec!["--set", "u::rwx,g:23585:rwx", "--", "/var/mnt/tank/media"]
+    );
+    assert_eq!(
+        access_setfacl_args(&access, "/var/mnt/tank/media", true),
+        vec![
+            "-R",
+            "-P",
+            "--set",
+            "u::rwx,g:23585:rwx",
+            "--",
+            "/var/mnt/tank/media"
+        ]
+    );
+    assert_eq!(
+        default_setfacl_args(&access, "/var/mnt/tank/media", true),
+        vec![
+            "-R",
+            "-P",
+            "--default",
+            "--set",
+            "u::rwx,g:23585:rwx",
+            "--",
+            "/var/mnt/tank/media"
+        ]
+    );
+    for argv in [
+        access_setfacl_args(&access, "/var/mnt/tank/media", false),
+        default_setfacl_args(&access, "/var/mnt/tank/media", false),
+    ] {
+        assert!(!argv.iter().any(|a| a == "-E"), "{argv:?}");
+    }
+}

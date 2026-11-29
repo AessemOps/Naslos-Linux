@@ -215,6 +215,21 @@ pub struct AclView {
     pub acl_support_error: String,
 }
 
+/// Strip the `#effective:` comment `getfacl` appends when the mask narrows an
+/// entry, keeping only the entry itself.
+///
+/// `getfacl` prints e.g. `group::r-x\t#effective:r--` (a tab, then the comment)
+/// whenever the mask is narrower than the entry's own permission bits. The
+/// comment is advisory: the mask entry that follows already carries the truth,
+/// and the kernel applies it at access-check time. Removing it before parsing
+/// keeps the entry set identical whether the caller passed `-E` or not.
+fn strip_effective_comment(body: &str) -> &str {
+    match body.find('#') {
+        Some(idx) => body[..idx].trim_end(),
+        None => body.trim_end(),
+    }
+}
+
 /// The prefixed form of an access/default entry set.
 ///
 /// `default:` is a `getfacl`/# output prefix, not a `setfacl` tag; this type
@@ -224,6 +239,8 @@ fn parse_entry(body: &str) -> Option<AclEntry> {
         Some(rest) => (true, rest),
         None => (false, body),
     };
+    // Drop a trailing `#effective:…` comment (see [`strip_effective_comment`]).
+    let body = strip_effective_comment(body);
     let parts: Vec<&str> = body.split(':').collect();
     if parts.len() != 3 {
         return None;
@@ -277,11 +294,15 @@ fn is_default_line(line: &str) -> bool {
     line.starts_with("default:")
 }
 
-/// Parse `getfacl -p -n --absolute-names` output for one path.
+/// Parse `getfacl -p -n -E --absolute-names` output for one path.
 ///
 /// Strict by design: a header-less or truncated body is refused rather than
 /// guessed at. Comments (`# file:`, `# owner:`, `# group:`) populate the
 /// header; the four base tags and numeric named entries become [`AclEntry`]s.
+///
+/// A per-entry `#effective:` suffix (printed when the mask is narrower than an
+/// entry, and suppressed by `-E`) is tolerated and ignored, so output captured
+/// from either invocation parses to the same entry set.
 pub fn parse_getfacl(output: &str) -> Result<AclView, String> {
     let mut access = Vec::new();
     let mut default = Vec::new();
@@ -444,7 +465,8 @@ impl SharesClient {
     /// Read the live ACL of `path` (canonicalised, confined under
     /// [`DATASETS_BASE`]).
     ///
-    /// The ACL read is `getfacl -p -n --absolute-names <path>`; the mode bits
+    /// The ACL read is `getfacl -p -n -E --absolute-names <path>` (`-E`
+    /// suppresses the advisory `#effective:` comments); the mode bits
     /// and directory flag come from `stat` (`std::fs`), and the dataset
     /// properties from `zfs get`. A missing `getfacl` (an image without the
     /// `acl` tools) is reported with the install hint instead of a bare ENOENT.
@@ -468,7 +490,7 @@ impl SharesClient {
         );
 
         let out = self
-            .run_acl_tool(GETFACL_BIN, &["-p", "-n", "--absolute-names", &clean])
+            .run_acl_tool(GETFACL_BIN, &["-p", "-n", "-E", "--absolute-names", &clean])
             .await?;
         let mut view =
             parse_getfacl(&out).map_err(|e| format!("parsing getfacl for {clean}: {e}"))?;

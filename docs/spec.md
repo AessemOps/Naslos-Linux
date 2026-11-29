@@ -1231,7 +1231,9 @@ NFSv4 ACLs is a separate, explicit decision, never a silent default change.
   live ACL and writes a preset through the API, which validates it and asks the
   privileged agent to run `getfacl`/`setfacl`; the agent confines every path
   under `/var/mnt` (rejecting symlinks and `..`), passes argv only, and uses
-  numeric uid/gid because the host has no LDAP NSS. A write is refused unless
+  numeric uid/gid because the host has no LDAP NSS. The read suppresses
+  `getfacl`'s advisory `#effective:` comments (`-E`) and also tolerates them, so
+  a masked file stays readable. A write is refused unless
   the dataset is `acltype=posix` with `xattr=sa`: the agent parses both `zfs
   get` values through typed enums, so `posix` and its `posixacl` input alias
   are equivalent (`off`/`noacl`/`nfsv4`, a non-`sa` `xattr`, and an
@@ -1247,6 +1249,9 @@ NFSv4 ACLs is a separate, explicit decision, never a silent default change.
   `agent::shares::acl::tests::posixacl_is_an_accepted_alias_for_posix`,
   `agent::shares::acl::tests::off_and_nfsv4_are_refused_with_a_clear_message`,
   `agent::shares::tests::read_acl_accepts_the_reported_posix_acltype`,
+  `agent::shares::tests::read_acl_tolerates_the_effective_comment_and_requests_no_effective`,
+  `agent::shares::tests::parse_getfacl_tolerates_effective_comments_on_default_entries`,
+  `agent::shares::tests::setfacl_argv_is_unchanged_by_the_effective_fix`,
   `server::share_acl::tests::path_must_be_inside_the_share_root`)*
 - **FR-ACL-04** — Directory inheritance MUST be explicit: default ACL entries
   MUST be visible and editable, a new child MUST inherit them, and a recursive
