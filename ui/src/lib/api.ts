@@ -20,11 +20,20 @@ export class ApiError extends Error {
 }
 
 async function errorMessage(res: Response): Promise<string> {
+  const statusLine = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
+  // Authelia's forwardAuth challenge is HTML (an anchor to the portal), and the
+  // session-expiry guard normally redirects on it before this runs. If a
+  // rate-limited or raced challenge still reaches here, report the status only:
+  // echoing the body would render the proxy's markup as a page error.
+  if ((res.headers.get('content-type') ?? '').toLowerCase().includes('text/html')) {
+    return statusLine;
+  }
+
   let text = '';
   try {
     text = await res.text();
   } catch {
-    // Ignore: the status line below is still useful.
+    // Ignore: the status line is still useful.
   }
   const trimmed = text.trim();
   if (trimmed) {
@@ -37,7 +46,7 @@ async function errorMessage(res: Response): Promise<string> {
     }
     return trimmed;
   }
-  return `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
+  return statusLine;
 }
 
 /**
