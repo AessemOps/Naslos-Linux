@@ -60,10 +60,14 @@ user. Root bypasses DAC checks, so it is not a meaningful subject for a lockout
 guard. The API process (`65532:65532`) is deliberately **not** guarded as a
 serving identity: it does not serve SMB or NFS. It does `stat` share paths
 directly for validation (`require_share_path_exist`) with `gid 10000` as a
-supplemental group, and it reads/writes ACLs only through the agent; a preset
-that leaves `other::---` on an app-owned folder can therefore break that
-validation stat for nested paths, which is a known limitation of the guard, not
-a lockout of a serving identity.
+supplemental group, and it reads/writes ACLs only through the agent. For a
+folder whose owning group is `10000` (the normal share/app case) the API's
+`stat` is decided by the group class, so `group-read`/`group-write` keep it
+working. The caveat is a folder whose owning **group is not 10000**: there the
+API falls through to `other::`, and a preset that leaves `other::---`
+(`private`, `group-read`, `group-write`) can break that validation stat for
+nested paths. That is a limitation of not guarding the API identity, not a
+lockout of a serving identity.
 
 ## 3. Option A — POSIX ACL editor on today's datasets
 
