@@ -122,24 +122,34 @@ retrying or using the browser path worked around it. Worth watching.
   `bootstrap/vm/` points at `.38`; the `vm` names (`bootstrap/vm/*`,
   `values-vm.yaml`, `install-vm`, `deploy-vm.sh`) are historical paths for the
   single node, not a VM.
-- **Deployed release:** Helm `naslos` chart **`naslos-0.7.71`**, revision 82
-  (2026-11-28, `make install-vm VM_IP=<node-ip>` from `master` at the
-  0.7.71 digest pins), every image digest-pinned by `values-vm.yaml`. 0.7.71
-  ships Buddy per-receiver snapshot protection and lineage-safe prune
-  (`fullEvery`), reboot/upgrade refusal while replication or a Buddy restore
-  runs (#297), and DDNS provider credentials in the key-custody namespace with
-  an idempotent migration (#296), on top of 0.7.70 (S3-compatible cloud backup,
-  #293-#295). Revision 81 ran 0.7.69; 0.7.70 was never deployed on its own.
-  Verified on 2026-11-29: `naslos`/`naslos-privileged` pods Running on the
-  revision 82 rollout, the running `naslos-api` digest equals the 0.7.71 pin
-  in `values-vm.yaml`, and `/api/system/version` reports Naslos/chart 0.7.71
-  on Talos v1.14.6 / Kubernetes v1.37.0.
-- **Live Playwright:** on 0.7.68 the full suite ran 117 passed / 1 failed /
-  6 skipped; the failure and the apps skip were test contracts fixed in #291.
-  On 0.7.69 `ui/tests/network.spec.ts` runs 5 passed / 1 skipped (the opt-in
-  MTU apply drill); its two link tests no longer skip once the spec waits for
-  the inventory to render (`fix/network-spec-wait`). Remaining expected skip
-  elsewhere: the VM console preflight (no VM on the node).
+- **Deployed release:** Helm `naslos` chart **`naslos-0.7.73`**, revision 84
+  (2026-11-29, `make install-vm VM_IP=<node-ip>` from `master` at the 0.7.73
+  digest pins, commit `2464239`), every image digest-pinned by
+  `values-vm.yaml`. Verified: all 8 running images (api `ced208a7…`, ui
+  `b6a07d1e…`, agent `82e6351c…`, vmd `24ca738e…`, samba `8254b556…`, nfs
+  `c33fe5a8…`, terminal `b263e211…`, openldap `ff1c14cb…`) equal the pins,
+  every `naslos`/`naslos-privileged` pod Running, `/api/health` ok. Revision 83
+  ran 0.7.72 earlier the same day; revision 82 ran 0.7.71.
+- **Live drills on 0.7.72/0.7.73 (2026-11-29):**
+
+  | Drill | Result |
+  | --- | --- |
+  | RAIDZ expansion + spare + special mirror (FR-STO-12/13/14) on a throwaway file-backed pool (the node has no free disk; topology changes run by hand, API/UI reporting + refusals checked; pool destroyed after) | PASS |
+  | Per-user/group quotas (FR-QUO) on a test dataset | PASS |
+  | ACL editor (FR-ACL-03/04/05) | FAIL on 0.7.72 (`acltype` reported as `posix`, #306) → PASS on 0.7.73 for preset, numeric access+default entries, recursive apply with confirmation, inheritance, effective-access preview and the FR-ACL-02 service-account guard; a file whose mask narrows its group entries could not be opened (`#effective:` getfacl suffix) → fixed in #308, unreleased |
+  | VM TPM 2.0 + disk import/export (FR-VMT-13/14) | PASS |
+  | Windows 11 (UEFI + Secure Boot + TPM, NAT) from the ISO in `/var/mnt/Data/vms/isos/` | PASS: Setup passed the hardware check and reached "Installing Windows 11"; VM deleted, ISO kept |
+  | Full Playwright, clean run on 0.7.73 | 125 passed / 3 failed / 23 skipped (2.6 min); the 3 failures (Chromium's untrusted-certificate diagnostic on the PWA worker fetch, the offline-fallback spec without an active worker, a duplicate "Virtual Machines" heading) → fixed in #309, unreleased |
+
+  Two earlier full runs (113 failed) were harness-induced: the drill's own
+  scripted logins tripped Authelia's TOTP rate limit and the shared
+  `storageState` session stopped being accepted ~2 min after login. Concurrent
+  logins and app installs were shown NOT to invalidate a session, and the clean
+  run had no Authelia inactivity/rate-limit lines. When drilling, use one login
+  and never run ad-hoc login scripts alongside the suite.
+- **Live Playwright before 0.7.72:** on 0.7.68 the full suite ran 117 passed /
+  1 failed / 6 skipped; the failure and the apps skip were test contracts
+  fixed in #291.
 - **vmd image packaging defect (fixed in 0.7.62, PR #278):** every vmd image
   built since the 1.100 toolchain bump linked against the `rust:1.100-slim`
   builder's Debian 13 glibc 2.41 while the runtime stage is Debian 12
@@ -147,11 +157,16 @@ retrying or using the browser path worked around it. Worth watching.
   `version GLIBC_2.38 not found` (the node had been running an older drill
   build). `vmd/Dockerfile` now pins `rust:1.100-slim-bookworm`; the 0.7.62 vmd
   image (`7a223872…`) starts cleanly and revision 77 ran it.
-- **Latest release:** `v0.7.71` (2026-11-28), deployed (revision 82);
-  `naslos-install-pack-0.7.71.tar.gz` (+ `.sha256`) is attached with every
+- **Latest release:** `v0.7.73` (2026-11-29), deployed (revision 84);
+  `naslos-install-pack-0.7.73.tar.gz` (+ `.sha256`) is attached with every
   image digest-pinned, and the `Naslos-Installer` `naslos-release` run for
-  `naslos-v0.7.71` completed successfully. `v0.7.70` (2026-11-28) was
-  released and its installer rebuild succeeded too. **0.7.67 was skipped:** its first run pushed the `:0.7.67`
+  `naslos-v0.7.73` completed successfully. `v0.7.72` (2026-11-29, release
+  `343f614`, pins `f1410e4`) and its installer rebuild succeeded too. CI on the
+  0.7.73 pin commit `2464239` was red only in `supply-chain`, because
+  RUSTSEC-2026-0620 was published between the release-commit run (green) and
+  the pin-commit run; the released images were built from the green commit and
+  are not affected (stable rustc, no AVX-512 backend), so the install went
+  ahead. #307 fixed the advisory on `master`. **0.7.67 was skipped:** its first run pushed the `:0.7.67`
   images, then the pack guard rejected a stale inline
   `openldap.image: …@sha256:` pin; a release bump must turn it back into the
   `:X.Y.Z` tag with the other pins. Tag only after CI on the release commit
@@ -192,6 +207,16 @@ retrying or using the browser path worked around it. Worth watching.
   probe's invalid `insecureSkipTLSVerify`, and moved the Buddy store to
   `/var/mnt/ssd-storage/naslos-buddy`.
 - **Release notes since 0.3.7:**
+  - `0.7.73` (2026-11-29) — the ACL editor accepts OpenZFS 2.x's reported
+    `acltype=posix` (`posixacl` is only an input alias), so it no longer
+    refuses every dataset (#306).
+  - `0.7.72` (2026-11-29) — RAIDZ expansion by one disk, hot spares (not
+    auto-activated: the zfs extension ships `zed` but nothing starts it) and a
+    mirrored special vdev (#302); per-user/group ZFS quotas by numeric id
+    (#303); POSIX ACL editor with presets, inheritance, recursive apply and an
+    effective-access preview (#304); VM TPM 2.0 via `swtpm` and disk
+    import/export (#305); PWA install support (#301); GPU and VM LAN-bridge
+    design docs (#299, #300).
   - `0.7.71` (2026-11-28) — Buddy per-receiver snapshot protection and
     lineage-safe prune (a fan-out no longer destroys another receiver's base;
     `fullEvery` bounds incremental lineages; unreadable manifests fail safe);
@@ -398,23 +423,30 @@ retrying or using the browser path worked around it. Worth watching.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Update check:** current deployed `0.7.71`, the latest release.
+- **Update check:** current deployed `0.7.73`, the latest release.
 
 ### Open items
 
-- **RUSTSEC-2026-0620 (curve25519-dalek AVX-512 bug; fix on
-  `fix/rustsec-2026-0620-curve25519`, unmerged):** lock to `curve25519-dalek`
-  5.1.0 and `ssh-key` to the pinned 0.7.0-rc.12 (drops the 4.1.3 path;
-  identities verified compatible). Move to `ssh-key` 0.7 stable when released
-  (docs/buddy-backup.md §2.2). No advisory ignore added.
-
-- **PWA install support (implemented on `feature/pwa-install`, needs a
-  release):** the UI now ships `manifest.webmanifest`, maskable/Apple icons, a
-  same-origin service worker (network-first navigations with `/offline.html`;
-  `/api`, `/authelia`, `/traefik` and `/mcp` are never cached) and an **Install
-  app** action in the sidebar footer with iOS Add to Home Screen guidance.
-  Version bumped to **0.7.72** but not deployed; `values-vm.yaml` digests stay
-  empty until the release workflow pushes the images and they are re-pinned.
+- **Merged on `master`, not yet released (candidate 0.7.74):**
+  - #307 RUSTSEC-2026-0620: `curve25519-dalek` 5.1.0 and `ssh-key` pinned to
+    `=0.7.0-rc.12` (drops the 4.1.3 path). `rust/api/tests/buddy_interop.rs`
+    proves OpenSSH compatibility against `ssh-keygen` and a 0.6-written Buddy
+    identity. Move to `ssh-key` 0.7 stable when released (docs/buddy-backup.md
+    §2.2). No advisory ignore added.
+  - #308 the ACL editor reads `getfacl -E` and tolerates `#effective:`
+    suffixes (agent and API parsers), so mask-narrowed files open.
+  - #309 PWA worker registration is quiet on an untrusted certificate and the
+    Install action shows only with an active worker; Playwright filters only
+    Chromium's own certificate diagnostic; the VM page title assertion is
+    pinned to the level-1 heading.
+- **Design only, not implemented:** GPU support (`docs/gpu.md`, Intel/AMD and
+  NVIDIA; needs a new Talos schematic and a lockstep installer release) and the
+  VM LAN bridge (`docs/vm-lan-bridge.md`, FR-VMT-04; lockout risk on the
+  single-NIC node).
+- **PWA install support (released in 0.7.72, deployed):** manifest,
+  maskable/Apple icons, a same-origin service worker (network-first
+  navigations with `/offline.html`; `/api`, `/authelia`, `/traefik` and `/mcp`
+  are never cached) and an **Install app** action in the sidebar footer.
 
 - **Stale upgrader Job held the system-operation lock (fixed in 0.7.66,
   #282; deployed since revision 79):** the 0.7.6 upgrade Job finished its pod but Kubernetes left it at
