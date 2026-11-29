@@ -1,6 +1,8 @@
 //! Port of the Go agent's shares tests: folder confinement (incl. symlink
 //! escape, PF-L5) and secret-file permissions (CR-15).
 
+mod common;
+
 use naslos_agent::shares::folders::{validate_folder_name, DATASETS_BASE};
 use naslos_agent::shares::{Config, SharesClient};
 use std::os::unix::fs::PermissionsExt;
@@ -190,4 +192,82 @@ fn apply_restricts_secret_mirrors() {
     c.apply(&cfg).expect("second Apply");
     let meta = std::fs::metadata(&shadow).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+}
+
+/// The live ACL read must report `aclSupported: true` on an OpenZFS 2.4
+/// dataset, whose `zfs get` reports `acltype=posix` (the `posixacl` input
+/// alias is never a reported value). Regression for FR-ACL-03.
+#[tokio::test]
+async fn read_acl_accepts_the_reported_posix_acltype() {
+    use naslos_agent::shares::acl::AclType;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    // The real ACL-tool runner is in the agent image, so the fake only needs to
+    // return the getfacl text.
+    let acl_runner = Arc::new(common::FakeRunner::new(&[
+        "# file: /var/mnt/tank/media\n# owner: 10001\n# group: 10000\nuser::rwx\ngroup::rwx\nmask::rwx\nother::---\n",
+    ]));
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\n",   // zfs list
+        "acltype\tposix\nxattr\tsa\n", // zfs get (real OpenZFS 2.4 output)
+    ]));
+    let c = SharesClient::new(root.path())
+        .with_runner(zfs_runner.clone())
+        .with_acl_runner(acl_runner.clone());
+
+    let view = c.read_acl("/var/mnt/tank/media").await.expect("ACL read");
+    assert_eq!(view.acltype, "posix");
+    assert_eq!(view.xattr, "sa");
+    assert!(
+        view.acl_supported,
+        "posix must be supported: {}",
+        view.acl_support_error
+    );
+    assert!(
+        view.acl_support_error.is_empty(),
+        "{}",
+        view.acl_support_error
+    );
+    assert_eq!(AclType::parse(&view.acltype).unwrap(), AclType::Posix);
+
+    // Each command still ran exactly once, through the right runner.
+    assert_eq!(acl_runner.calls().lock().unwrap().len(), 1);
+    let zfs_calls = zfs_runner.calls().lock().unwrap().clone();
+    assert_eq!(zfs_calls.len(), 2, "{zfs_calls:?}");
+    assert!(zfs_calls[0].contains("zfs list"), "{zfs_calls:?}");
+    assert!(
+        zfs_calls[1].contains("zfs get -H -o property,value acltype,xattr tank"),
+        "{zfs_calls:?}"
+    );
+}
+
+/// A write must be refused on an NFSv4 dataset with a message the operator can
+/// act on, and must never run `setfacl`.
+#[tokio::test]
+async fn write_acl_refuses_an_nfsv4_dataset_before_running_setfacl() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    let acl_runner = Arc::new(common::FakeRunner::new(&[]));
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\n",   // zfs list
+        "acltype\tnfsv4\nxattr\tsa\n", // zfs get
+    ]));
+    let c = SharesClient::new(root.path())
+        .with_runner(zfs_runner)
+        .with_acl_runner(acl_runner.clone());
+
+    let err = c
+        .write_acl("/var/mnt/tank/media", &[], None, false)
+        .await
+        .expect_err("nfsv4 is refused");
+    assert!(err.contains("acltype is \"nfsv4\""), "{err}");
+    assert!(err.contains("set acltype=posix"), "{err}");
+    assert!(
+        acl_runner.calls().lock().unwrap().is_empty(),
+        "setfacl must not run"
+    );
 }

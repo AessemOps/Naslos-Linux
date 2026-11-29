@@ -211,7 +211,8 @@ Requirement IDs are stable: never renumber, only deprecate.
 
 - **FR-STO-01** — The system MUST create ZFS pools with best-practice
   defaults: `ashift=12`, `compression=zstd`, `xattr=sa`,
-  `acltype=posixacl`, `atime=off`.
+  `acltype=posix`, `atime=off`. (`posixacl` is only a `zfs set` input alias;
+  OpenZFS 2.x stores and reports the property as `posix`.)
 - **FR-STO-02** — The disk wizard MUST advise a topology (mirror / RAIDZ1 /
   RAIDZ2) from the number and size of selected disks. "Create another pool"
   MUST start a clean run (no inherited disks, name, topology or wipe
@@ -1201,9 +1202,9 @@ feature is ever enabled.
 ### 3.3.1 Access control (`FR-ACL`)
 
 Dataset and share permissions are being introduced in slices; the decision
-record is [`docs/acl.md`](acl.md). FR-STO-01's pool default (`acltype=posixacl`)
-remains pinned: a move to NFSv4 ACLs is a separate, explicit decision, never a
-silent default change.
+record is [`docs/acl.md`](acl.md). FR-STO-01's pool default (`acltype=posix`,
+reported by OpenZFS; `posixacl` is an input alias) remains pinned: a move to
+NFSv4 ACLs is a separate, explicit decision, never a silent default change.
 
 - **FR-ACL-01** — ACL permission changes MUST be expressed as a fixed,
   allow-listed preset that maps to POSIX owner/group/other permissions and the
@@ -1231,13 +1232,21 @@ silent default change.
   privileged agent to run `getfacl`/`setfacl`; the agent confines every path
   under `/var/mnt` (rejecting symlinks and `..`), passes argv only, and uses
   numeric uid/gid because the host has no LDAP NSS. A write is refused unless
-  the dataset is `acltype=posixacl` with `xattr=sa`. Every write records a
-  hash-chained audit entry, and the UI also shows extra (named) groups and the
-  live ACL's inferred preset (`custom` when none matches). *(acl tests:
+  the dataset is `acltype=posix` with `xattr=sa`: the agent parses both `zfs
+  get` values through typed enums, so `posix` and its `posixacl` input alias
+  are equivalent (`off`/`noacl`/`nfsv4`, a non-`sa` `xattr`, and an
+  unrecognised value are all refused with a message naming the property).
+  Every write records a hash-chained audit entry, and the UI also shows extra
+  (named) groups and the live ACL's inferred preset (`custom` when none
+  matches). *(acl tests:
   `shares::acl::tests::parses_getfacl_numeric_output_with_defaults_and_named_groups`,
   `shares::acl::tests::infer_preset_matches_the_owner_group_other_classes`,
   `agent::shares::acl::tests::access_argv_is_argv_only_and_numeric`,
   `agent::shares::acl::tests::confined_path_stays_under_datasets_base`,
+  `agent::shares::acl::tests::acl_property_parser_accepts_the_real_openzfs_2_4_output`,
+  `agent::shares::acl::tests::posixacl_is_an_accepted_alias_for_posix`,
+  `agent::shares::acl::tests::off_and_nfsv4_are_refused_with_a_clear_message`,
+  `agent::shares::tests::read_acl_accepts_the_reported_posix_acltype`,
   `server::share_acl::tests::path_must_be_inside_the_share_root`)*
 - **FR-ACL-04** — Directory inheritance MUST be explicit: default ACL entries
   MUST be visible and editable, a new child MUST inherit them, and a recursive
@@ -1271,8 +1280,8 @@ silent default change.
 - **FR-ACL-07** — NFSv4 datasets (`acltype=nfsv4`) MAY be offered as an
   explicit per-dataset option only after Samba's ACL backend, NFS-Ganesha's
   NFSv4 ACL support, `aclmode`/`aclinherit` behavior and Windows identity
-  mapping are proven; the pool default MUST remain FR-STO-01's `posixacl`.
-  **[OPEN]**
+  mapping are proven; the pool default MUST remain FR-STO-01's `posix`
+  (`posixacl` alias). **[OPEN]**
 - **FR-ACL-08** — A dataset ACL-type migration MUST be explicit and have a
   planned rollback: the system MUST NOT flip `acltype` in place without a
   confirmation that states the conversion limits, MUST expose the ACL type per

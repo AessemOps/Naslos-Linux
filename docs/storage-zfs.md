@@ -23,7 +23,7 @@ stub was removed in PF-M8).
 ```
 zpool create -f
   -o ashift=12 -o mountpoint=/var/mnt/<pool> -o xattr=sa
-  -o compression=zstd -o acltype=posixacl -o atime=off
+  -o compression=zstd -o acltype=posix -o atime=off
   -o dnodesize=auto -o relatime=on -o recordsize=128K
   -o special_small_blocks=0 -o com.sun:auto-snapshot=false
   -O aclmode=restricted
@@ -36,7 +36,9 @@ Highlights:
 - Every disk is **wiped first** (`wipefs --all`) to clear foreign signatures
   (e.g. `com.sun:auto-snapshot` or Samba/NFS props from another NAS OS).
 - `ashift=12` → 4K sector alignment, `compression=zstd`, `xattr=sa`,
-  `acltype=posixacl`, `atime=off` are the NAS best-practice set.
+  `acltype=posix`, `atime=off` are the NAS best-practice set. OpenZFS stores
+  and reports `acltype=posix`; `posixacl` is only an input alias for `zfs set`
+  (and `noacl` an alias for `off`).
 - `aclmode=restricted` is forced for SMB compatibility.
 - SELinux contexts are disabled on the pool — a Talos requirement.
 

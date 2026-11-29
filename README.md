@@ -39,8 +39,9 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
 
 - **ZFS pools and datasets.** The official `siderolabs/zfs` extension, pool
   import at boot, a topology advisor (mirror / RAIDZ1 / RAIDZ2), best-practice
-  tuning (`ashift=12`, `compression=zstd`, `xattr=sa`, `acltype=posixacl`,
-  `atime=off`), and discovery of pools already on disk via `zpool import`.
+  tuning (`ashift=12`, `compression=zstd`, `xattr=sa`, `acltype=posix` —
+  OpenZFS's reporting name; `posixacl` is an input alias — `atime=off`), and
+  discovery of pools already on disk via `zpool import`.
 - **Grow a pool without rebuilding it.** Widen a RAIDZ vdev by one disk
   (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
   replacement only — the extension ships `zed` but starts no ZED service), and
@@ -92,7 +93,8 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   LDAP groups, directory inheritance and a confirmed recursive apply, and
   previews a user's effective access with the share-level and filesystem-ACL
   layers named. Writes go through the privileged agent (`getfacl`/`setfacl`),
-  are refused unless the dataset is `acltype=posixacl`, enforce the
+  are refused unless the dataset is `acltype=posix` (`posixacl` is accepted as
+  an input alias; OpenZFS reports `posix`), enforce the
   service-account lockout guard, and are audited (see [docs/acl.md](docs/acl.md)).
 - **Single sign-on.** Authelia over OpenLDAP with 2FA for `naslos_admins`, and
   Samba password sync so the same account works on the web and on the network

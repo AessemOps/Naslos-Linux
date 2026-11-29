@@ -9,8 +9,14 @@
 //! - passes argv only, never a shell string;
 //! - uses numeric `-n`/`-p` `getfacl` output and numeric `setfacl` tags, since
 //!   the host has no LDAP NSS name service;
-//! - refuses a path whose ZFS dataset is not `acltype=posixacl` (with
+//! - refuses a path whose ZFS dataset is not `acltype=posix` (with
 //!   `xattr=sa`), instead of writing an ACL the dataset would ignore.
+//!
+//! OpenZFS 2.x stores and reports `acltype` as `posix`; `posixacl` (and
+//! `noacl` for `off`) are only accepted as `zfs set` input aliases. Values are
+//! parsed through [`AclType`]/[`Xattr`] so both spellings are equivalent and an
+//! unexpected value is refused with a clear message rather than compared as a
+//! raw string.
 //!
 //! The entry model, mask math, preset inference and effective-access
 //! computation live in the API crate (`naslos_api::shares::acl`); the agent
@@ -24,17 +30,97 @@ use super::SharesClient;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// `getfacl` in the Talos host root. Talos does not ship `getfacl`; the agent
-/// uses its own bundled acl-tools (see the agent Dockerfile).
+/// `getfacl` as bundled in the agent image. Talos does not ship `getfacl`; the
+/// agent installs its own acl-tools (see the agent Dockerfile) and runs them
+/// directly inside its container (no chroot) against the host `/var` it has
+/// bind-mounted.
 pub const GETFACL_BIN: &str = "/usr/bin/getfacl";
-/// `setfacl` in the Talos host root (bundled with the agent, see above).
+/// `setfacl`, bundled with the agent image and run directly (see
+/// [`GETFACL_BIN`]).
 pub const SETFACL_BIN: &str = "/usr/bin/setfacl";
-/// `zfs` in the Talos host root (used to read `acltype`/`xattr`).
+/// `zfs` in the Talos host root (used to read `acltype`/`xattr`); unlike the
+/// bundled ACL tools this runs through the host-root runner (`chroot /host`).
 const ZFS_BIN: &str = "/usr/local/sbin/zfs";
 
-/// The dataset property pair a POSIX ACL write requires.
-const REQUIRED_ACLTYPE: &str = "posixacl";
-const REQUIRED_XATTR: &str = "sa";
+/// The `acltype` value a POSIX ACL write requires.
+///
+/// OpenZFS 2.x stores and reports `posix`; `posixacl` is only an input alias
+/// for `zfs set`, so both are accepted and compare equal.
+const REQUIRED_ACLTYPE: AclType = AclType::Posix;
+/// The `xattr` value a POSIX ACL write requires (system-attribute storage).
+const REQUIRED_XATTR: Xattr = Xattr::Sa;
+
+/// A parsed ZFS `acltype`.
+///
+/// OpenZFS reports `off`, `nfsv4` or `posix`; `noacl` (for `off`) and
+/// `posixacl` (for `posix`) are accepted `zfs set` aliases, so the parser
+/// accepts them too and normalises them to the reported form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AclType {
+    Off,
+    Nfsv4,
+    Posix,
+}
+
+impl AclType {
+    /// Parse a `zfs get acltype` value (or a `zfs set` alias).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "off" | "noacl" => Ok(Self::Off),
+            "nfsv4" => Ok(Self::Nfsv4),
+            "posix" | "posixacl" => Ok(Self::Posix),
+            other => Err(format!("unrecognised acltype {other:?}")),
+        }
+    }
+
+    /// The value `zfs` reports for this ACL type.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Nfsv4 => "nfsv4",
+            Self::Posix => "posix",
+        }
+    }
+}
+
+/// A parsed ZFS `xattr`.
+///
+/// OpenZFS 2.4 reports `off`, `dir` or `sa`. `on` is accepted for compatibility
+/// but is ambiguous across releases (2.3+ aliases it to `sa`, while 2.2 and
+/// earlier alias it to `dir`), so it keeps its own variant and is treated as
+/// unsupported: only an explicit `sa` guarantees system-attribute storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Xattr {
+    Off,
+    Dir,
+    /// System-attribute storage (`sa`; `on` reports as `sa` from 2.3 on).
+    Sa,
+    /// The literal `on` an older 2.x reports for directory-based xattrs.
+    OnDir,
+}
+
+impl Xattr {
+    /// Parse a `zfs get xattr` value (`on` is accepted for compatibility).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "off" => Ok(Self::Off),
+            "dir" => Ok(Self::Dir),
+            "sa" => Ok(Self::Sa),
+            "on" => Ok(Self::OnDir),
+            other => Err(format!("unrecognised xattr {other:?}")),
+        }
+    }
+
+    /// The value `zfs` reports for this setting.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Dir => "dir",
+            Self::Sa => "sa",
+            Self::OnDir => "on",
+        }
+    }
+}
 
 /// One typed ACL entry on the wire. The tag is a short string so
 /// `user::`, `group:20005:`, `mask::` and `other::` all round-trip.
@@ -115,12 +201,13 @@ pub struct AclView {
     /// Present and non-empty only for a directory with inheritable entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Vec<AclEntry>>,
-    /// `acltype` and `xattr` of the dataset holding the path.
+    /// `acltype` and `xattr` of the dataset holding the path, as `zfs` reports
+    /// them (`acltype` is `posix`, not the `posixacl` input alias).
     #[serde(default, rename = "acltype")]
     pub acltype: String,
     #[serde(default)]
     pub xattr: String,
-    /// True when the dataset satisfies `acltype=posixacl,xattr=sa`.
+    /// True when the dataset satisfies `acltype=posix,xattr=sa`.
     #[serde(default, rename = "aclSupported")]
     pub acl_supported: bool,
     /// Why a write would be refused, or empty when supported.
@@ -249,7 +336,11 @@ pub fn parse_getfacl(output: &str) -> Result<AclView, String> {
 }
 
 /// Parse `zfs get -H -o property,value acltype,xattr <dataset>` output.
-pub fn parse_acl_properties(output: &str) -> (String, String) {
+///
+/// Returns the raw values (so the UI can show what the dataset actually says)
+/// alongside their parsed form. An unknown value is reported as a parse error
+/// naming it, rather than being compared as a string.
+pub fn parse_acl_properties(output: &str) -> Result<AclProperties, String> {
     let mut acltype = String::new();
     let mut xattr = String::new();
     for line in output.lines() {
@@ -264,34 +355,89 @@ pub fn parse_acl_properties(output: &str) -> (String, String) {
             _ => {}
         }
     }
-    (acltype, xattr)
+    let parsed_acltype = AclType::parse(&acltype).map_err(|e| format!("{e} on dataset acltype"))?;
+    let parsed_xattr = Xattr::parse(&xattr).map_err(|e| format!("{e} on dataset xattr"))?;
+    Ok(AclProperties {
+        acltype,
+        xattr,
+        parsed_acltype,
+        parsed_xattr,
+    })
+}
+
+/// The raw and parsed `acltype`/`xattr` of a dataset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclProperties {
+    /// The value as `zfs` reported it.
+    pub acltype: String,
+    /// The value as `zfs` reported it.
+    pub xattr: String,
+    pub parsed_acltype: AclType,
+    pub parsed_xattr: Xattr,
+}
+
+impl AclProperties {
+    /// Why a dataset cannot carry a POSIX ACL write, or `None` when it can.
+    pub fn support_error(&self) -> Option<String> {
+        acl_support_error(self.parsed_acltype, self.parsed_xattr)
+    }
+}
+
+/// Whether an `xattr` setting stores extended attributes as system attributes.
+///
+/// `sa` is the required form. `on` reports as `sa` on OpenZFS 2.3+, but 2.2
+/// and earlier report `on` for the directory-based form, so `on` is treated as
+/// unsupported: the dataset must opt into `sa` explicitly.
+pub const fn xattr_is_sa(xattr: Xattr) -> bool {
+    matches!(xattr, Xattr::Sa)
 }
 
 /// Why a dataset cannot carry a POSIX ACL write, or `None` when it can.
 ///
-/// Both `acltype=posixacl` and `xattr=sa` are required: on `xattr=dir` ZFS
-/// cannot store the ACL efficiently, and on `acltype=off`/`nfsv4` a POSIX ACL
-/// write is either ignored or means something else entirely. The pool default
-/// (FR-STO-01) already sets both, so this only fires on a dataset that drifted.
-pub fn acl_support_error(acltype: &str, xattr: &str) -> Option<String> {
-    let acltype = acltype.trim();
-    let xattr = xattr.trim();
-    if acltype == REQUIRED_ACLTYPE && xattr == REQUIRED_XATTR {
-        return None;
-    }
+/// Both `acltype=posix`/`posixacl` and `xattr=sa` are required: on `xattr=dir`
+/// ZFS cannot store the ACL efficiently, and on `acltype=off`/`nfsv4` a POSIX
+/// ACL write is either ignored or means something else entirely. The pool
+/// default (FR-STO-01) already sets both, so this only fires on a dataset that
+/// drifted.
+pub fn acl_support_error(acltype: AclType, xattr: Xattr) -> Option<String> {
     let mut problems = Vec::new();
     if acltype != REQUIRED_ACLTYPE {
         problems.push(format!(
-            "acltype is {acltype:?} (must be {REQUIRED_ACLTYPE:?})"
+            "acltype is {:?} (must be {:?})",
+            acltype.as_str(),
+            REQUIRED_ACLTYPE.as_str()
         ));
     }
-    if xattr != REQUIRED_XATTR {
-        problems.push(format!("xattr is {xattr:?} (must be {REQUIRED_XATTR:?})"));
+    if !xattr_is_sa(xattr) {
+        problems.push(format!(
+            "xattr is {:?} (must be {:?})",
+            xattr.as_str(),
+            REQUIRED_XATTR.as_str()
+        ));
+    }
+    if problems.is_empty() {
+        return None;
     }
     Some(format!(
-        "the dataset does not support POSIX ACLs: {}; set acltype=posixacl and xattr=sa on the dataset before editing its permissions",
+        "the dataset does not support POSIX ACLs: {}; set acltype=posix (alias posixacl) and xattr=sa on the dataset before editing its permissions",
         problems.join("; ")
     ))
+}
+
+/// Why a dataset cannot carry a POSIX ACL write, from its raw values.
+///
+/// The convenience wrapper for callers that hold the `zfs get` strings (and for
+/// the error text). An unparsable value is itself a refusal, never a pass.
+pub fn acl_support_error_raw(acltype: &str, xattr: &str) -> Option<String> {
+    let acltype = match AclType::parse(acltype) {
+        Ok(value) => value,
+        Err(e) => return Some(format!("the dataset does not support POSIX ACLs: {e}")),
+    };
+    let xattr = match Xattr::parse(xattr) {
+        Ok(value) => value,
+        Err(e) => return Some(format!("the dataset does not support POSIX ACLs: {e}")),
+    };
+    acl_support_error(acltype, xattr)
 }
 
 impl SharesClient {
@@ -333,11 +479,11 @@ impl SharesClient {
             view.default = None;
         }
 
-        let (acltype, xattr) = self.dataset_acl_properties(&clean).await?;
-        view.acl_support_error = acl_support_error(&acltype, &xattr).unwrap_or_default();
+        let properties = self.dataset_acl_properties(&clean).await?;
+        view.acl_support_error = properties.support_error().unwrap_or_default();
         view.acl_supported = view.acl_support_error.is_empty();
-        view.acltype = acltype;
-        view.xattr = xattr;
+        view.acltype = properties.acltype;
+        view.xattr = properties.xattr;
         Ok(view)
     }
 
@@ -373,8 +519,8 @@ impl SharesClient {
         let is_directory = meta.is_dir();
 
         // Refuse before writing when the dataset would ignore the ACL.
-        let (acltype, xattr) = self.dataset_acl_properties(&clean).await?;
-        if let Some(err) = acl_support_error(&acltype, &xattr) {
+        let properties = self.dataset_acl_properties(&clean).await?;
+        if let Some(err) = properties.support_error() {
             return Err(err);
         }
 
@@ -416,7 +562,7 @@ impl SharesClient {
     }
 
     /// Read the `acltype` and `xattr` of the dataset holding `clean`.
-    async fn dataset_acl_properties(&self, clean: &str) -> Result<(String, String), String> {
+    async fn dataset_acl_properties(&self, clean: &str) -> Result<AclProperties, String> {
         let dataset = self.dataset_for_path(clean).await?;
         let out = self
             .run_zfs(&[
@@ -429,7 +575,7 @@ impl SharesClient {
             ])
             .await
             .map_err(|e| format!("reading ACL properties of {dataset}: {e}"))?;
-        Ok(parse_acl_properties(&out))
+        parse_acl_properties(&out).map_err(|e| format!("reading ACL properties of {dataset}: {e}"))
     }
 
     /// The ZFS dataset whose mountpoint contains `clean`.
@@ -699,26 +845,76 @@ default:other::---
     }
 
     #[test]
-    fn acl_property_parser_maps_both_required_values() {
+    fn acl_property_parser_accepts_the_real_openzfs_2_4_output() {
+        // The exact shape `zfs get -H -o property,value acltype,xattr` prints on
+        // OpenZFS 2.4: the stored/reported acltype is `posix`, never the
+        // `posixacl` input alias.
+        let out = "acltype\tposix\nxattr\tsa\n";
+        let parsed = parse_acl_properties(out).expect("real 2.4 output parses");
+        assert_eq!(parsed.acltype, "posix");
+        assert_eq!(parsed.xattr, "sa");
+        assert_eq!(parsed.parsed_acltype, AclType::Posix);
+        assert_eq!(parsed.parsed_xattr, Xattr::Sa);
+        assert!(parsed.support_error().is_none());
+    }
+
+    #[test]
+    fn posixacl_is_an_accepted_alias_for_posix() {
         let out = "acltype\tposixacl\nxattr\tsa\n";
-        assert_eq!(
-            parse_acl_properties(out),
-            ("posixacl".to_string(), "sa".to_string())
-        );
-        assert!(acl_support_error("posixacl", "sa").is_none());
+        let parsed = parse_acl_properties(out).expect("the alias parses");
+        assert_eq!(parsed.acltype, "posixacl");
+        assert_eq!(parsed.parsed_acltype, AclType::Posix);
+        assert!(parsed.support_error().is_none());
+        // Both spellings are equivalent everywhere the type is compared.
+        assert!(acl_support_error_raw("posix", "sa").is_none());
+        assert!(acl_support_error_raw("posixacl", "sa").is_none());
+    }
+
+    #[test]
+    fn off_and_nfsv4_are_refused_with_a_clear_message() {
+        for (acltype, message) in [
+            ("off", "acltype is \"off\""),
+            ("noacl", "acltype is \"off\""),
+            ("nfsv4", "acltype is \"nfsv4\""),
+        ] {
+            let err = acl_support_error_raw(acltype, "sa").expect("refused");
+            assert!(err.contains(message), "{acltype}: {err}");
+            assert!(!err.contains("xattr is"), "{acltype}: {err}");
+            assert!(err.contains("set acltype=posix"), "{err}");
+        }
+    }
+
+    #[test]
+    fn unrecognised_property_values_are_refused_not_passed() {
+        let err = acl_support_error_raw("posix", "bogus").expect("refused");
+        assert!(err.contains("unrecognised xattr"), "{err}");
+        let err = acl_support_error_raw("bogus", "sa").expect("refused");
+        assert!(err.contains("unrecognised acltype"), "{err}");
+        assert!(parse_acl_properties("acltype\tbogus\nxattr\tsa\n").is_err());
+        assert!(parse_acl_properties("acltype\tnfsv4\nxattr\tbogus\n").is_err());
+    }
+
+    #[test]
+    fn xattr_sa_is_required_and_on_is_not_accepted() {
+        assert!(acl_support_error_raw("posix", "sa").is_none());
+        // `on` means directory-based storage through 2.2 and does not guarantee
+        // `sa`; the dataset must say `sa`.
+        let on = acl_support_error_raw("posix", "on").expect("refused");
+        assert!(on.contains("xattr is \"on\""), "{on}");
+        assert!(!on.contains("acltype is"), "{on}");
     }
 
     #[test]
     fn acl_support_error_names_each_missing_property() {
-        let off = acl_support_error("off", "sa").unwrap();
+        let off = acl_support_error(AclType::Off, Xattr::Sa).unwrap();
         assert!(off.contains("acltype is \"off\""), "{off}");
         assert!(!off.contains("xattr is"), "{off}");
 
-        let dir = acl_support_error("posixacl", "dir").unwrap();
+        let dir = acl_support_error(AclType::Posix, Xattr::Dir).unwrap();
         assert!(dir.contains("xattr is \"dir\""), "{dir}");
         assert!(!dir.contains("acltype is"), "{dir}");
 
-        let both = acl_support_error("nfsv4", "dir").unwrap();
+        let both = acl_support_error(AclType::Nfsv4, Xattr::Dir).unwrap();
         assert!(both.contains("acltype is \"nfsv4\""), "{both}");
         assert!(both.contains("xattr is \"dir\""), "{both}");
     }
