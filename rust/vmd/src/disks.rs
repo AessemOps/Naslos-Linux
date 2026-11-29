@@ -150,6 +150,19 @@ async fn free_bytes(dir: &Path) -> Result<u64, String> {
     result
 }
 
+/// Allocated bytes of a file (`st_blocks * 512`), not its apparent size.
+/// A raw-format VM disk has `st_size` == the declared size but may allocate
+/// almost nothing; the preflight must use the allocation, not `len()`.
+async fn allocated_bytes(path: &Path) -> u64 {
+    tokio::fs::metadata(path)
+        .await
+        .map(|meta| {
+            use std::os::unix::fs::MetadataExt;
+            meta.blocks().saturating_mul(512)
+        })
+        .unwrap_or(0)
+}
+
 /// A VM dataset directory that must be a real directory (not a symlink).
 async fn vm_dataset_dir(root: &Path, pool: &str, name: &str) -> Result<PathBuf, String> {
     let dir = vm_dir(root, pool, name);
@@ -408,14 +421,14 @@ pub async fn export_disk(
     }
     // Space preflight: `free` is the dataset's remaining quota, already
     // excluding the existing disk, so compare the copy against it directly.
-    let disk_bytes = tokio::fs::metadata(&disk)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+    // Use the disk's *allocated* bytes (`st_blocks`), not `st_size`: a
+    // raw-format VM disk has `st_size` == the whole declared size but may
+    // allocate almost nothing, and requiring that would reject every export.
+    let disk_bytes = allocated_bytes(&disk).await;
     let free = free_bytes(&dir).await?;
     if disk_bytes > free {
         return Err(format!(
-            "not enough free space in the VM dataset to export: the copy needs about {} GiB but only {} GiB is free (the disk already occupies part of the quota). Export from a larger VM or grow the dataset",
+            "not enough free space in the VM dataset to export: the copy needs about {} GiB but only {} GiB is free (the disk already occupies part of the quota). The dataset quota equals the virtual disk size; export after freeing space, or recreate the VM with a larger disk",
             disk_bytes.div_ceil(1 << 30),
             free.div_ceil(1 << 30)
         ));
@@ -766,6 +779,25 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("no disk to export"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn allocated_bytes_uses_blocks_not_apparent_size() {
+        // A sparse file has a large apparent size but (near) zero allocation;
+        // the export preflight must see the allocation, or a raw-format VM
+        // (st_size == declared size) could never be exported.
+        let root = make_root();
+        let path = root.path().join("tank/vms/alpha/sparse.qcow2");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(1 << 30).unwrap(); // 1 GiB apparent size, no data
+        drop(file);
+        let apparent = std::fs::metadata(&path).unwrap().len();
+        let allocated = allocated_bytes(&path).await;
+        assert_eq!(apparent, 1 << 30);
+        assert!(
+            allocated < apparent,
+            "allocated {allocated} must be below the {apparent}-byte apparent size"
+        );
     }
 
     #[tokio::test]
