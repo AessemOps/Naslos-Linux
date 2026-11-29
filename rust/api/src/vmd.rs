@@ -20,6 +20,12 @@ pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Total deadline for a disk conversion (import/export). vmd bounds its
+/// `qemu-img convert` at one hour; the API must not cut the connection (and
+/// release the per-VM lifecycle lock) while vmd is still converting, or a
+/// succeeded import is reported as a failure. One hour plus a small margin.
+pub const CONVERT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60 + 60);
+
 /// The byte stream under the console tunnel (TLS or plain TCP).
 pub trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TunnelStream for T {}
@@ -533,7 +539,10 @@ impl Client {
         if let Some(confirm) = confirm {
             payload["confirm"] = serde_json::Value::String(confirm.to_string());
         }
-        let rb = self.request(reqwest::Method::POST, &path).json(&payload);
+        let rb = self
+            .request(reqwest::Method::POST, &path)
+            .timeout(CONVERT_TIMEOUT)
+            .json(&payload);
         let value = self.do_json::<serde_json::Value>(rb).await?;
         Ok(value.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0))
     }
@@ -556,6 +565,11 @@ impl Client {
             .stream_http
             .request(reqwest::Method::GET, self.url(&path))
             .bearer_auth(&self.token)
+            // The vmd side converts before it sends the first header; a
+            // multi-GB disk can take far longer than the per-read timeout.
+            // This bound covers the conversion + headers, then each body read
+            // is bounded by the client's read timeout.
+            .timeout(CONVERT_TIMEOUT)
             .send()
             .await
             .map_err(|e| VmdError {

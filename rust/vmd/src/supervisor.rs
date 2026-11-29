@@ -34,6 +34,9 @@ const QMP_WAIT: Duration = Duration::from_secs(15);
 /// start holds a reservation only for the bounded dataset wait plus the
 /// qemu-img conversion, both far below this.
 const STALE_START: Duration = Duration::from_secs(600);
+/// How long a start waits for swtpm to open its control socket before QEMU
+/// connects; a slow TPM state load must not race QEMU's single connect.
+const SWTPM_READY_WAIT: Duration = Duration::from_secs(10);
 
 struct Running {
     /// `None` while the name/display is reserved but QEMU has not spawned.
@@ -111,6 +114,8 @@ pub struct Supervisor {
     swtpm_ready: bool,
     /// How long a start waits for QMP before warning (tests shorten it).
     qmp_wait: Duration,
+    /// How long a start waits for swtpm's control socket (tests shorten it).
+    swtpm_ready_wait: Duration,
     state: Mutex<State>,
     /// Serializes every reconcile. `apply` detaches its reconcile so a client
     /// disconnect cannot cancel a start/stop mid-flight, but two detached
@@ -153,6 +158,7 @@ impl Supervisor {
             swtpm_bin: crate::model::swtpm_binary(),
             swtpm_ready: crate::model::swtpm_available(),
             qmp_wait: QMP_WAIT,
+            swtpm_ready_wait: SWTPM_READY_WAIT,
             state: Mutex::new(State {
                 desired: DesiredConfig::default(),
                 last_revision: String::new(),
@@ -177,6 +183,7 @@ impl Supervisor {
         let mut supervisor = Self::with_datasets_root(false, 1, 16, run_dir, datasets_root);
         supervisor.qemu_bin = qemu_bin;
         supervisor.qmp_wait = qmp_wait;
+        supervisor.swtpm_ready_wait = Duration::from_secs(2);
         supervisor
     }
 
@@ -762,7 +769,18 @@ impl Supervisor {
             None
         };
         let mut swtpm = match &tpm_socket {
-            Some(socket) => Some(self.spawn_swtpm(spec, &dir, socket).await?),
+            Some(socket) => {
+                let child = self.spawn_swtpm(spec, &dir, socket).await?;
+                // swtpm only creates its control socket after it initialises
+                // (and possibly migrates) the TPM state, and QEMU's chardev
+                // connects exactly once with no retry. Wait for the socket
+                // before QEMU so a slow init cannot fail the start with an
+                // opaque qemu.log "No such file or directory".
+                match self.wait_for_swtpm(spec, &dir, socket, child).await {
+                    Ok(child) => Some(child),
+                    Err(e) => return Err(e),
+                }
+            }
             None => None,
         };
 
@@ -914,6 +932,42 @@ impl Supervisor {
             .map_err(|e| format!("spawning swtpm for {}: {e}", spec.name))?;
         tracing::info!("started swtpm for VM {} (pid {:?})", spec.name, child.id());
         Ok(child)
+    }
+
+    /// Wait (bounded) for swtpm to create its control socket before QEMU
+    /// connects. If swtpm exits or the socket never appears, fail the start
+    /// with the swtpm log tail; the child is dropped (kill_on_drop) on either
+    /// error path. On success the ready child is handed back for supervision.
+    async fn wait_for_swtpm(
+        &self,
+        spec: &VmSpec,
+        dir: &Path,
+        socket: &Path,
+        mut child: tokio::process::Child,
+    ) -> Result<tokio::process::Child, String> {
+        let deadline = Instant::now() + self.swtpm_ready_wait;
+        loop {
+            // The process exiting first is the clearer failure: report why.
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!(
+                    "swtpm for VM {} exited during startup ({status}); last log line: {}",
+                    spec.name,
+                    tail_log(&dir.join("swtpm.log"))
+                ));
+            }
+            if tokio::fs::symlink_metadata(socket).await.is_ok() {
+                return Ok(child);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "swtpm for VM {} did not create its control socket within {}s; last log line: {}",
+                    spec.name,
+                    self.swtpm_ready_wait.as_secs(),
+                    tail_log(&dir.join("swtpm.log"))
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Stop one VM. `force` skips the graceful ACPI shutdown.
@@ -1322,7 +1376,12 @@ fn cpu_percent(pid: u32, cpus: u32, started_at: std::time::Instant) -> f64 {
 }
 
 fn tail_qemu_log(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("qemu.log"))
+    tail_log(&dir.join("qemu.log"))
+}
+
+/// The last non-empty line of a process log, capped for an error message.
+fn tail_log(path: &Path) -> String {
+    std::fs::read_to_string(path)
         .map(|content| {
             content
                 .lines()
@@ -1621,10 +1680,15 @@ mod tests {
         let env = test_env("tpm-vm", "exec sleep 30");
         let swtpm_log = env._root.path().join("swtpm.log");
         let swtpm = env._root.path().join("fake-swtpm.sh");
+        // The fake swtpm records its argv and then creates the control socket
+        // the argv names (`--ctrl type=unixio,path=<sock>`), emulating the
+        // real binary so `wait_for_swtpm` sees the socket and QEMU starts.
         std::fs::write(
             &swtpm,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nsleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 sock=$(printf '%s\\n' \"$*\" | sed -n 's/.*--ctrl type=unixio,path=\\([^ ]*\\).*/\\1/p')\n\
+                 [ -n \"$sock\" ] && : > \"$sock\"\nsleep 30\n",
                 swtpm_log.display()
             ),
         )
@@ -1729,6 +1793,46 @@ mod tests {
         };
         sup.clone().apply(config).await.unwrap();
         wait_for_ghost_error(&sup, "tpm-missing", "swtpm").await;
+        assert_eq!(started_count(&env.starts_log), 0, "QEMU must not start");
+    }
+
+    #[tokio::test]
+    async fn a_swtpm_that_never_opens_its_socket_fails_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        // The fake swtpm sleeps without creating its control socket: the
+        // bounded wait must expire, the start must fail, QEMU must not run and
+        // swtpm must not be left behind (kill_on_drop on the error path).
+        let env = test_env("tpm-nosock", "exec sleep 30");
+        let swtpm = env._root.path().join("fake-swtpm-nosock.sh");
+        std::fs::write(&swtpm, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&swtpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let uefi_code = env._root.path().join("CODE.fd");
+        let uefi_vars = env._root.path().join("VARS.fd");
+        std::fs::write(&uefi_code, vec![0u8; 4096]).unwrap();
+        std::fs::write(&uefi_vars, vec![0u8; 4096]).unwrap();
+        let mut sup = Supervisor::for_test(
+            env.run_dir.clone(),
+            env.datasets.clone(),
+            env.qemu.clone(),
+            Duration::from_millis(50),
+        );
+        sup.set_firmware_for_test(FirmwareImages {
+            code: Some(uefi_code),
+            vars: Some(uefi_vars),
+            ..FirmwareImages::default()
+        });
+        sup.set_swtpm_for_test(swtpm.to_string_lossy().into_owned(), true);
+        let sup = Arc::new(sup);
+
+        let mut vm = running_spec("tpm-nosock");
+        vm.firmware = Firmware::Uefi;
+        vm.tpm = true;
+        let config = DesiredConfig {
+            revision: "tpm-nosock-1".into(),
+            vms: vec![vm],
+        };
+        sup.clone().apply(config).await.unwrap();
+        wait_for_ghost_error(&sup, "tpm-nosock", "control socket").await;
         assert_eq!(started_count(&env.starts_log), 0, "QEMU must not start");
     }
 

@@ -289,6 +289,8 @@ fn disk_error(message: String) -> Response {
         StatusCode::NOT_FOUND
     } else if message.contains("exceeds the disk") {
         StatusCode::PAYLOAD_TOO_LARGE
+    } else if message.contains("not enough free space") {
+        StatusCode::INSUFFICIENT_STORAGE
     } else {
         StatusCode::BAD_REQUEST
     };

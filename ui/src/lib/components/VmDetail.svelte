@@ -36,12 +36,16 @@
   let importReplace = false;
   let importBusy = false;
   let exportFormat = 'qcow2';
-  let exportBusy = false;
 
   $: if (vm && vm.name !== snapshotsFor) {
     snapshotsFor = vm.name;
     error = '';
     notice = '';
+    // A reused component must not carry a source/replace choice into another
+    // VM: a stale `importReplace` would let a switch perform a destructive
+    // import into the wrong VM.
+    importSource = '';
+    importReplace = false;
     loadSnapshots();
     loadDiskImages();
   }
@@ -81,34 +85,22 @@
     }
   }
 
-  async function onExportDisk() {
-    if (exportBusy) return;
-    exportBusy = true;
+  // Export is a streamed download: navigate an <a download> at the export
+  // route so the browser writes it straight to disk. Buffering the whole
+  // (potentially tens of GiB) disk in a Blob would exhaust the tab's memory.
+  // The server enforces the stopped-state check; the button is disabled while
+  // running, so a 409 here only happens on a race and the browser shows it.
+  function onExportDisk() {
     error = '';
     notice = '';
-    try {
-      const res = await fetch(
-        `/api/virt/vms/${encodeURIComponent(vm.name)}/disk/export?format=${encodeURIComponent(exportFormat)}`
-      );
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `${vm.name}.${exportFormat}`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-      notice = `Exported ${vm.name}.${exportFormat}.`;
-    } catch (e: any) {
-      error = e?.message || 'Export failed.';
-    } finally {
-      exportBusy = false;
-    }
+    const href = `/api/virt/vms/${encodeURIComponent(vm.name)}/disk/export?format=${encodeURIComponent(exportFormat)}`;
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = `${vm.name}.${exportFormat}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    notice = `Export started: ${vm.name}.${exportFormat}.`;
   }
 
   async function loadSnapshots() {
@@ -318,11 +310,11 @@
             <div class="flex flex-col gap-2">
               <label class="label mb-0" for="vm-export">Export {vm.name}'s disk</label>
               <select id="vm-export" class="input w-full" bind:value={exportFormat}
-                disabled={exportBusy || vm.state === 'running'}>
+                disabled={vm.state === 'running'}>
                 <option value="qcow2">qcow2</option>
                 <option value="raw">raw</option>
               </select>
-              <Button variant="secondary" on:click={onExportDisk} loading={exportBusy}
+              <Button variant="secondary" on:click={onExportDisk}
                 disabled={vm.state === 'running'}
                 title={vm.state === 'running' ? 'Stop the VM first' : ''}>
                 Download disk

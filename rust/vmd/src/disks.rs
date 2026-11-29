@@ -34,6 +34,10 @@ struct RawInfo {
     format: String,
     #[serde(rename = "virtual-size", default)]
     virtual_size: u64,
+    /// Allocated bytes (how much the file really uses); the destination's
+    /// rough size after conversion. Optional (`qemu-img` always emits it).
+    #[serde(rename = "actual-size", default)]
+    actual_size: u64,
     /// Present when the image references an external backing chain.
     #[serde(rename = "backing-filename", default)]
     backing_filename: Option<String>,
@@ -47,6 +51,8 @@ struct RawInfo {
 pub struct SourceInfo {
     pub format: String,
     pub virtual_size: u64,
+    /// Allocated bytes of the source (a good estimate of the converted size).
+    pub actual_size: u64,
 }
 
 /// Parse and validate `qemu-img info --output=json`. Rejects a backing file
@@ -75,6 +81,13 @@ pub fn parse_qemu_img_info(json: &str) -> Result<SourceInfo, String> {
     Ok(SourceInfo {
         format: raw.format,
         virtual_size: raw.virtual_size,
+        // Fall back to the virtual size when `actual-size` is absent so the
+        // space preflight is never optimistic.
+        actual_size: if raw.actual_size == 0 {
+            raw.virtual_size
+        } else {
+            raw.actual_size
+        },
     })
 }
 
@@ -108,6 +121,35 @@ fn on_disk_format(format: &str) -> Result<&'static str, String> {
     }
 }
 
+/// Free bytes available to the VM dataset, from `statvfs` (ZFS reports the
+/// dataset's remaining quota/available space here). Staging needs roughly the
+/// converted file's size on top of the existing `disk.qcow2`, so a dataset
+/// whose quota equals the disk size can run out during a replace-import or an
+/// export; the preflight turns that into a clear error instead of a
+/// half-finished `qemu-img` and a confusing ENOSPC.
+async fn free_bytes(dir: &Path) -> Result<u64, String> {
+    let dir = dir.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| "the dataset path contains a NUL byte".to_string())?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is a valid NUL-terminated path and `stat` is a valid,
+        // uniquely-owned statvfs buffer for the duration of the call.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
+            return Err(format!(
+                "reading free space for {}: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    })
+    .await
+    .map_err(|e| format!("the free-space probe panicked: {e}"))?;
+    result
+}
+
 /// A VM dataset directory that must be a real directory (not a symlink).
 async fn vm_dataset_dir(root: &Path, pool: &str, name: &str) -> Result<PathBuf, String> {
     let dir = vm_dir(root, pool, name);
@@ -139,6 +181,47 @@ fn staging_path(dir: &Path, kind: &str, name: &str) -> PathBuf {
 /// Remove a staging file, ignoring "not found".
 async fn cleanup(path: &Path) {
     let _ = tokio::fs::remove_file(path).await;
+}
+
+/// fsync a converted staging file so the rename cannot make a truncated
+/// inode durable while the previous disk is already unlinked. A sync failure
+/// is a failed conversion (FR-VMT-14).
+async fn sync_file(path: &Path) -> Result<(), String> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("opening the converted file to sync it: {e}"))?;
+    file.sync_all()
+        .await
+        .map_err(|e| format!("syncing the converted file: {e}"))
+}
+
+/// fsync a directory so the rename itself is durable, not just the file
+/// contents. Best-effort on filesystems that refuse directory fsync.
+async fn sync_dir(path: &Path) -> Result<(), String> {
+    let dir = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| "the dataset path contains a NUL byte".to_string())?;
+        // SAFETY: `c` is a valid NUL-terminated path; open returns a fresh fd
+        // owned here, and both calls are plain syscalls.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if fd < 0 {
+            return Err(format!(
+                "opening the dataset directory to sync it: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let result = unsafe { libc::fsync(fd) };
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        if result != 0 {
+            return Err(format!("syncing the dataset directory: {error}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("the directory sync panicked: {e}"))?
 }
 
 async fn run_qemu_img(args: &[String], timeout: Duration, what: &str) -> Result<String, String> {
@@ -223,6 +306,32 @@ pub async fn import_disk(
         crate::model::DiskFormat::Qcow2 => "qcow2",
         crate::model::DiskFormat::Raw => "raw",
     };
+    // Space preflight: the staged conversion is written inside the VM dataset
+    // (a rename across ZFS datasets is EXDEV, so staging must share the
+    // destination dataset), and that dataset's quota is the declared disk
+    // size. A fresh import needs `actual-size`; a replace-import also keeps
+    // the existing `disk.qcow2` until the rename. Refuse early with a clear
+    // message instead of a half-written conversion and ENOSPC.
+    let existing_bytes = if exists {
+        tokio::fs::metadata(&disk)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    // qcow2 and raw conversions may be somewhat larger than the source's
+    // allocated bytes; a 10% margin covers metadata and alignment.
+    let needed = info.actual_size.saturating_mul(11) / 10 + existing_bytes;
+    let free = free_bytes(&dir).await?;
+    if needed > free {
+        return Err(format!(
+            "not enough free space in the VM dataset to import: the conversion needs about {} GiB ({} GiB free; the dataset quota equals the {} GiB disk). Grow the disk dataset or import into a larger VM",
+            needed.div_ceil(1 << 30),
+            free.div_ceil(1 << 30),
+            declared_gb
+        ));
+    }
     let staging = staging_path(&dir, "import", name);
     let args = vec![
         "convert".to_string(),
@@ -237,6 +346,13 @@ pub async fn import_disk(
         cleanup(&staging).await;
         return Err(e);
     }
+    // Durability: the converted data must be on disk before the rename makes
+    // it the live disk, or a crash can leave disk.qcow2 pointing at a
+    // truncated inode with the previous disk already replaced.
+    if let Err(e) = sync_file(&staging).await {
+        cleanup(&staging).await;
+        return Err(e);
+    }
     let size = match tokio::fs::metadata(&staging).await {
         Ok(meta) => meta.len(),
         Err(e) => {
@@ -247,6 +363,10 @@ pub async fn import_disk(
     if let Err(e) = tokio::fs::rename(&staging, &disk).await {
         cleanup(&staging).await;
         return Err(format!("installing the converted disk: {e}"));
+    }
+    if let Err(e) = sync_dir(&dir).await {
+        // The rename already happened; report it but the disk is installed.
+        tracing::warn!("import for VM {name}: {e}");
     }
     Ok(size)
 }
@@ -295,6 +415,22 @@ pub async fn export_disk(
     if !refuse_symlink(&disk, "the VM disk").await? {
         return Err(format!("VM {name:?} has no disk to export"));
     }
+    // Space preflight: the exported copy is staged inside the same quota'd
+    // dataset, so a nearly-full disk cannot also hold a second copy. Fail
+    // clearly instead of mid-conversion with ENOSPC.
+    let disk_bytes = tokio::fs::metadata(&disk)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let free = free_bytes(&dir).await?;
+    let needed = disk_bytes.saturating_mul(11) / 10;
+    if needed > free {
+        return Err(format!(
+            "not enough free space in the VM dataset to export: the copy needs about {} GiB ({} GiB free)",
+            needed.div_ceil(1 << 30),
+            free.div_ceil(1 << 30)
+        ));
+    }
     let staging = staging_path(&dir, "export", name);
     let args = vec![
         "convert".to_string(),
@@ -304,6 +440,12 @@ pub async fn export_disk(
         staging.display().to_string(),
     ];
     if let Err(e) = run_qemu_img(&args, CONVERT_TIMEOUT, "converting the disk for export").await {
+        cleanup(&staging).await;
+        return Err(e);
+    }
+    // Flush the converted copy before streaming it: the bytes read below must
+    // be the durable ones.
+    if let Err(e) = sync_file(&staging).await {
         cleanup(&staging).await;
         return Err(e);
     }
@@ -416,6 +558,16 @@ mod tests {
             let err = parse_qemu_img_info(&json).unwrap_err();
             assert!(err.contains("not supported"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn actual_size_is_parsed_and_falls_back_to_virtual() {
+        let info = parse_qemu_img_info(PLAIN).unwrap();
+        assert_eq!(info.actual_size, 1234);
+        // Missing `actual-size` falls back to virtual-size so the space
+        // preflight is never optimistic.
+        let no_actual = r#"{"format":"raw","virtual-size":1048576}"#;
+        assert_eq!(parse_qemu_img_info(no_actual).unwrap().actual_size, 1048576);
     }
 
     #[test]
@@ -625,6 +777,20 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("no disk to export"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn free_bytes_reports_a_positive_number_for_a_real_directory() {
+        let root = make_root();
+        let free = free_bytes(&root.path().join("tank/vms/alpha"))
+            .await
+            .unwrap();
+        assert!(free > 0, "a real directory must report free space");
+        // A missing directory is a clean error, not a panic.
+        let err = free_bytes(&root.path().join("tank/vms/missing"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("free space"), "{err}");
     }
 
     #[tokio::test]

@@ -33,6 +33,8 @@ fn vmd_error_status(e: &vmd::VmdError) -> StatusCode {
         // supervisor outage; a body/media-type refusal keeps its own code too.
         413 => StatusCode::PAYLOAD_TOO_LARGE,
         415 => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        // A disk conversion that does not fit the dataset quota.
+        507 => StatusCode::INSUFFICIENT_STORAGE,
         _ => StatusCode::BAD_GATEWAY,
     }
 }
