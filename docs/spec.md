@@ -2365,7 +2365,8 @@ is ~3k lines of audited Rust (see `.kilo/plans/…-qemu-hypervisor.md`).
 
 - **FR-VMT-01** — The node's virtualization capabilities MUST be reported on
   `GET /api/virt/capabilities`: KVM availability, CPU model, nested
-  virtualization and the physical NIC list. The UI MUST surface a
+  virtualization, the physical NIC list, and the `secureBoot`/`tpm` firmware
+  and emulator availability flags (FR-VMT-12, FR-VMT-13). The UI MUST surface a
   missing-KVM banner; a pre-0.4 node (no supervisor) must render the page with
   a clear message, never a crash.
 - **FR-VMT-02** — VM creation MUST be validated server-side before any host
@@ -2480,24 +2481,31 @@ is ~3k lines of audited Rust (see `.kilo/plans/…-qemu-hypervisor.md`).
   `secureBoot: bool`; a vmd image without the Secure Boot pair MUST report
   `false` and MUST refuse to start a VM that requests the flag. Toggling the
   flag MUST recreate a running VM's QEMU process.
-- **FR-VMT-13** — TPM 2.0 **[OPEN]**: no per-VM TPM exists today. The vmd
-  image does not ship `swtpm`, so the UI and record schema MUST NOT accept a
-  TPM flag. Implementation requires: `swtpm`/`swtpm-tools` (Debian bookworm)
-  in the vmd image and their credits; a per-VM `tpm/` state directory under
-  the VM dataset (preserved across restarts and snapshotted); a supervised
-  `swtpm socket --tpm2 --tpmstate dir=… --ctrl type=unixio,path=…` process
-  stopped with its VM; QEMU `-chardev socket,id=chrtpm,… -tpmdev
-  emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0`; and
-  `tpm: bool` in DM-7 with UEFI-only validation and a capabilities flag. See
-  `docs/vm-parity.md`.
-- **FR-VMT-14** — Disk import/export **[OPEN]**: importing an existing VM disk
-  and exporting a Naslos disk MUST use a fixed format allow-list (`qcow2`,
-  `raw`, `vmdk`, `vdi`, `vhdx` in; `qcow2`/`raw` out), probe the source with
-  `qemu-img info`, convert through a temporary file inside the VM dataset /
-  bounded scratch area, verify virtual size against the declared disk and
-  quota, atomically rename, and clean up on failure. The format string MUST
-  NOT be caller-controlled and `qemu-img` MUST NOT run on a running VM's disk.
-  No implementation exists; see `docs/vm-parity.md`.
+- **FR-VMT-13** — TPM 2.0 MUST be an optional per-VM flag (`tpm`, default
+  `false`) and MUST be valid only with UEFI firmware. The vmd image MUST ship
+  `swtpm`/`swtpm-tools` (Debian bookworm) with their credits. vmd MUST
+  supervise one `swtpm socket --tpm2 --tpmstate dir=<vm-dir>/tpm --ctrl
+  type=unixio,path=<sock>` process per TPM-enabled VM, started before QEMU and
+  stopped with it (`kill_on_drop`), with its state directory under the VM
+  dataset so ZFS snapshots capture it and deleting the dataset deletes it.
+  The rendered command line MUST carry `-chardev socket,id=chrtpm,… -tpmdev
+  emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0`. The
+  capabilities report MUST expose `tpm: bool`; a vmd image without `swtpm`
+  MUST report `false` and MUST refuse to start a VM that requests the flag.
+  Toggling the flag MUST recreate a running VM's QEMU process. See
+  `docs/virtual-machines.md`.
+- **FR-VMT-14** — Disk import/export MUST use a fixed format allow-list
+  (`qcow2`, `raw`, `vmdk`, `vdi`, `vhdx` in; `qcow2`/`raw` out), probe the
+  source with `qemu-img info --output=json`, refuse a source with a backing
+  file, convert through a temporary file inside the VM dataset, verify the
+  source's virtual size against the declared disk size and dataset quota,
+  fsync/atomically rename, and clean up the temporary file on failure. Import
+  reads a library file (`isos/<file>`) populated through the existing chunked
+  upload / URL-import path; export requires the VM `stopped` and streams the
+  converted disk to an owner-gated download. The output format MUST NOT be
+  caller-controlled (it is the record's `disk.format`, or `qcow2`/`raw` for
+  export) and `qemu-img` MUST NOT run on a running VM's disk. See
+  `docs/virtual-machines.md`.
 - **FR-VMT-15** — PCIe/USB/GPU passthrough **[OPEN]**: a per-VM device record
   limited to allow-listed host devices (PCI address/vendor-device or USB
   allow-list, never an arbitrary host path), a Talos device-plugin/`vfio-pci`
@@ -3087,7 +3095,7 @@ operator and read-only users receive `403` on owner routes.
 - **DM-4 Share**: `{ "name", "path", "protocol": "smb"|"nfs", "description", "readOnly": bool, "browseable": bool, "allowedHosts": [], "validUsers": [], "validGroups": [], "timeMachine": bool, "noRootSquash": bool, "shadowCopies": bool, "audit": bool, "createdAt", "enabled": bool }` — `path` MUST be inside the ZFS base and MUST NOT contain a `.zfs` component; the three list fields MUST be arrays (never `null`, including when read back from disk); `validUsers` entries render bare and `validGroups` entries render as `@group` in `smb.conf` (FR-SHR-07/12); `shadowCopies` and `audit` default to false and are valid only for `smb` (FR-SHR-14/15).
 - **DM-5 SystemMetrics**: see FR-MET-03. CPU also carries `model`, `temperatureC` (nullable), and `perCore[]` (`core`, `usagePercent`, optional `frequencyMhz`). `updatedAt` is RFC 3339; before the first successful collection it is the Go zero time and consumers MUST treat it as "no data yet".
 - **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03).
-- **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
+- **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
 - **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }] }`. Every section is an array, never `null`. No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).

@@ -21,7 +21,7 @@ naslos-api ── zfs create/destroy/rollback ──> naslos-agent ──> ZFS d
   revision is a no-op). State is always derived live from vmd and never
   persisted. |
 | `naslos-agent` | Still the only ZFS writer: VM datasets are created/destroyed/snapshotted/rolled-back through the existing dataset APIs. |
-| QEMU (`qemu-system-x86_64`, Debian package) | The hypervisor, unmodified distro binaries; q35 machine, virtio defaults, OVMF (UEFI) firmware by default with a per-VM writable vars copy, optional OVMF Secure Boot (`secureBoot`), SeaBIOS selectable for legacy guests. |
+| QEMU (`qemu-system-x86_64`, Debian package) | The hypervisor, unmodified distro binaries; q35 machine, virtio defaults, OVMF (UEFI) firmware by default with a per-VM writable vars copy, optional OVMF Secure Boot (`secureBoot`), optional `swtpm` TPM 2.0 (`tpm`), SeaBIOS selectable for legacy guests. |
 
 Why not KubeVirt: the node runs Kubernetes 1.37, ahead of KubeVirt's
 supported skew, and KubeVirt demands bare-metal K8s features that add
@@ -44,13 +44,16 @@ entire command line is pinned by unit tests.
   A `disk.sizeGB` change is also refused (`409`): growing a disk needs
   `qemu-img resize` plus a matching `zfs set quota`, and the supervisor API
   does not expose that yet — recreate the VM at the new size instead. The
-  residual is tracked with R-047.
+  residual is tracked with R-047. The image *content* can still be replaced
+  out of band with the disk import action (FR-VMT-14) while the VM is
+  stopped.
 - UEFI vars are a per-VM copy (`<dataset>/vars.fd`) made on first start;
   Secure Boot uses a separate copy (`<dataset>/vars.secboot.fd`) so the two
   NVRAM stores never mix. The seed ISO is `<dataset>/seed.iso`, regenerated
   on every start.
 - QEMU's stderr lands in `<dataset>/qemu.log` — the first place to look
-  when a VM refuses to start.
+  when a VM refuses to start. A TPM-enabled VM also writes
+  `<dataset>/swtpm.log` and keeps its emulated TPM state in `<dataset>/tpm/`.
 - The image library is `<pool>/vms/isos` (flat file names). It is created
   lazily with the first VM or the first library upload/import.
 - Snapshots are ordinary ZFS snapshots of the dataset (created through the
@@ -90,13 +93,22 @@ entire command line is pinned by unit tests.
   `VMD_UEFI_CODE`/`VMD_UEFI_VARS` (plain UEFI) and
   `VMD_UEFI_SECBOOT_CODE`/`VMD_UEFI_SECBOOT_VARS` (Secure Boot); both
   variables of a pair must be set.
-- **TPM 2.0 is `[OPEN]`** (see `docs/vm-parity.md`). The vmd image does not
-  ship `swtpm`, so there is deliberately no TPM field or toggle: a broken
-  device path is worse than none. Adding it needs `swtpm`/`swtpm-tools` in
-  the vmd image (plus `CREDITS.md` entries), a supervised per-VM
-  `swtpm socket --tpm2` process with its state under the VM dataset, and the
-  QEMU `tpm-tis` device wired over the swtpm socket. Windows 11 additionally
-  needs both Secure Boot and that TPM path.
+- **TPM 2.0 is opt-in per VM** (`tpm`, default `false`, UEFI only). The vmd
+  image ships `swtpm`/`swtpm-tools`; for a TPM-enabled VM the supervisor
+  starts one `swtpm socket --tpm2 --tpmstate dir=<dataset>/tpm --ctrl
+  type=unixio,path=<run-dir>/<name>.swtpm-sock` process **before** QEMU and
+  stops it with the VM (`kill_on_drop`, so a cancelled start or pod restart
+  cannot orphan it). QEMU drives it over a unix chardev as
+  `-tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0`.
+  The TPM state lives in `<dataset>/tpm/`, so ZFS snapshots capture it and
+  deleting the VM dataset deletes it; it is never copied into the ISO library.
+  `GET /api/virt/capabilities` reports `tpm` (true when `swtpm` is on PATH);
+  a start that asks for a TPM on an image without `swtpm` fails with an
+  actionable error instead of booting a device-less guest, and the UI disables
+  the checkbox when the capability is false. **Windows 11 needs UEFI + Secure
+  Boot + TPM 2.0** — enable all three. swtpm runs as the same in-pod user as
+  vmd, needs no new host mount, and its control socket is confined to the
+  per-VM path under `/run/vmd`.
 
 ## Networking
 
@@ -229,6 +241,50 @@ boots straight to SSH.
 - Deletion is `DELETE /api/virt/images/{name}` (there is no mutating GET
   alias); it refuses while a running VM attaches the image.
 
+## Disk import and export (FR-VMT-14)
+
+- **Import** (`POST /api/virt/vms/{name}/disk/import`, body
+  `{source, confirm?}`): the source is a **library file** (`isos/<file>`)
+  uploaded through the chunked-upload path above, so importing a disk is
+  "upload it into the library, then import it into the VM". vmd probes the
+  source with `qemu-img info --output=json` and refuses a **backing file**
+  (an overlay would pull an external chain into the guest) or a format
+  outside the allow-list (`qcow2`, `raw`, `vmdk`, `vdi`, `vhdx`). It refuses
+  a source whose **virtual size** exceeds the VM's declared `disk.sizeGB`
+  (== the dataset quota), converts to a staging file inside the VM dataset,
+  and atomically renames it to `disk.qcow2` only on success, so a failed
+  import never destroys the current disk. Replacing an existing disk needs
+  `confirm=<name>`.
+- The **output format is not caller-controlled**: it is the record's
+  `disk.format`, and the source format is the detected one — never a string
+  from the request.
+- **Export** (`GET /api/virt/vms/{name}/disk/export?format=qcow2|raw`) is a
+  streamed download, **refused while the VM is running** (fail closed like
+  delete/restore: no live report means no export). vmd converts the disk to a
+  staging file (`qcow2` or `raw` only) and streams it; the staging copy is
+  deleted when the transfer ends or the connection drops. Orphaned staging
+  files older than an hour are swept on the next export.
+- Both run `qemu-img` argv-only (no shell) and keep every path inside the VM
+  dataset / image library; a symlinked source, disk or dataset directory is
+  refused. The API serializes an import with the VM's lifecycle actions so a
+  start cannot interleave with the conversion, and its client deadline covers
+  the full one-hour conversion (not the 3-minute JSON deadline).
+- **Space:** the staging copy is written **inside the VM dataset** (a rename
+  across ZFS datasets is `EXDEV`, so it must share the destination), whose
+  quota equals `disk.sizeGB`. `statvfs` reports the dataset's *remaining*
+  quota, so the preflight compares the converted copy's estimated size
+  (`qemu-img info` `actual-size` for import, the current `disk.qcow2` size for
+  export) against it directly — the existing disk is already excluded, not
+  added again. Both refuse early with **507 Insufficient Storage** and a clear
+  message rather than failing mid-conversion with `ENOSPC`. On import the
+  converted file is `fsync`ed **before** the atomic rename, and the dataset
+  directory is `fsync`ed **after** it (a directory sync only makes the rename
+  durable once it has happened; a post-rename sync failure is logged, not
+  fatal), so a crash cannot leave a truncated disk in place of the previous
+  one.
+- **Export download** is a plain browser navigation to the route (streamed to
+  disk), never a buffered `Blob`: a multi-GiB disk would exhaust the tab.
+
 ## Autostart, failure events, stats
 
 - On API startup the desired config is re-pushed; autostart-marked VMs are
@@ -284,8 +340,8 @@ boots straight to SSH.
 - Secure Boot is guest firmware trust, not additional host isolation: vmd is
   still privileged, the Secure Boot pair comes from the same distro `ovmf`
   package already in the image, and no new host mount or device is added.
-  TPM (`swtpm`) is not installed and no TPM device exists until the `[OPEN]`
-  work in `docs/vm-parity.md` lands.
+  TPM is a per-VM `swtpm` process emulating the device in userspace; it adds
+  no host device and no new mount — its state stays in `<dataset>/tpm/`.
 - The QEMU VNC listener binds loopback (`127.0.0.1`) with a per-boot
   password; the password only travels to the browser via the owner-gated
   preflight, and a failure to generate it refuses the start. The RFB port is
@@ -325,7 +381,17 @@ The full gate from the plan, for the record:
    typed VM-name prompt (refuses while running and destroys newer snapshots),
    force stop, delete with `?confirm=<name>` and a typed-name prompt → dataset
    destroyed.
-8. Kill the vmd pod → its QEMU children die with it (they live in the pod's
+8. TPM 2.0: `GET /api/virt/capabilities` reports `tpm: true`; create/edit a
+   UEFI VM with `tpm` on, start it, and confirm the guest sees a TPM
+   (`ls /dev/tpm*` in Linux, or `tpm.msc` in Windows). The state persists in
+   `<dataset>/tpm/` across a stop/start, a ZFS snapshot captures it, and the
+   `swtpm` process exits when the VM stops. A `tpm` request on an image
+   without `swtpm` fails with an actionable error.
+9. Disk import/export: import a small cloud image into the library, stop a VM,
+   `POST /api/virt/vms/{name}/disk/import {source:"isos/<file>"}` → the disk
+   is replaced and the VM boots it; `GET /api/virt/vms/{name}/disk/export`
+   downloads a qcow2/raw copy while stopped and is refused while running.
+10. Kill the vmd pod → its QEMU children die with it (they live in the pod's
    PID namespace); the API watcher notices the supervisor's return and
    re-pushes the desired state, so desired-running VMs restart — an
    explicitly stopped VM stays stopped. A killed QEMU raises

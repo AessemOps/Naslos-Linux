@@ -20,6 +20,12 @@ pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Total deadline for a disk conversion (import/export). vmd bounds its
+/// `qemu-img convert` at one hour; the API must not cut the connection (and
+/// release the per-VM lifecycle lock) while vmd is still converting, or a
+/// succeeded import is reported as a failure. One hour plus a small margin.
+pub const CONVERT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60 + 60);
+
 /// The byte stream under the console tunnel (TLS or plain TCP).
 pub trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TunnelStream for T {}
@@ -73,6 +79,9 @@ pub struct Capabilities {
     /// The supervisor image ships the OVMF Secure Boot firmware pair.
     #[serde(default, rename = "secureBoot")]
     pub secure_boot: bool,
+    /// The supervisor image ships `swtpm` for a per-VM TPM 2.0.
+    #[serde(default, rename = "tpm")]
+    pub tpm: bool,
 }
 
 /// One VM's live state as vmd reports it. `vnc_port`/`vnc_password` are set
@@ -503,6 +512,95 @@ impl Client {
         let rb = self.request(reqwest::Method::DELETE, &path);
         self.do_json::<serde_json::Value>(rb).await.map(|_| ())
     }
+
+    // ---- Disk import/export ---------------------------------------------
+
+    /// Convert a library image into a VM's disk (vmd refuses a running VM).
+    /// `confirm` must equal the VM name to replace an existing disk.
+    pub async fn import_disk(
+        &self,
+        pool: &str,
+        name: &str,
+        source: &str,
+        size_gb: u32,
+        format: &str,
+        confirm: Option<&str>,
+    ) -> Result<u64, VmdError> {
+        let path = format!(
+            "/api/v1/vms/{}/disk/import",
+            crate::agent::escape_component(name)
+        );
+        let mut payload = serde_json::json!({
+            "pool": pool,
+            "source": source,
+            "sizeGB": size_gb,
+            "format": format,
+        });
+        if let Some(confirm) = confirm {
+            payload["confirm"] = serde_json::Value::String(confirm.to_string());
+        }
+        let rb = self
+            .request(reqwest::Method::POST, &path)
+            .timeout(CONVERT_TIMEOUT)
+            .json(&payload);
+        let value = self.do_json::<serde_json::Value>(rb).await?;
+        Ok(value.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0))
+    }
+
+    /// Stream a stopped VM's converted disk as an async reader.
+    pub async fn export_disk(
+        &self,
+        pool: &str,
+        name: &str,
+        format: &str,
+    ) -> Result<futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>>, VmdError>
+    {
+        let path = format!(
+            "/api/v1/vms/{}/disk/export?pool={}&format={}",
+            crate::agent::escape_component(name),
+            crate::agent::escape_component(pool),
+            crate::agent::escape_component(format)
+        );
+        let resp = self
+            .stream_http
+            .request(reqwest::Method::GET, self.url(&path))
+            .bearer_auth(&self.token)
+            // No per-request `.timeout()` here: it would cap the *whole*
+            // transfer (headers + body), truncating a large download on a slow
+            // link. vmd bounds its conversion at one hour before the first
+            // header, and `stream_http`'s `read_timeout` bounds each body read,
+            // so a stalled transfer still fails while a slow one completes.
+            .send()
+            .await
+            .map_err(|e| VmdError {
+                status: 0,
+                message: format!("starting the disk export: {e}"),
+            })?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp.bytes().await.unwrap_or_default();
+            let raw = String::from_utf8_lossy(&body);
+            let mut msg = raw.trim().to_string();
+            if let Ok(payload) =
+                serde_json::from_slice::<std::collections::HashMap<String, String>>(&body)
+            {
+                if let Some(inner) = payload.get("error") {
+                    if !inner.is_empty() {
+                        msg = inner.clone();
+                    }
+                }
+            }
+            return Err(VmdError {
+                status,
+                message: msg,
+            });
+        }
+        use futures::StreamExt;
+        Ok(resp
+            .bytes_stream()
+            .map(|r| r.map_err(std::io::Error::other))
+            .boxed())
+    }
 }
 
 #[cfg(test)]
@@ -540,6 +638,17 @@ mod tests {
         let legacy: Capabilities =
             serde_json::from_value(serde_json::json!({ "kvm": true })).unwrap();
         assert!(!legacy.secure_boot);
+        assert!(!legacy.tpm);
+    }
+
+    #[test]
+    fn capabilities_parse_tpm() {
+        let caps: Capabilities = serde_json::from_value(serde_json::json!({
+            "kvm": true,
+            "tpm": true
+        }))
+        .unwrap();
+        assert!(caps.tpm);
     }
 }
 

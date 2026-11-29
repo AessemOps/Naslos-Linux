@@ -341,6 +341,7 @@ mod tests {
             autostart: false,
             firmware: Firmware::Uefi,
             secure_boot: false,
+            tpm: false,
             desired: DesiredState::Stopped,
             disk: DiskSpec {
                 size_gb: 40,
@@ -388,6 +389,19 @@ mod tests {
         let legacy_store = Store::new(&path.display().to_string());
         let loaded = legacy_store.get("legacy").expect("legacy record loads");
         assert!(!loaded.secure_boot);
+        assert!(!loaded.tpm);
+    }
+
+    #[test]
+    fn tpm_round_trips_through_the_store() {
+        let (_dir, store) = store();
+        let mut tpm = spec("tpm-vm");
+        tpm.tpm = true;
+        store.create(tpm).unwrap();
+        assert!(store.get("tpm-vm").unwrap().tpm);
+        let rendered = store.render_config(false);
+        let pushed = rendered.vms.iter().find(|v| v.name == "tpm-vm").unwrap();
+        assert!(pushed.tpm);
     }
 
     #[test]

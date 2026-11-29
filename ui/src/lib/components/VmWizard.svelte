@@ -18,6 +18,8 @@
   export let images: VmImage[] = []; // library entries of the selected pool
   // The supervisor image ships the OVMF Secure Boot pair (capabilities).
   export let secureBootAvailable = false;
+  // The supervisor image ships swtpm for a per-VM TPM 2.0 (capabilities).
+  export let tpmAvailable = false;
 
   export let close: () => void = () => {};
   export let submit: (payload: VmPayload, edited: boolean) => Promise<string | null>;
@@ -40,6 +42,7 @@
       autostart: !!record.autostart,
       firmware: record.firmware,
       secureBoot: !!record.secureBoot,
+      tpm: !!record.tpm,
       desired: record.desired ?? 'stopped',
       disk: {
         sizeGB: record.disk.sizeGB,
@@ -79,6 +82,7 @@
       autostart: false,
       firmware: 'uefi',
       secureBoot: false,
+      tpm: false,
       desired: 'stopped',
       disk: { sizeGB: 40, format: 'qcow2', bus: 'virtio', sourceImage: null },
       net: { mode: 'nat', forwards: [] },
@@ -116,8 +120,9 @@
         memMiB: Number(form.memMiB),
         autostart: !!form.autostart,
         firmware: form.firmware,
-        // The server rejects Secure Boot on BIOS; never send that shape.
+        // The server rejects Secure Boot and TPM on BIOS; never send that shape.
         secureBoot: form.firmware === 'uefi' && !!form.secureBoot,
+        tpm: form.firmware === 'uefi' && !!form.tpm,
         // Keep the persisted desired state in edit mode; a new VM starts
         // stopped (start it explicitly from the detail view).
         desired: isEdit ? (vm?.desired ?? 'stopped') : 'stopped',
@@ -294,14 +299,20 @@
             disabled={form.firmware !== 'uefi' || !secureBootAvailable} />
           Secure Boot (UEFI only)
         </label>
+        <label class="mt-2 flex items-center gap-2 text-sm text-gray-300">
+          <input type="checkbox" class="w-4 h-4 rounded" bind:checked={form.tpm}
+            disabled={form.firmware !== 'uefi' || !tpmAvailable} />
+          TPM 2.0 (UEFI only)
+        </label>
         <p class="text-xs text-gray-500 mt-1">
           {#if form.firmware !== 'uefi'}
-            Secure Boot requires UEFI firmware.
-          {:else if !secureBootAvailable}
-            The supervisor image has no Secure Boot firmware; non-Secure-Boot UEFI is used.
+            Secure Boot and TPM require UEFI firmware.
+          {:else if !secureBootAvailable && !tpmAvailable}
+            The supervisor image has no Secure Boot firmware and no swtpm; plain UEFI is used.
           {:else}
-            Boots the guest with the OVMF Secure Boot firmware and Microsoft-enrolled keys.
-            Signed boot loaders only (Windows, or a Linux shim).
+            Secure Boot boots the guest with the OVMF Secure Boot firmware and Microsoft-enrolled keys.
+            TPM 2.0 emulates a TPM with swtpm; its state lives in the VM dataset and is snapshotted.
+            Windows 11 needs <strong>UEFI + Secure Boot + TPM 2.0</strong>.
           {/if}
         </p>
       </div>

@@ -121,6 +121,9 @@ pub struct VmSpec {
     /// keep booting the way they were created).
     #[serde(rename = "secureBoot", default)]
     pub secure_boot: bool,
+    /// Emulate a TPM 2.0 with swtpm (UEFI only; default off).
+    #[serde(default)]
+    pub tpm: bool,
     #[serde(default)]
     pub desired: DesiredState,
     #[serde(default)]
@@ -264,6 +267,9 @@ pub fn validate_vm(spec: &VmSpec) -> Result<(), String> {
     }
     if spec.secure_boot && spec.firmware != Firmware::Uefi {
         return Err("secureBoot requires UEFI firmware".to_string());
+    }
+    if spec.tpm && spec.firmware != Firmware::Uefi {
+        return Err("tpm requires UEFI firmware".to_string());
     }
     if !(1..=16_384).contains(&spec.disk.size_gb) {
         return Err(format!(
@@ -420,6 +426,28 @@ pub fn genisoimage_binary() -> String {
     std::env::var("VMD_GENISOIMAGE_BIN").unwrap_or_else(|_| "genisoimage".to_string())
 }
 
+/// `swtpm` resolution (overridable for tests).
+pub fn swtpm_binary() -> String {
+    std::env::var("VMD_SWTPM_BIN").unwrap_or_else(|_| "swtpm".to_string())
+}
+
+/// Whether `swtpm` is on PATH. The capabilities report advertises TPM only
+/// when it is, and a start that asks for a TPM on an image without it fails
+/// with an actionable error instead of a device-less guest.
+pub fn swtpm_available() -> bool {
+    let binary = swtpm_binary();
+    if binary.contains('/') {
+        return std::path::Path::new(&binary).exists();
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(&binary);
+        candidate.is_file()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +460,7 @@ mod tests {
             autostart: false,
             firmware: Firmware::Uefi,
             secure_boot: false,
+            tpm: false,
             desired: DesiredState::Running,
             disk: DiskSpec {
                 size_gb: 40,
@@ -528,6 +557,27 @@ mod tests {
         });
         let spec: VmSpec = serde_json::from_value(legacy).unwrap();
         assert!(!spec.secure_boot);
+        assert!(!spec.tpm);
+    }
+
+    #[test]
+    fn tpm_requires_uefi() {
+        let mut spec = vm();
+        spec.tpm = true;
+        assert!(validate_vm(&spec).is_ok());
+        spec.firmware = Firmware::Bios;
+        let err = validate_vm(&spec).unwrap_err();
+        assert!(err.contains("tpm requires UEFI"), "{err}");
+    }
+
+    #[test]
+    fn a_tpm_flag_round_trips() {
+        let mut spec = vm();
+        spec.tpm = true;
+        let encoded = serde_json::to_value(&spec).unwrap();
+        assert_eq!(encoded["tpm"], serde_json::json!(true));
+        let decoded: VmSpec = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.tpm);
     }
 
     #[test]

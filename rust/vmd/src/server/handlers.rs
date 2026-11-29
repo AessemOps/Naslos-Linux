@@ -158,6 +158,145 @@ pub async fn vm_force_stop_post(
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+pub struct DiskImportRequest {
+    #[serde(default)]
+    pub pool: String,
+    /// Library reference (`isos/<file>`) to convert into the disk.
+    #[serde(default)]
+    pub source: String,
+    /// Declared disk size in GiB (bounds the source's virtual size).
+    #[serde(rename = "sizeGB", default)]
+    pub size_gb: u32,
+    /// `qcow2` (the only format the disk is created in today).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Must equal the VM name to replace an existing disk.
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+/// `POST /api/v1/vms/{name}/disk/import` — convert a library image into the
+/// VM's disk. Refused while the VM is running: qemu-img must never touch a
+/// disk QEMU has open.
+pub async fn vm_disk_import_post(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    body: Body,
+) -> Response {
+    let req: DiskImportRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if !crate::model::valid_pool_component(&req.pool) {
+        return write_error(StatusCode::BAD_REQUEST, "a valid pool is required");
+    }
+    if req.size_gb == 0 {
+        return write_error(StatusCode::BAD_REQUEST, "sizeGB is required");
+    }
+    let format = match req.format.as_deref() {
+        None | Some("qcow2") => crate::model::DiskFormat::Qcow2,
+        Some("raw") => crate::model::DiskFormat::Raw,
+        Some(other) => {
+            return write_error(
+                StatusCode::BAD_REQUEST,
+                format!("disk format {other:?} is not supported"),
+            )
+        }
+    };
+    if state.supervisor.vm_is_active(&name).await {
+        return write_error(
+            StatusCode::CONFLICT,
+            format!("VM {name:?} is running; stop it before importing a disk"),
+        );
+    }
+    let confirm = req.confirm.as_deref() == Some(name.as_str());
+    match crate::disks::import_disk(
+        &state.datasets_root,
+        &req.pool,
+        &name,
+        &req.source,
+        req.size_gb,
+        format,
+        confirm,
+    )
+    .await
+    {
+        Ok(size) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "name": name, "sizeBytes": size }),
+        ),
+        Err(e) => disk_error(e),
+    }
+}
+
+/// `GET /api/v1/vms/{name}/disk/export?format=qcow2|raw` — convert a stopped
+/// VM's disk and stream it back. The staging copy is deleted when the stream
+/// ends or the connection drops.
+pub async fn vm_disk_export(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let pool = query.get("pool").cloned().unwrap_or_default();
+    if !crate::model::valid_pool_component(&pool) {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "a valid pool is required (the VM's pool)",
+        );
+    }
+    let format = query.get("format").map(String::as_str).unwrap_or("qcow2");
+    if state.supervisor.vm_is_active(&name).await {
+        return write_error(
+            StatusCode::CONFLICT,
+            format!("VM {name:?} is running; stop it before exporting its disk"),
+        );
+    }
+    let dir = crate::model::vm_dir(&state.datasets_root, &pool, &name);
+    crate::disks::sweep_staging(&dir).await;
+    match crate::disks::export_disk(&state.datasets_root, &pool, &name, format).await {
+        Ok((size, stream)) => {
+            let filename = format!("{name}.{format}");
+            let body = Body::from_stream(stream);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+                .header(
+                    axum::http::header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                )
+                .header(axum::http::header::CONTENT_LENGTH, size)
+                .body(body)
+                .unwrap_or_else(|e| {
+                    write_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("building the export response: {e}"),
+                    )
+                })
+        }
+        Err(e) => disk_error(e),
+    }
+}
+
+/// Map a disk import/export failure to the caller-actionable status.
+fn disk_error(message: String) -> Response {
+    let status = if message.contains("already has a disk")
+        || message.contains("is running")
+        || message.contains("symlink")
+    {
+        StatusCode::CONFLICT
+    } else if message.contains("does not exist") || message.contains("no disk to export") {
+        StatusCode::NOT_FOUND
+    } else if message.contains("exceeds the disk") {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else if message.contains("not enough free space") {
+        StatusCode::INSUFFICIENT_STORAGE
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    write_error(status, message)
+}
+
 /// One image library listing, with in-flight imports and their last errors.
 #[derive(Serialize)]
 pub struct ImagesList {

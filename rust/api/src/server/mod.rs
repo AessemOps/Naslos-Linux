@@ -235,6 +235,14 @@ fn owner_routes() -> Router<Arc<AppState>> {
         )
         .route("/api/virt/vms/{name}/restart", post(virt::vm_restart_post))
         .route(
+            "/api/virt/vms/{name}/disk/import",
+            post(virt::vm_disk_import_post),
+        )
+        .route(
+            "/api/virt/vms/{name}/disk/export",
+            get(virt::vm_disk_export),
+        )
+        .route(
             "/api/virt/vms/{name}/snapshots",
             get(virt::vm_snapshots_get).post(virt::vm_snapshot_post),
         )

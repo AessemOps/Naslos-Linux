@@ -30,6 +30,9 @@ pub struct BuildContext {
     pub cloud_init_seed: Option<PathBuf>,
     /// Absolute path of the install ISO, resolved by the supervisor.
     pub iso_path: Option<PathBuf>,
+    /// Unix socket of this VM's swtpm instance. Required when `spec.tpm` is
+    /// set; the supervisor spawns swtpm on that socket before QEMU.
+    pub tpm_socket: Option<PathBuf>,
 }
 
 /// The firmware images shipped in the vmd image. Secure Boot is a distinct
@@ -63,6 +66,16 @@ pub fn qemu_args(spec: &VmSpec, ctx: &BuildContext) -> Result<Vec<String>, Strin
         // validate_vm rejects this; the builder refuses it too so a bad
         // render can never reach QEMU (SEC-1).
         return Err("secureBoot requires UEFI firmware".to_string());
+    }
+    if spec.tpm {
+        // Same posture as Secure Boot: validate_vm rejects it, and the
+        // builder refuses a bad render so a device-less guest never boots.
+        if spec.firmware != Firmware::Uefi {
+            return Err("tpm requires UEFI firmware".to_string());
+        }
+        if ctx.tpm_socket.is_none() {
+            return Err("tpm is enabled but no swtpm socket is configured for this VM".to_string());
+        }
     }
     let disk_path = ctx.vm_dir.join("disk.qcow2");
     let mut args: Vec<String> = Vec::new();
@@ -168,6 +181,23 @@ pub fn qemu_args(spec: &VmSpec, ctx: &BuildContext) -> Result<Vec<String>, Strin
         Firmware::Bios => {}
     }
 
+    // TPM 2.0: the supervisor runs one swtpm per VM and QEMU drives it over a
+    // unix socket. tpm-crb is the modern (q35/Windows 11) command-response
+    // interface; the state lives in the VM dataset so ZFS snapshots capture
+    // it and deleting the dataset deletes it.
+    if spec.tpm {
+        let socket = ctx
+            .tpm_socket
+            .as_ref()
+            .ok_or_else(|| "tpm is enabled but no swtpm socket is configured".to_string())?;
+        args.push("-chardev".into());
+        args.push(format!("socket,id=chrtpm,path={}", socket.display()));
+        args.push("-tpmdev".into());
+        args.push("emulator,id=tpm0,chardev=chrtpm".into());
+        args.push("-device".into());
+        args.push("tpm-crb,tpmdev=tpm0".into());
+    }
+
     // Networking: NAT (slirp) with the VM's TCP port forwards.
     let mac = stable_mac(&spec.name);
     let mut netdev = String::from("user,id=net0");
@@ -207,6 +237,25 @@ pub fn qemu_args(spec: &VmSpec, ctx: &BuildContext) -> Result<Vec<String>, Strin
     args.push("none".into());
 
     Ok(args)
+}
+
+/// Build the `swtpm socket` argv for one VM's TPM 2.0 emulator.
+///
+/// The state directory lives inside the VM dataset (`<vm-dir>/tpm`) so it is
+/// preserved across restarts, captured by ZFS snapshots, and destroyed with
+/// the dataset. `--flags not-need-init` lets a fresh, empty state directory
+/// initialise on first boot; later boots load the persisted state.
+pub fn swtpm_args(state_dir: &std::path::Path, socket: &std::path::Path) -> Vec<String> {
+    vec![
+        "socket".into(),
+        "--tpm2".into(),
+        "--tpmstate".into(),
+        format!("dir={}", state_dir.display()),
+        "--ctrl".into(),
+        format!("type=unixio,path={}", socket.display()),
+        "--flags".into(),
+        "not-need-init".into(),
+    ]
 }
 
 /// Detect the firmware images shipped in the vmd image. Prefers the split
@@ -355,6 +404,7 @@ mod tests {
             secure_boot_code: Some(PathBuf::from("/usr/share/ovmf/OVMF_CODE_4M.secboot.fd")),
             cloud_init_seed: Some(PathBuf::from("/var/mnt/tank/vms/test-vm/seed.iso")),
             iso_path: Some(PathBuf::from("/var/mnt/tank/vms/isos/debian-13.iso")),
+            tpm_socket: Some(PathBuf::from("/run/vmd/test-vm.swtpm-sock")),
         }
     }
 
@@ -366,6 +416,7 @@ mod tests {
             autostart: false,
             firmware: Firmware::Uefi,
             secure_boot: false,
+            tpm: false,
             desired: DesiredState::Running,
             disk: DiskSpec {
                 size_gb: 40,
@@ -550,6 +601,85 @@ mod tests {
             ..FirmwareImages::default()
         };
         assert!(firmware.secure_boot_available());
+    }
+
+    #[test]
+    fn tpm_renders_the_crb_device_over_the_swtpm_socket() {
+        let mut s = spec("tpm-vm");
+        s.tpm = true;
+        let mut c = ctx();
+        c.vm_dir = PathBuf::from("/var/mnt/tank/vms/tpm-vm");
+        c.tpm_socket = Some(PathBuf::from("/run/vmd/tpm-vm.swtpm-sock"));
+        let argv = qemu_args(&s, &c).unwrap();
+        let joined = argv.join(" ");
+        assert!(
+            joined.contains("-chardev socket,id=chrtpm,path=/run/vmd/tpm-vm.swtpm-sock"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("-tpmdev emulator,id=tpm0,chardev=chrtpm"),
+            "{joined}"
+        );
+        assert!(joined.contains("-device tpm-crb,tpmdev=tpm0"), "{joined}");
+        // Without the flag the device is absent (the VM name itself contains
+        // "tpm", so check the device flags, not the raw substring).
+        let plain = qemu_args(&spec("tpm-vm"), &c).unwrap().join(" ");
+        assert!(!plain.contains("-tpmdev"), "{plain}");
+        assert!(!plain.contains("tpm-crb"), "{plain}");
+        assert!(!plain.contains("chrtpm"), "{plain}");
+    }
+
+    #[test]
+    fn tpm_without_a_socket_or_with_bios_is_refused() {
+        let mut s = spec("tpm-vm");
+        s.tpm = true;
+        let mut c = ctx();
+        c.tpm_socket = None;
+        let err = qemu_args(&s, &c).unwrap_err();
+        assert!(err.contains("swtpm socket"), "{err}");
+
+        let mut c = ctx();
+        c.tpm_socket = Some(PathBuf::from("/run/vmd/tpm-vm.swtpm-sock"));
+        s.firmware = Firmware::Bios;
+        let err = qemu_args(&s, &c).unwrap_err();
+        assert!(err.contains("tpm requires UEFI"), "{err}");
+    }
+
+    #[test]
+    fn tpm_and_secure_boot_render_together_for_windows_11() {
+        let mut s = spec("win11");
+        s.tpm = true;
+        s.secure_boot = true;
+        let mut c = ctx();
+        c.vm_dir = PathBuf::from("/var/mnt/tank/vms/win11");
+        c.uefi_vars = Some(PathBuf::from("/var/mnt/tank/vms/win11/vars.secboot.fd"));
+        c.tpm_socket = Some(PathBuf::from("/run/vmd/win11.swtpm-sock"));
+        let joined = qemu_args(&s, &c).unwrap().join(" ");
+        assert!(joined.contains("smm=on"), "{joined}");
+        assert!(joined.contains("tpm-crb,tpmdev=tpm0"), "{joined}");
+        assert!(joined.contains("vars.secboot.fd"), "{joined}");
+    }
+
+    #[test]
+    fn swtpm_argv_is_pinned() {
+        let argv = swtpm_args(
+            std::path::Path::new("/var/mnt/tank/vms/tpm-vm/tpm"),
+            std::path::Path::new("/run/vmd/tpm-vm.swtpm-sock"),
+        );
+        let expected: Vec<String> = vec![
+            "socket".into(),
+            "--tpm2".into(),
+            "--tpmstate".into(),
+            "dir=/var/mnt/tank/vms/tpm-vm/tpm".into(),
+            "--ctrl".into(),
+            "type=unixio,path=/run/vmd/tpm-vm.swtpm-sock".into(),
+            "--flags".into(),
+            "not-need-init".into(),
+        ];
+        assert_eq!(argv, expected);
+        // No shell metacharacter is ever needed: the whole argv is fixed
+        // option/value pairs with host paths interpolated.
+        assert_eq!(argv.iter().filter(|a| a.contains(';')).count(), 0);
     }
 
     #[test]
