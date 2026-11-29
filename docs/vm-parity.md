@@ -18,6 +18,8 @@ blocking dependencies and the review needed before implementation.
 
 Today the only networking mode is NAT (QEMU slirp) with TCP port forwards.
 A guest that needs its own DHCP address on the LAN requires a host bridge.
+Full design (topologies, tap attach, safe rollout, installer/UI surface,
+isolation, proposed spec text): **[vm-lan-bridge.md](vm-lan-bridge.md)**.
 
 **Requirement shape**
 
