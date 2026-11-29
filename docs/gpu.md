@@ -79,7 +79,7 @@ What each outcome implies:
 
 | Finding | Consequence |
 | --- | --- |
-| Intel iGPU (Skylake or newer) | Best case. `siderolabs/i915`, QSV/VAAPI with `renderD128`. No discrete-GPU prerequisites. (Microcode comes from the CPU row in §3.1, not from the GPU branch.) |
+| Intel iGPU, `i915`-era (Skylake .. Alder Lake) | Best case. `siderolabs/i915`, QSV/VAAPI with `renderD128`. No discrete-GPU prerequisites. (Microcode comes from the CPU row in §3.1, not from the GPU branch.) |
 | Intel Arc **discrete** (Alchemist/DG2, Battlemage) | `xe` KMD for Battlemage and `i915` for Alchemist-generation parts; Arc discrete additionally wants `siderolabs/mei`. Userspace driver in the app image must match the host KMD (`i915` vs `xe`), so the chart default device string matters. |
 | Intel **integrated** Xe2 (Lunar Lake) | `xe` KMD, **no `mei`** — only the discrete Arc boards need MEI. Same KMD/UMD matching rule as above. Meteor Lake shipped on `i915` and gained `xe` later, so let the discovery step report the bound KMD rather than inferring it from the generation. |
 | AMD (RDNA/RDNA2+) | `siderolabs/amdgpu`; VAAPI only (no AMD QSV); weaker tone-mapping support than Intel. Microcode is selected by the CPU vendor (§3.1), independently of the GPU. |
@@ -105,8 +105,8 @@ by the Image Factory. Every row is `core` **except `siderolabs/zfs`, which is
 | Extension | Tier | Provides | Needed for |
 | --- | --- | --- | --- |
 | `siderolabs/i915` | core | `i915.ko` + `/usr/lib/firmware/i915` | Intel GPUs on the upstream `i915` KMD (older client parts) |
-| `siderolabs/xe` | core | `xe.ko` + Intel GPU firmware | Intel Xe2-and-newer parts (Battlemage, Lunar Lake) |
-| `siderolabs/mei` | core | MEI kernel modules | Intel **discrete** Arc (prerequisite) |
+| `siderolabs/xe` | core | `xe.ko` + Intel GPU firmware | Intel `xe`-KMD parts (Lunar Lake iGPU, Battlemage discrete) |
+| `siderolabs/mei` | core | MEI kernel modules | Intel **discrete** Arc on either KMD (Alchemist, Battlemage); never the iGPU |
 | `siderolabs/intel-ucode` | core | Intel microcode | All Intel CPUs (also a security fix stream) |
 | `siderolabs/amdgpu` | core | `amdgpu.ko`, `amdxcp.ko` + `/usr/lib/firmware/amdgpu` | AMD GPUs |
 | `siderolabs/amd-ucode` | core | AMD microcode | All AMD CPUs |
@@ -186,11 +186,12 @@ customization:
       # - siderolabs/intel-ucode       # Intel CPU
       # - siderolabs/amd-ucode         # AMD CPU
       # 2. GPU stack: uncomment the block §2 selects, and nothing else.
-      # --- Intel i915-era (Skylake..Alder Lake) ---
+      # --- Intel i915-era (Skylake..Alder Lake iGPU, Alchemist/DG2 discrete) ---
       # - siderolabs/i915
+      # - siderolabs/mei                # discrete Arc (Alchemist) only, not the iGPU
       # --- Intel xe-era (Lunar Lake iGPU, Battlemage discrete) ---
       # - siderolabs/xe
-      # - siderolabs/mei                # Intel discrete Arc (Alchemist, Battlemage) only
+      # - siderolabs/mei                # discrete Arc (Battlemage) only, not the iGPU
       # --- AMD GPU ---
       # - siderolabs/amdgpu
       # --- NVIDIA (v1.14.6 has production + lts, no new-feature) ---
