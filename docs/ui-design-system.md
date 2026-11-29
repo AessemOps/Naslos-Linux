@@ -72,6 +72,38 @@ the config.
   A "Skip to main content" link is the first focusable element.
 - The sidebar wordmark is **not** a heading. Each page owns exactly one `<h1>`.
 
+### PWA shell
+
+The UI is installable from a browser. The moving parts are deliberately small
+and same-origin:
+
+- `ui/static/manifest.webmanifest` declares `Naslos`, `/` as `id`/`start_url`/
+  `scope`, `standalone` display and the dark `#0b1120` theme/background. The
+  192/512 icons and the 512 maskable icon live under `ui/static/icons/`; the
+  180 px Apple touch icon is at the site root.
+- `ui/src/app.html` adds the manifest link plus `theme-color` and the Apple
+  `apple-mobile-web-app-*` metadata.
+- `ui/static/sw.js` is hand-written (no build plugin). It precaches only the
+  shell files and caches only same-origin `/_app/immutable/`, icons, manifest,
+  logo and font requests. Hashed immutable assets are cache-first, while the
+  manifest, icons and logo are network-first with a cached fallback so the
+  nginx no-cache revalidation reaches installed clients. It never intercepts
+  `/api`, `/authelia`, `/traefik`, `/mcp`, non-GET or cross-origin requests,
+  never caches navigation responses, and uses network-first navigation with
+  `ui/static/offline.html` only when the network fails.
+- Registration happens in `+layout.svelte` on mount and only when
+  `import.meta.env.PROD` is set, so the dev server and HMR are unaffected. A
+  registration failure is silent.
+- `InstallApp.svelte` lives in the sidebar footer next to `ThemeToggle`. It
+  shows an **Install app** action after `beforeinstallprompt`, calls `prompt()`,
+  disappears after `appinstalled`, and hides entirely in standalone mode. iOS
+  Safari (no `beforeinstallprompt`) gets a short Share → Add to Home Screen
+  note instead of a dead button.
+- `ui/nginx.conf` serves `sw.js`, the manifest and `offline.html` with explicit
+  MIME types and `Cache-Control: no-cache, must-revalidate` so a deploy is
+  picked up. `ui/tests/pwa.spec.ts` covers the manifest, icons, service-worker
+  type, page metadata and install affordance.
+
 ### z-index scale
 
 | Layer | z-index | Notes |

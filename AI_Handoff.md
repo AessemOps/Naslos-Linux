@@ -402,6 +402,14 @@ retrying or using the browser path worked around it. Worth watching.
 
 ### Open items
 
+- **PWA install support (implemented on `feature/pwa-install`, needs a
+  release):** the UI now ships `manifest.webmanifest`, maskable/Apple icons, a
+  same-origin service worker (network-first navigations with `/offline.html`;
+  `/api`, `/authelia`, `/traefik` and `/mcp` are never cached) and an **Install
+  app** action in the sidebar footer with iOS Add to Home Screen guidance.
+  Version bumped to **0.7.72** but not deployed; `values-vm.yaml` digests stay
+  empty until the release workflow pushes the images and they are re-pinned.
+
 - **Stale upgrader Job held the system-operation lock (fixed in 0.7.66,
   #282; deployed since revision 79):** the 0.7.6 upgrade Job finished its pod but Kubernetes left it at
   `SuccessCriteriaMet` with the pod only in `uncountedTerminatedPods` and no

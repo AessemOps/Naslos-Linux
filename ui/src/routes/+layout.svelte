@@ -9,6 +9,7 @@
   import '@fontsource/fira-code/400.css';
   import '@fontsource/fira-code/500.css';
   import { afterNavigate } from '$app/navigation';
+  import { onMount } from 'svelte';
   import AppJobsDrawer from '$lib/components/AppJobsDrawer.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
@@ -24,6 +25,15 @@
     resolveConfirm(false);
     if (navigation.type === 'enter') return;
     document.getElementById('main-content')?.focus();
+  });
+
+  // Register the PWA service worker for built sites only. The dev server has
+  // no sw.js and HMR must not be shadowed by a stale worker, so registration
+  // is skipped there. A failed registration is non-fatal: the app still works
+  // without installability or the offline page.
+  onMount(() => {
+    if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
   });
 </script>
 

@@ -12,6 +12,7 @@
   } from '$lib/stores/sidebar';
   import { refreshSystemUpdates, systemUpdates } from '$lib/stores/systemUpdates';
   import Icon from './Icon.svelte';
+  import InstallApp from './InstallApp.svelte';
   import ThemeToggle from './ThemeToggle.svelte';
 
   interface NavItem {
@@ -363,5 +364,6 @@
         {#if username}{username} · {/if}Naslos v{__APP_VERSION__}
       </p>
     </div>
+    <InstallApp />
   </div>
 </aside>
