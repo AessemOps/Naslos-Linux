@@ -114,6 +114,8 @@ entire command line is pinned by unit tests.
   shipped: its probe could false-negative on kernels that do have macvtap,
   and the device was created without the guest's stable MAC, so its ingress
   filter would have dropped unicast traffic to the guest.
+  See [vm-lan-bridge.md](vm-lan-bridge.md) for the full design (second-NIC /
+  VLAN / flat-LAN options, tap attach, lockout-safe rollout).
 
 ## Provisioning (cloud-init)
 

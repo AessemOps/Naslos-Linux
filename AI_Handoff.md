@@ -114,7 +114,7 @@ the **workstation→apiserver LAN path flaked** with intermittent
 in-cluster access stayed healthy and Talos services reported 337h uptime;
 retrying or using the browser path worked around it. Worth watching.
 
-## Production instance (2026-11-27)
+## Production instance (2026-11-29)
 
 - **Hardware:** the production NAS is the bare-metal node `talos-zgr-9yg` at
   `192.168.1.38` (Talos v1.14.6, Kubernetes v1.37.0, control-plane Ready). The
@@ -122,14 +122,18 @@ retrying or using the browser path worked around it. Worth watching.
   `bootstrap/vm/` points at `.38`; the `vm` names (`bootstrap/vm/*`,
   `values-vm.yaml`, `install-vm`, `deploy-vm.sh`) are historical paths for the
   single node, not a VM.
-- **Deployed release:** Helm `naslos` chart **`naslos-0.7.69`**, revision 81
-  (2026-11-27, `make install-vm VM_IP=<node-ip>` from `master` at the
-  0.7.69 digest pins), every image digest-pinned by `values-vm.yaml`. 0.7.69
-  ships the network inventory fix (#291) on top of 0.7.68 (UI redesign
-  #284-#288, vmd libpam update #289, chunked-upload flush #290; revision 80).
-  Verified after deploy: `naslos`/`naslos-privileged` pods Running on the
-  0.7.69 digests, `/api/health` 200, and `/api/network` now lists both
-  `ether` links with the correct up/down state.
+- **Deployed release:** Helm `naslos` chart **`naslos-0.7.71`**, revision 82
+  (2026-11-28, `make install-vm VM_IP=<node-ip>` from `master` at the
+  0.7.71 digest pins), every image digest-pinned by `values-vm.yaml`. 0.7.71
+  ships Buddy per-receiver snapshot protection and lineage-safe prune
+  (`fullEvery`), reboot/upgrade refusal while replication or a Buddy restore
+  runs (#297), and DDNS provider credentials in the key-custody namespace with
+  an idempotent migration (#296), on top of 0.7.70 (S3-compatible cloud backup,
+  #293-#295). Revision 81 ran 0.7.69; 0.7.70 was never deployed on its own.
+  Verified on 2026-11-29: `naslos`/`naslos-privileged` pods Running on the
+  revision 82 rollout, the running `naslos-api` digest equals the 0.7.71 pin
+  in `values-vm.yaml`, and `/api/system/version` reports Naslos/chart 0.7.71
+  on Talos v1.14.6 / Kubernetes v1.37.0.
 - **Live Playwright:** on 0.7.68 the full suite ran 117 passed / 1 failed /
   6 skipped; the failure and the apps skip were test contracts fixed in #291.
   On 0.7.69 `ui/tests/network.spec.ts` runs 5 passed / 1 skipped (the opt-in
@@ -143,10 +147,11 @@ retrying or using the browser path worked around it. Worth watching.
   `version GLIBC_2.38 not found` (the node had been running an older drill
   build). `vmd/Dockerfile` now pins `rust:1.100-slim-bookworm`; the 0.7.62 vmd
   image (`7a223872…`) starts cleanly and revision 77 ran it.
-- **Latest release:** `v0.7.69` (2026-11-27), deployed (revision 81);
-  `naslos-install-pack-0.7.69.tar.gz` is attached with every image
-  digest-pinned, and the installer rebuild for `naslos-v0.7.69` was
-  dispatched. **0.7.67 was skipped:** its first run pushed the `:0.7.67`
+- **Latest release:** `v0.7.71` (2026-11-28), deployed (revision 82);
+  `naslos-install-pack-0.7.71.tar.gz` (+ `.sha256`) is attached with every
+  image digest-pinned, and the `Naslos-Installer` `naslos-release` run for
+  `naslos-v0.7.71` completed successfully. `v0.7.70` (2026-11-28) was
+  released and its installer rebuild succeeded too. **0.7.67 was skipped:** its first run pushed the `:0.7.67`
   images, then the pack guard rejected a stale inline
   `openldap.image: …@sha256:` pin; a release bump must turn it back into the
   `:X.Y.Z` tag with the other pins. Tag only after CI on the release commit
@@ -187,6 +192,16 @@ retrying or using the browser path worked around it. Worth watching.
   probe's invalid `insecureSkipTLSVerify`, and moved the Buddy store to
   `/var/mnt/ssd-storage/naslos-buddy`.
 - **Release notes since 0.3.7:**
+  - `0.7.71` (2026-11-28) — Buddy per-receiver snapshot protection and
+    lineage-safe prune (a fan-out no longer destroys another receiver's base;
+    `fullEvery` bounds incremental lineages; unreadable manifests fail safe);
+    reboot/upgrade refused while replication or a Buddy restore runs (#297);
+    DDNS provider credentials moved to the key-custody namespace with an
+    idempotent migration (#296).
+  - `0.7.70` (2026-11-28) — S3-compatible encrypted cloud backup (B2, S3,
+    R2, MinIO): destinations, sealed chunks + signed manifests, resumable
+    uploads, lineage retention, schedules, verify and restore into a new
+    dataset, the `/backups/cloud` UI and chart egress policy (#293-#295).
   - `0.7.69` (2026-11-27) — `/api/network` lists Talos links by
     `metadata.id` and reads up/down from `linkState`/`operationalState`
     (unknown stays up), so the network page shows the node's links (#291).
@@ -383,9 +398,17 @@ retrying or using the browser path worked around it. Worth watching.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Update check:** current deployed `0.7.69`, the latest release.
+- **Update check:** current deployed `0.7.71`, the latest release.
 
 ### Open items
+
+- **PWA install support (implemented on `feature/pwa-install`, needs a
+  release):** the UI now ships `manifest.webmanifest`, maskable/Apple icons, a
+  same-origin service worker (network-first navigations with `/offline.html`;
+  `/api`, `/authelia`, `/traefik` and `/mcp` are never cached) and an **Install
+  app** action in the sidebar footer with iOS Add to Home Screen guidance.
+  Version bumped to **0.7.72** but not deployed; `values-vm.yaml` digests stay
+  empty until the release workflow pushes the images and they are re-pinned.
 
 - **Stale upgrader Job held the system-operation lock (fixed in 0.7.66,
   #282; deployed since revision 79):** the 0.7.6 upgrade Job finished its pod but Kubernetes left it at
