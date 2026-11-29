@@ -153,11 +153,6 @@
               <span class="font-mono">{vdev.name}</span>
               <StatusBadge state={vdev.state} />
             </div>
-            {#if vdev.devices && vdev.devices.length > 0}
-              <div class="font-mono text-xs text-gray-500">
-                {vdev.devices.map((d) => d.name).join(', ')}
-              </div>
-            {/if}
           </div>
           {#if vdev.devices && vdev.devices.length > 0}
             <div class="ml-4 space-y-1 border-l-2 border-naslos-border pl-4">
