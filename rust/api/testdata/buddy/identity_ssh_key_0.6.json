@@ -1,0 +1,8 @@
+{
+  "createdAt": "2026-11-29T00:00:00Z",
+  "kek": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  "name": "naslos ssh-key 0.6 fixture",
+  "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACANdVB1TggApdI37vWCYDV2a5s+WhWGipQKsomVh4jjsAAAALAAAAAAAAAA\nAAAAAAtzc2gtZWQyNTUxOQAAACANdVB1TggApdI37vWCYDV2a5s+WhWGipQKsomVh4jjsA\nAAAEBaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWg11UHVOCACl0jfu9YJgNXZr\nmz5aFYaKlAqyiZWHiOOwAAAAJ25hc2xvcy1idWRkeSBuYXNsb3Mgc3NoLWtleSAwLjYgZm\nl4dHVyZQECAwQFBg==\n-----END OPENSSH PRIVATE KEY-----\n",
+  "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA11UHVOCACl0jfu9YJgNXZrmz5aFYaKlAqyiZWHiOOw naslos-buddy naslos ssh-key 0.6 fixture",
+  "version": 1
+}

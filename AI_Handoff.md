@@ -402,16 +402,11 @@ retrying or using the browser path worked around it. Worth watching.
 
 ### Open items
 
-- **RUSTSEC-2026-0620 (curve25519-dalek AVX-512 scalar-mult bug; fixed on
-  `fix/rustsec-2026-0620-curve25519`, needs a release):** CI `supply-chain`
-  fails on `master` because `ssh-key` 0.6 pulled `ed25519-dalek` 2 →
-  `curve25519-dalek` 4.1.3 (and the direct dep pinned 5.0.0), all affected
-  1.1.0–5.0.0. Upgraded both: `curve25519-dalek` 5.1.0 in the lock and
-  `ssh-key` to the pinned 0.7.0-rc.12 (ed25519-dalek 3) — 4.x has no patched
-  release and `ssh-key` 0.6.x is its only reverse dependency. OpenSSH
-  Ed25519 identity/fingerprint compatibility across 0.6.7 ↔ 0.7.0-rc.12 was
-  verified, so existing Buddy identities keep working. No advisory ignore was
-  needed. The 0.7 rc is pinned exactly; move to 0.7 stable when it ships.
+- **RUSTSEC-2026-0620 (curve25519-dalek AVX-512 bug; fix on
+  `fix/rustsec-2026-0620-curve25519`, unmerged):** lock to `curve25519-dalek`
+  5.1.0 and `ssh-key` to the pinned 0.7.0-rc.12 (drops the 4.1.3 path;
+  identities verified compatible). Move to `ssh-key` 0.7 stable when released
+  (docs/buddy-backup.md §2.2). No advisory ignore added.
 
 - **PWA install support (implemented on `feature/pwa-install`, needs a
   release):** the UI now ships `manifest.webmanifest`, maskable/Apple icons, a

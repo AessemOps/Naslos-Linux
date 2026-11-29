@@ -162,6 +162,27 @@ private key and its KEK may be the only copies left.
 - The receiver never sees this file. It stores an authorized-keys line per sender
   and nothing else secret.
 
+### 2.2 OpenSSH parser pin (`ssh-key` 0.7 release candidate)
+
+Identity files are read and written by the `ssh-key` crate. It is pinned to the
+**`0.7.0-rc.12` release candidate** (`rust/api/Cargo.toml`) because the 0.6 line
+depends on `ed25519-dalek` 2, which pins `curve25519-dalek` 4.x and is affected by
+RUSTSEC-2026-0620 (fixed only in `curve25519-dalek >= 5.1.0`). There is no patched
+4.x release, so moving to 0.7 — which uses `ed25519-dalek` 3 on
+`curve25519-dalek` 5.1.0 — is the only alternative to suppressing the advisory.
+
+**Risk:** the crate is an RC, and it is the parser for every persisted Buddy
+identity. It is pinned exactly (`=0.7.0-rc.12`) so an upgrade is a deliberate
+change, not a silent one. **Exit criterion:** move to the `0.7` stable release as
+soon as it is published; the pin becomes `0.7` and this section is removed.
+
+The format itself is unchanged — still OpenSSH Ed25519 — and both directions are
+covered by `rust/api/tests/buddy_interop.rs` against fixtures produced outside
+this crate (`ssh-keygen -t ed25519` and the previous production code path on
+`ssh-key` 0.6.7): both parse, fingerprints match `ssh-keygen -lf`, keys derive
+their stored public line, and SSHSIG signatures round-trip with
+`ssh-keygen -Y sign` / `-Y verify`.
+
 ## 3. What goes over the wire
 
 ### 3.1 Signing (ssh-style, not a shared secret)
