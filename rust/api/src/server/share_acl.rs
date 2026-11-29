@@ -37,26 +37,27 @@ use std::sync::Arc;
 /// on the agent side): Samba/NFS share files are owned `10001:10000`.
 const SERVICE_UID: u32 = 10001;
 const SERVICE_GID: u32 = 10000;
-/// The unprivileged API deployment runs `65532:65532`; it inspects share paths,
-/// so the guard also keeps it able to traverse/read where it had access.
-const API_UID: u32 = 65532;
-const API_GID: u32 = 65532;
-
-/// The share service identity the guard protects.
+/// The share service identity the guard protects (Samba/NFS share files are
+/// owned `10001:10000`).
 const SERVICE_ACCOUNT: ServiceAccount<'static> = ServiceAccount::new(SERVICE_UID, &[SERVICE_GID]);
-/// The API's own inspection identity the guard also protects.
-const API_ACCOUNT: ServiceAccount<'static> = ServiceAccount::new(API_UID, &[API_GID]);
 
 /// The dataset owner/group the live ACL reports, as numeric ids.
 ///
-/// `getfacl -n` prints these as numbers; a non-numeric value means the guest
-/// did not request numeric output, so it maps to 0 and the caller refuses
-/// rather than guessing.
-fn live_owner(view: &AgentAclView) -> DatasetOwner {
-    DatasetOwner {
-        uid: view.owner.trim().parse::<u32>().unwrap_or(0),
-        gid: view.group.trim().parse::<u32>().unwrap_or(0),
-    }
+/// `getfacl -n` prints these as numbers, so a parse failure means the agent did
+/// not return numeric output; the caller refuses rather than guessing. A real
+/// `0` (root-owned path) is valid and is NOT a parse failure.
+fn live_owner(view: &AgentAclView) -> Result<DatasetOwner, String> {
+    let uid = view
+        .owner
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("getfacl did not report a numeric owner ({:?})", view.owner))?;
+    let gid = view
+        .group
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("getfacl did not report a numeric group ({:?})", view.group))?;
+    Ok(DatasetOwner { uid, gid })
 }
 
 fn bad_request(msg: impl Into<String>) -> Response {
@@ -636,12 +637,10 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
         Ok(view) => view,
         Err(e) => return bad_gateway(e),
     };
-    let owner = live_owner(&live);
-    if owner.gid == 0 {
-        return bad_request(format!(
-            "cannot determine the owning group of {path}; refusing to change its ACL"
-        ));
-    }
+    let owner = match live_owner(&live) {
+        Ok(owner) => owner,
+        Err(e) => return bad_request(format!("cannot change the ACL of {path}: {e}")),
+    };
 
     let entries = match AclEntrySet::for_preset(preset, owner.gid, &extra_gids, req.inherit) {
         Ok(set) => set,
@@ -651,16 +650,15 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
         return bad_request(e.to_string());
     }
 
-    // FR-ACL-02: never lock a serving identity out of the path.
+    // FR-ACL-02: never lock the share service identity out of the path.
     //
-    // The service identity is `10001:10000` (the share's owning group is
-    // 10000 and app containers run `10001:10000`); the API's unprivileged
-    // `65532:65532` identity inspects the path. Each must keep both the
-    // share's minimum requirement and, more strictly, whatever the live ACL
-    // already grants it: a preset may widen access but never reduce an
-    // existing grant for a serving identity. Comparing against the live
-    // effective permission is what makes the guard meaningful on a path whose
-    // owner is not the service uid.
+    // The service identity is `10001:10000` (the share's owning group is 10000
+    // and app containers run `10001:10000`). It must keep both the share's
+    // minimum requirement and, more strictly, whatever the live ACL already
+    // grants it: a preset may widen access but never reduce an existing grant.
+    // The API identity is deliberately not guarded: it only inspects paths
+    // (and does so through the agent), so it is not a serving identity, and
+    // requiring it to keep read-write would reject every `private` preset.
     let live_set = AclEntrySet {
         preset: live_infer_preset(&live),
         access: from_agent_entries(&live.access),
@@ -670,13 +668,10 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
             .map(from_agent_entries)
             .filter(|d| !d.is_empty()),
     };
-    let minimum = share_requirement(&share);
-    for service in [SERVICE_ACCOUNT, API_ACCOUNT] {
-        let current = live_set.effective_permissions(owner, service);
-        let required = stricter_requirement(minimum, current);
-        if let Err(e) = entries.validate_for_service_account(owner, service, required) {
-            return bad_request(e.to_string());
-        }
+    let current = live_set.effective_permissions(owner, SERVICE_ACCOUNT);
+    let required = stricter_requirement(share_requirement(&share), current);
+    if let Err(e) = entries.validate_for_service_account(owner, SERVICE_ACCOUNT, required) {
+        return bad_request(e.to_string());
     }
 
     let access = to_agent_entries(&entries.access);
@@ -712,17 +707,21 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
     )
 }
 
-/// The requirement that is both the share's minimum and no weaker than what
-/// the service account already has, so a write can only ever add access.
+/// `max(minimum, current)`: never weaker than the share's minimum, and
+/// read-write whenever the live ACL already grants read-write.
+///
+/// A read-write minimum always wins. When the minimum is read-only, a live
+/// `rwx` grant raises it to read-write; otherwise the minimum stands (a live
+/// `r-x` or no grant never lowers a read-write minimum).
 fn stricter_requirement(
     minimum: crate::shares::acl::AccessRequirement,
     current: PosixPermission,
 ) -> crate::shares::acl::AccessRequirement {
     use crate::shares::acl::AccessRequirement;
-    if current.contains(AccessRequirement::ReadWrite.permissions()) {
+    if matches!(minimum, AccessRequirement::ReadWrite)
+        || current.contains(AccessRequirement::ReadWrite.permissions())
+    {
         AccessRequirement::ReadWrite
-    } else if current.contains(AccessRequirement::ReadOnly.permissions()) {
-        AccessRequirement::ReadOnly
     } else {
         minimum
     }
@@ -1082,18 +1081,25 @@ mod tests {
         };
         assert_eq!(
             live_owner(&view),
-            DatasetOwner {
+            Ok(DatasetOwner {
                 uid: 10001,
                 gid: 10000
-            }
+            })
         );
-        // A non-numeric header parses to 0 so the caller can refuse.
+        // A real root group (gid 0) is valid, not a parse failure.
+        let root = AgentAclView {
+            owner: "0".into(),
+            group: "0".into(),
+            ..Default::default()
+        };
+        assert_eq!(live_owner(&root), Ok(DatasetOwner { uid: 0, gid: 0 }));
+        // A non-numeric header is refused rather than mapped to 0.
         let named = AgentAclView {
             owner: "alice".into(),
             group: "naslos_users".into(),
             ..Default::default()
         };
-        assert_eq!(live_owner(&named).gid, 0);
+        assert!(live_owner(&named).is_err());
     }
 
     #[test]
@@ -1150,6 +1156,11 @@ mod tests {
         assert_eq!(
             stricter_requirement(AccessRequirement::ReadOnly, PosixPermission::NONE),
             AccessRequirement::ReadOnly
+        );
+        // A read-write share minimum is never weakened by a read-only live ACL.
+        assert_eq!(
+            stricter_requirement(AccessRequirement::ReadWrite, PosixPermission::READ_EXECUTE),
+            AccessRequirement::ReadWrite
         );
     }
 

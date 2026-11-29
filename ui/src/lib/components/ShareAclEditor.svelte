@@ -111,7 +111,10 @@
     try {
       acl = await api<AclResponse>(`/api/shares/${encodeURIComponent(share)}/acl`);
       selectedPreset = acl.preset ?? '';
-      selectedGroups = [...(acl.extraGroupNames ?? [])];
+      // Only named groups go into the picker's selection; an unnamed gid is
+      // preserved separately through `preservedGids()` so an empty name never
+      // reaches the API's name resolution.
+      selectedGroups = (acl.extraGroupNames ?? []).filter((name) => name !== '');
       inherit = (acl.default?.length ?? 0) > 0;
     } catch (e) {
       loadError = `Could not load the ACL: ${message(e)}`;
