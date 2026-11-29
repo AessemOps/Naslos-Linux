@@ -35,7 +35,7 @@ impl Protocol {
 }
 
 /// A single share definition (field-for-field with the Go `Share`).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Share {
     pub name: String,
     pub path: String,

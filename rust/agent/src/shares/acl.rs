@@ -1,0 +1,853 @@
+//! POSIX ACL reads and preset writes on the Talos host (FR-ACL-03/04/09).
+//!
+//! The API never touches a dataset. This module is the only place that runs
+//! `getfacl`/`setfacl`, and it:
+//!
+//! - confines every path under [`DATASETS_BASE`] after resolving the nearest
+//!   existing ancestor, so a symlink swapped into a writable share cannot
+//!   redirect a write outside `/var/mnt` (mirrors `shares::folders`);
+//! - passes argv only, never a shell string;
+//! - uses numeric `-n`/`-p` `getfacl` output and numeric `setfacl` tags, since
+//!   the host has no LDAP NSS name service;
+//! - refuses a path whose ZFS dataset is not `acltype=posixacl` (with
+//!   `xattr=sa`), instead of writing an ACL the dataset would ignore.
+//!
+//! The entry model, mask math, preset inference and effective-access
+//! computation live in the API crate (`naslos_api::shares::acl`); the agent
+//! only parses the wire shape, builds the `setfacl` argv from it and reports
+//! what the write actually produced. The API validates the same typed shape
+//! before the request leaves it, so the lockout guard (FR-ACL-02) runs before
+//! any host write.
+
+use super::folders::DATASETS_BASE;
+use super::SharesClient;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// `getfacl` in the Talos host root. Talos does not ship `getfacl`; the agent
+/// uses its own bundled acl-tools (see the agent Dockerfile).
+pub const GETFACL_BIN: &str = "/usr/bin/getfacl";
+/// `setfacl` in the Talos host root (bundled with the agent, see above).
+pub const SETFACL_BIN: &str = "/usr/bin/setfacl";
+/// `zfs` in the Talos host root (used to read `acltype`/`xattr`).
+const ZFS_BIN: &str = "/usr/local/sbin/zfs";
+
+/// The dataset property pair a POSIX ACL write requires.
+const REQUIRED_ACLTYPE: &str = "posixacl";
+const REQUIRED_XATTR: &str = "sa";
+
+/// One typed ACL entry on the wire. The tag is a short string so
+/// `user::`, `group:20005:`, `mask::` and `other::` all round-trip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclEntry {
+    /// `user`, `group`, `mask` or `other`.
+    pub tag: String,
+    /// Numeric id for a named user/group entry, `None` for a base tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    /// `rwx`-style permissions (`r`, `w`, `x` each present or absent).
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
+impl AclEntry {
+    pub fn label(&self) -> String {
+        let tag = match (&self.tag[..], self.id) {
+            ("user", None) => "user::".to_string(),
+            ("user", Some(id)) => format!("user:{id}:"),
+            ("group", None) => "group::".to_string(),
+            ("group", Some(id)) => format!("group:{id}:"),
+            ("mask", _) => "mask::".to_string(),
+            ("other", _) => "other::".to_string(),
+            (name, id) => format!("{name}:{}:", id.map(|i| i.to_string()).unwrap_or_default()),
+        };
+        format!("{tag}{}", self.permissions())
+    }
+
+    pub fn permissions(&self) -> String {
+        format!(
+            "{}{}{}",
+            if self.read { 'r' } else { '-' },
+            if self.write { 'w' } else { '-' },
+            if self.execute { 'x' } else { '-' }
+        )
+    }
+
+    /// The short `setfacl` form: `u::rwx`, `g:20005:r-x`, `m::r-x`, `o::---`.
+    pub fn setfacl_label(&self) -> String {
+        let prefix = match (&self.tag[..], self.id) {
+            ("user", None) => "u".to_string(),
+            ("user", Some(id)) => format!("u:{id}"),
+            ("group", None) => "g".to_string(),
+            ("group", Some(id)) => format!("g:{id}"),
+            ("mask", _) => "m".to_string(),
+            ("other", _) => "o".to_string(),
+            (name, id) => format!("{name}:{}", id.map(|i| i.to_string()).unwrap_or_default()),
+        };
+        if self.id.is_some() {
+            format!("{prefix}:{}", self.permissions())
+        } else {
+            format!("{prefix}::{}", self.permissions())
+        }
+    }
+}
+
+/// A live ACL read from one path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclView {
+    /// The canonical in-host path.
+    #[serde(default)]
+    pub path: String,
+    /// The numeric owner (`# owner:`), as printed with `-n`.
+    #[serde(default)]
+    pub owner: String,
+    /// The numeric owning group (`# group:`).
+    #[serde(default)]
+    pub group: String,
+    /// The classic mode bits from `stat` (`0770`), zero-padded.
+    #[serde(default)]
+    pub mode: String,
+    /// Whether the path is a directory (only directories carry defaults).
+    #[serde(default, rename = "isDirectory")]
+    pub is_directory: bool,
+    pub access: Vec<AclEntry>,
+    /// Present and non-empty only for a directory with inheritable entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Vec<AclEntry>>,
+    /// `acltype` and `xattr` of the dataset holding the path.
+    #[serde(default, rename = "acltype")]
+    pub acltype: String,
+    #[serde(default)]
+    pub xattr: String,
+    /// True when the dataset satisfies `acltype=posixacl,xattr=sa`.
+    #[serde(default, rename = "aclSupported")]
+    pub acl_supported: bool,
+    /// Why a write would be refused, or empty when supported.
+    #[serde(default, rename = "aclSupportError")]
+    pub acl_support_error: String,
+}
+
+/// The prefixed form of an access/default entry set.
+///
+/// `default:` is a `getfacl`/# output prefix, not a `setfacl` tag; this type
+/// carries the parsed form so a round-trip is unambiguous.
+fn parse_entry(body: &str) -> Option<AclEntry> {
+    let (is_default, body) = match body.strip_prefix("default:") {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    };
+    let parts: Vec<&str> = body.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let (tag, id) = match (parts[0], parts[1]) {
+        ("user", "") => ("user".to_string(), None),
+        ("group", "") => ("group".to_string(), None),
+        ("mask", "") => ("mask".to_string(), None),
+        ("other", "") => ("other".to_string(), None),
+        ("user", id) => ("user".to_string(), Some(id.parse::<u32>().ok()?)),
+        ("group", id) => ("group".to_string(), Some(id.parse::<u32>().ok()?)),
+        _ => return None,
+    };
+    // `-n` output never carries the trailing `+`; refuse anything else.
+    let perms = parts[2].as_bytes();
+    if perms.len() != 3 {
+        return None;
+    }
+    let read = match perms[0] {
+        b'r' => true,
+        b'-' => false,
+        _ => return None,
+    };
+    let write = match perms[1] {
+        b'w' => true,
+        b'-' => false,
+        _ => return None,
+    };
+    let execute = match perms[2] {
+        b'x' => true,
+        b'-' => false,
+        _ => return None,
+    };
+    let entry = AclEntry {
+        tag,
+        id,
+        read,
+        write,
+        execute,
+    };
+    if is_default {
+        // A default entry is the same shape; the caller keeps the split.
+        Some(entry)
+    } else {
+        Some(entry)
+    }
+}
+
+/// Whether a `getfacl` line starts a default entry.
+fn is_default_line(line: &str) -> bool {
+    line.starts_with("default:")
+}
+
+/// Parse `getfacl -p -n --absolute-names` output for one path.
+///
+/// Strict by design: a header-less or truncated body is refused rather than
+/// guessed at. Comments (`# file:`, `# owner:`, `# group:`) populate the
+/// header; the four base tags and numeric named entries become [`AclEntry`]s.
+pub fn parse_getfacl(output: &str) -> Result<AclView, String> {
+    let mut access = Vec::new();
+    let mut default = Vec::new();
+    let mut path = String::new();
+    let mut owner = String::new();
+    let mut group = String::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            let comment = comment.trim();
+            if let Some(rest) = comment.strip_prefix("file:") {
+                path = rest.trim().to_string();
+            } else if let Some(rest) = comment.strip_prefix("owner:") {
+                owner = rest.trim().to_string();
+            } else if let Some(rest) = comment.strip_prefix("group:") {
+                group = rest.trim().to_string();
+            }
+            continue;
+        }
+        let (target, body) = if is_default_line(line) {
+            (&mut default, line.strip_prefix("default:").unwrap_or(line))
+        } else {
+            (&mut access, line)
+        };
+        let entry = parse_entry(body)
+            .ok_or_else(|| format!("unparsable ACL entry {line:?} in getfacl output"))?;
+        target.push(entry);
+    }
+    if access.is_empty() {
+        return Err("getfacl returned no access entries".to_string());
+    }
+    Ok(AclView {
+        path,
+        owner,
+        group,
+        mode: String::new(),
+        is_directory: false,
+        access,
+        default: if default.is_empty() {
+            None
+        } else {
+            Some(default)
+        },
+        acltype: String::new(),
+        xattr: String::new(),
+        acl_supported: false,
+        acl_support_error: String::new(),
+    })
+}
+
+/// Parse `zfs get -H -o property,value acltype,xattr <dataset>` output.
+pub fn parse_acl_properties(output: &str) -> (String, String) {
+    let mut acltype = String::new();
+    let mut xattr = String::new();
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        let Some(property) = fields.next() else {
+            continue;
+        };
+        let value = fields.next().unwrap_or("").trim();
+        match property.trim() {
+            "acltype" => acltype = value.to_string(),
+            "xattr" => xattr = value.to_string(),
+            _ => {}
+        }
+    }
+    (acltype, xattr)
+}
+
+/// Why a dataset cannot carry a POSIX ACL write, or `None` when it can.
+///
+/// Both `acltype=posixacl` and `xattr=sa` are required: on `xattr=dir` ZFS
+/// cannot store the ACL efficiently, and on `acltype=off`/`nfsv4` a POSIX ACL
+/// write is either ignored or means something else entirely. The pool default
+/// (FR-STO-01) already sets both, so this only fires on a dataset that drifted.
+pub fn acl_support_error(acltype: &str, xattr: &str) -> Option<String> {
+    let acltype = acltype.trim();
+    let xattr = xattr.trim();
+    if acltype == REQUIRED_ACLTYPE && xattr == REQUIRED_XATTR {
+        return None;
+    }
+    let mut problems = Vec::new();
+    if acltype != REQUIRED_ACLTYPE {
+        problems.push(format!(
+            "acltype is {acltype:?} (must be {REQUIRED_ACLTYPE:?})"
+        ));
+    }
+    if xattr != REQUIRED_XATTR {
+        problems.push(format!("xattr is {xattr:?} (must be {REQUIRED_XATTR:?})"));
+    }
+    Some(format!(
+        "the dataset does not support POSIX ACLs: {}; set acltype=posixacl and xattr=sa on the dataset before editing its permissions",
+        problems.join("; ")
+    ))
+}
+
+impl SharesClient {
+    /// Read the live ACL of `path` (canonicalised, confined under
+    /// [`DATASETS_BASE`]).
+    ///
+    /// The ACL read is `getfacl -p -n --absolute-names <path>`; the mode bits
+    /// and directory flag come from `stat` (`std::fs`), and the dataset
+    /// properties from `zfs get`. A missing `getfacl` (an image without the
+    /// `acl` tools) is reported with the install hint instead of a bare ENOENT.
+    pub async fn read_acl(&self, path: &str) -> Result<AclView, String> {
+        let clean = self.clean_folder_path(path)?;
+        let host_path = self.host_path(&clean);
+        let meta = std::fs::symlink_metadata(&host_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("path does not exist: {clean}")
+            } else {
+                format!("stat {clean}: {e}")
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read the ACL of a symlink: {clean}"));
+        }
+        let is_directory = meta.is_dir();
+        let mode = format!(
+            "{:04o}",
+            std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777
+        );
+
+        let out = self
+            .run_acl_tool(GETFACL_BIN, &["-p", "-n", "--absolute-names", &clean])
+            .await?;
+        let mut view =
+            parse_getfacl(&out).map_err(|e| format!("parsing getfacl for {clean}: {e}"))?;
+        view.path = clean.clone();
+        view.mode = mode;
+        view.is_directory = is_directory;
+        if !is_directory {
+            view.default = None;
+        }
+
+        let (acltype, xattr) = self.dataset_acl_properties(&clean).await?;
+        view.acl_support_error = acl_support_error(&acltype, &xattr).unwrap_or_default();
+        view.acl_supported = view.acl_support_error.is_empty();
+        view.acltype = acltype;
+        view.xattr = xattr;
+        Ok(view)
+    }
+
+    /// Apply an access ACL (and, for a directory, a default ACL) to `path`.
+    ///
+    /// `recursive` additionally applies the access preset to every existing
+    /// child; default entries only ever land on directories (POSIX refuses
+    /// them on files). The caller must have confirmed the recursive scope; the
+    /// agent does not ask.
+    ///
+    /// Writes use `setfacl --set` with the exact entry list, so a write can
+    /// never leave a stale named entry behind, and `-P` so recursive walks do
+    /// not follow symlinks out of the tree.
+    pub async fn write_acl(
+        &self,
+        path: &str,
+        access: &[AclEntry],
+        default: Option<&[AclEntry]>,
+        recursive: bool,
+    ) -> Result<AclView, String> {
+        let clean = self.clean_folder_path(path)?;
+        let host_path = self.host_path(&clean);
+        let meta = std::fs::symlink_metadata(&host_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("path does not exist: {clean}")
+            } else {
+                format!("stat {clean}: {e}")
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to change the ACL of a symlink: {clean}"));
+        }
+        let is_directory = meta.is_dir();
+
+        // Refuse before writing when the dataset would ignore the ACL.
+        let (acltype, xattr) = self.dataset_acl_properties(&clean).await?;
+        if let Some(err) = acl_support_error(&acltype, &xattr) {
+            return Err(err);
+        }
+
+        validate_entry_set(access)?;
+        if let Some(default) = default {
+            if !default.is_empty() {
+                if !is_directory {
+                    return Err(format!(
+                        "only a directory can carry default (inheritable) ACL entries: {clean}"
+                    ));
+                }
+                validate_entry_set(default)?;
+            }
+        }
+
+        // A recursive write uses the long-deadline runner: a large tree can
+        // exceed the read deadline, and a kill mid-write would leave a partial
+        // ACL behind.
+        let write_recursive = recursive && is_directory;
+        let args = access_setfacl_args(access, &clean, write_recursive);
+        self.run_acl_tool_with(
+            SETFACL_BIN,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            write_recursive,
+        )
+        .await?;
+
+        if let Some(default) = default.filter(|d| !d.is_empty()) {
+            let dargs = default_setfacl_args(default, &clean, recursive);
+            self.run_acl_tool_with(
+                SETFACL_BIN,
+                &dargs.iter().map(String::as_str).collect::<Vec<_>>(),
+                recursive,
+            )
+            .await?;
+        }
+
+        self.read_acl(&clean).await
+    }
+
+    /// Read the `acltype` and `xattr` of the dataset holding `clean`.
+    async fn dataset_acl_properties(&self, clean: &str) -> Result<(String, String), String> {
+        let dataset = self.dataset_for_path(clean).await?;
+        let out = self
+            .run_zfs(&[
+                "get",
+                "-H",
+                "-o",
+                "property,value",
+                "acltype,xattr",
+                dataset.as_str(),
+            ])
+            .await
+            .map_err(|e| format!("reading ACL properties of {dataset}: {e}"))?;
+        Ok(parse_acl_properties(&out))
+    }
+
+    /// The ZFS dataset whose mountpoint contains `clean`.
+    ///
+    /// Uses `zfs list -H -o name,mountpoint -t filesystem` and picks the
+    /// longest mountpoint that is an ancestor of the path, so a nested dataset
+    /// wins over its parent. A path under no listed dataset is refused.
+    async fn dataset_for_path(&self, clean: &str) -> Result<String, String> {
+        let mut best: (String, usize) = (String::new(), 0);
+        let out = self
+            .run_zfs(&["list", "-H", "-o", "name,mountpoint", "-t", "filesystem"])
+            .await?;
+        for line in out.lines() {
+            let mut fields = line.split('\t');
+            let Some(name) = fields.next() else { continue };
+            let mountpoint = fields.next().unwrap_or("").trim();
+            if mountpoint.is_empty() || mountpoint == "-" || mountpoint == "none" {
+                continue;
+            }
+            let matches = clean == mountpoint
+                || clean
+                    .strip_prefix(mountpoint)
+                    .map(|rest| rest.starts_with('/'))
+                    .unwrap_or(false);
+            if matches && mountpoint.len() > best.1 {
+                best = (name.trim().to_string(), mountpoint.len());
+            }
+        }
+        if best.0.is_empty() {
+            return Err(format!(
+                "{clean} is not on a ZFS dataset; refusing to change an ACL on a path outside the pool"
+            ));
+        }
+        Ok(best.0)
+    }
+
+    /// Run `zfs` through the host-root runner.
+    async fn run_zfs(&self, args: &[&str]) -> Result<String, String> {
+        let Some(runner) = self.zfs_runner() else {
+            return Err(
+                "the agent has no ZFS host runner configured, so ACL dataset checks are unavailable"
+                    .to_string(),
+            );
+        };
+        run_with(runner, ZFS_BIN, args).await
+    }
+
+    /// Run a bundled ACL tool against the bind-mounted host `/var`.
+    async fn run_acl_tool(&self, bin: &str, args: &[&str]) -> Result<String, String> {
+        self.run_acl_tool_with(bin, args, false).await
+    }
+
+    /// Like [`Self::run_acl_tool`], with the recursive-write deadline when
+    /// `recursive` is set.
+    async fn run_acl_tool_with(
+        &self,
+        bin: &str,
+        args: &[&str],
+        recursive: bool,
+    ) -> Result<String, String> {
+        let runner = if recursive {
+            self.recursive_acl_runner()
+        } else {
+            self.acl_runner()
+        };
+        let Some(runner) = runner else {
+            return Err(
+                "the agent has no ACL runner configured, so ACL reads and writes are unavailable"
+                    .to_string(),
+            );
+        };
+        run_with(runner, bin, args).await
+    }
+}
+
+/// Run `bin` with `args` on `runner`, mapping a failure to a clear message.
+async fn run_with(
+    runner: std::sync::Arc<dyn crate::zfs::runner::Runner>,
+    bin: &str,
+    args: &[&str],
+) -> Result<String, String> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    runner.run(bin, &args).await.map_err(|e| {
+        let detail = if e.output.trim().is_empty() {
+            e.message.clone()
+        } else {
+            format!("{bin}: {}", e.output.trim())
+        };
+        if detail.contains("No such file or directory") || detail.contains("not found") {
+            format!("{detail}; the agent image must include the acl tools (getfacl/setfacl)")
+        } else {
+            detail
+        }
+    })
+}
+
+/// The `setfacl` argv for the access entries.
+///
+/// `--set` replaces the whole access ACL (so a stale named entry is removed),
+/// `-R -P` recurses without following symlinks, and `--` stops option parsing
+/// so a path that begins with `-` is still a path. Every element is a separate
+/// argv entry: nothing is shell-split.
+pub fn access_setfacl_args(access: &[AclEntry], path: &str, recursive: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if recursive {
+        args.push("-R".to_string());
+        args.push("-P".to_string());
+    }
+    args.push("--set".to_string());
+    args.push(
+        access
+            .iter()
+            .map(AclEntry::setfacl_label)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    args.push("--".to_string());
+    args.push(path.to_string());
+    args
+}
+
+/// The `setfacl` argv for the default (inheritable) entries.
+///
+/// `--default --set` replaces the default set; `-R -P` makes a recursive apply
+/// touch every descendant directory, which is the "apply to existing files"
+/// scope the caller confirmed. Defaults never land on regular files (setfacl
+/// skips them), so a recursive default write is directory-only in effect.
+pub fn default_setfacl_args(default: &[AclEntry], path: &str, recursive: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if recursive {
+        args.push("-R".to_string());
+        args.push("-P".to_string());
+    }
+    args.push("--default".to_string());
+    args.push("--set".to_string());
+    args.push(
+        default
+            .iter()
+            .map(AclEntry::setfacl_label)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    args.push("--".to_string());
+    args.push(path.to_string());
+    args
+}
+
+/// Reject an entry set that is not the validated allow-listed shape.
+fn validate_entry_set(entries: &[AclEntry]) -> Result<(), String> {
+    if entries.is_empty() {
+        return Err("the ACL entry list is empty".to_string());
+    }
+    let mut has_owner = false;
+    let mut has_group = false;
+    let mut has_other = false;
+    for entry in entries {
+        match (&entry.tag[..], entry.id) {
+            ("user", None) => has_owner = true,
+            ("group", None) => has_group = true,
+            ("other", _) => has_other = true,
+            ("user", Some(_)) | ("group", Some(_)) | ("mask", _) => {}
+            (tag, _) => return Err(format!("unsupported ACL tag {tag:?}")),
+        }
+    }
+    if !(has_owner && has_group && has_other) {
+        return Err("an ACL must carry user::, group:: and other:: entries".to_string());
+    }
+    Ok(())
+}
+
+/// The canonical in-host path helper for tests: the path must resolve inside
+/// [`DATASETS_BASE`].
+pub fn confined_path(clean: &str) -> Result<PathBuf, String> {
+    if clean != DATASETS_BASE && !clean.starts_with(&format!("{DATASETS_BASE}/")) {
+        return Err(format!("path must be inside {DATASETS_BASE}"));
+    }
+    Ok(Path::new(clean).to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_numeric_getfacl_with_named_group_and_defaults() {
+        let output = "\
+# file: /var/mnt/tank/media
+# owner: 10001
+# group: 10000
+user::rwx
+group::r-x
+group:20005:r-x
+mask::r-x
+other::---
+default:user::rwx
+default:group::r-x
+default:mask::r-x
+default:other::---
+";
+        let view = parse_getfacl(output).unwrap();
+        assert_eq!(view.path, "/var/mnt/tank/media");
+        assert_eq!(view.owner, "10001");
+        assert_eq!(view.group, "10000");
+        assert_eq!(view.access.len(), 5);
+        assert_eq!(
+            view.access[2],
+            AclEntry {
+                tag: "group".into(),
+                id: Some(20005),
+                read: true,
+                write: false,
+                execute: true,
+            }
+        );
+        assert_eq!(view.access[2].label(), "group:20005:r-x");
+        let default = view.default.as_ref().unwrap();
+        assert_eq!(default.len(), 4);
+        assert_eq!(default[3].label(), "other::---");
+    }
+
+    #[test]
+    fn getfacl_parser_refuses_names_and_truncated_fields() {
+        // A non-numeric id means the caller did not ask for numeric output.
+        let named = "# file: /var/mnt/tank/x\nuser::rwx\ngroup:staff:r-x\nmask::r-x\nother::---\n";
+        assert!(parse_getfacl(named).unwrap_err().contains("unparsable"));
+
+        let truncated = "# file: /var/mnt/tank/x\nuser::rwx\ngroup::r-x\nmask::r\nother::---\n";
+        assert!(parse_getfacl(truncated).is_err());
+
+        assert!(parse_getfacl("").is_err());
+    }
+
+    #[test]
+    fn setfacl_request_label_is_short_form() {
+        let owner = AclEntry {
+            tag: "user".into(),
+            id: None,
+            read: true,
+            write: true,
+            execute: true,
+        };
+        assert_eq!(owner.setfacl_label(), "u::rwx");
+        let group = AclEntry {
+            tag: "group".into(),
+            id: Some(10000),
+            read: true,
+            write: false,
+            execute: true,
+        };
+        assert_eq!(group.setfacl_label(), "g:10000:r-x");
+        let mask = AclEntry {
+            tag: "mask".into(),
+            id: None,
+            read: true,
+            write: false,
+            execute: true,
+        };
+        assert_eq!(mask.setfacl_label(), "m::r-x");
+        let other = AclEntry {
+            tag: "other".into(),
+            id: None,
+            read: false,
+            write: false,
+            execute: false,
+        };
+        assert_eq!(other.setfacl_label(), "o::---");
+    }
+
+    #[test]
+    fn acl_property_parser_maps_both_required_values() {
+        let out = "acltype\tposixacl\nxattr\tsa\n";
+        assert_eq!(
+            parse_acl_properties(out),
+            ("posixacl".to_string(), "sa".to_string())
+        );
+        assert!(acl_support_error("posixacl", "sa").is_none());
+    }
+
+    #[test]
+    fn acl_support_error_names_each_missing_property() {
+        let off = acl_support_error("off", "sa").unwrap();
+        assert!(off.contains("acltype is \"off\""), "{off}");
+        assert!(!off.contains("xattr is"), "{off}");
+
+        let dir = acl_support_error("posixacl", "dir").unwrap();
+        assert!(dir.contains("xattr is \"dir\""), "{dir}");
+        assert!(!dir.contains("acltype is"), "{dir}");
+
+        let both = acl_support_error("nfsv4", "dir").unwrap();
+        assert!(both.contains("acltype is \"nfsv4\""), "{both}");
+        assert!(both.contains("xattr is \"dir\""), "{both}");
+    }
+
+    #[test]
+    fn entry_set_validation_requires_the_three_base_tags() {
+        let good = vec![
+            AclEntry {
+                tag: "user".into(),
+                id: None,
+                read: true,
+                write: true,
+                execute: true,
+            },
+            AclEntry {
+                tag: "group".into(),
+                id: None,
+                read: true,
+                write: false,
+                execute: true,
+            },
+            AclEntry {
+                tag: "other".into(),
+                id: None,
+                read: false,
+                write: false,
+                execute: false,
+            },
+        ];
+        assert!(validate_entry_set(&good).is_ok());
+        assert!(validate_entry_set(&good[..2]).is_err());
+        assert!(validate_entry_set(&[]).is_err());
+    }
+
+    fn base_entries() -> Vec<AclEntry> {
+        vec![
+            AclEntry {
+                tag: "user".into(),
+                id: None,
+                read: true,
+                write: true,
+                execute: true,
+            },
+            AclEntry {
+                tag: "group".into(),
+                id: None,
+                read: true,
+                write: false,
+                execute: true,
+            },
+            AclEntry {
+                tag: "group".into(),
+                id: Some(20005),
+                read: true,
+                write: false,
+                execute: true,
+            },
+            AclEntry {
+                tag: "mask".into(),
+                id: None,
+                read: true,
+                write: false,
+                execute: true,
+            },
+            AclEntry {
+                tag: "other".into(),
+                id: None,
+                read: false,
+                write: false,
+                execute: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn access_argv_is_argv_only_and_numeric() {
+        let args = access_setfacl_args(&base_entries(), "/var/mnt/tank/media", false);
+        assert_eq!(
+            args,
+            vec![
+                "--set",
+                "u::rwx,g::r-x,g:20005:r-x,m::r-x,o::---",
+                "--",
+                "/var/mnt/tank/media",
+            ]
+        );
+    }
+
+    #[test]
+    fn recursive_access_argv_adds_dash_r_and_dash_p_once() {
+        let args = access_setfacl_args(&base_entries(), "/var/mnt/tank/media", true);
+        assert_eq!(args[0], "-R");
+        assert_eq!(args[1], "-P");
+        assert_eq!(args.iter().filter(|a| *a == "-R").count(), 1);
+        assert_eq!(args.iter().filter(|a| *a == "-P").count(), 1);
+        assert_eq!(args.last().map(String::as_str), Some("/var/mnt/tank/media"));
+    }
+
+    #[test]
+    fn default_argv_uses_the_default_flag() {
+        let args = default_setfacl_args(&base_entries(), "/var/mnt/tank/media", false);
+        assert_eq!(
+            args,
+            vec![
+                "--default",
+                "--set",
+                "u::rwx,g::r-x,g:20005:r-x,m::r-x,o::---",
+                "--",
+                "/var/mnt/tank/media",
+            ]
+        );
+        let recursive = default_setfacl_args(&base_entries(), "/var/mnt/tank/media", true);
+        assert_eq!(recursive[0], "-R");
+        assert_eq!(recursive[1], "-P");
+        assert_eq!(recursive[2], "--default");
+    }
+
+    #[test]
+    fn argv_keeps_a_dash_path_after_the_option_terminator() {
+        let args = access_setfacl_args(&base_entries(), "/var/mnt/tank/-weird", false);
+        let dash = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[dash + 1], "/var/mnt/tank/-weird");
+    }
+
+    #[test]
+    fn confined_path_stays_under_datasets_base() {
+        assert!(confined_path("/var/mnt/tank/media").is_ok());
+        assert!(confined_path("/var/mnt").is_ok());
+        assert!(confined_path("/etc/passwd").is_err());
+        assert!(confined_path("/var/mntx/no").is_err());
+    }
+}

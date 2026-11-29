@@ -50,6 +50,10 @@ directly.
 | POST | `/api/shares/apply` | Re-render and push the configuration to the node |
 | GET | `/api/shares/config/samba` | Generated `smb.conf` (text/plain) |
 | GET | `/api/shares/config/nfs` | Generated NFS-Ganesha config (text/plain) |
+| GET / PUT | `/api/shares/{name}/acl` | Read / apply a POSIX ACL preset on a share (or a subfolder) |
+| GET / PUT | `/api/shares/acl` | Same, for a raw path under `/var/mnt` |
+| GET | `/api/shares/acl/presets` | The allow-listed preset list |
+| POST | `/api/shares/{name}/acl/preview` | Effective-access preview for one user |
 
 Agent endpoints (`naslos-agent`, in-cluster only):
 
@@ -57,6 +61,8 @@ Agent endpoints (`naslos-agent`, in-cluster only):
 | --- | --- | --- |
 | PUT | `/api/v1/shares/config` | Write rendered config to the host |
 | GET | `/api/v1/shares/status` | Report applied revision + share counts |
+| GET | `/api/v1/shares/acl?path=` | Read the live ACL (`getfacl`) and the dataset's `acltype`/`xattr` |
+| PUT | `/api/v1/shares/acl` | Apply access/default entries with `setfacl --set` (optional `-R`) |
 
 Every create/update/delete re-renders and pushes automatically, and the API
 re-applies on startup so the node converges after a reboot or upgrade. A push

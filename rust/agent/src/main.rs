@@ -63,7 +63,21 @@ async fn main() {
         // HostToContainer propagation). The /host root bind does not receive
         // newly mounted ZFS datasets, so /host/var/mnt/Data was stale and the
         // New Share dialog saw every dataset as missing.
-        Some(Arc::new(SharesClient::new("/")))
+        //
+        // `zfs` lives in the Talos host root (chroot runner); the bundled
+        // getfacl/setfacl act on the host `/var` the pod already bind-mounts,
+        // so they run directly from the agent image.
+        let shares_runner = Arc::new(RealRunner::new(HOST_ROOT));
+        Some(Arc::new(
+            SharesClient::new("/")
+                .with_runner(shares_runner)
+                .with_acl_runner(Arc::new(naslos_agent::zfs::DirectRunner::default()))
+                .with_recursive_acl_runner(Arc::new(
+                    naslos_agent::zfs::DirectRunner::with_timeout(
+                        naslos_agent::zfs::RECURSIVE_ACL_TIMEOUT,
+                    ),
+                )),
+        ))
     };
 
     // There is no opt-out: the agent is privileged and must prove callers are

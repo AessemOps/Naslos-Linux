@@ -409,6 +409,57 @@ Versions** and **Audit file operations** toggles in the share form. The rendered
 `full_audit:*` directives. See [shares.md](shares.md#shadow-copies-previous-versions)
 and [nfsv3.md](nfsv3.md) for NFSv3 (not served).
 
+#### Share permissions (POSIX ACL editor)
+
+Owner-gated like the other share routes (admin). The editor is restricted to
+the allow-listed presets `private`, `group-read`, `group-write`, `public-read`
+(FR-ACL-01); no arbitrary ACL text or entries are accepted.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/shares/acl?path=…` | Live ACL of any path under `/var/mnt` |
+| PUT | `/api/shares/acl` | Apply a preset to a raw path (`{path, preset, groups?, inherit?, recursive?, confirm_path?}`) |
+| GET | `/api/shares/acl/presets` | The preset allow-list (`id`, `label`, `description`, `mode`) |
+| GET | `/api/shares/{name}/acl?path=…` | Live ACL of a share (optionally a subfolder within it) |
+| PUT | `/api/shares/{name}/acl` | Apply a preset to a share or subfolder |
+| POST | `/api/shares/{name}/acl/preview` | Effective access for one user (`{user, path?}`) |
+
+The ACL response is `{share?, path, owner, group, mode, isDirectory, preset?,
+access, default?, extraGroups, extraGroupNames, acltype, xattr, aclSupported,
+aclSupportError}`. `preset` is omitted when the live owner/group/other classes
+match no preset (a custom ACL). `access`/`default` entries are typed
+`{tag:{kind:"UserObj"|"User"|"GroupObj"|"Group"|"Mask"|"Other", id?},
+permissions:{read,write,execute}}`.
+
+A PUT body is `{preset, groups?, extra_gids?, inherit?, recursive?,
+confirm_path?, path?}`. `groups` are **LDAP group names** which the API resolves
+to numeric gids (the host has no LDAP NSS); `extra_gids` carries numeric gids
+the editor preserved from a live ACL that had no matching LDAP name, so a
+`setfacl --set` write does not silently revoke them. `inherit` adds the
+matching default (inheritable) entries; it is refused for a regular file.
+`recursive` requires `confirm_path` to equal the resolved path (FR-ACL-04).
+
+Every write reads the live ACL first, then enforces the service-account guard
+(FR-ACL-02) against the path's **real** owner/group and the live effective
+permission of the share serving identity (`10001:10000`): the preset must meet
+`max(share requirement, live grant)`, so it may add access but never reduce it.
+The API process identity (`65532:65532`) is not guarded as a serving identity:
+it does not serve SMB or NFS, and it reads/writes ACLs only through the agent
+(it does `stat` share paths directly for validation, with gid `10000` as a
+supplemental group). A numeric header that does not parse is refused; a real
+root owner/group (`0`) is accepted. The write then records a `shares.acl.set`
+audit event.
+A write is refused with a clear error unless the dataset is
+`acltype=posixacl` with `xattr=sa`. A recursive apply runs `setfacl -R` with a
+six-hour deadline (the route has no total HTTP deadline), so a large tree is
+not cut off mid-write.
+
+The preview returns `{uid, gids, aclPermission, shareAllows, allowed,
+decidedBy, layers:[{layer:"share"|"acl", grants, reason}]}`. It is a
+**calculation**, not a live probe: it evaluates the share's
+`validUsers`/`validGroups` gate and the filesystem ACL, and does not model SMB
+masks, `acl_xattr` or NFS `AUTH_SYS` identity differences (FR-ACL-05).
+
 ### Buddy Backup (see also [buddy-backup.md](buddy-backup.md))
 
 | Method | Path | Description |

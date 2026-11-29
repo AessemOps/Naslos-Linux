@@ -1226,13 +1226,44 @@ silent default change.
   `shares::acl::tests::every_preset_keeps_owner_full_access`)*
 - **FR-ACL-03** — The UI MUST provide a permission editor for a dataset or share
   folder that shows the owner, group, current mode/base ACL and selected preset,
-  and lets an operator choose only an allow-listed preset. **[OPEN]**
+  and lets an operator choose only an allow-listed preset. The editor reads the
+  live ACL and writes a preset through the API, which validates it and asks the
+  privileged agent to run `getfacl`/`setfacl`; the agent confines every path
+  under `/var/mnt` (rejecting symlinks and `..`), passes argv only, and uses
+  numeric uid/gid because the host has no LDAP NSS. A write is refused unless
+  the dataset is `acltype=posixacl` with `xattr=sa`. Every write records a
+  hash-chained audit entry, and the UI also shows extra (named) groups and the
+  live ACL's inferred preset (`custom` when none matches). *(acl tests:
+  `shares::acl::tests::parses_getfacl_numeric_output_with_defaults_and_named_groups`,
+  `shares::acl::tests::infer_preset_matches_the_owner_group_other_classes`,
+  `agent::shares::acl::tests::access_argv_is_argv_only_and_numeric`,
+  `agent::shares::acl::tests::confined_path_stays_under_datasets_base`,
+  `server::share_acl::tests::path_must_be_inside_the_share_root`)*
 - **FR-ACL-04** — Directory inheritance MUST be explicit: default ACL entries
   MUST be visible and editable, a new child MUST inherit them, and a recursive
-  apply MUST require explicit confirmation of its scope. **[OPEN]**
+  apply MUST require explicit confirmation of its scope. The editor can add the
+  matching default entries (`inherit`), a directory-only concept the API refuses
+  on a regular file, and a recursive apply is only accepted when `confirm_path`
+  equals the target path (the explicit scope confirmation). The agent writes
+  access and default sets with `setfacl --set`, so a stale named entry cannot
+  survive. *(acl tests:
+  `shares::acl::tests::for_preset_with_extra_groups_recomputes_a_wider_mask`,
+  `shares::acl::tests::for_preset_without_inherit_has_no_default_entries`,
+  `agent::shares::acl::tests::default_argv_uses_the_default_flag`,
+  `server::share_acl::tests::path_must_be_inside_the_share_root`)*
 - **FR-ACL-05** — An effective-access preview MUST state which layer it
   evaluates (dataset ACL, share access list, protocol identity) and MUST NOT
-  claim a live probe when it is a calculation. **[OPEN]**
+  claim a live probe when it is a calculation. The preview is a calculation over
+  the live ACL and the share's `validUsers`/`validGroups`; it lists each layer's
+  verdict and names the layer that decides the outcome (`share` is consulted
+  before `acl`). It deliberately does not evaluate SMB `create mask`/`acl_xattr`
+  or NFS `AUTH_SYS` identity differences, so it is labelled as a calculation.
+  *(acl tests:
+  `shares::acl::tests::effective_access_honours_the_mask_and_named_groups`,
+  `shares::acl::tests::effective_access_is_capped_by_the_mask`,
+  `shares::acl::tests::effective_access_named_user_entry_wins_over_groups`,
+  `server::share_acl::tests::share_allow_list_admits_a_named_group`,
+  `server::share_acl::tests::share_allow_list_denies_an_outsider`)*
 - **FR-ACL-06** — The system MUST provide a Samba ACL mapping that does not
   silently create two access models: if Windows ACLs are stored opaquely, the
   UI MUST say that SMB and NFS see different permissions, or the backend MUST

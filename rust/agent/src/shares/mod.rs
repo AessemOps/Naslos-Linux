@@ -4,11 +4,14 @@
 //! privileged half that writes them into the host layout. The serving
 //! containers watch the files and reload themselves.
 
+pub mod acl;
 pub mod config;
 pub mod folders;
 
+use crate::zfs::runner::Runner;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Where the Talos host filesystem is mounted into the agent pod.
 pub const DEFAULT_HOST_ROOT: &str = "/host";
@@ -57,13 +60,61 @@ pub struct Status {
 /// Applies share configuration on the host.
 pub struct SharesClient {
     host_root: PathBuf,
+    /// Runner for `zfs` (which lives in the Talos host root and is reached
+    /// through `chroot /host`).
+    zfs_runner: Option<Arc<dyn Runner>>,
+    /// Runner for the bundled `getfacl`/`setfacl`. These live in the agent
+    /// image, not the host, and act on the host `/var` the pod has bind-mounted,
+    /// so they run directly (no chroot).
+    acl_runner: Option<Arc<dyn Runner>>,
+    /// Runner for a recursive `setfacl`, with a deadline long enough not to
+    /// kill a large tree mid-write.
+    recursive_acl_runner: Option<Arc<dyn Runner>>,
 }
 
 impl SharesClient {
     pub fn new(host_root: impl Into<PathBuf>) -> Self {
         Self {
             host_root: host_root.into(),
+            zfs_runner: None,
+            acl_runner: None,
+            recursive_acl_runner: None,
         }
+    }
+
+    /// Attach the runner used for `zfs` (the host root `chroot` runner).
+    pub fn with_runner(mut self, runner: Arc<dyn Runner>) -> Self {
+        self.zfs_runner = Some(runner);
+        self
+    }
+
+    /// Attach the direct runner used for the bundled `getfacl`/`setfacl`.
+    pub fn with_acl_runner(mut self, runner: Arc<dyn Runner>) -> Self {
+        self.acl_runner = Some(runner);
+        self
+    }
+
+    /// Attach the long-deadline runner used for a recursive `setfacl`.
+    pub fn with_recursive_acl_runner(mut self, runner: Arc<dyn Runner>) -> Self {
+        self.recursive_acl_runner = Some(runner);
+        self
+    }
+
+    /// The configured `zfs` runner, if any.
+    fn zfs_runner(&self) -> Option<Arc<dyn Runner>> {
+        self.zfs_runner.clone()
+    }
+
+    /// The configured ACL-tool runner, if any.
+    fn acl_runner(&self) -> Option<Arc<dyn Runner>> {
+        self.acl_runner.clone()
+    }
+
+    /// The recursive ACL writer runner, falling back to the plain ACL runner.
+    fn recursive_acl_runner(&self) -> Option<Arc<dyn Runner>> {
+        self.recursive_acl_runner
+            .clone()
+            .or_else(|| self.acl_runner.clone())
     }
 
     /// `HostPath` for an in-host path.

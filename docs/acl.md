@@ -1,10 +1,15 @@
-# Access control (ACL) — decision spike
+# Access control (ACL) — decision record and editor
 
-**Status:** decision record for P0-4 of the TrueNAS parity backlog.
+**Status:** decision record for P0-4 of the TrueNAS parity backlog, plus the
+shipped POSIX ACL editor (FR-ACL-03/04/05).
 **Scope:** dataset and share permissions on Naslos.
-**Implementation today:** a pure preset and lockout-guard module
-(`rust/api/src/shares/acl.rs`). The editor, inheritance, effective-access
-preview, Samba/Windows ACL mapping, NFSv4 datasets and migration are **[OPEN]**.
+**Implementation today:** the preset and lockout-guard model in
+`rust/api/src/shares/acl.rs`, the API orchestration in
+`rust/api/src/server/share_acl.rs`, the host ACL read/write path in
+`rust/agent/src/shares/acl.rs`, and the share-page editor
+`ui/src/lib/components/ShareAclEditor.svelte`. Samba/Windows ACL mapping
+(FR-ACL-06), NFSv4 datasets (FR-ACL-07) and migration (FR-ACL-08) remain
+**[OPEN]**.
 
 This document answers one question before any editor is built:
 
@@ -26,7 +31,8 @@ NFSv4 deferred to a separate decision with its own migration tooling**.
 | SMB | Samba, `security = user`, `map to guest = Never`; sessions use the LDAP user's POSIX identity mirrored through `extrausers`; no `force user`; `create mask = 0660`, `directory mask = 0770`; `vfs objects = fruit streams_xattr` | `rust/api/src/shares/render.rs`, `samba/image/` |
 | NFS | NFS-Ganesha (userspace), NFSv4/TCP, `SecType = sys` (AUTH_SYS), `Root_Squash` unless a share opts out; no Kerberos | `rust/api/src/shares/render.rs`, `docs/shares.md` |
 | Share access | Per-share `validUsers`, `validGroups` (`@group`), `allowedHosts`, `readOnly`, `timeMachine` | `docs/shares.md` |
-| ACL editor | **None.** No API route, no UI page, no `setfacl`/`getfacl` call | this repo |
+| ACL editor | Read + preset write through the agent; UI on the share page (FR-ACL-03/04/05) | `rust/api/src/server/share_acl.rs`, `rust/agent/src/shares/acl.rs`, `ui/src/lib/components/ShareAclEditor.svelte` |
+| ACL tools | `getfacl`/`setfacl` bundled in the agent image (`acl` package) | `agent/Dockerfile.rust` |
 
 **FR-STO-01 remains pinned:** every pool is created with
 `acltype=posixacl`, and changing that default is explicitly out of scope for
@@ -48,10 +54,20 @@ client request
   └─ filesystem state   ZFS acltype/aclmode/aclinherit, setgid, umask/masks
 ```
 
-The guarded identity in the shipped module is the **platform service
-identity** (API `65532` with gid `10000`, app workloads `10001:10000`), not
-root and not an interactive SMB user. Root bypasses DAC checks, so it is not a
-meaningful subject for a lockout guard.
+The guarded identity is the **share serving identity** `10001:10000` (share and
+app workloads run with that ownership), not root and not an interactive SMB
+user. Root bypasses DAC checks, so it is not a meaningful subject for a lockout
+guard. The API process (`65532:65532`) is deliberately **not** guarded as a
+serving identity: it does not serve SMB or NFS. It does `stat` share paths
+directly for validation (`require_share_path_exist`) with `gid 10000` as a
+supplemental group, and it reads/writes ACLs only through the agent. For a
+folder whose owning group is `10000` (the normal share/app case) the API's
+`stat` is decided by the group class, so `group-read`/`group-write` keep it
+working. The caveat is a folder whose owning **group is not 10000**: there the
+API falls through to `other::`, and a preset that leaves `other::---`
+(`private`, `group-read`, `group-write`) can break that validation stat for
+nested paths. That is a limitation of not guarding the API identity, not a
+lockout of a serving identity.
 
 ## 3. Option A — POSIX ACL editor on today's datasets
 
@@ -286,34 +302,75 @@ turning every existing dataset into a migration project. It also leaves the
 door open for Windows-fidelity ACLs once the identity and backup layers can
 carry them.
 
-## 7. What shipped in this slice
+Phases 1-4 shipped in the POSIX ACL editor slice (see §7): the delegate read
+path, preset writes through the agent, directory inheritance and the layered
+effective-access preview are live; FR-ACL-06..09 stay open.
 
-- `rust/api/src/shares/acl.rs`:
-  - the four-preset allow-list and stable wire names;
-  - POSIX mode bits and typed base entries (`u::`, `g::`, `o::`, `m::`);
-  - owner/group/other effective-permission resolution, including supplementary
-    groups;
-  - `validate_for_service_account`, which refuses a preset that would remove
-    the required access (`r-x` for read-only, `rwx` for read-write);
-  - unit tests for modes, entries, name round-trips, no world-write, class
-    resolution and lockout refusal.
-- `docs/spec.md` — new `FR-ACL` group with inline test references.
-- This decision record.
+## 7. What shipped
 
-Nothing in this slice reads or writes a live ACL, constructs a `setfacl`
-command, changes a dataset property or alters FR-STO-01.
+### 7.1 The model (`rust/api/src/shares/acl.rs`)
+
+- the four-preset allow-list and stable wire names;
+- POSIX mode bits and typed base entries (`u::`, `g::`, `o::`, `m::`);
+- `AclEntrySet`: a preset plus optional named group gids, with the ACL mask
+  recomputed as the group-class union; `validate()` rejects a named user, a
+  reserved gid, a mask narrower than the group class, or classes that do not
+  match the preset;
+- `parse_getfacl`, which parses `getfacl -p -n` output strictly (numeric ids
+  only, `rwx` fields only) and `infer_preset`;
+- effective-permission resolution with mask capping and named-user/named-group
+  precedence, and `validate_for_service_account` (FR-ACL-02);
+- unit tests for parsing, masks, preset inference, effective access and lockout
+  refusal.
+
+### 7.2 The agent (`rust/agent/src/shares/acl.rs`)
+
+- `read_acl`: `getfacl -p -n --absolute-names`, `stat` mode/directory flag, and
+  the dataset's `acltype`/`xattr` from `zfs get`;
+- `write_acl`: `setfacl --set` for access entries and `setfacl --default --set`
+  for default entries, `-R -P` only for a directory when recursive (never
+  following symlinks);
+- path confinement under `/var/mnt` with `.`/`..` cleaning and a symlink
+  refusal; argv-only execution; numeric tags only;
+- a ZFS `acltype=posixacl` + `xattr=sa` check that refuses a write on a dataset
+  that would ignore the ACL, with a clear error;
+- the `acl` package (getfacl/setfacl + libacl + musl loader) is bundled in the
+  agent image;
+- unit tests for parsing, argv builders (access, default, recursive, `--`
+  terminator), path confinement and the property check.
+
+### 7.3 The API (`rust/api/src/server/share_acl.rs`)
+
+- `GET`/`PUT /api/shares/{name}/acl`, `GET`/`PUT /api/shares/acl`,
+  `GET /api/shares/acl/presets`, `POST /api/shares/{name}/acl/preview`;
+- LDAP group names resolve to numeric gids before the request leaves the API;
+- the service-account guard runs before the agent is contacted, using the
+  share's `readOnly` flag to pick `r-x` vs `rwx`;
+- a recursive apply requires `confirm_path == path`;
+- a `shares.acl.set` audit event is recorded through the existing hash chain;
+- the preview reports `share` and `acl` layers and which one decides, and says
+  it is a calculation (FR-ACL-05).
+
+### 7.4 The UI (`ui/src/lib/components/ShareAclEditor.svelte`)
+
+- a "Permissions" action on each share card opens the editor;
+- current access/default ACLs, owner/group/mode/acltype/xattr, inferred preset
+  (`custom` when none matches) and extra groups;
+- the four-preset picker, an LDAP group picker, an inheritance toggle and a
+  recursive toggle with a typed confirmation of the target path;
+- a user preview showing the share vs ACL layer verdicts and the deciding layer.
+
+Nothing in this slice flips `acltype`, changes FR-STO-01, enables Samba's ACL
+backend, or adds a dry-run; those remain FR-ACL-06..09.
 
 ## 8. Remaining [OPEN] work
 
 | Requirement | Remaining work |
 | --- | --- |
-| FR-ACL-03 | Editor UI/API: owner, group, preset, dataset/folder scope |
-| FR-ACL-04 | Default ACLs and inheritance, including recursive apply |
-| FR-ACL-05 | Effective-access preview across dataset ACL, share gate and protocol identity |
 | FR-ACL-06 | Samba ACL backend, masks and Windows ACL mapping |
 | FR-ACL-07 | NFSv4 dataset option, Ganesha ACL support and the six-point spike above |
 | FR-ACL-08 | Migration/conversion tooling, mixed-tree handling and rollback |
-| FR-ACL-09 | Live write path through the agent, audit, dry-run and lockout recovery |
+| FR-ACL-09 | Dry-run preview and a rehearsed service-account lockout recovery drill (the write path, validation and audit landed with FR-ACL-03) |
 
 ## 9. References
 
@@ -321,4 +378,7 @@ command, changes a dataset property or alters FR-STO-01.
 - `docs/shares.md` — share model, Samba/NFS rendering, identity mirror.
 - `docs/storage-zfs.md` — pool creation and dataset defaults.
 - `docs/app-catalog.md` — dataset ownership and app gid expectations.
-- `rust/api/src/shares/acl.rs` — the shipped preset module.
+- `rust/api/src/shares/acl.rs` — the shipped preset/entry model.
+- `rust/api/src/server/share_acl.rs` — the ACL API routes.
+- `rust/agent/src/shares/acl.rs` — the host read/write path.
+- `ui/src/lib/components/ShareAclEditor.svelte` — the editor.

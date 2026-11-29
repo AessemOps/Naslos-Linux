@@ -86,6 +86,14 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   [docs/nfsv3.md](docs/nfsv3.md)).
 - **Shadow copies and auditing.** Per-share SMB previous versions come from ZFS
   snapshots, and optional `full_audit` logging records share operations.
+- **POSIX ACL permissions editor.** A share-page editor shows the live
+  owner/group/mode and access/default ACLs, applies one of four allow-listed
+  presets (`private`, `group-read`, `group-write`, `public-read`) with optional
+  LDAP groups, directory inheritance and a confirmed recursive apply, and
+  previews a user's effective access with the share-level and filesystem-ACL
+  layers named. Writes go through the privileged agent (`getfacl`/`setfacl`),
+  are refused unless the dataset is `acltype=posixacl`, enforce the
+  service-account lockout guard, and are audited (see [docs/acl.md](docs/acl.md)).
 - **Single sign-on.** Authelia over OpenLDAP with 2FA for `naslos_admins`, and
   Samba password sync so the same account works on the web and on the network
   (see [docs/identity-sso.md](docs/identity-sso.md)).

@@ -5,6 +5,7 @@
   import Button from '$lib/components/Button.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
+  import ShareAclEditor from '$lib/components/ShareAclEditor.svelte';
   import ShareForm from '$lib/components/ShareForm.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
   import { confirmAction } from '$lib/stores/confirm';
@@ -30,6 +31,8 @@
   let actionError = '';
   let showForm = false;
   let editingShare: Share | null = null;
+  // The share whose ACL editor is open (FR-ACL-03).
+  let aclShare: Share | null = null;
   // The host the operator reached the NAS on. SMB is served by a hostNetwork
   // pod on the same node, so this is also the SMB server address. Resolved in
   // onMount because it reads `window` (this component is pre-rendered).
@@ -222,6 +225,7 @@
             {/if}
           </div>
           <div class="flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" on:click={() => (aclShare = share)}>Permissions</Button>
             <Button size="sm" variant="secondary" on:click={() => editShare(share)}>Edit</Button>
             <Button
               size="sm"
@@ -236,6 +240,16 @@
     </div>
   </AsyncState>
 </div>
+
+{#if aclShare}
+  <ShareAclEditor
+    share={aclShare.name}
+    onClose={() => {
+      aclShare = null;
+      loadShares();
+    }}
+  />
+{/if}
 
 {#if showForm}
   <ShareForm
