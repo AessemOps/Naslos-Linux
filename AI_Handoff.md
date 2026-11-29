@@ -139,7 +139,7 @@ retrying or using the browser path worked around it. Worth watching.
   | ACL editor (FR-ACL-03/04/05) | FAIL on 0.7.72 (`acltype` reported as `posix`, #306) → PASS on 0.7.73 for preset, numeric access+default entries, recursive apply with confirmation, inheritance, effective-access preview and the FR-ACL-02 service-account guard; a file whose mask narrows its group entries could not be opened (`#effective:` getfacl suffix) → fixed in #308, unreleased |
   | VM TPM 2.0 + disk import/export (FR-VMT-13/14) | PASS |
   | Windows 11 (UEFI + Secure Boot + TPM, NAT) from the ISO in `/var/mnt/Data/vms/isos/` | PASS: Setup passed the hardware check and reached "Installing Windows 11"; VM deleted, ISO kept |
-  | Full Playwright, clean run on 0.7.73 | 125 passed / 3 failed / 23 skipped (2.6 min); the 3 failures (Chromium's untrusted-certificate diagnostic on the PWA worker fetch, the offline-fallback spec without an active worker, a duplicate "Virtual Machines" heading) → fixed in #309, unreleased |
+  | Full Playwright, clean run on 0.7.73 | 125 passed / 3 failed / 23 skipped (2.6 min); the 3 failures (Chromium's untrusted-certificate diagnostic on the PWA worker fetch, the offline-fallback spec without an active worker, a heading locator whose default substring match also hit the "No virtual machines yet" `<h2>`; the page has one `<h1>`) → fixed in #309, unreleased |
 
   Two earlier full runs (113 failed) were harness-induced: the drill's own
   scripted logins tripped Authelia's TOTP rate limit and the shared
