@@ -8,6 +8,10 @@
  * offline page when the network fails; the SPA shell (index.html) is never
  * cached because it is no-cache and its hashed assets change on upgrade.
  *
+ * Content-hashed /_app/immutable/ assets are cache-first (a name never changes
+ * content). The manifest, icons and logo are network-first with a cached
+ * fallback, so the nginx no-cache revalidation reaches installed clients.
+ *
  * Bump CACHE_NAME when the precached files below change so activate() can
  * discard the previous generation.
  */
@@ -26,15 +30,26 @@ const PRECACHE_URLS = [
   '/favicon.png'
 ];
 
+function isCacheable(response) {
+  if (!response.ok || response.redirected || response.type !== 'basic') return false;
+  // The SPA fallback is HTML served at a missing asset path, so it must never
+  // be stored as a shell asset. The offline page is intentionally HTML and is
+  // handled separately.
+  const type = response.headers.get('content-type') || '';
+  return !type.includes('text/html');
+}
+
 async function precache(cache, url) {
   try {
     // A redirect means the request left the static shell (for example an
-    // Authelia login page), and an HTML body at an asset URL is the SPA
-    // fallback; neither belongs in the cache.
+    // Authelia login page). The offline page is HTML by design, so it is the
+    // one precached URL that may carry text/html.
     const response = await fetch(new Request(url, { cache: 'reload', redirect: 'error' }));
-    if (!response.ok || response.type !== 'basic') return;
-    const type = response.headers.get('content-type') || '';
-    if (type.includes('text/html')) return;
+    if (url === OFFLINE_URL) {
+      if (!response.ok || response.redirected || response.type !== 'basic') return;
+    } else if (!isCacheable(response)) {
+      return;
+    }
     await cache.put(url, response);
   } catch {
     // One unavailable asset must not fail the install (and keep the worker
@@ -82,19 +97,24 @@ function isGatedPath(pathname) {
   );
 }
 
-// Same-origin static shell only. /_app/immutable/ is content-hashed, the icons
-// and manifest are tiny, and @fontsource emits its woff2 files under
+// Content-hashed assets: a name never changes content, so a cached response is
+// correct forever. @fontsource emits its woff2 files under
 // /_app/immutable/assets/.
-function isShellAsset(request, url) {
+function isImmutableAsset(request, url) {
+  if (url.origin !== self.location.origin) return false;
+  return url.pathname.startsWith('/_app/immutable/') || request.destination === 'font';
+}
+
+// Small mutable shell files: nginx marks them no-cache, so revalidate online
+// and fall back to the cached copy only when the network fails.
+function isMutableShellAsset(url) {
   if (url.origin !== self.location.origin) return false;
   return (
-    url.pathname.startsWith('/_app/immutable/') ||
     url.pathname.startsWith('/icons/') ||
     url.pathname === '/manifest.webmanifest' ||
     url.pathname === '/apple-touch-icon.png' ||
     url.pathname === '/logo.png' ||
-    url.pathname === '/favicon.png' ||
-    request.destination === 'font'
+    url.pathname === '/favicon.png'
   );
 }
 
@@ -120,19 +140,27 @@ async function cacheFirst(request) {
   if (cached) return cached;
 
   const response = await fetch(request);
-  // Only store complete same-origin responses; an opaque, redirected or
-  // error response, or the SPA fallback HTML, would poison the shell until the
-  // next cache version bump.
-  const type = response.headers.get('content-type') || '';
-  if (
-    response.ok &&
-    !response.redirected &&
-    response.type === 'basic' &&
-    !type.includes('text/html')
-  ) {
+  // Only store complete same-origin responses; an opaque, redirected or error
+  // response, or the SPA fallback HTML, would poison the shell.
+  if (isCacheable(response)) {
     cache.put(request, response.clone()).catch(() => {});
   }
   return response;
+}
+
+async function networkFirstAsset(request) {
+  const cache = await caches.open(CACHE_NAME);
+  try {
+    const response = await fetch(request);
+    if (isCacheable(response)) {
+      cache.put(request, response.clone()).catch(() => {});
+    }
+    return response;
+  } catch (error) {
+    const cached = await cache.match(request);
+    if (cached) return cached;
+    throw error;
+  }
 }
 
 self.addEventListener('fetch', (event) => {
@@ -148,7 +176,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (isShellAsset(request, url)) {
+  if (isImmutableAsset(request, url)) {
     event.respondWith(cacheFirst(request));
+    return;
+  }
+
+  if (isMutableShellAsset(url)) {
+    event.respondWith(networkFirstAsset(request));
   }
 });

@@ -85,10 +85,12 @@ and same-origin:
   `apple-mobile-web-app-*` metadata.
 - `ui/static/sw.js` is hand-written (no build plugin). It precaches only the
   shell files and caches only same-origin `/_app/immutable/`, icons, manifest,
-  logo and font requests. It never intercepts `/api`, `/authelia`, `/traefik`,
-  `/mcp`, non-GET or cross-origin requests, never caches navigation responses,
-  and uses network-first navigation with `ui/static/offline.html` only when the
-  network fails.
+  logo and font requests. Hashed immutable assets are cache-first, while the
+  manifest, icons and logo are network-first with a cached fallback so the
+  nginx no-cache revalidation reaches installed clients. It never intercepts
+  `/api`, `/authelia`, `/traefik`, `/mcp`, non-GET or cross-origin requests,
+  never caches navigation responses, and uses network-first navigation with
+  `ui/static/offline.html` only when the network fails.
 - Registration happens in `+layout.svelte` on mount and only when
   `import.meta.env.PROD` is set, so the dev server and HMR are unaffected. A
   registration failure is silent.

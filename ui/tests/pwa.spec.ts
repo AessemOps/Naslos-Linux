@@ -112,6 +112,35 @@ test('declares the manifest and Apple install metadata', async ({ page }) => {
   expect(appleIcon.headers()['content-type']).toContain('image/png');
 });
 
+test('falls back to the cached offline page when a navigation fails', async ({
+  page,
+  context
+}) => {
+  await page.goto('/');
+
+  // Wait until the worker is active and controlling this page; only then does
+  // the navigation fetch handler run.
+  await page.waitForFunction(
+    async () => {
+      if (!('serviceWorker' in navigator)) return false;
+      const registration = await navigator.serviceWorker.ready;
+      return Boolean(registration.active) && Boolean(navigator.serviceWorker.controller);
+    },
+    undefined,
+    { timeout: 15_000 }
+  );
+
+  await context.setOffline(true);
+  try {
+    // A non-gated path: the SW tries the network, fails, and must return the
+    // precached offline page rather than a bare 503 or the browser error page.
+    await page.goto('/pwa-offline-check', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('heading', { name: 'You are offline' })).toBeVisible();
+  } finally {
+    await context.setOffline(false);
+  }
+});
+
 test('the sidebar install affordance follows the install lifecycle', async ({ page }) => {
   await page.goto('/');
   const button = page.getByRole('button', { name: 'Install app' });
