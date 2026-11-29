@@ -270,15 +270,31 @@ device: virtio-net-pci,netdev=net0,mac=<stable name-derived MAC>
 
 ### 5.2 vmd creates the tap itself, QEMU gets `-netdev tap` + `vhost=on`
 
-- vmd (root, NET_ADMIN) opens `/dev/net/tun`, `TUNSETIFF` a
-  `naslos-tap-<vm>` device with the guest's MAC, `ip link set master br0`, then
-  passes `-netdev tap,fd=N,ifname=naslos-tap-<vm>,script=no,downscript=no,vhost=on`.
-- Advantages: vhost-net, no helper, no `/etc/qemu/bridge.conf`, tap name visible
-  for debugging.
+- vmd (root, NET_ADMIN) opens `/dev/net/tun`, `TUNSETIFF` a tap, attaches it to
+  the bridge, then passes it to QEMU by fd:
+  `-netdev tap,fd=N,ifname=<tap>,script=no,downscript=no,vhost=on`
+  paired with the existing `-device virtio-net-pci,netdev=net0,mac=<stable MAC>`.
+- **The tap name must fit `IFNAMSIZ` (16 bytes including the NUL terminator, so
+  15 usable characters).** It is derived from the VM name, never built by
+  concatenation: `nt-` plus the first 12 lowercase hex characters of
+  `sha256(vm name)` — exactly 15 characters, bounded, and collision-resistant
+  for any DNS-1123 name up to 63 characters. A `naslos-tap-<vm>` prefix would
+  leave 4 characters for the name, so `chromium-1` and `chromium-2` would both
+  truncate to `naslos-tap-chro`: the second `TUNSETIFF` fails or the VM attaches
+  to the wrong device. The name is a debugging label only (see next point), so a
+  short opaque form costs nothing. Omitting `ifname` and letting QEMU choose a
+  `tapN` also works, but then the tap is not identifiable per VM in
+  `bridge link show`.
+- **The guest MAC lives on the `-device`, not on the tap.** QEMU's virtio-net
+  device presents the stable MAC to the guest over the fd; the tap's own address
+  is irrelevant to guest traffic. Setting the MAC on the tap (the macvtap
+  mistake) is neither needed nor wanted here: a host-side filter keyed to the
+  tap's MAC is exactly what dropped unicast in the removed draft.
+- Advantages: vhost-net, no helper, no `/etc/qemu/bridge.conf`, a stable tap name
+  visible for debugging.
 - Cost: netlink code in the supervisor (new unsafe-ish surface in the one process
-  we treat as the trusted QEMU parent), and the "stable MAC on the tap" bug that
-  sank the removed macvtap draft has to be avoided by construction.
-  `docs/spec.md` FR-VMT-04 already forbids reviving that path unchanged.
+  we treat as the trusted QEMU parent). `docs/spec.md` FR-VMT-04 already forbids
+  reviving the macvtap path unchanged.
 - This is the right Phase-4 optimisation **only if** the drill shows the helper
   path is too slow. Do not start here.
 
@@ -523,8 +539,10 @@ pub struct NetSpec {
 
 Validation (mirrors `validate_vm` at `rust/vmd/src/model.rs:243`):
 
-- `mode: lan` **requires** `nic`; `mode: nat` **forbids** `nic` (or ignores it —
-  prefer forbidding, so a stale field cannot silently change meaning).
+- `mode: lan` **requires** `nic`. `mode: nat` **forbids** `nic`: a request that
+  carries one is rejected (`422`), not silently ignored, and a mode switch to
+  `nat` clears the stored `nic`. Forbidding rather than ignoring is what stops a
+  leftover value from meaning nothing today and a bridge tomorrow.
 - `mode: lan` with non-empty `forwards` → `422` ("port forwards are not
   available in LAN mode; the guest listens on its own LAN address").
 - `nic` must be in the supervisor's allow-list *and* present as a bridge link
@@ -657,8 +675,9 @@ whether the guest OS will install.
    `br0 … bridge … up`; the member shows no address of its own (option C) or the
    VLAN member is present (option B).
 3. **The tap is on the bridge.** With the VM running:
-   `bridge link show` (from a privileged pod) lists `naslos-tap-*`/`tap*` on
-   `br0`, and the guest MAC appears in `bridge fdb show dev br0`.
+   `bridge link show` (from a privileged pod) lists the VM's `nt-<12 hex>` tap
+   (or `tap*` when QEMU chose the name) on `br0`, and the guest MAC appears in
+   `bridge fdb show dev br0`.
 4. **The guest gets a DHCP lease from the LAN router.** The router's lease table
    shows the VM's name-derived MAC with an address in the LAN scope; inside the
    guest, `ip addr` / `ipconfig` shows that address, the LAN gateway and a
@@ -753,7 +772,10 @@ argv) and removes the assumption that the node's address must move.
 > modify or delete host links). In `lan` mode the record MUST carry `net.nic`
 > naming a bridge on the supervisor's configured allow-list, port forwards MUST
 > be rejected (`422`), and the supervisor MUST refuse a bridge that is not in the
-> allow-list or does not exist as a bridge link (`409`). The guest's stable
+> allow-list or does not exist as a bridge link (`409`). In `nat` mode the record
+> MUST NOT carry `net.nic`: a request that does is rejected (`422`), and a switch
+> back to `nat` clears the stored value, so an optional field can never be inert
+> in one mode and meaningful in the other. The guest's stable
 > name-derived MAC MUST be preserved in both modes. A `lan` VM is a peer of the
 > physical network: the UI MUST warn that it is outside Traefik/Authelia, that it
 > can reach other LAN hosts, and that any hostNetwork listener on the node is
@@ -777,12 +799,15 @@ argv) and removes the assumption that the node's address must move.
 > deny-by-default mechanism whose allowed bridge set is fixed at configure time
 > (not taken from the API request): QEMU's bridge backend with
 > `qemu-bridge-helper` and a root-owned `bridge.conf` naming only the configured
-> bridges, or an equivalent that creates the tap itself with the guest's stable
-> MAC before attach. The bridge name MUST be validated (length, character set,
-> no path separators) and MUST match the allow-list before it reaches any
-> process argument. The pod MUST remain `privileged` in the privileged workload
-> namespace; LAN mode MUST NOT add host PID/IPC, a service-account token or any
-> port/Service on the LAN.
+> bridges, or an equivalent that creates the tap itself and passes it to QEMU by
+> fd. The guest's stable MAC MUST be presented by the QEMU device; a host-side
+> tap MAC MUST NOT be used as the guest's identity. A tap name the supervisor
+> chooses MUST be at most 15 characters, derived from the VM name by a bounded
+> function (not by concatenating it), and MUST be unique across VMs. The bridge
+> name MUST be validated (length, character set, no path separators) and MUST
+> match the allow-list before it reaches any process argument. The pod MUST
+> remain `privileged` in the privileged workload namespace; LAN mode MUST NOT add
+> host PID/IPC, a service-account token or any port/Service on the LAN.
 >
 > **FR-VMT-04c** — When the bridge is the node's management uplink, the change
 > MUST be delivered as a machine-config patch that (a) removes the legacy
