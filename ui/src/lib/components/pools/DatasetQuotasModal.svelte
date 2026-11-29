@@ -156,6 +156,7 @@
       size="sm"
       on:click={() => {
         space = 'user';
+        name = '';
         formError = '';
       }}
     >
@@ -166,6 +167,7 @@
       size="sm"
       on:click={() => {
         space = 'group';
+        name = '';
         formError = '';
       }}
     >

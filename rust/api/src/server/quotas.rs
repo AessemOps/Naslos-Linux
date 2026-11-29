@@ -113,12 +113,12 @@ pub fn validate_quota_id(id: u32) -> Result<(), String> {
 #[derive(Debug, Clone, Default)]
 pub struct IdentityIndex {
     /// uid -> name (unique; a duplicate is refused).
-    pub users: HashMap<i32, String>,
+    pub users: HashMap<u32, String>,
     /// gid -> display name (the first name wins a hash collision).
-    pub groups: HashMap<i32, String>,
+    pub groups: HashMap<u32, String>,
     /// lowercased group name -> gid, so every member of a collision still
     /// resolves to the shared numeric gid.
-    pub group_names: HashMap<String, i32>,
+    pub group_names: HashMap<String, u32>,
 }
 
 impl IdentityIndex {
@@ -129,7 +129,7 @@ impl IdentityIndex {
     /// the group name, so two names can collide: the first name keeps the id
     /// and the later collision is logged rather than blocking the page, because
     /// on the node the two names really do share one numeric quota anyway.
-    pub fn new(users: &[(String, i32)], groups: &[(String, i32)]) -> Result<Self, String> {
+    pub fn new(users: &[(String, u32)], groups: &[(String, u32)]) -> Result<Self, String> {
         let mut index = Self::default();
         for (name, id) in users {
             if let Some(previous) = index.users.insert(*id, name.clone()) {
@@ -165,8 +165,8 @@ impl IdentityIndex {
                 .users
                 .iter()
                 .find(|(_, value)| value.to_lowercase() == wanted)
-                .map(|(id, _)| *id as u32),
-            QuotaKind::Group => self.group_names.get(&wanted).map(|id| *id as u32),
+                .map(|(id, _)| *id),
+            QuotaKind::Group => self.group_names.get(&wanted).copied(),
         }
     }
 
@@ -176,7 +176,7 @@ impl IdentityIndex {
             QuotaKind::User => &self.users,
             QuotaKind::Group => &self.groups,
         };
-        table.get(&(id as i32)).cloned()
+        table.get(&id).cloned()
     }
 }
 
@@ -283,9 +283,9 @@ async fn identity_index(state: &AppState) -> Result<IdentityIndex, Response> {
             serde_json::json!({ "error": format!("reading directory groups: {e}") }),
         )
     })?;
-    let group_gids: Vec<(String, i32)> = groups
+    let group_gids: Vec<(String, u32)> = groups
         .iter()
-        .map(|g| (g.cn.clone(), crate::shares::group_gid(&g.cn)))
+        .map(|g| (g.cn.clone(), crate::shares::group_gid(&g.cn) as u32))
         .collect();
     IdentityIndex::new(&people, &group_gids).map_err(|e| bad_request(&e))
 }
@@ -329,6 +329,9 @@ pub async fn quotas_get(
         .unwrap_or_default();
     if let Err(e) = crate::server::zfs::validate_dataset_path(&dataset) {
         return bad_request(&e);
+    }
+    if let Err(resp) = require_filesystem_datasets(&state, &dataset).await {
+        return resp;
     }
     let client = match state.agent.clone() {
         Some(client) => client,

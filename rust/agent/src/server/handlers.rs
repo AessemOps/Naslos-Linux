@@ -1243,7 +1243,8 @@ struct QuotaMutationRequest {
     /// Numeric POSIX id. Names are resolved by the API, never here.
     #[serde(default)]
     id: u32,
-    /// Exact quota in bytes; omitted/`null` clears the quota.
+    /// Exact quota in bytes. Omitted, `null` or `0` is refused; clear a quota
+    /// with DELETE instead.
     #[serde(default)]
     bytes: Option<u64>,
 }
@@ -1335,6 +1336,11 @@ pub async fn quotas_delete(
         ),
         Err(e) => write_client_error(&e),
     }
+}
+
+/// `/api/v1/quotas/` (empty dataset segment).
+pub async fn quotas_empty() -> Response {
+    write_error(StatusCode::BAD_REQUEST, "dataset is required")
 }
 
 pub async fn zfs_snapshots(
