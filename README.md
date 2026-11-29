@@ -69,6 +69,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   [docs/cloud-backup.md](docs/cloud-backup.md)).
 - **Disk health.** Per-disk SMART (read-only, standby-safe) plus ZFS vdev state
   and error counters, with temperature and wear threshold alerts.
+- **Per-user and per-group quotas.** Limit how much a directory user or group
+  can store in a dataset from the pool page, listing per-id usage and setting or
+  clearing a quota. Talos has no NSS/LDAP, so quotas are stored and read by
+  numeric uid/gid and the API resolves directory names for you (FR-QUO).
 
 ### Sharing and identity
 

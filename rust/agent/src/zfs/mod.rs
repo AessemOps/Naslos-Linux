@@ -7,6 +7,7 @@ pub mod dataset;
 pub mod devices;
 pub mod encryption;
 pub mod operations;
+pub mod quota;
 pub mod runner;
 pub mod smart;
 pub mod types;

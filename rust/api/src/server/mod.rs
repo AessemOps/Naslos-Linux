@@ -26,6 +26,7 @@ pub mod network;
 pub mod notifications;
 pub mod pods;
 pub mod providers;
+pub mod quotas;
 pub mod replication;
 pub mod reports;
 pub mod shares;
@@ -189,6 +190,15 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route("/api/datasets/keystatus", get(zfs::datasets_keystatus_get))
         .route("/api/datasets/unlock", post(zfs::datasets_unlock_post))
         .route("/api/datasets/lock", post(zfs::datasets_lock_post))
+        // Per-user / per-group quotas (FR-QUO). The dataset travels in the
+        // query/body (like `/api/datasets/keystatus?name=`): the owner router's
+        // `/api/{*rest}` fallback shadows a second catch-all path.
+        .route(
+            "/api/datasets/quotas",
+            get(quotas::quotas_get)
+                .put(quotas::quotas_put)
+                .delete(quotas::quotas_delete),
+        )
         .route(
             "/api/zvols",
             get(zfs::zvols_get)
@@ -668,6 +678,15 @@ mod tests {
             (
                 axum::http::Method::GET,
                 "/api/reports/series?range=24h".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/datasets/quotas?dataset=tank%2Fdata".to_string(),
+            ),
+            (axum::http::Method::PUT, "/api/datasets/quotas".to_string()),
+            (
+                axum::http::Method::DELETE,
+                "/api/datasets/quotas?dataset=tank%2Fdata&kind=user&name=mcp-probe".to_string(),
             ),
         ] {
             out.push((method, path));

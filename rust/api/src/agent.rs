@@ -149,6 +149,29 @@ impl EncryptionStatus {
     }
 }
 
+/// One POSIX id's usage and quota, as the agent reports it (FR-QUO). Ids are
+/// numeric because neither the agent nor the node has NSS/LDAP resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaEntry {
+    #[serde(default)]
+    pub id: u32,
+    #[serde(default, rename = "usedBytes")]
+    pub used_bytes: u64,
+    #[serde(default, rename = "quotaBytes")]
+    pub quota_bytes: Option<u64>,
+}
+
+/// The agent's quota listing for one dataset: user and group spaces.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DatasetQuotas {
+    #[serde(default)]
+    pub dataset: String,
+    #[serde(default)]
+    pub users: Vec<QuotaEntry>,
+    #[serde(default)]
+    pub groups: Vec<QuotaEntry>,
+}
+
 /// A ZFS zvol (mirrors the agent's `Zvol` JSON shape).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Zvol {
@@ -729,6 +752,48 @@ impl Client {
         }
         self.do_empty(self.mutation_request(reqwest::Method::DELETE, &path))
             .await
+    }
+
+    // ---- Per-user / per-group quotas (FR-QUO) ---------------------------
+
+    /// Usage and quotas for both POSIX spaces of one dataset.
+    pub async fn list_quotas(&self, dataset: &str) -> Result<DatasetQuotas, AgentError> {
+        self.do_json(self.request(
+            reqwest::Method::GET,
+            &format!("/api/v1/quotas/{}", escape_dataset_path(dataset)),
+        ))
+        .await
+    }
+
+    /// Set a numeric quota (`bytes` must be > 0).
+    pub async fn set_quota(
+        &self,
+        dataset: &str,
+        kind: &str,
+        id: u32,
+        bytes: u64,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::PUT,
+                &format!("/api/v1/quotas/{}", escape_dataset_path(dataset)),
+            )
+            .json(&serde_json::json!({ "kind": kind, "id": id, "bytes": bytes })),
+        )
+        .await
+    }
+
+    /// Clear a numeric quota.
+    pub async fn clear_quota(&self, dataset: &str, kind: &str, id: u32) -> Result<(), AgentError> {
+        self.do_empty(self.mutation_request(
+            reqwest::Method::DELETE,
+            &format!(
+                "/api/v1/quotas/{}?kind={}&id={id}",
+                escape_dataset_path(dataset),
+                query_escape(kind)
+            ),
+        ))
+        .await
     }
 
     // ---- zvols ----------------------------------------------------------

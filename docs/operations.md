@@ -362,6 +362,35 @@ from two `/proc/stat` samples (a bounded delta) and reads frequency from
 - Per-core usage is a short delta (about 200 ms), not the since-boot average, so
   the bars move with current load.
 
+## Per-user and per-group quotas
+
+**Pools → \<pool\> → Datasets → Quotas** sets a storage limit for one directory
+user or group on one dataset (FR-QUO). The pool page lists the dataset's current
+per-id usage and quota, sets a new quota from a human size (`10G`, `512M`, or
+bytes), and clears one.
+
+- **Numeric ids only.** Talos and the agent have no NSS/LDAP name resolution,
+  so quotas are stored and read by numeric POSIX id (`userquota@<uid>`,
+  `groupquota@<gid>`, `zfs userspace`/`groupspace -Hp -n`). The API resolves the
+  directory name you pick to its `uidNumber` (users, from `ou=people`) or to the
+  node's stable per-name gid (groups) before it calls the agent, and maps ids
+  back to names for display. No name ever reaches a `zfs` argv.
+- **Refusals.** A quota cannot target root (`0`) or an id below `1000`, an
+  unknown name, an id that is not a current directory identity, a zvol, or an
+  empty/zero/fractional size. A group is a Naslos group (its gid is the same
+  `group_gid` hash the extrausers group file uses), not a fluid LDAP `posixGroup`.
+- **Stale ids.** If a user or group is deleted, its existing quota stays on the
+  dataset and is shown with `known:false` and a `user:<id>`/`group:<id>` label.
+  Clear it by numeric id (the Clear button uses the id, so it still works).
+- **Scope.** A user/group quota limits that identity's usage of the dataset; it
+  is independent of the dataset-level `quota` property (FR-STO-07). Clear a
+  quota to stop limiting new writes; existing data is never deleted. Object-count
+  quotas (`userobjquota`/`groupobjquota`) are not implemented (`[OPEN]`,
+  FR-QUO-07).
+- **Verify on the node** (from a privileged pod, never this workstation):
+  `zfs userspace -Hp -n -o type,name,used,quota <dataset>` should show the id
+  with the quota in bytes.
+
 ## Disk health
 
 **Disks → Disk Health** (`/disks/health`) shows every whole disk with its SMART
