@@ -450,7 +450,13 @@ supplemental group). A numeric header that does not parse is refused; a real
 root owner/group (`0`) is accepted. The write then records a `shares.acl.set`
 audit event.
 A write is refused with a clear error unless the dataset is
-`acltype=posixacl` with `xattr=sa`. A recursive apply runs `setfacl -R` with a
+`acltype=posix` with `xattr=sa` (OpenZFS stores and reports `posix`; the
+`posixacl` spelling is accepted as an input alias, and `noacl` is an alias for
+`off`). The response's `acltype` is the value `zfs` reported, so a supported
+dataset reads `"acltype": "posix"` with `aclSupported: true` and an empty
+`aclSupportError`; an `off`/`nfsv4` dataset or a non-`sa` `xattr` gives
+`aclSupported: false` and a message naming the offending property. A recursive
+apply runs `setfacl -R` with a
 six-hour deadline (the route has no total HTTP deadline), so a large tree is
 not cut off mid-write.
 

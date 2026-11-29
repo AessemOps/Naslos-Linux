@@ -13,7 +13,7 @@ shipped POSIX ACL editor (FR-ACL-03/04/05).
 
 This document answers one question before any editor is built:
 
-> Do we add a POSIX ACL editor on today's `acltype=posixacl` datasets, or move
+> Do we add a POSIX ACL editor on today's `acltype=posix` datasets, or move
 > SMB datasets to `acltype=nfsv4` and map Windows ACLs through Samba?
 
 The recommendation is at the end; the short version is **POSIX presets first,
@@ -23,7 +23,7 @@ NFSv4 deferred to a separate decision with its own migration tooling**.
 
 | Layer | What exists today | Where |
 | --- | --- | --- |
-| Pool defaults | `xattr=sa`, `compression=zstd`, `acltype=posixacl`, `atime=off`, … | `rust/agent/src/zfs/operations.rs` (`default_options`) |
+| Pool defaults | `xattr=sa`, `compression=zstd`, `acltype=posix`, `atime=off`, … | `rust/agent/src/zfs/operations.rs` (`default_options`) |
 | Dataset creation | A small safe property allow-list: `compression`, `quota`, `recordsize`, `atime`, `copies`, `readonly`. ACL properties are **not** settable through the API | `rust/agent/src/zfs/dataset.rs` |
 | Dataset ownership | Shared data model is owner `10001` and group `10000` (`admin:naslos_users`); app containers run with the same gid. Directory mode/`setgid` is **not** provisioned by dataset creation today | `docs/app-catalog.md`, `rust/agent/src/zfs/dataset.rs` |
 | API identity | Non-root `65532`, supplementary gid `10000`; mounts datasets read-only (list/stat only) | `charts/naslos/templates/api-deployment.yaml` |
@@ -34,10 +34,15 @@ NFSv4 deferred to a separate decision with its own migration tooling**.
 | ACL editor | Read + preset write through the agent; UI on the share page (FR-ACL-03/04/05) | `rust/api/src/server/share_acl.rs`, `rust/agent/src/shares/acl.rs`, `ui/src/lib/components/ShareAclEditor.svelte` |
 | ACL tools | `getfacl`/`setfacl` bundled in the agent image (`acl` package) | `agent/Dockerfile.rust` |
 
-**FR-STO-01 remains pinned:** every pool is created with
-`acltype=posixacl`, and changing that default is explicitly out of scope for
-this slice. A move to NFSv4 ACLs would need a new requirement and a migration
-plan, not a silent default flip.
+**FR-STO-01 remains pinned:** every pool is created with `acltype=posix`, and
+changing that default is explicitly out of scope for this slice. OpenZFS 2.x
+stores and reports the property as `posix`; `posixacl` is only an accepted
+input alias for `zfs set` (as `noacl` is for `off`). The agent parses the value
+through a typed `AclType { Off, Nfsv4, Posix }` whose parser accepts both
+spellings, so a dataset that reads back as `posix` is supported (the editor's
+`aclSupported` flag is true) and a dataset set with the `posixacl` alias is
+equally supported. A move to NFSv4 ACLs would need a new requirement and a
+migration plan, not a silent default flip.
 
 ## 2. The access stack
 
@@ -150,7 +155,7 @@ claim to be a live probe. That work is **[OPEN]**.
 
 None for the default path: the pool, datasets and existing ACLs stay as they
 are. The only change is that an editor can write presets onto existing
-`posixacl` datasets once the write path exists. That is the main reason this
+`acltype=posix` datasets once the write path exists. That is the main reason this
 option is attractive.
 
 ### 3.7 Trade-offs
@@ -332,10 +337,17 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   following symlinks);
 - path confinement under `/var/mnt` with `.`/`..` cleaning and a symlink
   refusal; argv-only execution; numeric tags only;
-- a ZFS `acltype=posixacl` + `xattr=sa` check that refuses a write on a dataset
-  that would ignore the ACL, with a clear error;
+- a ZFS `acltype=posix` (alias `posixacl`) + `xattr=sa` check that refuses a
+  write on a dataset that would ignore the ACL, with a clear error. The check
+  parses both values through typed enums rather than comparing raw strings: an
+  `acltype` of `off`/`noacl`/`nfsv4` is refused with a message naming it, an
+  `xattr` other than `sa` is refused, and an unrecognised value is refused
+  (never treated as supported). `xattr=on` is deliberately not accepted: on
+  OpenZFS 2.2 and earlier `on` selects directory-based storage, and only `sa`
+  guarantees the system-attribute form the editor needs;
 - the `acl` package (getfacl/setfacl + libacl + musl loader) is bundled in the
-  agent image;
+  agent image and run directly inside the agent container (Talos ships no
+  `getfacl`); only `zfs` runs through the host-root runner (`chroot /host`);
 - unit tests for parsing, argv builders (access, default, recursive, `--`
   terminator), path confinement and the property check.
 

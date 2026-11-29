@@ -16,11 +16,15 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// ZFS best-practice dataset options for Talos.
+///
+/// `acltype` is set to `posix` (the value OpenZFS 2.x stores and reports);
+/// `posixacl` is only a `zfs set` input alias, so it would read back as `posix`
+/// and is not used here.
 pub fn default_options() -> std::collections::HashMap<String, String> {
     [
         ("xattr", "sa"),
         ("compression", "zstd"),
-        ("acltype", "posixacl"),
+        ("acltype", "posix"),
         ("atime", "off"),
         ("dnodesize", "auto"),
         ("relatime", "on"),
@@ -1167,6 +1171,18 @@ pub fn parse_io_stats(out: &str, pool_name: &str) -> PoolIOStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_options_use_the_posix_acltype_and_sa_xattr() {
+        let options = default_options();
+        // OpenZFS 2.x stores and reports `acltype=posix`; `posixacl` is only an
+        // input alias and would read back as `posix`, so the default must not
+        // use it (a dataset created this way must report `posix,sa`).
+        assert_eq!(options.get("acltype").map(String::as_str), Some("posix"));
+        assert_eq!(options.get("xattr").map(String::as_str), Some("sa"));
+        assert!(!options.values().any(|v| v == "posixacl"));
+        assert_eq!(options.get("compression").map(String::as_str), Some("zstd"));
+    }
 
     #[test]
     fn parse_expand_reads_an_in_progress_block() {
