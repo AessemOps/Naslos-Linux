@@ -48,7 +48,7 @@ export default defineConfig({
     // every /api/ path is answered by page.route in the spec.
     {
       name: 'mocked',
-      testMatch: /cloud-backup\.spec\.ts/,
+      testMatch: /(cloud-backup|pwa)\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         baseURL: process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:4173',

@@ -116,7 +116,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   sidebar with a responsive off-canvas drawer, shared
   modal/loading/empty/error/status components, and an axe-core WCAG 2.x scan of
   every route in both themes in the e2e suite (see
-  [docs/ui-design-system.md](docs/ui-design-system.md)).
+  [docs/ui-design-system.md](docs/ui-design-system.md)). The UI is also
+  installable as a PWA: a web app manifest, maskable and Apple touch icons, a
+  same-origin service worker with an offline fallback, and an **Install app**
+  action in the sidebar (with Add to Home Screen guidance on iOS).
 
 ### Operations and automation
 
