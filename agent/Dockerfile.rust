@@ -9,7 +9,11 @@ ARG SMARTMONTOOLS_VERSION=7.5
 ARG SMARTMONTOOLS_RELEASE=RELEASE_7_5
 ARG SMARTMONTOOLS_SHA256=690b83ca331378da9ea0d9d61008c4b22dde391387b9bbad7f29387f2595f76e
 
-RUN apk add --no-cache musl-dev busybox-static build-base linux-headers curl tar
+# `acl` provides getfacl/setfacl for the POSIX ACL editor (FR-ACL-03/04). They
+# are dynamically linked against musl + libacl, so the runtime stage also
+# copies the loader and libacl (see below). GPL-2.0-or-later, listed in
+# CREDITS.md.
+RUN apk add --no-cache musl-dev busybox-static build-base linux-headers curl tar acl
 # Static musl binary for the scratch runtime; the flag is target-scoped so proc
 # macros still build for the host.
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
@@ -60,12 +64,18 @@ RUN curl -fsSLo /tmp/smartmontools.tar.gz \
 # Assemble the files the agent needs on top of the static binary:
 #   - a static busybox with `chroot` (the agent runs zpool/zfs on the Talos host
 #     through `chroot /host`; distroless/scratch ship no chroot),
+#   - the ACL tools plus their musl loader and libacl (dynamic binaries; the
+#     scratch runtime has no other libraries),
 #   - /tmp for any transient file.
 RUN mkdir -p /rootfs/bin /rootfs/tmp /rootfs/etc /rootfs/app \
+    /rootfs/lib /rootfs/usr/bin /rootfs/usr/lib \
     && cp /bin/busybox.static /rootfs/bin/busybox \
     && ln -s busybox /rootfs/bin/chroot \
     && ln -s busybox /rootfs/bin/sh \
     && cp /tmp/smartmontools/smartctl /rootfs/app/smartctl \
+    && cp /usr/bin/getfacl /usr/bin/setfacl /rootfs/usr/bin/ \
+    && cp -L /lib/ld-musl-x86_64.so.1 /rootfs/lib/ld-musl-x86_64.so.1 \
+    && cp -L /usr/lib/libacl.so.1 /rootfs/usr/lib/libacl.so.1 \
     && printf 'root:x:0:0:root:/root:/bin/sh\n' > /rootfs/etc/passwd \
     && printf 'root:x:0:\n' > /rootfs/etc/group
 

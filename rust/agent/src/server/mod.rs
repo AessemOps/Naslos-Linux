@@ -182,6 +182,10 @@ impl Server {
                     .post(handlers::shares_folders_post)
                     .delete(handlers::shares_folders_delete),
             )
+            .route(
+                "/api/v1/shares/acl",
+                get(handlers::shares_acl_get).put(handlers::shares_acl_put),
+            )
             .route("/api/v1/zfs/snapshots/", get(handlers::zfs_snapshots_empty))
             .route(
                 "/api/v1/zfs/snapshots/{*dataset}",
@@ -261,7 +265,13 @@ pub(crate) fn is_destructive_host_mutation(method: &Method, path: &str) -> bool 
                 || path.starts_with("/api/v1/zvols?")
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/devices"))
         }
-        Method::PUT => path == "/api/v1/zvols" || path.starts_with("/api/v1/zvols?"),
+        Method::PUT => {
+            path == "/api/v1/zvols"
+                || path.starts_with("/api/v1/zvols?")
+                // A recursive ACL apply on a large tree can outlast the
+                // generic deadline; let it reach a deterministic result.
+                || path == "/api/v1/shares/acl"
+        }
         Method::DELETE => {
             path.starts_with("/api/v1/pools/")
                 || path.starts_with("/api/v1/datasets/")

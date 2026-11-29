@@ -968,6 +968,63 @@ pub async fn shares_folders_delete(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct AclRequest {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    entries: Vec<crate::shares::acl::AclEntry>,
+    #[serde(default, rename = "default")]
+    default_entries: Option<Vec<crate::shares::acl::AclEntry>>,
+    #[serde(default)]
+    recursive: bool,
+}
+
+pub async fn shares_acl_get(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<QueryMap>,
+) -> Response {
+    let Some(shares) = state.shares.as_ref() else {
+        return shares_unavailable("share ACLs");
+    };
+    let path = query.get("path").cloned().unwrap_or_default();
+    // The ACL read awaits host commands; the only blocking std::fs call is a
+    // single `symlink_metadata`, so it runs on the handler task directly.
+    match shares.read_acl(&path).await {
+        Ok(view) => json_response(StatusCode::OK, &view),
+        Err(msg) => write_error(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+pub async fn shares_acl_put(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(shares) = state.shares.as_ref() else {
+        return shares_unavailable("share ACLs");
+    };
+    let req: AclRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if req.path.trim().is_empty() {
+        return write_error(StatusCode::BAD_REQUEST, "path is required");
+    }
+    let recursive = req.recursive;
+    match shares
+        .write_acl(
+            &req.path,
+            &req.entries,
+            req.default_entries.as_deref(),
+            recursive,
+        )
+        .await
+    {
+        Ok(view) => {
+            tracing::info!(path = %view.path, recursive, "applied an ACL preset");
+            json_response(StatusCode::OK, &view)
+        }
+        Err(msg) => write_error(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
 // ---- Backup streams ------------------------------------------------------
 
 pub async fn zfs_send(

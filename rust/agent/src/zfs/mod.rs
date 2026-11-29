@@ -15,7 +15,7 @@ pub mod zvol;
 
 pub use devices::validate_pool_name;
 
-pub use runner::{join_host, RealRunner, Runner};
+pub use runner::{join_host, DirectRunner, RealRunner, Runner};
 pub use smart::{DiskHealth, DiskHealthReport, SmartClient, SmartInfo};
 pub use types::{
     Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice, PoolHealth,

@@ -402,6 +402,43 @@ Versions** and **Audit file operations** toggles in the share form. The rendered
 `full_audit:*` directives. See [shares.md](shares.md#shadow-copies-previous-versions)
 and [nfsv3.md](nfsv3.md) for NFSv3 (not served).
 
+#### Share permissions (POSIX ACL editor)
+
+Owner-gated like the other share routes (admin). The editor is restricted to
+the allow-listed presets `private`, `group-read`, `group-write`, `public-read`
+(FR-ACL-01); no arbitrary ACL text or entries are accepted.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/shares/acl?path=…` | Live ACL of any path under `/var/mnt` |
+| PUT | `/api/shares/acl` | Apply a preset to a raw path (`{path, preset, groups?, inherit?, recursive?, confirm_path?}`) |
+| GET | `/api/shares/acl/presets` | The preset allow-list (`id`, `label`, `description`, `mode`) |
+| GET | `/api/shares/{name}/acl?path=…` | Live ACL of a share (optionally a subfolder within it) |
+| PUT | `/api/shares/{name}/acl` | Apply a preset to a share or subfolder |
+| POST | `/api/shares/{name}/acl/preview` | Effective access for one user (`{user, path?}`) |
+
+The ACL response is `{share?, path, owner, group, mode, isDirectory, preset?,
+access, default?, extraGroups, extraGroupNames, acltype, xattr, aclSupported,
+aclSupportError}`. `preset` is omitted when the live owner/group/other classes
+match no preset (a custom ACL). `access`/`default` entries are typed
+`{tag:{kind:"UserObj"|"User"|"GroupObj"|"Group"|"Mask"|"Other", id?},
+permissions:{read,write,execute}}`.
+
+A PUT body is `{preset, groups?, inherit?, recursive?, confirm_path?,
+path?}`. `groups` are **LDAP group names** which the API resolves to numeric
+gids (the host has no LDAP NSS). `inherit` adds the matching default
+(inheritable) entries; it is refused for a regular file. `recursive` requires
+`confirm_path` to equal the resolved path (FR-ACL-04). Every write enforces the
+service-account guard (FR-ACL-02) before contacting the agent, and records a
+`shares.acl.set` audit event. A write is refused with a clear error unless the
+dataset is `acltype=posixacl` with `xattr=sa`.
+
+The preview returns `{uid, gids, aclPermission, shareAllows, allowed,
+decidedBy, layers:[{layer:"share"|"acl", grants, reason}]}`. It is a
+**calculation**, not a live probe: it evaluates the share's
+`validUsers`/`validGroups` gate and the filesystem ACL, and does not model SMB
+masks, `acl_xattr` or NFS `AUTH_SYS` identity differences (FR-ACL-05).
+
 ### Buddy Backup (see also [buddy-backup.md](buddy-backup.md))
 
 | Method | Path | Description |

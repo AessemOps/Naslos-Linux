@@ -28,6 +28,7 @@ pub mod pods;
 pub mod providers;
 pub mod replication;
 pub mod reports;
+pub mod share_acl;
 pub mod shares;
 pub mod storage_schedules;
 pub mod system;
@@ -247,6 +248,11 @@ fn owner_routes() -> Router<Arc<AppState>> {
         )
         .route("/api/shares/status", get(shares::shares_status_get))
         .route(
+            "/api/shares/acl",
+            get(share_acl::share_acl_path_get).put(share_acl::share_acl_path_put),
+        )
+        .route("/api/shares/acl/presets", get(share_acl::share_acl_presets))
+        .route(
             "/api/shares/apply",
             post(shares::shares_apply_post).put(shares::shares_apply_post),
         )
@@ -257,6 +263,14 @@ fn owner_routes() -> Router<Arc<AppState>> {
             get(shares::share_detail_get)
                 .put(shares::share_detail_put)
                 .delete(shares::share_detail_delete),
+        )
+        .route(
+            "/api/shares/{name}/acl",
+            get(share_acl::share_acl_get).put(share_acl::share_acl_put),
+        )
+        .route(
+            "/api/shares/{name}/acl/preview",
+            post(share_acl::share_acl_preview),
         )
         .route(
             "/api/notifications",
@@ -663,6 +677,30 @@ mod tests {
             (
                 axum::http::Method::DELETE,
                 "/api/cloud/schedules?id=mcp-probe".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/shares/acl?path=tank%2Fdata".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/shares/acl?path=tank%2Fdata".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/shares/acl/presets".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/shares/mcp-probe/acl".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/shares/mcp-probe/acl".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/shares/mcp-probe/acl/preview".to_string(),
             ),
             (axum::http::Method::GET, "/api/reports".to_string()),
             (

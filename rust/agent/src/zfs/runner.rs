@@ -60,6 +60,55 @@ pub trait Runner: Send + Sync + 'static {
     }
 }
 
+/// Runs a binary from the agent's own image directly (no `chroot`).
+///
+/// Used for tools bundled in the agent image whose subject is the host's
+/// `/var`, which the pod already has bind-mounted at `/var` with
+/// `HostToContainer` propagation (the bundled `getfacl`/`setfacl` and the ACL
+/// paths share the in-host `/var/...` namespace).
+pub struct DirectRunner;
+
+#[async_trait]
+impl Runner for DirectRunner {
+    async fn run(&self, bin: &str, args: &[String]) -> Result<String, RunError> {
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(args);
+        run_buffered(cmd, bin).await
+    }
+}
+
+/// The shared buffered-exec path: a bounded wait, combined output, and an
+/// error that keeps the command's stderr for the caller's message.
+async fn run_buffered(mut cmd: tokio::process::Command, bin: &str) -> Result<String, RunError> {
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(300), cmd.output())
+        .await
+        .map_err(|_| RunError {
+            output: String::new(),
+            message: format!("{bin} timed out after 300s"),
+        })?
+        .map_err(|e| RunError {
+            output: String::new(),
+            message: e.to_string(),
+        })?;
+
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+
+    if output.status.success() {
+        Ok(combined)
+    } else {
+        let message = match output.status.code() {
+            Some(code) => format!("exit status {code}"),
+            None => "process terminated by signal".to_string(),
+        };
+        Err(RunError {
+            output: combined,
+            message,
+        })
+    }
+}
+
 /// Runs commands against a Talos host root mounted at `host_root`.
 pub struct RealRunner {
     host_root: PathBuf,
@@ -85,35 +134,7 @@ impl RealRunner {
 #[async_trait]
 impl Runner for RealRunner {
     async fn run(&self, bin: &str, args: &[String]) -> Result<String, RunError> {
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(300),
-            self.command(bin, args).output(),
-        )
-        .await
-        .map_err(|_| RunError {
-            output: String::new(),
-            message: format!("{bin} timed out after 300s"),
-        })?
-        .map_err(|e| RunError {
-            output: String::new(),
-            message: e.to_string(),
-        })?;
-
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
-
-        if output.status.success() {
-            Ok(combined)
-        } else {
-            let message = match output.status.code() {
-                Some(code) => format!("exit status {code}"),
-                None => "process terminated by signal".to_string(),
-            };
-            Err(RunError {
-                output: combined,
-                message,
-            })
-        }
+        run_buffered(self.command(bin, args), bin).await
     }
 
     async fn spawn_out(&self, bin: &str, args: &[String]) -> std::io::Result<(BoxedRead, Waiter)> {

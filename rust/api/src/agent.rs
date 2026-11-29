@@ -828,6 +828,83 @@ impl Client {
         ))
         .await
     }
+
+    /// Read the live POSIX ACL of one share path (FR-ACL-03).
+    pub async fn get_share_acl(&self, path: &str) -> Result<AgentAclView, AgentError> {
+        self.do_json(self.request(
+            reqwest::Method::GET,
+            &format!("/api/v1/shares/acl?path={}", query_escape(path)),
+        ))
+        .await
+    }
+
+    /// Apply a validated ACL entry set to one share path (FR-ACL-03/04).
+    ///
+    /// This is a host mutation: it uses the no-total-deadline client so a
+    /// recursive apply on a large tree is never cut off mid-write (R-045).
+    pub async fn set_share_acl(
+        &self,
+        path: &str,
+        entries: &[AgentAclEntry],
+        default_entries: Option<&[AgentAclEntry]>,
+        recursive: bool,
+    ) -> Result<AgentAclView, AgentError> {
+        let mut payload = serde_json::json!({
+            "path": path,
+            "entries": entries,
+            "recursive": recursive,
+        });
+        if let Some(default) = default_entries {
+            payload["default"] = serde_json::to_value(default).unwrap_or_default();
+        }
+        self.do_json(
+            self.mutation_request(reqwest::Method::PUT, "/api/v1/shares/acl")
+                .json(&payload),
+        )
+        .await
+    }
+}
+
+/// One typed ACL entry as the agent exchanges it (`user`/`group`/`mask`/`other`
+/// plus an optional numeric id and the three permission bits).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentAclEntry {
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub write: bool,
+    #[serde(default)]
+    pub execute: bool,
+}
+
+/// The agent's live ACL view for one path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentAclView {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, rename = "isDirectory")]
+    pub is_directory: bool,
+    #[serde(default)]
+    pub access: Vec<AgentAclEntry>,
+    #[serde(default, rename = "default")]
+    pub default_entries: Option<Vec<AgentAclEntry>>,
+    #[serde(default)]
+    pub acltype: String,
+    #[serde(default)]
+    pub xattr: String,
+    #[serde(default, rename = "aclSupported")]
+    pub acl_supported: bool,
+    #[serde(default, rename = "aclSupportError")]
+    pub acl_support_error: String,
 }
 
 #[derive(Deserialize)]

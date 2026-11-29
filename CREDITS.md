@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-11-28.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2026-11-29.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -209,6 +209,14 @@ license and copyright notice apply to the derived parts.
 Debian and Alpine package licenses are governed by each upstream package; the
 authoritative copyright file ships in the image at
 `/usr/share/doc/<package>/copyright`.
+
+### agent image (`agent/Dockerfile.rust`)
+
+| Package | License (SPDX) | Upstream |
+| --- | --- | --- |
+| acl (`getfacl`, `setfacl`, libacl) | GPL-2.0-or-later | https://savannah.nongnu.org/projects/acl/ |
+| smartmontools (`smartctl`) | GPL-2.0-or-later | https://www.smartmontools.org/ |
+| busybox (base + `chroot`) | GPL-2.0-only | https://busybox.net/ |
 
 ### samba image (`samba/image/Dockerfile`)
 
