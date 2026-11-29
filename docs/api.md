@@ -436,9 +436,12 @@ Every write reads the live ACL first, then enforces the service-account guard
 (FR-ACL-02) against the path's **real** owner/group and the live effective
 permission of the share serving identity (`10001:10000`): the preset must meet
 `max(share requirement, live grant)`, so it may add access but never reduce it.
-The API identity is not guarded (it only inspects paths through the agent). A
-numeric header that does not parse is refused; a real root owner/group (`0`) is
-accepted. The write then records a `shares.acl.set` audit event.
+The API process identity (`65532:65532`) is not guarded as a serving identity:
+it does not serve SMB or NFS, and it reads/writes ACLs only through the agent
+(it does `stat` share paths directly for validation, with gid `10000` as a
+supplemental group). A numeric header that does not parse is refused; a real
+root owner/group (`0`) is accepted. The write then records a `shares.acl.set`
+audit event.
 A write is refused with a clear error unless the dataset is
 `acltype=posixacl` with `xattr=sa`. A recursive apply runs `setfacl -R` with a
 six-hour deadline (the route has no total HTTP deadline), so a large tree is

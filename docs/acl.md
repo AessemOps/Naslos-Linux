@@ -54,10 +54,16 @@ client request
   └─ filesystem state   ZFS acltype/aclmode/aclinherit, setgid, umask/masks
 ```
 
-The guarded identity in the shipped module is the **platform service
-identity** (API `65532` with gid `10000`, app workloads `10001:10000`), not
-root and not an interactive SMB user. Root bypasses DAC checks, so it is not a
-meaningful subject for a lockout guard.
+The guarded identity is the **share serving identity** `10001:10000` (share and
+app workloads run with that ownership), not root and not an interactive SMB
+user. Root bypasses DAC checks, so it is not a meaningful subject for a lockout
+guard. The API process (`65532:65532`) is deliberately **not** guarded as a
+serving identity: it does not serve SMB or NFS. It does `stat` share paths
+directly for validation (`require_share_path_exist`) with `gid 10000` as a
+supplemental group, and it reads/writes ACLs only through the agent; a preset
+that leaves `other::---` on an app-owned folder can therefore break that
+validation stat for nested paths, which is a known limitation of the guard, not
+a lockout of a serving identity.
 
 ## 3. Option A — POSIX ACL editor on today's datasets
 
