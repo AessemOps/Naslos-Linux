@@ -14,6 +14,7 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import { resolveConfirm } from '$lib/stores/confirm';
+  import { serviceWorkerActive } from '$lib/stores/pwa';
   import Toast from '$lib/components/Toast.svelte';
   import { closeMobileNav, sidebarCollapsed } from '$lib/stores/sidebar';
 
@@ -29,11 +30,38 @@
 
   // Register the PWA service worker for built sites only. The dev server has
   // no sw.js and HMR must not be shadowed by a stale worker, so registration
-  // is skipped there. A failed registration is non-fatal: the app still works
-  // without installability or the offline page.
+  // is skipped there. Registration is best-effort: an https origin whose
+  // certificate the browser does not accept (the normal self-signed LAN case)
+  // is refused by the browser, which logs its own diagnostic before JS sees
+  // the rejection, so it is skipped when the context is not secure and a
+  // failure is only ever a debug line, never an error or an unhandled
+  // rejection. The app still works without installability or the offline page.
   onMount(() => {
     if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    if (!window.isSecureContext) return;
+
+    // Publish only a worker that is (or becomes) active, so the install
+    // affordance cannot offer a prompt the browser will never issue.
+    const publish = (registration: ServiceWorkerRegistration) => {
+      if (registration.active) {
+        serviceWorkerActive.set(true);
+        return;
+      }
+      const worker = registration.installing ?? registration.waiting;
+      worker?.addEventListener('statechange', () => {
+        if (worker.state === 'activated') serviceWorkerActive.set(true);
+      });
+    };
+
+    // getRegistration also covers a worker left by an earlier visit; a fresh
+    // register() resolves with it once the update check settles.
+    navigator.serviceWorker.getRegistration('/').then((existing) => {
+      if (existing) publish(existing);
+    }, () => {});
+
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then(publish, (error) => console.debug('PWA service worker registration skipped:', error));
   });
 </script>
 

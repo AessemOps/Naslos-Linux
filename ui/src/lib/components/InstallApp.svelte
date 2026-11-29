@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { serviceWorkerActive } from '$lib/stores/pwa';
   import { sidebarCollapsed } from '$lib/stores/sidebar';
   import Icon from './Icon.svelte';
 
@@ -75,7 +76,7 @@
 </script>
 
 {#if !standalone}
-  {#if promptEvent}
+  {#if promptEvent && $serviceWorkerActive}
     <button
       type="button"
       class="nav-link w-full text-gray-400 hover:bg-naslos-border/60 hover:text-naslos-strong {$sidebarCollapsed
