@@ -390,18 +390,24 @@ impl SharesClient {
             }
         }
 
-        let args = access_setfacl_args(access, &clean, recursive && is_directory);
-        self.run_acl_tool(
+        // A recursive write uses the long-deadline runner: a large tree can
+        // exceed the read deadline, and a kill mid-write would leave a partial
+        // ACL behind.
+        let write_recursive = recursive && is_directory;
+        let args = access_setfacl_args(access, &clean, write_recursive);
+        self.run_acl_tool_with(
             SETFACL_BIN,
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            write_recursive,
         )
         .await?;
 
         if let Some(default) = default.filter(|d| !d.is_empty()) {
             let dargs = default_setfacl_args(default, &clean, recursive);
-            self.run_acl_tool(
+            self.run_acl_tool_with(
                 SETFACL_BIN,
                 &dargs.iter().map(String::as_str).collect::<Vec<_>>(),
+                recursive,
             )
             .await?;
         }
@@ -473,7 +479,23 @@ impl SharesClient {
 
     /// Run a bundled ACL tool against the bind-mounted host `/var`.
     async fn run_acl_tool(&self, bin: &str, args: &[&str]) -> Result<String, String> {
-        let Some(runner) = self.acl_runner() else {
+        self.run_acl_tool_with(bin, args, false).await
+    }
+
+    /// Like [`Self::run_acl_tool`], with the recursive-write deadline when
+    /// `recursive` is set.
+    async fn run_acl_tool_with(
+        &self,
+        bin: &str,
+        args: &[&str],
+        recursive: bool,
+    ) -> Result<String, String> {
+        let runner = if recursive {
+            self.recursive_acl_runner()
+        } else {
+            self.acl_runner()
+        };
+        let Some(runner) = runner else {
             return Err(
                 "the agent has no ACL runner configured, so ACL reads and writes are unavailable"
                     .to_string(),

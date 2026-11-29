@@ -67,6 +67,9 @@ pub struct SharesClient {
     /// image, not the host, and act on the host `/var` the pod has bind-mounted,
     /// so they run directly (no chroot).
     acl_runner: Option<Arc<dyn Runner>>,
+    /// Runner for a recursive `setfacl`, with a deadline long enough not to
+    /// kill a large tree mid-write.
+    recursive_acl_runner: Option<Arc<dyn Runner>>,
 }
 
 impl SharesClient {
@@ -75,6 +78,7 @@ impl SharesClient {
             host_root: host_root.into(),
             zfs_runner: None,
             acl_runner: None,
+            recursive_acl_runner: None,
         }
     }
 
@@ -90,6 +94,12 @@ impl SharesClient {
         self
     }
 
+    /// Attach the long-deadline runner used for a recursive `setfacl`.
+    pub fn with_recursive_acl_runner(mut self, runner: Arc<dyn Runner>) -> Self {
+        self.recursive_acl_runner = Some(runner);
+        self
+    }
+
     /// The configured `zfs` runner, if any.
     fn zfs_runner(&self) -> Option<Arc<dyn Runner>> {
         self.zfs_runner.clone()
@@ -98,6 +108,13 @@ impl SharesClient {
     /// The configured ACL-tool runner, if any.
     fn acl_runner(&self) -> Option<Arc<dyn Runner>> {
         self.acl_runner.clone()
+    }
+
+    /// The recursive ACL writer runner, falling back to the plain ACL runner.
+    fn recursive_acl_runner(&self) -> Option<Arc<dyn Runner>> {
+        self.recursive_acl_runner
+            .clone()
+            .or_else(|| self.acl_runner.clone())
     }
 
     /// `HostPath` for an in-host path.

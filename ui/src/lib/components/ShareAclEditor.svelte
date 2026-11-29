@@ -150,14 +150,26 @@
   }
 
   // The picker selects LDAP group names; the API resolves them to numeric gids
-  // because the node has no LDAP NSS name service. A live gid with no matching
-  // LDAP group is shown read-only, by number.
+  // because the node has no LDAP NSS name service. `extraGroups` and
+  // `extraGroupNames` are index-aligned, so a live gid with no LDAP name reads
+  // as "gid N" and is carried back into the next write unchanged (a
+  // `setfacl --set` write replaces the whole set, so dropping it would revoke
+  // that group).
   function groupNameForGid(gid: number): string {
     const index = (acl?.extraGroups ?? []).indexOf(gid);
-    if (index >= 0 && acl?.extraGroupNames?.[index]) {
-      return acl.extraGroupNames[index];
-    }
-    return `gid ${gid}`;
+    const name = index >= 0 ? (acl?.extraGroupNames?.[index] ?? '') : '';
+    return name || `gid ${gid}`;
+  }
+
+  // Numeric gids in the live ACL that have no LDAP name; sent back verbatim so
+  // the write preserves them.
+  function preservedGids(): number[] {
+    const out: number[] = [];
+    (acl?.extraGroups ?? []).forEach((gid, index) => {
+      const name = acl?.extraGroupNames?.[index] ?? '';
+      if (!name && !out.includes(gid)) out.push(gid);
+    });
+    return out;
   }
 
   async function applyPreset() {
@@ -187,7 +199,8 @@
       const body = {
         preset: selectedPreset,
         groups: selectedGroups,
-        inherit,
+        extra_gids: preservedGids(),
+        inherit: inherit && acl.isDirectory,
         recursive,
         confirm_path: recursive ? acl.path : undefined
       };
@@ -369,15 +382,21 @@
 
     <section class="mb-6 space-y-3">
       <h3 class="text-sm font-semibold text-gray-300">Inheritance &amp; scope</h3>
-      <label class="flex items-start gap-2 text-sm">
-        <input type="checkbox" bind:checked={inherit} class="mt-1" />
-        <span>
-          <span class="font-medium">Apply to new files (default ACL)</span>
-          <span class="block text-xs text-gray-500">
-            New files and folders created inside inherit this preset. Directories only.
+      {#if acl.isDirectory}
+        <label class="flex items-start gap-2 text-sm">
+          <input type="checkbox" bind:checked={inherit} class="mt-1" />
+          <span>
+            <span class="font-medium">Apply to new files (default ACL)</span>
+            <span class="block text-xs text-gray-500">
+              New files and folders created inside inherit this preset. Directories only.
+            </span>
           </span>
-        </span>
-      </label>
+        </label>
+      {:else}
+        <p class="text-xs text-gray-500">
+          This path is a file; default (inherited) ACL entries apply to directories only.
+        </p>
+      {/if}
       <label class="flex items-start gap-2 text-sm">
         <input type="checkbox" bind:checked={recursive} class="mt-1" />
         <span>

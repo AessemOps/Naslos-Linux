@@ -34,10 +34,30 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The uid/gid the share service containers run as (mirrors `shares::folders`
-/// on the agent side). A share's files are owned `10001:10000`, so the service
-/// guard evaluates the preset as that identity with its primary group.
+/// on the agent side): Samba/NFS share files are owned `10001:10000`.
 const SERVICE_UID: u32 = 10001;
 const SERVICE_GID: u32 = 10000;
+/// The unprivileged API deployment runs `65532:65532`; it inspects share paths,
+/// so the guard also keeps it able to traverse/read where it had access.
+const API_UID: u32 = 65532;
+const API_GID: u32 = 65532;
+
+/// The share service identity the guard protects.
+const SERVICE_ACCOUNT: ServiceAccount<'static> = ServiceAccount::new(SERVICE_UID, &[SERVICE_GID]);
+/// The API's own inspection identity the guard also protects.
+const API_ACCOUNT: ServiceAccount<'static> = ServiceAccount::new(API_UID, &[API_GID]);
+
+/// The dataset owner/group the live ACL reports, as numeric ids.
+///
+/// `getfacl -n` prints these as numbers; a non-numeric value means the guest
+/// did not request numeric output, so it maps to 0 and the caller refuses
+/// rather than guessing.
+fn live_owner(view: &AgentAclView) -> DatasetOwner {
+    DatasetOwner {
+        uid: view.owner.trim().parse::<u32>().unwrap_or(0),
+        gid: view.group.trim().parse::<u32>().unwrap_or(0),
+    }
+}
 
 fn bad_request(msg: impl Into<String>) -> Response {
     json(
@@ -126,6 +146,7 @@ pub struct AccessLayer {
 
 /// Effective access for one user, stating each layer's verdict (FR-ACL-05).
 #[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EffectiveAccess {
     /// The resolved numeric uid (no LDAP NSS name service on the node).
     pub uid: u32,
@@ -258,6 +279,7 @@ fn share_allows_user(share: &Share, username: &str, groups: &[String]) -> (bool,
 
 /// The typed response for a read or write.
 #[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AclResponse {
     /// The share the ACL belongs to, `None` for a raw path request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -377,29 +399,31 @@ async fn read_acl_response(state: &AppState, share: Option<String>, path: String
     }
 }
 
-/// Resolve the response's extra gids to LDAP group names, best effort.
+/// Resolve the response's extra gids to LDAP group names.
 ///
-/// A missing LDAP group for a gid is normal: the gid may have been written by
-/// a previous API version or by hand. The picker then shows the gid and the
-/// operator can still pick a named group to replace it.
+/// The two arrays stay index-aligned: an unknown gid gets an empty name rather
+/// than being dropped, so the UI can show "gid N" for it and, crucially, carry
+/// it back into the next write. `setfacl --set` replaces the whole set, so a
+/// named group that vanished from the response would be silently revoked on
+/// the next save.
 async fn attach_group_names(state: &AppState, response: &mut AclResponse) {
     if response.extra_groups.is_empty() {
         return;
     }
-    let Some(identity) = state.identity.clone() else {
-        return;
+    let by_gid: std::collections::HashMap<u32, String> = match state.identity.clone() {
+        Some(identity) => match identity.list_groups().await {
+            Ok(groups) => groups
+                .into_iter()
+                .map(|g| (crate::shares::group_gid(&g.cn).max(0) as u32, g.cn))
+                .collect(),
+            Err(_) => std::collections::HashMap::new(),
+        },
+        None => std::collections::HashMap::new(),
     };
-    let Ok(groups) = identity.list_groups().await else {
-        return;
-    };
-    let by_gid: std::collections::HashMap<u32, String> = groups
-        .into_iter()
-        .map(|g| (crate::shares::group_gid(&g.cn).max(0) as u32, g.cn))
-        .collect();
     response.extra_group_names = response
         .extra_groups
         .iter()
-        .filter_map(|gid| by_gid.get(gid).cloned())
+        .map(|gid| by_gid.get(gid).cloned().unwrap_or_default())
         .collect();
 }
 
@@ -472,6 +496,11 @@ pub struct AclPutRequest {
     /// LDAP group names to grant the preset's group permissions.
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Extra numeric gids to keep when they have no LDAP name. These come from
+    /// the editor preserving a live group the API could not resolve, so a
+    /// `setfacl --set` write does not silently revoke it.
+    #[serde(default)]
+    pub extra_gids: Vec<u32>,
     /// Add the matching default (inheritable) entries. Required for
     /// directories that should pass the preset on to new files (FR-ACL-04).
     #[serde(default)]
@@ -510,6 +539,8 @@ pub struct AclPathPutRequest {
     #[serde(default)]
     pub groups: Vec<String>,
     #[serde(default)]
+    pub extra_gids: Vec<u32>,
+    #[serde(default)]
     pub inherit: bool,
     #[serde(default)]
     pub recursive: bool,
@@ -537,6 +568,7 @@ pub async fn share_acl_path_put(State(state): State<Arc<AppState>>, body: Body) 
             path: Some(req.path),
             preset: req.preset,
             groups: req.groups,
+            extra_gids: req.extra_gids,
             inherit: req.inherit,
             recursive: req.recursive,
             confirm_path: req.confirm_path,
@@ -572,7 +604,8 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
         Err(e) => return bad_request(e.to_string()),
     };
 
-    // Resolve the LDAP group selection to numeric gids.
+    // Resolve the LDAP group selection to numeric gids, then union in any
+    // numeric gids the editor carried forward (live groups with no LDAP name).
     let mut extra_gids: Vec<u32> = Vec::new();
     for group in &req.groups {
         match resolve_group_gid(state, group).await {
@@ -584,13 +617,32 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
             Err(e) => return bad_request(e),
         }
     }
+    for gid in &req.extra_gids {
+        if *gid != 0 && !extra_gids.contains(gid) {
+            extra_gids.push(*gid);
+        }
+    }
 
-    // The owning group of a share's files is the service gid; the preset's
-    // owning-group entry already represents it.
-    let owner = DatasetOwner {
-        uid: SERVICE_UID,
-        gid: SERVICE_GID,
+    let client = match agent(state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
     };
+
+    // Read the live ACL first: the preset is evaluated against the path's REAL
+    // owner, not an assumed one. An app-catalog dataset or a folder under a
+    // share can be owned by another uid/gid, and the guard must reflect what
+    // the write will actually produce (FR-ACL-02).
+    let live = match client.get_share_acl(&path).await {
+        Ok(view) => view,
+        Err(e) => return bad_gateway(e),
+    };
+    let owner = live_owner(&live);
+    if owner.gid == 0 {
+        return bad_request(format!(
+            "cannot determine the owning group of {path}; refusing to change its ACL"
+        ));
+    }
+
     let entries = match AclEntrySet::for_preset(preset, owner.gid, &extra_gids, req.inherit) {
         Ok(set) => set,
         Err(e) => return bad_request(e.to_string()),
@@ -599,17 +651,33 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
         return bad_request(e.to_string());
     }
 
-    // FR-ACL-02: never lock the service account out of its own share.
-    let service = ServiceAccount::new(SERVICE_UID, &[SERVICE_GID]);
-    if let Err(e) = entries.validate_for_service_account(owner, service, share_requirement(&share))
-    {
-        return bad_request(e.to_string());
-    }
-
-    let client = match agent(state) {
-        Ok(client) => client,
-        Err(resp) => return resp,
+    // FR-ACL-02: never lock a serving identity out of the path.
+    //
+    // The service identity is `10001:10000` (the share's owning group is
+    // 10000 and app containers run `10001:10000`); the API's unprivileged
+    // `65532:65532` identity inspects the path. Each must keep both the
+    // share's minimum requirement and, more strictly, whatever the live ACL
+    // already grants it: a preset may widen access but never reduce an
+    // existing grant for a serving identity. Comparing against the live
+    // effective permission is what makes the guard meaningful on a path whose
+    // owner is not the service uid.
+    let live_set = AclEntrySet {
+        preset: live_infer_preset(&live),
+        access: from_agent_entries(&live.access),
+        default: live
+            .default_entries
+            .as_deref()
+            .map(from_agent_entries)
+            .filter(|d| !d.is_empty()),
     };
+    let minimum = share_requirement(&share);
+    for service in [SERVICE_ACCOUNT, API_ACCOUNT] {
+        let current = live_set.effective_permissions(owner, service);
+        let required = stricter_requirement(minimum, current);
+        if let Err(e) = entries.validate_for_service_account(owner, service, required) {
+            return bad_request(e.to_string());
+        }
+    }
 
     let access = to_agent_entries(&entries.access);
     let default = entries
@@ -642,6 +710,37 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
         StatusCode::OK,
         serde_json::to_value(response).unwrap_or_default(),
     )
+}
+
+/// The requirement that is both the share's minimum and no weaker than what
+/// the service account already has, so a write can only ever add access.
+fn stricter_requirement(
+    minimum: crate::shares::acl::AccessRequirement,
+    current: PosixPermission,
+) -> crate::shares::acl::AccessRequirement {
+    use crate::shares::acl::AccessRequirement;
+    if current.contains(AccessRequirement::ReadWrite.permissions()) {
+        AccessRequirement::ReadWrite
+    } else if current.contains(AccessRequirement::ReadOnly.permissions()) {
+        AccessRequirement::ReadOnly
+    } else {
+        minimum
+    }
+}
+
+/// The live ACL's inferred preset, or `private` when no preset matches so the
+/// shape is still well-formed (only its entries are used for the guard).
+fn live_infer_preset(view: &AgentAclView) -> AclPreset {
+    let parsed = crate::shares::acl::ParsedAcl {
+        header: ParsedAclHeader {
+            path: view.path.clone(),
+            owner: view.owner.clone(),
+            group: view.group.clone(),
+        },
+        access: from_agent_entries(&view.access),
+        default: None,
+    };
+    parsed.infer_preset().unwrap_or(AclPreset::Private)
 }
 
 /// A read-only share must still let the service account read; a writable one
@@ -927,6 +1026,131 @@ mod tests {
         assert_eq!(response.preset.as_deref(), Some("group-write"));
         assert_eq!(response.extra_groups, vec![20005]);
         assert!(response.is_directory);
+    }
+
+    #[test]
+    fn responses_serialize_as_camel_case() {
+        let response = AclResponse {
+            share: Some("media".into()),
+            path: "/var/mnt/tank/media".into(),
+            owner: "10001".into(),
+            group: "10000".into(),
+            mode: "0770".into(),
+            is_directory: true,
+            preset: Some("group-write".into()),
+            access: Vec::new(),
+            default: None,
+            extra_groups: vec![20005],
+            extra_group_names: vec!["naslos_users".into()],
+            acltype: "posixacl".into(),
+            xattr: "sa".into(),
+            acl_supported: true,
+            acl_support_error: String::new(),
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["isDirectory"], true);
+        assert!(value.get("is_directory").is_none());
+        assert_eq!(value["extraGroups"][0], 20005);
+        assert_eq!(value["extraGroupNames"][0], "naslos_users");
+        assert_eq!(value["aclSupported"], true);
+        assert!(value.get("aclSupportedError").is_none());
+        assert_eq!(value["aclSupportError"], "");
+
+        let preview = EffectiveAccess {
+            uid: 10050,
+            gids: vec![10000],
+            acl_permission: "r-x".into(),
+            share_allows: true,
+            allowed: true,
+            decided_by: "both".into(),
+            layers: Vec::new(),
+        };
+        let value = serde_json::to_value(&preview).unwrap();
+        assert_eq!(value["aclPermission"], "r-x");
+        assert!(value.get("acl_permission").is_none());
+        assert_eq!(value["shareAllows"], true);
+        assert_eq!(value["decidedBy"], "both");
+        assert!(value.get("decided_by").is_none());
+    }
+
+    #[test]
+    fn live_owner_parses_numeric_getfacl_headers() {
+        let view = AgentAclView {
+            owner: "10001".into(),
+            group: "10000".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            live_owner(&view),
+            DatasetOwner {
+                uid: 10001,
+                gid: 10000
+            }
+        );
+        // A non-numeric header parses to 0 so the caller can refuse.
+        let named = AgentAclView {
+            owner: "alice".into(),
+            group: "naslos_users".into(),
+            ..Default::default()
+        };
+        assert_eq!(live_owner(&named).gid, 0);
+    }
+
+    #[test]
+    fn guard_does_not_lock_out_the_service_account() {
+        use crate::shares::acl::{AccessRequirement, ServiceAccount};
+        // The real owner is an app-catalog dataset owned by another uid/gid.
+        let owner = DatasetOwner {
+            uid: 30000,
+            gid: 30000,
+        };
+        let gids = [SERVICE_GID];
+        let service = ServiceAccount::new(SERVICE_UID, &gids);
+
+        // A private preset on that owner grants nothing to 10001:10000, so the
+        // guard (with a live read/write baseline) must refuse it.
+        let private = AclEntrySet::for_preset(AclPreset::Private, owner.gid, &[], false).unwrap();
+        assert!(
+            private
+                .validate_for_service_account(owner, service, AccessRequirement::ReadWrite)
+                .is_err(),
+            "private must not be accepted"
+        );
+
+        // Group-write on the service gid is accepted.
+        let group_owner = DatasetOwner {
+            uid: SERVICE_UID,
+            gid: SERVICE_GID,
+        };
+        let group_write =
+            AclEntrySet::for_preset(AclPreset::GroupWrite, group_owner.gid, &[], false).unwrap();
+        assert!(group_write
+            .validate_for_service_account(group_owner, service, AccessRequirement::ReadWrite)
+            .is_ok());
+    }
+
+    #[test]
+    fn stricter_requirement_never_weakens_the_live_grant() {
+        use crate::shares::acl::AccessRequirement;
+        // Live grants write: the requirement must be read-write even if the
+        // share is read-only, so a write cannot silently downgrade access.
+        assert_eq!(
+            stricter_requirement(
+                AccessRequirement::ReadOnly,
+                PosixPermission::READ_WRITE_EXECUTE
+            ),
+            AccessRequirement::ReadWrite
+        );
+        // Live grants only read: read-only is enough.
+        assert_eq!(
+            stricter_requirement(AccessRequirement::ReadOnly, PosixPermission::READ_EXECUTE),
+            AccessRequirement::ReadOnly
+        );
+        // No live grant: fall back to the share's minimum.
+        assert_eq!(
+            stricter_requirement(AccessRequirement::ReadOnly, PosixPermission::NONE),
+            AccessRequirement::ReadOnly
+        );
     }
 
     #[test]

@@ -66,26 +66,61 @@ pub trait Runner: Send + Sync + 'static {
 /// `/var`, which the pod already has bind-mounted at `/var` with
 /// `HostToContainer` propagation (the bundled `getfacl`/`setfacl` and the ACL
 /// paths share the in-host `/var/...` namespace).
-pub struct DirectRunner;
+///
+/// The deadline is per-instance: a read is bounded tightly (a `getfacl` cannot
+/// take minutes), while a recursive `setfacl` on a large tree may legitimately
+/// run for a long time. `kill_on_drop` SIGKILLs on timeout, which would leave a
+/// half-applied ACL, so a write must use a deadline long enough not to fire
+/// mid-write (see [`DEFAULT_DIRECT_TIMEOUT`] and
+/// [`RECURSIVE_ACL_TIMEOUT`]).
+pub struct DirectRunner {
+    timeout: std::time::Duration,
+}
+
+/// Default deadline for a direct (non-`zfs`) tool: 300 s.
+pub const DEFAULT_DIRECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// Deadline for a recursive ACL apply. A generous cap keeps a runaway process
+/// from hanging forever while never cutting a real tree off mid-write in
+/// practice; the HTTP route already has no total deadline.
+pub const RECURSIVE_ACL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+impl DirectRunner {
+    /// A runner with the given per-command deadline.
+    pub fn with_timeout(timeout: std::time::Duration) -> Self {
+        Self { timeout }
+    }
+}
+
+impl Default for DirectRunner {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_DIRECT_TIMEOUT,
+        }
+    }
+}
 
 #[async_trait]
 impl Runner for DirectRunner {
     async fn run(&self, bin: &str, args: &[String]) -> Result<String, RunError> {
         let mut cmd = tokio::process::Command::new(bin);
         cmd.args(args);
-        run_buffered(cmd, bin).await
+        run_buffered(cmd, bin, self.timeout).await
     }
 }
 
 /// The shared buffered-exec path: a bounded wait, combined output, and an
 /// error that keeps the command's stderr for the caller's message.
-async fn run_buffered(mut cmd: tokio::process::Command, bin: &str) -> Result<String, RunError> {
+async fn run_buffered(
+    mut cmd: tokio::process::Command,
+    bin: &str,
+    timeout: std::time::Duration,
+) -> Result<String, RunError> {
     cmd.kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(300), cmd.output())
+    let output = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| RunError {
             output: String::new(),
-            message: format!("{bin} timed out after 300s"),
+            message: format!("{bin} timed out after {}s", timeout.as_secs()),
         })?
         .map_err(|e| RunError {
             output: String::new(),
@@ -134,7 +169,7 @@ impl RealRunner {
 #[async_trait]
 impl Runner for RealRunner {
     async fn run(&self, bin: &str, args: &[String]) -> Result<String, RunError> {
-        run_buffered(self.command(bin, args), bin).await
+        run_buffered(self.command(bin, args), bin, DEFAULT_DIRECT_TIMEOUT).await
     }
 
     async fn spawn_out(&self, bin: &str, args: &[String]) -> std::io::Result<(BoxedRead, Waiter)> {

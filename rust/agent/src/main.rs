@@ -71,7 +71,12 @@ async fn main() {
         Some(Arc::new(
             SharesClient::new("/")
                 .with_runner(shares_runner)
-                .with_acl_runner(Arc::new(naslos_agent::zfs::DirectRunner)),
+                .with_acl_runner(Arc::new(naslos_agent::zfs::DirectRunner::default()))
+                .with_recursive_acl_runner(Arc::new(
+                    naslos_agent::zfs::DirectRunner::with_timeout(
+                        naslos_agent::zfs::RECURSIVE_ACL_TIMEOUT,
+                    ),
+                )),
         ))
     };
 

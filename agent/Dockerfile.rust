@@ -79,6 +79,13 @@ RUN mkdir -p /rootfs/bin /rootfs/tmp /rootfs/etc /rootfs/app \
     && printf 'root:x:0:0:root:/root:/bin/sh\n' > /rootfs/etc/passwd \
     && printf 'root:x:0:\n' > /rootfs/etc/group
 
+# Smoke-check the assembled rootfs: the ACL tools are dynamic binaries, so a
+# missing transitive library would build fine but fail on the node at runtime.
+# `chroot /rootfs` proves the interpreter and every NEEDED library resolve
+# inside the image, not just in the builder.
+RUN chroot /rootfs /usr/bin/getfacl --version \
+    && chroot /rootfs /usr/bin/setfacl --version
+
 FROM scratch
 
 COPY --from=builder /rootfs/ /

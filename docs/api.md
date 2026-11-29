@@ -424,14 +424,23 @@ match no preset (a custom ACL). `access`/`default` entries are typed
 `{tag:{kind:"UserObj"|"User"|"GroupObj"|"Group"|"Mask"|"Other", id?},
 permissions:{read,write,execute}}`.
 
-A PUT body is `{preset, groups?, inherit?, recursive?, confirm_path?,
-path?}`. `groups` are **LDAP group names** which the API resolves to numeric
-gids (the host has no LDAP NSS). `inherit` adds the matching default
-(inheritable) entries; it is refused for a regular file. `recursive` requires
-`confirm_path` to equal the resolved path (FR-ACL-04). Every write enforces the
-service-account guard (FR-ACL-02) before contacting the agent, and records a
-`shares.acl.set` audit event. A write is refused with a clear error unless the
-dataset is `acltype=posixacl` with `xattr=sa`.
+A PUT body is `{preset, groups?, extra_gids?, inherit?, recursive?,
+confirm_path?, path?}`. `groups` are **LDAP group names** which the API resolves
+to numeric gids (the host has no LDAP NSS); `extra_gids` carries numeric gids
+the editor preserved from a live ACL that had no matching LDAP name, so a
+`setfacl --set` write does not silently revoke them. `inherit` adds the
+matching default (inheritable) entries; it is refused for a regular file.
+`recursive` requires `confirm_path` to equal the resolved path (FR-ACL-04).
+
+Every write reads the live ACL first, then enforces the service-account guard
+(FR-ACL-02) against the path's **real** owner/group and the live effective
+permission of the share identity (`10001:10000`) and the API identity
+(`65532:65532`): a preset may add access but never reduce a grant those
+identities already have. The write then records a `shares.acl.set` audit event.
+A write is refused with a clear error unless the dataset is
+`acltype=posixacl` with `xattr=sa`. A recursive apply runs `setfacl -R` with a
+six-hour deadline (the route has no total HTTP deadline), so a large tree is
+not cut off mid-write.
 
 The preview returns `{uid, gids, aclPermission, shareAllows, allowed,
 decidedBy, layers:[{layer:"share"|"acl", grants, reason}]}`. It is a
