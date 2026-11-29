@@ -120,8 +120,8 @@ mod ssh_key_0_7_compat {
             "private key must derive the same public line"
         );
         assert_eq!(
-            priv_key.comment().as_str().unwrap(),
-            "naslos test-only fixture, NOT a secret"
+            priv_key.comment().as_bytes(),
+            b"naslos test-only fixture, NOT a secret"
         );
     }
 
