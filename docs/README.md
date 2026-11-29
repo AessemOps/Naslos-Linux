@@ -42,6 +42,7 @@ order for the full picture, or jump to the topic you need.
 | [app-catalog.md](app-catalog.md) | App catalog: git chart repositories, `naslos-app.yaml`, install lifecycle, exposure/routing, domains/certs, privileged namespace | Rebuilt |
 | [datasets-isolation.md](datasets-isolation.md) | Isolating installed apps from the shared datasets root (D3/F1): current model, options, migration, residual risk | Current |
 | [virtual-machines.md](virtual-machines.md) | QEMU/KVM supervisor: VM datasets, firmware, NAT port forwards, noVNC console, cloud-init, ISO library, snapshots | New |
+| [vm-lan-bridge.md](vm-lan-bridge.md) | VM LAN bridge design spike (`FR-VMT-04`): Talos `BridgeConfig`, tap attach, lockout-safe rollout, installer/UI surface, isolation | Spike (`[OPEN]`) |
 | [dynamic-dns.md](dynamic-dns.md) | Dynamic DNS and declarative DNS providers: provider YAML, entries, credential Secrets, drivers, egress | New |
 | [mcp.md](mcp.md) | MCP server: Streamable HTTP endpoint, scoped tokens, destructive-tool guard, audit | New |
 | [monitoring.md](monitoring.md) | Live metrics API and dashboard; node/workload measurement without Prometheus | New |
