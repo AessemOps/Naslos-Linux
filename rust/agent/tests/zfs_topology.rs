@@ -414,6 +414,38 @@ async fn remove_spare_only_removes_a_real_idle_spare() {
 }
 
 #[tokio::test]
+async fn remove_spare_matches_the_alias_zpool_status_printed() {
+    // An imported pool records `/dev/disk/by-id/...` in the spare's label; the
+    // caller passes the bare node. The basename match must still find it.
+    let host = FakeHost::new();
+    seed(&host, &["sdf"]);
+    // The label resolves to the real node, as it does on a live node.
+    std::fs::create_dir_all(host.root.join("dev/disk/by-id")).unwrap();
+    std::os::unix::fs::symlink("../../sdf", host.root.join("dev/disk/by-id/ata-WDC_XYZ")).unwrap();
+    let out = status(true, false).replace(
+        "\t  sdf         AVAIL",
+        "\t  /dev/disk/by-id/ata-WDC_XYZ  AVAIL",
+    );
+    let runner = make_runner(&out);
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.remove_spare("tank", "sdf")
+        .await
+        .expect("remove by basename");
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|a| a
+            == &vec![
+                "remove".to_string(),
+                "tank".to_string(),
+                "/dev/disk/by-id/ata-WDC_XYZ".to_string()
+            ]),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
 async fn add_special_requires_a_two_disk_mirror() {
     let host = FakeHost::new();
     let runner = make_runner(&status(false, false));

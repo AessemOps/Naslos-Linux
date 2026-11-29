@@ -45,7 +45,20 @@
       remaining: string;
       detail: string;
     };
-    special?: { name: string; state: string; devices?: Array<{ name: string; state: string }> };
+    special?: {
+      name: string;
+      state: string;
+      read: string;
+      write: string;
+      cksum: string;
+      devices?: Array<{
+        name: string;
+        state: string;
+        read: string;
+        write: string;
+        cksum: string;
+      }>;
+    };
     spares?: Array<{ name: string; state: string }>;
   }
 

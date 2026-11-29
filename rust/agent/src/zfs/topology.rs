@@ -364,15 +364,29 @@ impl ZfsClient {
         let _guard = self.mutation_lock.lock().await;
         let health = self.topology_health(pool).await?;
         let spares = spare_members(&health);
-        // Resolve the caller's path to the canonical device node so an alias
-        // (`/dev/disk/by-id/...`) or a bare node matches the `zpool status`
-        // member, and hand `zpool remove` the node it actually printed.
+        // `zpool status` names a spare by the path stored in its label: a bare
+        // node (`sdf`) for a created pool, but `/dev/disk/by-id/...` or
+        // `/dev/mapper/...` for an imported one. Match the caller's path three
+        // ways — exactly as printed, by basename, or by resolving the caller's
+        // path to the canonical node — so every spelling the API accepts finds
+        // the member `zpool status` printed, and hand `zpool remove` that name.
         let canonical = super::devices::canonical_dev(&self.host_root, disk)
             .unwrap_or_else(|_| disk.to_string());
-        let want = disk_basename(&canonical);
+        let canonical_base = disk_basename(&canonical);
+        let caller_base = disk_basename(disk);
         let member = spares
             .iter()
-            .find(|spare| disk_basename(spare) == want)
+            .find(|spare| {
+                if spare.as_str() == disk || disk_basename(spare) == caller_base {
+                    return true;
+                }
+                // A by-id/mapper label only relates to the caller's node
+                // through the real device; resolve the label when possible.
+                match super::devices::canonical_dev(&self.host_root, spare) {
+                    Ok(resolved) => disk_basename(&resolved) == canonical_base,
+                    Err(_) => false,
+                }
+            })
             .cloned();
         let Some(member) = member else {
             return Err(invalid!(

@@ -137,7 +137,7 @@
     </div>
   {:else if mode === 'spare'}
     <div role="alert" class="callout callout-warn">
-      The `siderolabs/zfs` extension ships the ZED binary but starts no ZED
+      The siderolabs/zfs extension ships the ZED binary but starts no ZED
       service. A hot spare is <strong>NOT activated automatically</strong> when a
       disk fails. After a
       failure, replace the failed disk by hand with

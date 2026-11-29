@@ -28,6 +28,7 @@
     config: PoolDevice[];
     ioStats: PoolIOStats;
     expand?: PoolExpand;
+    special?: PoolDevice;
   }
 
   interface PoolExpand {
@@ -128,6 +129,26 @@
         <div class="text-sm text-gray-400">Write Bandwidth</div>
         <div class="font-mono text-lg font-medium">{health.ioStats.writeBW || '—'}</div>
       </div>
+    </div>
+  </div>
+{/if}
+
+{#if health.special}
+  <div class="card mt-6" data-testid="special-vdev">
+    <h2 class="mb-2 text-xl font-bold">Special (metadata) vdev</h2>
+    <p class="mb-3 text-xs text-gray-500">
+      Holds metadata (and small blocks, per dataset <code class="font-mono text-xs">special_small_blocks</code>).
+      This vdev cannot be removed, and losing it loses the whole pool.
+    </p>
+    <div class="space-y-1">
+      {#each health.special.devices ?? [] as member (member.name)}
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-naslos-dark p-3">
+          <div class="flex items-center gap-2">
+            <span class="font-mono">{member.name}</span>
+            <StatusBadge state={member.state} />
+          </div>
+        </div>
+      {/each}
     </div>
   </div>
 {/if}
