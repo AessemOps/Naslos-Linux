@@ -151,6 +151,24 @@ fn disk_basename(disk: &str) -> &str {
     }
 }
 
+/// Resolve a `zpool status` member name to a device node basename.
+///
+/// A member can be a bare node (`sdf`), a `/dev/...` path, or a
+/// `/dev/disk/by-id/...` / `/dev/mapper/...` label. Bare nodes and labels are
+/// resolved under `/dev`, never under the host root directly (`canonical_dev`
+/// joins the path as given, so `sdf` would become `<host>/sdf`).
+fn resolved_basename(host_root: &std::path::Path, name: &str) -> Option<String> {
+    let name = name.trim();
+    let candidate = if name.contains('/') {
+        name.to_string()
+    } else {
+        format!("/dev/{name}")
+    };
+    super::devices::canonical_dev(host_root, &candidate)
+        .ok()
+        .map(|resolved| disk_basename(&resolved).to_string())
+}
+
 /// Whether `zpool status` marks this spare as currently in use by a failed
 /// disk. Both spellings (`sdf`, `/dev/sdf`, `/dev/disk/by-id/...`) compare by
 /// their final component.
@@ -367,24 +385,20 @@ impl ZfsClient {
         // `zpool status` names a spare by the path stored in its label: a bare
         // node (`sdf`) for a created pool, but `/dev/disk/by-id/...` or
         // `/dev/mapper/...` for an imported one. Match the caller's path three
-        // ways — exactly as printed, by basename, or by resolving the caller's
-        // path to the canonical node — so every spelling the API accepts finds
-        // the member `zpool status` printed, and hand `zpool remove` that name.
-        let canonical = super::devices::canonical_dev(&self.host_root, disk)
-            .unwrap_or_else(|_| disk.to_string());
-        let canonical_base = disk_basename(&canonical);
+        // ways — exactly as printed, by literal basename, or by resolving both
+        // to the real device node — so every spelling the API accepts finds the
+        // member `zpool status` printed, and hand `zpool remove` that name.
         let caller_base = disk_basename(disk);
+        let caller_node = resolved_basename(&self.host_root, disk);
         let member = spares
             .iter()
             .find(|spare| {
                 if spare.as_str() == disk || disk_basename(spare) == caller_base {
                     return true;
                 }
-                // A by-id/mapper label only relates to the caller's node
-                // through the real device; resolve the label when possible.
-                match super::devices::canonical_dev(&self.host_root, spare) {
-                    Ok(resolved) => disk_basename(&resolved) == canonical_base,
-                    Err(_) => false,
+                match (&caller_node, resolved_basename(&self.host_root, spare)) {
+                    (Some(want), Some(got)) => *want == got,
+                    _ => false,
                 }
             })
             .cloned();

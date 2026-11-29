@@ -446,6 +446,31 @@ async fn remove_spare_matches_the_alias_zpool_status_printed() {
 }
 
 #[tokio::test]
+async fn remove_spare_matches_a_bare_node_when_the_caller_uses_an_alias() {
+    // The reverse of the imported-pool case: `zpool status` prints `sdf` and
+    // the caller passes the by-id label. Resolving both to the real node must
+    // still find the member, and `zpool remove` gets the printed name.
+    let host = FakeHost::new();
+    seed(&host, &["sdf"]);
+    std::fs::create_dir_all(host.root.join("dev/disk/by-id")).unwrap();
+    std::os::unix::fs::symlink("../../sdf", host.root.join("dev/disk/by-id/ata-WDC_XYZ")).unwrap();
+    let runner = make_runner(&status(true, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.remove_spare("tank", "/dev/disk/by-id/ata-WDC_XYZ")
+        .await
+        .expect("remove by alias");
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|a| a == &vec!["remove".to_string(), "tank".to_string(), "sdf".to_string()]),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
 async fn add_special_requires_a_two_disk_mirror() {
     let host = FakeHost::new();
     let runner = make_runner(&status(false, false));

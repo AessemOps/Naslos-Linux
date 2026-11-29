@@ -140,15 +140,43 @@
       Holds metadata (and small blocks, per dataset <code class="font-mono text-xs">special_small_blocks</code>).
       This vdev cannot be removed, and losing it loses the whole pool.
     </p>
-    <div class="space-y-1">
-      {#each health.special.devices ?? [] as member (member.name)}
-        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-naslos-dark p-3">
-          <div class="flex items-center gap-2">
-            <span class="font-mono">{member.name}</span>
-            <StatusBadge state={member.state} />
+    <div class="rounded-lg bg-naslos-dark p-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-mono font-medium">{health.special.name}</span>
+        <StatusBadge state={health.special.state} />
+      </div>
+      <div class="mt-2 space-y-1 border-l-2 border-naslos-border pl-4">
+        {#each health.special.devices ?? [] as vdev (vdev.name)}
+          <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <div class="flex items-center gap-2">
+              <span class="text-gray-500" aria-hidden="true">└</span>
+              <span class="font-mono">{vdev.name}</span>
+              <StatusBadge state={vdev.state} />
+            </div>
+            {#if vdev.devices && vdev.devices.length > 0}
+              <div class="font-mono text-xs text-gray-500">
+                {vdev.devices.map((d) => d.name).join(', ')}
+              </div>
+            {/if}
           </div>
-        </div>
-      {/each}
+          {#if vdev.devices && vdev.devices.length > 0}
+            <div class="ml-4 space-y-1 border-l-2 border-naslos-border pl-4">
+              {#each vdev.devices as disk (disk.name)}
+                <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <div class="flex items-center gap-2">
+                    <span class="text-gray-500" aria-hidden="true">└</span>
+                    <span class="font-mono">{disk.name}</span>
+                    <StatusBadge state={disk.state} />
+                  </div>
+                  <div class="font-mono text-xs text-gray-500">
+                    Read: {disk.read || '0'} · Write: {disk.write || '0'} · Cksum: {disk.cksum || '0'}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {/each}
+      </div>
     </div>
   </div>
 {/if}
