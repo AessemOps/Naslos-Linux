@@ -28,23 +28,32 @@ test.beforeAll(async ({ baseURL, request }, testInfo) => {
  * That is a limitation of the origin rather than of the worker, so it is an
  * explicit skip on that target instead of a weakened assertion: whenever a
  * worker *can* register, every check below still runs at full strength.
+ *
+ * The probe decides from the registration promise, not a timer: a rejection is
+ * a hard "cannot register here" with the browser's own reason, while a resolve
+ * means activation is only a matter of time, so the wait for `ready` has no
+ * short deadline that could misreport a slow-but-working worker as blocked.
  */
 async function serviceWorkerBlocker(page: import('@playwright/test').Page): Promise<string | null> {
   await page.goto('/');
   const state = await page.evaluate(async () => {
-    if (!('serviceWorker' in navigator)) return { workerApi: false, secure: true, active: false };
-    if (!window.isSecureContext) return { workerApi: true, secure: false, active: false };
-    const active = await Promise.race([
-      navigator.serviceWorker.ready.then((registration) => Boolean(registration.active)),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8_000))
-    ]);
-    return { workerApi: true, secure: true, active };
+    if (!('serviceWorker' in navigator)) return { status: 'no-api' as const, reason: '' };
+    if (!window.isSecureContext) return { status: 'insecure' as const, reason: '' };
+    try {
+      await navigator.serviceWorker.register('/sw.js');
+    } catch (error) {
+      return {
+        status: 'rejected' as const,
+        reason: error instanceof Error ? error.message : String(error)
+      };
+    }
+    const registration = await navigator.serviceWorker.ready;
+    return { status: registration.active ? ('active' as const) : ('inactive' as const), reason: '' };
   });
-  if (!state.workerApi) return 'this browser has no service worker support';
-  if (!state.secure) return 'this origin is not a secure context';
-  if (!state.active) {
-    return 'no service worker became active (an origin with an untrusted certificate cannot register one)';
-  }
+  if (state.status === 'no-api') return 'this browser has no service worker support';
+  if (state.status === 'insecure') return 'this origin is not a secure context';
+  if (state.status === 'rejected') return `the browser refused to register a worker: ${state.reason}`;
+  if (state.status === 'inactive') return 'a worker registered but never became active';
   return null;
 }
 
@@ -207,12 +216,19 @@ test('a rejected service worker registration stays quiet and hides install', asy
   page.on('pageerror', (error) => rejections.push(error.message));
 
   await page.goto('/');
-  // A browser that offers installation must still not surface the affordance:
-  // without an active worker the prompt cannot complete.
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('beforeinstallprompt', { cancelable: true }));
-  });
-  await page.waitForTimeout(1_500);
+
+  // Prove the affordance is withheld by the worker gate, not by a listener that
+  // had not attached yet: InstallApp's handler calls preventDefault(), so a
+  // dispatch whose event comes back defaultPrevented reached the component.
+  // Retry until it does, then assert no button appeared despite the prompt.
+  await expect(async () => {
+    const handled = await page.evaluate(() => {
+      const event = new Event('beforeinstallprompt', { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    expect(handled, 'the install handler must have received beforeinstallprompt').toBe(true);
+  }).toPass({ timeout: 10_000 });
 
   expect(errors, errors.join('\n')).toEqual([]);
   expect(rejections, rejections.join('\n')).toEqual([]);
