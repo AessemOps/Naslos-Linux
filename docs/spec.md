@@ -1236,13 +1236,17 @@ NFSv4 ACLs is a separate, explicit decision, never a silent default change.
   get` values through typed enums, so `posix` and its `posixacl` input alias
   are equivalent (`off`/`noacl`/`nfsv4`, a non-`sa` `xattr`, and an
   unrecognised value are all refused with a message naming the property).
-  Every write records a
-  hash-chained audit entry, and the UI also shows extra (named) groups and the
-  live ACL's inferred preset (`custom` when none matches). *(acl tests:
+  Every write records a hash-chained audit entry, and the UI also shows extra
+  (named) groups and the live ACL's inferred preset (`custom` when none
+  matches). *(acl tests:
   `shares::acl::tests::parses_getfacl_numeric_output_with_defaults_and_named_groups`,
   `shares::acl::tests::infer_preset_matches_the_owner_group_other_classes`,
   `agent::shares::acl::tests::access_argv_is_argv_only_and_numeric`,
   `agent::shares::acl::tests::confined_path_stays_under_datasets_base`,
+  `agent::shares::acl::tests::acl_property_parser_accepts_the_real_openzfs_2_4_output`,
+  `agent::shares::acl::tests::posixacl_is_an_accepted_alias_for_posix`,
+  `agent::shares::acl::tests::off_and_nfsv4_are_refused_with_a_clear_message`,
+  `agent::shares::tests::read_acl_accepts_the_reported_posix_acltype`,
   `server::share_acl::tests::path_must_be_inside_the_share_root`)*
 - **FR-ACL-04** — Directory inheritance MUST be explicit: default ACL entries
   MUST be visible and editable, a new child MUST inherit them, and a recursive
