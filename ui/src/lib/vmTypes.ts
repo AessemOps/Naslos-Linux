@@ -37,6 +37,7 @@ export interface VmView {
   desired: string;
   firmware: string;
   secureBoot?: boolean;
+  tpm?: boolean;
   disk: VmDiskSpec;
   net: VmNetSpec;
   cloudInit?: VmCloudInitSpec | null;
@@ -71,6 +72,7 @@ export interface VmPayload {
   autostart: boolean;
   firmware: string;
   secureBoot: boolean;
+  tpm: boolean;
   desired: string;
   disk: {
     sizeGB: number;
@@ -95,6 +97,7 @@ export interface VmForm {
   autostart: boolean;
   firmware: string;
   secureBoot: boolean;
+  tpm: boolean;
   desired: string;
   disk: {
     sizeGB: number;

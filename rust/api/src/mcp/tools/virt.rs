@@ -67,6 +67,10 @@ pub const TOOLS: &[ToolDef] = &[
                     b("Boot with OVMF Secure Boot (requires UEFI firmware).")
                 ),
                 (
+                    "tpm",
+                    b("Emulate a TPM 2.0 with swtpm (requires UEFI; Windows 11 needs Secure Boot too).")
+                ),
+                (
                     "desired",
                     s_enum("The desired power state.", &["running", "stopped"])
                 ),
@@ -109,6 +113,10 @@ pub const TOOLS: &[ToolDef] = &[
                 (
                     "secureBoot",
                     b("Boot with OVMF Secure Boot (requires UEFI firmware).")
+                ),
+                (
+                    "tpm",
+                    b("Emulate a TPM 2.0 with swtpm (requires UEFI; Windows 11 needs Secure Boot too).")
                 ),
                 (
                     "desired",

@@ -167,6 +167,7 @@
       autostart: !vm.autostart,
       firmware: vm.firmware,
       secureBoot: !!vm.secureBoot,
+      tpm: !!vm.tpm,
       desired: vm.desired,
       disk: {
         sizeGB: vm.disk.sizeGB,
@@ -185,6 +186,22 @@
       };
     }
     return createOrUpdate(payload, true);
+  }
+
+  async function importDisk(name: string, source: string, confirm: boolean): Promise<string | null> {
+    try {
+      const res = await fetch(`/api/virt/vms/${encodeURIComponent(name)}/disk/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source, confirm: confirm ? name : null })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return data.error || `HTTP ${res.status}`;
+      await refresh();
+      return null;
+    } catch (e: any) {
+      return e.message;
+    }
   }
 
   async function snapshot(name: string, snapName: string): Promise<string | null> {
@@ -387,6 +404,7 @@
         Node: {capabilities.cpuModel || 'unknown CPU'} · KVM {capabilities.kvm ? 'yes' : 'no'}
         {capabilities.nested ? ' (nested)' : ''} ·
         Secure Boot {capabilities.secureBoot ? 'available' : 'unavailable'} ·
+        TPM {capabilities.tpm ? 'available' : 'unavailable'} ·
         VNC range 5901+{#if capabilities.nics} · NICs {capabilities.nics.join(', ')}{/if}
       </p>
     {/if}
@@ -395,10 +413,12 @@
 
 <VmWizard open={wizardOpen} vm={editing} pools={pools} images={wizardImages}
   secureBootAvailable={!!capabilities?.secureBoot}
+  tpmAvailable={!!capabilities?.tpm}
   on:poolchange={(event) => loadWizardImages(event.detail)}
   close={() => (wizardOpen = false)} submit={createOrUpdate} />
 
 {#if selected}
   <VmDetail vm={selected} close={() => (selected = null)} action={action}
-    toggleAutostart={toggleAutostart} snapshot={snapshot} restore={restore} />
+    toggleAutostart={toggleAutostart} snapshot={snapshot} restore={restore}
+    importDisk={importDisk} />
 {/if}

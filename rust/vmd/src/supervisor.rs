@@ -38,6 +38,9 @@ const STALE_START: Duration = Duration::from_secs(600);
 struct Running {
     /// `None` while the name/display is reserved but QEMU has not spawned.
     child: Option<tokio::process::Child>,
+    /// One swtpm process per TPM-enabled VM, started before QEMU and stopped
+    /// with it. `kill_on_drop` guarantees it cannot outlive its entry.
+    swtpm: Option<tokio::process::Child>,
     spec: VmSpec,
     vnc_display: u16,
     vnc_password: String,
@@ -102,6 +105,10 @@ pub struct Supervisor {
     run_dir: PathBuf,
     firmware: FirmwareImages,
     qemu_bin: String,
+    swtpm_bin: String,
+    /// Whether `swtpm_bin` resolved at startup; a TPM start on an image
+    /// without the binary fails closed even if a fake was injected in tests.
+    swtpm_ready: bool,
     /// How long a start waits for QMP before warning (tests shorten it).
     qmp_wait: Duration,
     state: Mutex<State>,
@@ -143,6 +150,8 @@ impl Supervisor {
             run_dir,
             firmware: detect_firmware(),
             qemu_bin: crate::model::qemu_binary(),
+            swtpm_bin: crate::model::swtpm_binary(),
+            swtpm_ready: crate::model::swtpm_available(),
             qmp_wait: QMP_WAIT,
             state: Mutex::new(State {
                 desired: DesiredConfig::default(),
@@ -169,6 +178,20 @@ impl Supervisor {
         supervisor.qemu_bin = qemu_bin;
         supervisor.qmp_wait = qmp_wait;
         supervisor
+    }
+
+    /// Test hook: inject the swtpm binary (and force `swtpm_ready`).
+    #[cfg(test)]
+    pub fn set_swtpm_for_test(&mut self, bin: String, ready: bool) {
+        self.swtpm_bin = bin;
+        self.swtpm_ready = ready;
+    }
+
+    /// Test hook: inject the detected firmware images (the host may not ship
+    /// OVMF, but a UEFI/TPM start test needs the pair present).
+    #[cfg(test)]
+    pub fn set_firmware_for_test(&mut self, firmware: FirmwareImages) {
+        self.firmware = firmware;
     }
 
     /// Accept a new desired config, validate every VM, install it, and kick
@@ -395,6 +418,10 @@ impl Supervisor {
             // Park reaped VMs as ghosts so their exit reason stays visible.
             for name in reaped {
                 if let Some(running) = state.running.remove(&name) {
+                    // QEMU is gone: its swtpm has no client left. Dropping the
+                    // Child kills it (kill_on_drop); it must not outlive the VM
+                    // it serves.
+                    drop(running.swtpm);
                     state.ghosts.insert(
                         name.clone(),
                         VmLive {
@@ -543,6 +570,7 @@ impl Supervisor {
             spec.name.clone(),
             Running {
                 child: None,
+                swtpm: None,
                 spec: spec.clone(),
                 vnc_display: display,
                 vnc_password: String::new(),
@@ -720,6 +748,24 @@ impl Supervisor {
         let qmp_socket = self.run_dir.join(format!("{}.qmp", spec.name));
         let _ = tokio::fs::remove_file(&qmp_socket).await;
 
+        // TPM 2.0: one swtpm per VM, started before QEMU and stopped with it.
+        // The state lives in `<vm-dir>/tpm` (ZFS snapshot + delete semantics);
+        // the control socket is in the pod's run dir. A start that asked for a
+        // TPM on an image without swtpm fails here, before QEMU spawns.
+        let tpm_socket = if spec.tpm {
+            let state_dir = dir.join("tpm");
+            ensure_tpm_state_dir(&state_dir).await?;
+            let socket = self.run_dir.join(format!("{}.swtpm-sock", spec.name));
+            let _ = tokio::fs::remove_file(&socket).await;
+            Some(socket)
+        } else {
+            None
+        };
+        let mut swtpm = match &tpm_socket {
+            Some(socket) => Some(self.spawn_swtpm(spec, &dir, socket).await?),
+            None => None,
+        };
+
         let ctx = BuildContext {
             kvm: self.kvm,
             vnc_display: vnc_display_num,
@@ -730,6 +776,7 @@ impl Supervisor {
             secure_boot_code: self.firmware.secure_boot_code.clone(),
             cloud_init_seed: seed,
             iso_path,
+            tpm_socket: tpm_socket.clone(),
         };
         let argv = qemu_args(spec, &ctx)?;
 
@@ -764,6 +811,11 @@ impl Supervisor {
             let pid = child.id().unwrap_or(0);
             entry.started_at = Instant::now();
             entry.child = Some(child);
+            // The swtpm process was started before QEMU; install it in the
+            // entry so stop/cancel kills it with the VM. If it exited between
+            // spawn and here QEMU will fail its TPM connect and the start
+            // reports that from qemu.log.
+            entry.swtpm = swtpm.take();
             pid
         };
 
@@ -832,6 +884,36 @@ impl Supervisor {
             spec.name
         );
         Ok(())
+    }
+
+    /// Start this VM's swtpm TPM 2.0 emulator on `socket`, with its state
+    /// under `<vm-dir>/tpm`. Fails closed when the vmd image has no `swtpm`
+    /// binary so a guest never boots without the TPM it asked for.
+    async fn spawn_swtpm(
+        &self,
+        spec: &VmSpec,
+        dir: &Path,
+        socket: &Path,
+    ) -> Result<tokio::process::Child, String> {
+        if !self.swtpm_ready {
+            return Err(
+                "the vmd image does not ship swtpm; rebuild it to use a TPM 2.0".to_string(),
+            );
+        }
+        let state_dir = dir.join("tpm");
+        let args = crate::args::swtpm_args(&state_dir, socket);
+        let log_path = dir.join("swtpm.log");
+        let log = open_qemu_log(&log_path)
+            .map_err(|e| format!("opening the swtpm log for {}: {e}", spec.name))?;
+        let child = tokio::process::Command::new(&self.swtpm_bin)
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(log))
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("spawning swtpm for {}: {e}", spec.name))?;
+        tracing::info!("started swtpm for VM {} (pid {:?})", spec.name, child.id());
+        Ok(child)
     }
 
     /// Stop one VM. `force` skips the graceful ACPI shutdown.
@@ -969,6 +1051,17 @@ impl Supervisor {
             .map(|running| 5900 + running.vnc_display)
     }
 
+    /// Whether a VM is running or its start is in flight. Used by the disk
+    /// import/export handlers: qemu-img must never run on a disk QEMU (or a
+    /// starting QEMU) has open.
+    pub async fn vm_is_active(&self, name: &str) -> bool {
+        let state = self.state.lock().await;
+        state
+            .running
+            .get(name)
+            .is_some_and(|running| running.alive() || running.reserved())
+    }
+
     /// Which running VM (if any) attaches a library file, for the image
     /// delete/overwrite guard.
     pub async fn image_in_use(&self, pool: &str, name: &str) -> Option<String> {
@@ -1006,6 +1099,7 @@ impl Supervisor {
             autostart: false,
             firmware: Firmware::Bios,
             secure_boot: false,
+            tpm: false,
             desired: crate::model::DesiredState::Stopped,
             disk: crate::model::DiskSpec::default(),
             net: crate::model::NetSpec::default(),
@@ -1017,6 +1111,7 @@ impl Supervisor {
             name.to_string(),
             Running {
                 child: Some(child),
+                swtpm: None,
                 spec,
                 vnc_display,
                 vnc_password: String::new(),
@@ -1050,6 +1145,7 @@ fn running_matches(running: &Running, desired: &VmSpec) -> bool {
         && running.spec.mem_mib == desired.mem_mib
         && running.spec.firmware == desired.firmware
         && running.spec.secure_boot == desired.secure_boot
+        && running.spec.tpm == desired.tpm
         && running.spec.disk == desired.disk
         && running.spec.net == desired.net
         && running.spec.cloud_init == desired.cloud_init
@@ -1144,6 +1240,23 @@ fn open_qemu_log(path: &Path) -> Result<std::fs::File, String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| format!("opening {}: {e}", path.display()))
+}
+
+/// Create the per-VM TPM state directory, refusing a symlink in its place so
+/// a share-writable dataset cannot redirect swtpm's state outside the pool.
+async fn ensure_tpm_state_dir(dir: &Path) -> Result<(), String> {
+    match tokio::fs::symlink_metadata(dir).await {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to use the symlink at {}: the TPM state directory must be a real directory",
+            dir.display()
+        )),
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(format!("{} exists but is not a directory", dir.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => tokio::fs::create_dir(dir)
+            .await
+            .map_err(|e| format!("creating the TPM state directory {}: {e}", dir.display())),
+        Err(e) => Err(format!("checking {}: {e}", dir.display())),
+    }
 }
 
 async fn resize_disk(disk: &std::path::Path, size_gb: u32) -> Result<(), String> {
@@ -1262,6 +1375,7 @@ mod tests {
             autostart: false,
             firmware: Firmware::Bios,
             secure_boot: false,
+            tpm: false,
             desired: DesiredState::Stopped,
             disk: DiskSpec {
                 size_gb: 1,
@@ -1496,6 +1610,126 @@ mod tests {
         );
         assert!(sup.image_in_use("tank", "other.iso").await.is_none());
         assert!(sup.image_in_use("other-pool", "debian.iso").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tpm_vm_runs_swtpm_before_qemu_and_stops_it_with_the_vm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A fake swtpm that records its argv and then sleeps (so it stays
+        // alive alongside the fake QEMU).
+        let env = test_env("tpm-vm", "exec sleep 30");
+        let swtpm_log = env._root.path().join("swtpm.log");
+        let swtpm = env._root.path().join("fake-swtpm.sh");
+        std::fs::write(
+            &swtpm,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nsleep 30\n",
+                swtpm_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&swtpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uefi_code = env._root.path().join("CODE.fd");
+        let uefi_vars = env._root.path().join("VARS.fd");
+        std::fs::write(&uefi_code, vec![0u8; 4096]).unwrap();
+        std::fs::write(&uefi_vars, vec![0u8; 4096]).unwrap();
+
+        let mut sup = Supervisor::for_test(
+            env.run_dir.clone(),
+            env.datasets.clone(),
+            env.qemu.clone(),
+            Duration::from_millis(50),
+        );
+        sup.set_swtpm_for_test(swtpm.to_string_lossy().into_owned(), true);
+        sup.set_firmware_for_test(FirmwareImages {
+            code: Some(uefi_code),
+            vars: Some(uefi_vars),
+            ..FirmwareImages::default()
+        });
+        let sup = Arc::new(sup);
+
+        let mut vm = running_spec("tpm-vm");
+        vm.firmware = Firmware::Uefi;
+        vm.tpm = true;
+        let config = DesiredConfig {
+            revision: "tpm-1".into(),
+            vms: vec![vm],
+        };
+        sup.clone().apply(config).await.unwrap();
+        wait_for_attempts(&env.starts_log, 1).await;
+
+        // swtpm was started first, with the pinned argv.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !swtpm_log.exists() {
+            assert!(Instant::now() < deadline, "swtpm was never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let argv = std::fs::read_to_string(&swtpm_log).unwrap();
+        assert!(argv.contains("socket --tpm2"), "{argv}");
+        assert!(
+            argv.contains("--tpmstate dir=") && argv.contains("/tpm"),
+            "{argv}"
+        );
+        assert!(argv.contains("--ctrl type=unixio,path="), "{argv}");
+        // The state directory lives in the VM dataset.
+        assert!(
+            env.datasets.join("tank/vms/tpm-vm/tpm").is_dir(),
+            "the TPM state dir must live in the VM dataset"
+        );
+
+        // QEMU started too.
+        assert_eq!(started_count(&env.starts_log), 1);
+
+        // Stopping the VM stops swtpm with it: no swtpm process outlives it.
+        sup.force_stop("tpm-vm").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let output = std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg("fake-swtpm.sh")
+            .output();
+        if let Ok(output) = output {
+            assert!(
+                output.stdout.is_empty(),
+                "swtpm must not outlive the VM it serves"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tpm_start_without_swtpm_fails_closed() {
+        // No fake binary and `swtpm_ready` false: a TPM request must fail
+        // before QEMU spawns instead of booting a device-less guest.
+        let env = test_env("tpm-missing", "exec sleep 5");
+        let uefi_code = env._root.path().join("CODE.fd");
+        let uefi_vars = env._root.path().join("VARS.fd");
+        std::fs::write(&uefi_code, vec![0u8; 4096]).unwrap();
+        std::fs::write(&uefi_vars, vec![0u8; 4096]).unwrap();
+        let mut sup = Supervisor::for_test(
+            env.run_dir.clone(),
+            env.datasets.clone(),
+            env.qemu.clone(),
+            Duration::from_millis(50),
+        );
+        sup.set_firmware_for_test(FirmwareImages {
+            code: Some(uefi_code),
+            vars: Some(uefi_vars),
+            ..FirmwareImages::default()
+        });
+        sup.set_swtpm_for_test("definitely-not-swtpm".into(), false);
+        let sup = Arc::new(sup);
+
+        let mut vm = running_spec("tpm-missing");
+        vm.firmware = Firmware::Uefi;
+        vm.tpm = true;
+        let config = DesiredConfig {
+            revision: "tpm-missing-1".into(),
+            vms: vec![vm],
+        };
+        sup.clone().apply(config).await.unwrap();
+        wait_for_ghost_error(&sup, "tpm-missing", "swtpm").await;
+        assert_eq!(started_count(&env.starts_log), 0, "QEMU must not start");
     }
 
     #[tokio::test]

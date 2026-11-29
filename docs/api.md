@@ -781,11 +781,13 @@ shell, never an arbitrary command.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/virt/capabilities` | Node preflight: KVM, CPU model, nested, physical NICs, and whether the supervisor image ships the OVMF Secure Boot firmware pair (`secureBoot`). 503 when the supervisor is not deployed/reachable |
+| GET | `/api/virt/capabilities` | Node preflight: KVM, CPU model, nested, physical NICs, and whether the supervisor image ships the OVMF Secure Boot firmware pair (`secureBoot`) and `swtpm` for a per-VM TPM 2.0 (`tpm`). 503 when the supervisor is not deployed/reachable |
 | GET | `/api/virt/vms` | VM records merged with live state (`running`/`stopped`/`unknown`; live `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) |
-| POST | `/api/virt/vms` | Create: validates (`secureBoot` is UEFI-only and defaults off), creates `<pool>/vms/<name>` (quota = disk size) + the pool's `vms/isos` library via the agent, stores the record, pushes the desired config; rolls the record back if the push fails |
+| POST | `/api/virt/vms` | Create: validates (`secureBoot` and `tpm` are UEFI-only and default off), creates `<pool>/vms/<name>` (quota = disk size) + the pool's `vms/isos` library via the agent, stores the record, pushes the desired config; rolls the record back if the push fails |
 | GET/PUT/DELETE | `/api/virt/vms/{name}` | Detail (merged view) / update (name, pool, `disk.format`, `disk.bus` and `disk.sourceImage` immutable; a `disk.sizeGB` change is 409 until a resize API exists; the supervisor recreates the QEMU process when the rendered args change) / delete (`?confirm=<name>` required; 409 unless vmd reports the VM `stopped`, 503/502 when vmd is absent/unreadable; destroys the dataset, restoring the record if the destroy fails) |
 | POST | `/api/virt/vms/{name}/start` `stop` `force-stop` `restart` | Lifecycle. `stop` = graceful ACPI shutdown (vmd escalates to SIGTERM/SIGKILL); `restart` = force-stop + start |
+| POST | `/api/virt/vms/{name}/disk/import` | Convert a library image (`{source:"isos/<file>", confirm?}`) into the VM's disk with `qemu-img`. vmd probes the source (format allow-list `qcow2`/`raw`/`vmdk`/`vdi`/`vhdx`, refuses a backing file and a virtual size over `disk.sizeGB`), converts to a staging file in the VM dataset and renames atomically. 409 while the VM runs or without `confirm=<name>` to replace an existing disk; 413 when the virtual size is too large |
+| GET | `/api/virt/vms/{name}/disk/export?format=qcow2\|raw` | Stream a stopped VM's disk (`application/octet-stream`, `Content-Disposition: attachment`). 409 unless vmd positively reports the VM `stopped` (fail closed: 503/502 when vmd is absent/unreadable); the supervisor's staging copy is deleted when the transfer ends |
 | GET/POST | `/api/virt/vms/{name}/snapshots` | List / create a ZFS snapshot of the VM dataset (validated name) |
 | POST | `/api/virt/vms/{name}/snapshots/{snap}/restore` | `zfs rollback -r` (`?confirm=<name>` required); 409 unless vmd reports the VM `stopped`, 503/502 when vmd is absent/unreadable; newer snapshots and all later guest state are destroyed, stated in the response |
 | GET | `/api/virt/images?pool=` | Per-pool library listing plus in-flight imports and their last errors |
@@ -949,10 +951,11 @@ The `naslos-agent` uses `NODE_NAME` (from `spec.nodeName`) and listens on `:9090
 The `naslos-vmd` supervisor listens on `:9091` (see
 [virtual-machines.md](virtual-machines.md) for its own variables:
 `VMD_TOKEN`, `VMD_TLS_CERT`/`VMD_TLS_KEY` or `VMD_ALLOW_PLAINTEXT=1`,
-`VMD_VNC_FIRST_DISPLAY`/`VMD_VNC_DISPLAYS`, `VMD_RUN_DIR`, and the optional
+`VMD_VNC_FIRST_DISPLAY`/`VMD_VNC_DISPLAYS`, `VMD_RUN_DIR`, the optional
 firmware path overrides `VMD_UEFI_CODE`/`VMD_UEFI_VARS` (plain UEFI) and
-`VMD_UEFI_SECBOOT_CODE`/`VMD_UEFI_SECBOOT_VARS` (Secure Boot); each pair must
-be set together).
+`VMD_UEFI_SECBOOT_CODE`/`VMD_UEFI_SECBOOT_VARS` (Secure Boot) — each pair must
+be set together — and the optional `VMD_SWTPM_BIN` (default `swtpm`) and
+`VMD_QEMU_IMG_BIN` overrides).
 
 Disk-health controls:
 

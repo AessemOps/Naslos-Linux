@@ -2007,6 +2007,7 @@ mod tests {
             autostart: false,
             firmware: naslos_vmd::model::Firmware::default(),
             secure_boot: false,
+            tpm: false,
             desired: naslos_vmd::model::DesiredState::default(),
             disk: naslos_vmd::model::DiskSpec {
                 size_gb: 2,

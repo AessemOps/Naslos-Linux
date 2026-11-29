@@ -13,6 +13,9 @@ pub struct Capabilities {
     /// The supervisor image ships an OVMF Secure Boot code/vars pair.
     #[serde(rename = "secureBoot")]
     pub secure_boot: bool,
+    /// The supervisor image ships `swtpm` for a per-VM TPM 2.0.
+    #[serde(rename = "tpm")]
+    pub tpm: bool,
 }
 
 /// Detect the node's virtualization capabilities.
@@ -46,6 +49,7 @@ pub fn detect() -> Capabilities {
         nested,
         nics: physical_nics(),
         secure_boot: detect_firmware().secure_boot_available(),
+        tpm: crate::model::swtpm_available(),
     }
 }
 
@@ -89,5 +93,7 @@ mod tests {
         assert!(caps.nics.iter().all(|n| !n.contains('/')));
         // The field is always present and never inferred from a plain pair.
         let _ = caps.secure_boot;
+        // Likewise for TPM: it reflects whether swtpm is on PATH.
+        let _ = caps.tpm;
     }
 }

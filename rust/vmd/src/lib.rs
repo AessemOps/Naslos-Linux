@@ -3,6 +3,7 @@
 pub mod args;
 pub mod capabilities;
 pub mod cloudinit;
+pub mod disks;
 pub mod images;
 pub mod model;
 pub mod qmp;

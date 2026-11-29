@@ -15,6 +15,7 @@
   export let toggleAutostart: (vm: any) => Promise<string | null>;
   export let snapshot: (name: string, snapName: string) => Promise<string | null>;
   export let restore: (name: string, snapName: string) => Promise<string | null>;
+  export let importDisk: (name: string, source: string, confirm: boolean) => Promise<string | null>;
 
   let snapshots: any[] = [];
   let snapshotsLoading = false;
@@ -30,17 +31,85 @@
   // snapshot list only when a different VM opens (and after snapshot
   // actions), never from the polling path.
   let snapshotsFor = '';
+  let diskImages: { name: string; sizeBytes?: number }[] = [];
+  let importSource = '';
+  let importReplace = false;
+  let importBusy = false;
+  let exportFormat = 'qcow2';
+  let exportBusy = false;
 
   $: if (vm && vm.name !== snapshotsFor) {
     snapshotsFor = vm.name;
     error = '';
     notice = '';
     loadSnapshots();
+    loadDiskImages();
   }
 
   onDestroy(() => {
     snapshotsFor = '';
   });
+
+  async function loadDiskImages() {
+    if (!vm) return;
+    try {
+      const res = await fetch(`/api/virt/images?pool=${encodeURIComponent(vm.pool)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      diskImages = (Array.isArray(data.images) ? data.images : []).filter(
+        (img: { name: string }) => !/\.(iso)$/i.test(img.name)
+      );
+    } catch {
+      // The import form simply offers no sources; the Images panel reports errors.
+    }
+  }
+
+  async function onImportDisk() {
+    if (importBusy || !importSource) return;
+    importBusy = true;
+    error = '';
+    notice = '';
+    try {
+      const err = await importDisk(vm.name, importSource, importReplace);
+      if (err) {
+        error = err;
+      } else {
+        notice = 'Disk imported from ' + importSource + '.';
+      }
+    } finally {
+      importBusy = false;
+    }
+  }
+
+  async function onExportDisk() {
+    if (exportBusy) return;
+    exportBusy = true;
+    error = '';
+    notice = '';
+    try {
+      const res = await fetch(
+        `/api/virt/vms/${encodeURIComponent(vm.name)}/disk/export?format=${encodeURIComponent(exportFormat)}`
+      );
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${vm.name}.${exportFormat}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      notice = `Exported ${vm.name}.${exportFormat}.`;
+    } catch (e: any) {
+      error = e?.message || 'Export failed.';
+    } finally {
+      exportBusy = false;
+    }
+  }
 
   async function loadSnapshots() {
     if (!vm) return;
@@ -220,6 +289,49 @@
         </div>
 
         <div>
+          <h3 class="text-sm font-semibold text-gray-300 mb-2">Disk import / export</h3>
+          <p class="text-xs text-gray-500 mb-3">
+            Import converts a library image (qcow2, raw, vmdk, vdi, vhdx) into this VM's disk with
+            qemu-img; the VM must be stopped. Export downloads a stopped VM's disk as qcow2 or raw.
+          </p>
+          <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <form class="flex flex-col gap-2" on:submit|preventDefault={onImportDisk}>
+              <label class="label mb-0" for="vm-import">Import a library image into {vm.name}'s disk</label>
+              <select id="vm-import" class="input w-full" bind:value={importSource}
+                disabled={importBusy || vm.state === 'running'}>
+                <option value="">Choose an image…</option>
+                {#each diskImages as img}
+                  <option value={`isos/${img.name}`}>{img.name}</option>
+                {/each}
+              </select>
+              <label class="flex items-center gap-2 text-sm text-gray-300">
+                <input type="checkbox" class="w-4 h-4 rounded" bind:checked={importReplace}
+                  disabled={importBusy || vm.state === 'running'} />
+                Replace the existing disk (destroys the current guest state)
+              </label>
+              <Button type="submit" variant="secondary" loading={importBusy}
+                disabled={!importSource || vm.state === 'running'}
+                title={vm.state === 'running' ? 'Stop the VM first' : ''}>
+                Import disk
+              </Button>
+            </form>
+            <div class="flex flex-col gap-2">
+              <label class="label mb-0" for="vm-export">Export {vm.name}'s disk</label>
+              <select id="vm-export" class="input w-full" bind:value={exportFormat}
+                disabled={exportBusy || vm.state === 'running'}>
+                <option value="qcow2">qcow2</option>
+                <option value="raw">raw</option>
+              </select>
+              <Button variant="secondary" on:click={onExportDisk} loading={exportBusy}
+                disabled={vm.state === 'running'}
+                title={vm.state === 'running' ? 'Stop the VM first' : ''}>
+                Download disk
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <div>
           <h3 class="text-sm font-semibold text-gray-300 mb-2">Snapshots ({vm.pool}/vms/{vm.name})</h3>
           <form class="mb-3 flex flex-wrap items-end gap-2" on:submit|preventDefault={onSnapshot}>
             <div>
@@ -283,7 +395,7 @@
         </div>
 
         <div class="text-xs text-gray-500 space-y-1">
-          <p>Firmware: {vm.firmware === 'uefi' ? 'UEFI (OVMF)' : 'BIOS (SeaBIOS)'}{#if vm.firmware === 'uefi'} · Secure Boot {vm.secureBoot ? 'on' : 'off'}{/if} · dataset: {vm.pool}/vms/{vm.name}</p>
+          <p>Firmware: {vm.firmware === 'uefi' ? 'UEFI (OVMF)' : 'BIOS (SeaBIOS)'}{#if vm.firmware === 'uefi'} · Secure Boot {vm.secureBoot ? 'on' : 'off'} · TPM 2.0 {vm.tpm ? 'on' : 'off'}{/if} · dataset: {vm.pool}/vms/{vm.name}</p>
           {#if vm.iso}<p>Install ISO: {vm.iso}</p>{/if}
           {#if vm.disk.sourceImage}<p>Seeded from: {vm.disk.sourceImage}</p>{/if}
           {#if vm.cloudInit}<p>cloud-init: user {vm.cloudInit.user}, {vm.cloudInit.sshKeys?.length ?? 0} SSH key(s)</p>{/if}

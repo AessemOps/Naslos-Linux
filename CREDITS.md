@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-11-28.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2026-11-29.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -244,6 +244,8 @@ authoritative copyright file ships in the image at
 | ovmf (OVMF/edk2 firmware, including the Secure Boot code and pre-enrolled vars images) | BSD-2-Clause-Patent | https://github.com/tianocore/edk2 |
 | seabios | LGPL-3.0 | https://www.seabios.org/ |
 | genisoimage | GPL-3.0-or-later | https://www.debian.org/ |
+| swtpm / swtpm-tools | BSD-3-Clause | https://github.com/stefanberger/swtpm |
+| libtpms (swtpm's TPM emulation library) | BSD-3-Clause | https://github.com/stefanberger/libtpms |
 | ca-certificates | GPL-2.0-or-later AND MPL-2.0 | https://tracker.debian.org/pkg/ca-certificates |
 
 QEMU is invoked as an unmodified distro binary; Naslos only orchestrates it

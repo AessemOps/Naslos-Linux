@@ -106,10 +106,13 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   [docs/dynamic-dns.md](docs/dynamic-dns.md)).
 - **Virtual machines.** A first-party QEMU/KVM supervisor (`rust/vmd`): VM
   datasets under `<pool>/vms/<name>` with quota equal to the declared disk,
-  UEFI/BIOS with optional Secure Boot, NAT with editable port forwards, a
-  browser console (noVNC over an owner-gated websocket bridge), cloud-init
-  NoCloud seeds (keys only), an ISO/cloud-image library with chunked browser
-  upload and SSRF-guarded URL import, and ZFS snapshots/rollback per VM (see
+  UEFI/BIOS with optional Secure Boot and an optional TPM 2.0 (`swtpm`; the
+  Windows 11 combination is UEFI + Secure Boot + TPM), NAT with editable port
+  forwards, a browser console (noVNC over an owner-gated websocket bridge),
+  cloud-init NoCloud seeds (keys only), an ISO/cloud-image library with chunked
+  browser upload and SSRF-guarded URL import, disk import (qcow2/raw/vmdk/vdi/
+  vhdx with a fixed allow-list) and stopped-VM disk export, and ZFS
+  snapshots/rollback per VM (see
   [docs/virtual-machines.md](docs/virtual-machines.md)).
 - **A light and dark UI.** Svelte 5 + Tailwind design tokens, self-hosted Fira
   Sans/Fira Code, a persisted theme with a no-FOUC bootstrap, a grouped

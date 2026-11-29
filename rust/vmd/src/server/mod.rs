@@ -80,6 +80,14 @@ impl Server {
                 "/api/v1/vms/{name}/force-stop",
                 post(handlers::vm_force_stop_post),
             )
+            .route(
+                "/api/v1/vms/{name}/disk/import",
+                post(handlers::vm_disk_import_post),
+            )
+            .route(
+                "/api/v1/vms/{name}/disk/export",
+                get(handlers::vm_disk_export),
+            )
             .route("/api/v1/vms/{name}/vnc", get(handlers::vm_vnc_tunnel))
             .route("/api/v1/images", get(handlers::images_get))
             .route(
@@ -227,6 +235,8 @@ mod tests {
             "/api/v1/vms/config",
             "/api/v1/vms/x/force-stop",
             "/api/v1/vms/x/vnc?port=5901",
+            "/api/v1/vms/x/disk/import",
+            "/api/v1/vms/x/disk/export?pool=tank&format=qcow2",
             "/api/v1/images?pool=tank",
         ] {
             let response = server

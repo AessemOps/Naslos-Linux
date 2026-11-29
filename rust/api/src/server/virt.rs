@@ -520,6 +520,124 @@ pub async fn vm_restart_post(
     )
 }
 
+// ---- Disk import/export ---------------------------------------------------
+
+#[derive(serde::Deserialize, Default)]
+pub struct DiskImportRequest {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+/// `POST /api/virt/vms/{name}/disk/import` — body `{source, confirm?}`. The
+/// source is a library reference (`isos/<file>`); the size and format come
+/// from the persisted record, never the caller, and vmd refuses a running VM.
+pub async fn vm_disk_import_post(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    body: Body,
+) -> Response {
+    let req: DiskImportRequest = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(spec) = state.vms.get(&name) else {
+        return not_found(&name);
+    };
+    if let Err(e) = naslos_vmd::model::library_file(&req.source) {
+        return bad_request(&format!("source {e}"));
+    }
+    let client = match vmd_client(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    // Serialize with lifecycle actions so a delete/start cannot race the
+    // conversion. vmd also refuses a running VM, but holding the lock here
+    // closes the "start queued behind the import" window.
+    let lock = lifecycle_lock(&name);
+    let _guard = lock.lock().await;
+    let confirm = req.confirm.as_deref() == Some(name.as_str());
+    let format = match spec.disk.format {
+        naslos_vmd::model::DiskFormat::Qcow2 => "qcow2",
+        naslos_vmd::model::DiskFormat::Raw => "raw",
+    };
+    match client
+        .import_disk(
+            &spec.pool,
+            &name,
+            &req.source,
+            spec.disk.size_gb,
+            format,
+            confirm.then_some(name.as_str()),
+        )
+        .await
+    {
+        Ok(size) => json(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "imported",
+                "name": name,
+                "source": req.source,
+                "sizeBytes": size,
+                "note": "start the VM to boot the imported disk"
+            }),
+        ),
+        Err(e) => json(
+            vmd_error_status(&e),
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+/// `GET /api/virt/vms/{name}/disk/export?format=qcow2|raw` — stream a stopped
+/// VM's disk. The VM must be positively `stopped` (fail closed like delete).
+pub async fn vm_disk_export(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(spec) = state.vms.get(&name) else {
+        return not_found(&name);
+    };
+    let format = query.get("format").map(String::as_str).unwrap_or("qcow2");
+    if format != "qcow2" && format != "raw" {
+        return bad_request("format must be qcow2 or raw");
+    }
+    let client = match ensure_stopped_for(&state, &name, "export the disk of").await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    // Serialize with lifecycle actions: a start must not race the conversion.
+    let lock = lifecycle_lock(&name);
+    let _guard = lock.lock().await;
+    let (status, note) = (StatusCode::OK, format!("VM {name} disk ({format})"));
+    match client.export_disk(&spec.pool, &name, format).await {
+        Ok(stream) => {
+            let body = Body::from_stream(stream);
+            axum::response::Response::builder()
+                .status(status)
+                .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+                .header(
+                    axum::http::header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{name}.{format}\""),
+                )
+                .header("x-naslos-export", note)
+                .body(body)
+                .unwrap_or_else(|e| {
+                    json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "error": format!("building the export response: {e}") }),
+                    )
+                })
+        }
+        Err(e) => json(
+            vmd_error_status(&e),
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
 // ---- Snapshots -------------------------------------------------------------
 
 pub async fn vm_snapshots_get(
@@ -1643,5 +1761,63 @@ mod tests {
         let unaudited =
             vm_vnc_ws(State(state.clone()), Path("vm1".into()), vnc_request(None)).await;
         assert_eq!(unaudited.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn tpm_requires_uefi_in_create_and_update() {
+        // The shared model rejects a TPM on BIOS; the API validates through it
+        // before any host IO.
+        let mut vm = spec("tpm-vm");
+        vm.firmware = naslos_vmd::model::Firmware::Bios;
+        vm.tpm = true;
+        assert!(naslos_vmd::model::validate_vm(&vm).is_err());
+        vm.firmware = naslos_vmd::model::Firmware::Uefi;
+        assert!(naslos_vmd::model::validate_vm(&vm).is_ok());
+    }
+
+    #[tokio::test]
+    async fn disk_import_requires_a_valid_library_source_and_known_vm() {
+        let state = state();
+        // No VM -> 404 before any vmd call.
+        let absent = vm_disk_import_post(
+            State(state.clone()),
+            Path("ghost".into()),
+            Body::from(r#"{"source":"isos/a.qcow2"}"#),
+        )
+        .await;
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+
+        state.vms.create(spec("vm1")).unwrap();
+        // A source outside the library is refused with 400.
+        let bad = vm_disk_import_post(
+            State(state.clone()),
+            Path("vm1".into()),
+            Body::from(r#"{"source":"../../etc/passwd"}"#),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn disk_export_requires_a_stopped_vm() {
+        let state = state();
+        state.vms.create(spec("vm1")).unwrap();
+        // Without vmd the fail-closed guard returns 503 (no live report).
+        let resp = vm_disk_export(
+            State(state.clone()),
+            Path("vm1".into()),
+            query(&[("format", "qcow2")]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // An unsupported format is a 400 before any supervisor call.
+        let bad = vm_disk_export(
+            State(state.clone()),
+            Path("vm1".into()),
+            query(&[("format", "vmdk")]),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 }

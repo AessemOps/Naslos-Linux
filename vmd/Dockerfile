@@ -43,9 +43,10 @@ RUN touch vmd/src/main.rs vmd/src/lib.rs \
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 
 # qemu-system-x86: the hypervisor (QMP, VNC, slirp NAT with port forwards).
-# qemu-utils: qemu-img for blank/cloud-image disks.
+# qemu-utils: qemu-img for blank/cloud-image disks and disk import/export.
 # ovmf/seabios: UEFI (default) and BIOS firmware blobs.
 # genisoimage: the cloud-init NoCloud `cidata` seed.
+# swtpm/swtpm-tools: the per-VM TPM 2.0 emulator (FR-VMT-13).
 # ca-certificates: the URL importer verifies TLS.
 # dist-upgrade pulls the current Debian security pocket over the pinned base
 # image (same as the samba/nfs/openldap images), so a fixed base-library HIGH
@@ -59,9 +60,12 @@ RUN apt-get update \
         ovmf \
         seabios \
         genisoimage \
+        swtpm \
+        swtpm-tools \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && qemu-system-x86_64 --version \
+    && swtpm --version \
     && genisoimage --version
 
 COPY --from=builder /build/target/release/naslos-vmd /app/naslos-vmd
