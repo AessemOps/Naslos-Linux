@@ -306,6 +306,10 @@ pub struct AclResponse {
     pub xattr: String,
     pub acl_supported: bool,
     pub acl_support_error: String,
+    /// True for a dry-run response: the mode/entries are what a write WOULD
+    /// produce, and nothing was applied (FR-ACL-09).
+    #[serde(default, rename = "dryRun")]
+    pub dry_run: bool,
 }
 
 impl AclResponse {
@@ -342,6 +346,43 @@ impl AclResponse {
             xattr: view.xattr,
             acl_supported: view.acl_supported,
             acl_support_error: view.acl_support_error,
+            dry_run: false,
+        }
+    }
+
+    /// A dry-run preview: the entries/mode a write WOULD produce, built from
+    /// the validated entry set, never from an applied write.
+    fn from_dry_run(
+        share: Option<String>,
+        live: &AgentAclView,
+        path: &str,
+        preset: AclPreset,
+        entries: &AclEntrySet,
+    ) -> Self {
+        Self {
+            share,
+            path: path.to_string(),
+            owner: live.owner.clone(),
+            group: live.group.clone(),
+            mode: format!("{:04o}", preset.mode_bits()),
+            is_directory: live.is_directory,
+            preset: Some(preset.as_str().to_string()),
+            access: entries.access.clone(),
+            default: entries.default.clone().filter(|d| !d.is_empty()),
+            extra_groups: entries
+                .access
+                .iter()
+                .filter_map(|e| match e.tag {
+                    PosixTag::Group(gid) => Some(gid),
+                    _ => None,
+                })
+                .collect(),
+            extra_group_names: Vec::new(),
+            acltype: live.acltype.clone(),
+            xattr: live.xattr.clone(),
+            acl_supported: live.acl_supported,
+            acl_support_error: live.acl_support_error.clone(),
+            dry_run: true,
         }
     }
 }
@@ -513,6 +554,10 @@ pub struct AclPutRequest {
     /// confirmation the plan requires).
     #[serde(default)]
     pub confirm_path: Option<String>,
+    /// Preview the resulting mode/entries without applying, and without
+    /// recording a write audit (FR-ACL-09).
+    #[serde(default, alias = "dryRun")]
+    pub dry_run: bool,
 }
 
 /// `PUT /api/shares/{name}/acl`.
@@ -547,6 +592,8 @@ pub struct AclPathPutRequest {
     pub recursive: bool,
     #[serde(default)]
     pub confirm_path: Option<String>,
+    #[serde(default, alias = "dryRun")]
+    pub dry_run: bool,
 }
 
 pub async fn share_acl_path_put(State(state): State<Arc<AppState>>, body: Body) -> Response {
@@ -573,6 +620,7 @@ pub async fn share_acl_path_put(State(state): State<Arc<AppState>>, body: Body) 
             inherit: req.inherit,
             recursive: req.recursive,
             confirm_path: req.confirm_path,
+            dry_run: req.dry_run,
         },
     )
     .await
@@ -587,7 +635,9 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
     if !path_confined_to(&path, &base) {
         return bad_request(format!("path must be inside {base}"));
     }
-    if req.recursive {
+    // A recursive apply needs the explicit scope confirmation; a dry-run
+    // touches nothing, so it may preview the same scope without it.
+    if req.recursive && !req.dry_run {
         let confirmed = req
             .confirm_path
             .as_deref()
@@ -672,6 +722,20 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
     let required = stricter_requirement(share_requirement(&share), current);
     if let Err(e) = entries.validate_for_service_account(owner, SERVICE_ACCOUNT, required) {
         return bad_request(e.to_string());
+    }
+
+    // A dry-run returns the mode/entries a write WOULD produce, without
+    // contacting the agent's write path and without recording a write audit
+    // (FR-ACL-09). It still runs the full validation above, so a preview that
+    // would be refused is refused here too.
+    if req.dry_run {
+        let mut response =
+            AclResponse::from_dry_run(Some(share.name.clone()), &live, &path, preset, &entries);
+        attach_group_names(state, &mut response).await;
+        return json(
+            StatusCode::OK,
+            serde_json::to_value(response).unwrap_or_default(),
+        );
     }
 
     let access = to_agent_entries(&entries.access);
@@ -775,6 +839,184 @@ async fn record_acl_audit(
         state.audit.mark_degraded(&e);
         tracing::error!(error = %e, "failed to record the ACL change in the audit log");
     }
+}
+
+/// Record an explicit ACL-type migration (FR-ACL-08).
+async fn record_acltype_audit(state: &AppState, result: &crate::agent::AclTypeMigration) {
+    let target = Some(format!("{}:{}", result.dataset, result.path));
+    let params = serde_json::json!({
+        "previousAcltype": result.previous_acltype,
+        "acltype": result.acltype,
+        "recursive": result.recursive,
+        "snapshot": result.snapshot,
+        "rollback": result.rollback,
+    });
+    let pending = Pending::system("acls", "shares.acltype.migrate", target, params);
+    if let Err(e) = state.audit.record_once_async(&pending, 200).await {
+        state.audit.mark_degraded(&e);
+        tracing::error!(error = %e, "failed to record the ACL-type migration in the audit log");
+    }
+}
+
+/// `GET /api/shares/acl/type?path=…` — the dataset ACL type and migration scope
+/// (FR-ACL-08). Read-only.
+pub async fn share_acl_type_get(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(path) = query
+        .get("path")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    else {
+        return bad_request("path is required");
+    };
+    let base = state.shares.lock().unwrap().zfs_base().to_string();
+    if !path_confined_to(&clean_abs_path(&path), &base) {
+        return bad_request(format!("path must be inside {base}"));
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.get_share_acltype(&path).await {
+        Ok(view) => json(
+            StatusCode::OK,
+            serde_json::to_value(view).unwrap_or_default(),
+        ),
+        Err(e) => bad_gateway(e),
+    }
+}
+
+/// The migration request body.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AclTypeMigrateRequest {
+    /// The dataset (or path inside it) whose ACL type changes.
+    pub path: String,
+    /// The target `acltype`; only `posix`/`off` are accepted (`nfsv4` is
+    /// refused while FR-ACL-07 is open).
+    pub target: String,
+    /// Also change descendant datasets.
+    #[serde(default)]
+    pub recursive: bool,
+    /// The explicit conversion-limit confirmation: must equal the dataset name.
+    /// This is the guard against a silent flip.
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+/// Whether `target` may be set given `current` (FR-ACL-08). Only `posix` and
+/// `off` are offered; `nfsv4` stays refused while FR-ACL-07 is open, and an
+/// unchanged type is a no-op. This mirrors the agent's rule so the API refuses
+/// before any host call.
+fn migration_refusal(current: &str, target: &str) -> Option<String> {
+    let normalized = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
+        "posix" | "posixacl" => Some("posix".to_string()),
+        "off" => Some("off".to_string()),
+        "nfsv4" => Some("nfsv4".to_string()),
+        other => Some(other.to_string()),
+    };
+    let current = normalized(current)?;
+    let target = normalized(target)?;
+    if target == "nfsv4" {
+        return Some(
+            "acltype=nfsv4 is not offered: NFSv4 datasets require Samba's ACL backend, Ganesha NFSv4 ACL support and Windows identity mapping (FR-ACL-07 remains open)".to_string(),
+        );
+    }
+    if target != "posix" && target != "off" {
+        return Some(format!("acltype {target:?} is not an allowed target"));
+    }
+    if target == current {
+        return Some(format!("the dataset already uses acltype={current}"));
+    }
+    None
+}
+
+/// `POST /api/shares/acl/type` — explicitly migrate a dataset's ACL type
+/// (FR-ACL-08). Never flips silently: `confirm` must equal the dataset name,
+/// and a rollback snapshot is taken before the change.
+pub async fn share_acl_type_migrate(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let req: AclTypeMigrateRequest = match super::zfs::read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let path = req.path.trim().to_string();
+    if path.is_empty() {
+        return bad_request("path is required");
+    }
+    let base = state.shares.lock().unwrap().zfs_base().to_string();
+    let clean = clean_abs_path(&path);
+    if !path_confined_to(&clean, &base) {
+        return bad_request(format!("path must be inside {base}"));
+    }
+    let target = req.target.trim().to_string();
+    if target.is_empty() {
+        return bad_request("target acltype is required");
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    // Read the current type so the confirmation names the real dataset and the
+    // API can refuse a silent no-op / nfsv4 target before any host call.
+    let current = match client.get_share_acltype(&clean).await {
+        Ok(view) => view,
+        Err(e) => return bad_gateway(e),
+    };
+    if let Some(err) = migration_refusal(&current.acltype, &target) {
+        return bad_request(err);
+    }
+    // Refuse a dataset that is served or attached in a way that a live ACL-type
+    // change would break: an enabled share, an app mount, or a VM disk tree.
+    // The operator must quiesce the consumer first (FR-ACL-08).
+    let datasets = match client.list_datasets().await {
+        Ok(datasets) => datasets,
+        Err(e) => return bad_gateway(e),
+    };
+    if let Err(reason) = super::zfs::dataset_consumer_conflict(&state, &current.dataset, &datasets)
+    {
+        return json(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": format!(
+                    "refusing to change the ACL type of {}: {reason}; quiesce the consumer before migrating",
+                    current.dataset
+                )
+            }),
+        );
+    }
+    // The explicit confirmation is the dataset name: an operator cannot flip
+    // acltype without typing the exact target, and this is never a default.
+    if req.confirm.as_deref().map(str::trim) != Some(current.dataset.as_str()) {
+        return bad_request(format!(
+            "an ACL-type migration must be confirmed: set confirm to {:?}; it changes how existing ACLs are interpreted and cannot be undone without the rollback snapshot",
+            current.dataset
+        ));
+    }
+
+    let snapshot = rollback_snapshot_name();
+    let result = match client
+        .migrate_share_acltype(&clean, &target, req.recursive, &snapshot)
+        .await
+    {
+        Ok(result) => result,
+        Err(e) => return bad_gateway(e),
+    };
+    record_acltype_audit(&state, &result).await;
+    json(
+        StatusCode::OK,
+        serde_json::to_value(result).unwrap_or_default(),
+    )
+}
+
+/// A unique rollback snapshot name (namespace-free; ZFS-safe charset).
+fn rollback_snapshot_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("naslos-acltype-pre-{nanos}")
 }
 
 /// `POST /api/shares/{name}/acl/preview` — effective access for a user.
@@ -1045,6 +1287,7 @@ mod tests {
             xattr: "sa".into(),
             acl_supported: true,
             acl_support_error: String::new(),
+            dry_run: false,
         };
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["isDirectory"], true);

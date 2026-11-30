@@ -283,6 +283,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
         )
         .route("/api/shares/acl/presets", get(share_acl::share_acl_presets))
         .route(
+            "/api/shares/acl/type",
+            get(share_acl::share_acl_type_get).post(share_acl::share_acl_type_migrate),
+        )
+        .route(
             "/api/shares/apply",
             post(shares::shares_apply_post).put(shares::shares_apply_post),
         )
@@ -720,6 +724,11 @@ mod tests {
                 axum::http::Method::GET,
                 "/api/shares/acl/presets".to_string(),
             ),
+            (
+                axum::http::Method::GET,
+                "/api/shares/acl/type?path=%2Fvar%2Fmnt%2Ftank%2Fdata".to_string(),
+            ),
+            (axum::http::Method::POST, "/api/shares/acl/type".to_string()),
             (
                 axum::http::Method::GET,
                 "/api/shares/mcp-probe/acl".to_string(),

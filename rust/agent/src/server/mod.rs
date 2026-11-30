@@ -214,6 +214,10 @@ impl Server {
                 "/api/v1/shares/acl",
                 get(handlers::shares_acl_get).put(handlers::shares_acl_put),
             )
+            .route(
+                "/api/v1/shares/acltype",
+                get(handlers::shares_acltype_get).put(handlers::shares_acltype_put),
+            )
             .route("/api/v1/zfs/snapshots/", get(handlers::zfs_snapshots_empty))
             .route(
                 "/api/v1/zfs/snapshots/{*dataset}",
@@ -302,6 +306,9 @@ pub(crate) fn is_destructive_host_mutation(method: &Method, path: &str) -> bool 
                 // A recursive ACL apply on a large tree can outlast the
                 // generic deadline; let it reach a deterministic result.
                 || path == "/api/v1/shares/acl"
+                // An explicit acltype migration creates a snapshot first and
+                // can be recursive; never cut it off mid-operation.
+                || path == "/api/v1/shares/acltype"
         }
         Method::DELETE => {
             path.starts_with("/api/v1/pools/")

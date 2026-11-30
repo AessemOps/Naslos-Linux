@@ -230,6 +230,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/shares/acl", ADMIN),
     route!("PUT", "/api/shares/acl", ADMIN),
     route!("GET", "/api/shares/acl/presets", ADMIN),
+    route!("GET", "/api/shares/acl/type", ADMIN),
+    route!("POST", "/api/shares/acl/type", ADMIN),
     route!("POST", "/api/shares/apply", ADMIN),
     route!("PUT", "/api/shares/apply", ADMIN),
     route!("GET", "/api/shares/config/samba", ADMIN),

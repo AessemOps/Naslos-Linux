@@ -65,6 +65,16 @@
     layers: AccessLayer[];
   }
 
+  // FR-ACL-08: the dataset's ACL type and the scope a migration would touch.
+  interface AclTypeView {
+    dataset: string;
+    path: string;
+    acltype: string;
+    xattr: string;
+    descendants: string[];
+    supportedTargets: string[];
+  }
+
   let loading = true;
   let loadError = '';
   let actionError = '';
@@ -85,6 +95,19 @@
   let preview: EffectiveAccess | null = null;
   let previewBusy = false;
   let previewError = '';
+
+  // Dry-run preview (FR-ACL-09): the mode/entries a write WOULD produce.
+  let dryRunBusy = false;
+  let dryRun: AclResponse | null = null;
+  let dryRunError = '';
+
+  // ACL-type migration (FR-ACL-08), explicit only.
+  let aclType: AclTypeView | null = null;
+  let migrateOptions: string[] = [];
+  let aclTypeLoading = true;
+  let aclTypeError = '';
+  let migrateTarget = '';
+  let migrateBusy = false;
 
   function message(e: unknown): string {
     return e instanceof Error ? e.message : String(e);
@@ -252,8 +275,101 @@
     }
   }
 
-  onMount(() => {
-    loadAcl();
+  // Dry-run: ask the API what the current selection WOULD produce, without
+  // applying it and without recording a write (FR-ACL-09).
+  async function previewDryRun() {
+    if (!acl || !selectedPreset) {
+      dryRunError = 'Choose a preset first.';
+      return;
+    }
+    dryRunBusy = true;
+    dryRunError = '';
+    try {
+      dryRun = await api<AclResponse>(`/api/shares/${encodeURIComponent(share)}/acl`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preset: selectedPreset,
+          groups: selectedGroups,
+          extra_gids: preservedGids(),
+          inherit: inherit && acl.isDirectory,
+          recursive,
+          dry_run: true
+        })
+      });
+    } catch (e) {
+      dryRun = null;
+      dryRunError = e instanceof ApiError ? e.message : message(e);
+    } finally {
+      dryRunBusy = false;
+    }
+  }
+
+  async function loadAclType() {
+    aclTypeLoading = true;
+    aclTypeError = '';
+    try {
+      const data = await api<AclTypeView>(
+        `/api/shares/acl/type?path=${encodeURIComponent(acl?.path ?? '')}`
+      );
+      aclType = data;
+      migrateOptions = data.supportedTargets.filter((t) => t !== data.acltype);
+      migrateTarget = migrateOptions[0] ?? '';
+    } catch (e) {
+      aclType = null;
+      aclTypeError = e instanceof ApiError ? e.message : message(e);
+    } finally {
+      aclTypeLoading = false;
+    }
+  }
+
+  // Explicit migration only: the operator picks a target and must confirm; the
+  // confirmation states the conversion limits and the planned rollback.
+  async function migrateAclType() {
+    if (!aclType || !migrateTarget) return;
+    const ok = await confirmAction({
+      title: 'Change the dataset ACL type',
+      message:
+        `Convert “${aclType.dataset}” from acltype=${aclType.acltype} to ` +
+        `acltype=${migrateTarget}? Existing POSIX ACL entries are NOT translated: ` +
+        'the new type reinterprets them, and files may lose or change effective ' +
+        'permissions. A snapshot is taken first; to roll back, run ' +
+        `\`zfs rollback -r ${aclType.dataset}@<snapshot>\`, which discards writes made after it. ` +
+        (aclType.descendants.length > 0
+          ? `This changes the dataset and ${aclType.descendants.length} descendant dataset(s).`
+          : 'Only this dataset is changed.'),
+      confirmLabel: 'Migrate ACL type',
+      tone: 'danger',
+      typedConfirmation: aclType.dataset
+    });
+    if (!ok) return;
+    migrateBusy = true;
+    actionError = '';
+    actionOk = '';
+    try {
+      await api('/api/shares/acl/type', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: aclType.path,
+          target: migrateTarget,
+          recursive: false,
+          confirm: aclType.dataset
+        })
+      });
+      actionOk = `Changed the ACL type of ${aclType.dataset} to ${migrateTarget}.`;
+      await loadAcl();
+      await loadAclType();
+    } catch (e) {
+      actionError = e instanceof ApiError ? e.message : message(e);
+    } finally {
+      migrateBusy = false;
+    }
+  }
+
+  onMount(async () => {
+    await loadAcl();
+    if (acl) await loadAclType();
     loadSupporting();
   });
 </script>
@@ -411,13 +527,96 @@
       </label>
     </section>
 
-    <div class="mb-6 flex justify-end">
+    <div class="mb-6 flex flex-wrap justify-end gap-2">
+      <Button
+        variant="secondary"
+        on:click={previewDryRun}
+        loading={dryRunBusy}
+        disabled={!acl.aclSupported || !selectedPreset}
+      >Preview changes</Button>
       <Button
         on:click={applyPreset}
         loading={saving}
         disabled={!acl.aclSupported || !selectedPreset}
       >Apply permissions</Button>
     </div>
+
+    {#if dryRunError}
+      <div role="alert" class="callout callout-bad mb-4">{dryRunError}</div>
+    {/if}
+    {#if dryRun}
+      <section class="mb-6 rounded border border-naslos-border bg-naslos-dark p-3">
+        <h3 class="mb-2 text-sm font-semibold text-gray-300">Preview (not applied)</h3>
+        <p class="mb-2 text-xs text-gray-500">
+          A dry run only: nothing was written and no audit entry was recorded.
+        </p>
+        <div class="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+          <span class="badge badge-neutral">preset {dryRun.preset ?? 'custom'}</span>
+          <span class="badge badge-neutral">mode {dryRun.mode}</span>
+        </div>
+        <div class="mt-2 overflow-x-auto">
+          <table class="w-full text-left font-mono text-xs">
+            <tbody>
+              {#each dryRun.access as entry}
+                <tr>
+                  <td class="pr-4 text-gray-300">{entryTag(entry)}</td>
+                  <td class="text-gray-400">{permLabel(entry.permissions)}</td>
+                </tr>
+              {/each}
+              {#each dryRun.default ?? [] as entry}
+                <tr>
+                  <td class="pr-4 text-gray-300">default:{entryTag(entry)}</td>
+                  <td class="text-gray-400">{permLabel(entry.permissions)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {/if}
+
+    <section class="mb-6 border-t border-naslos-border pt-6">
+      <h3 class="mb-2 text-sm font-semibold text-gray-300">Dataset ACL type</h3>
+      <p class="mb-2 text-xs text-gray-500">
+        The POSIX ACL type this dataset stores. Changing it is explicit and can change how
+        existing ACLs are interpreted; a snapshot is taken for rollback.
+      </p>
+      {#if aclTypeLoading}
+        <p class="text-xs text-gray-400">Reading the dataset ACL type…</p>
+      {:else if aclTypeError}
+        <div role="alert" class="callout callout-warn">{aclTypeError}</div>
+      {:else if aclType}
+        <div class="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+          <span class="badge badge-neutral">dataset {aclType.dataset}</span>
+          <span class="badge badge-neutral">acltype {aclType.acltype}</span>
+          <span class="badge badge-neutral">xattr {aclType.xattr}</span>
+          {#if aclType.descendants.length > 0}
+            <span class="badge badge-neutral">{aclType.descendants.length} descendant dataset(s)</span>
+          {/if}
+        </div>
+        {#if migrateOptions.length > 0}
+          <div class="mt-3 flex flex-wrap items-end gap-2">
+            <FormField label="Migrate to" id="acl-type-target">
+              <select id="acl-type-target" class="input w-full" bind:value={migrateTarget}>
+                {#each migrateOptions as target (target)}
+                  <option value={target}>{target}</option>
+                {/each}
+              </select>
+            </FormField>
+            <Button
+              variant="danger"
+              on:click={migrateAclType}
+              loading={migrateBusy}
+              disabled={!migrateTarget}
+            >Migrate ACL type</Button>
+          </div>
+        {:else}
+          <p class="mt-2 text-xs text-gray-500">No other target is offered for this dataset.</p>
+        {/if}
+      {:else}
+        <p class="text-xs text-gray-500">The dataset ACL type is unavailable.</p>
+      {/if}
+    </section>
 
     <section class="border-t border-naslos-border pt-6">
       <h3 class="mb-2 text-sm font-semibold text-gray-300">Effective access</h3>

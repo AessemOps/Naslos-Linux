@@ -158,6 +158,12 @@ are. The only change is that an editor can write presets onto existing
 `acltype=posix` datasets once the write path exists. That is the main reason this
 option is attractive.
 
+The default is never flipped silently. An operator can explicitly change one
+dataset's `acltype` (`posix`↔`off`) through the migration action in §7, which
+confirms the conversion limits, snapshots the dataset first, and returns
+rollback instructions. The pool and every other dataset keep `acltype=posix`
+(FR-STO-01).
+
 ### 3.7 Trade-offs
 
 **Pros**
@@ -366,8 +372,31 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   share's `readOnly` flag to pick `r-x` vs `rwx`;
 - a recursive apply requires `confirm_path == path`;
 - a `shares.acl.set` audit event is recorded through the existing hash chain;
+- a `dry_run: true` PUT validates the whole request and returns the mode/entries
+  a write would produce, with `dryRun: true`, without applying and without a
+  write-audit entry (FR-ACL-09);
+- `GET /api/shares/acl/type` exposes the dataset's `zfs get acltype`, its
+  descendants and the offered targets (`posix`, `off`; never `nfsv4`), and
+  `POST /api/shares/acl/type` performs the explicit migration: it refuses
+  `nfsv4`, an unchanged type, a missing typed confirmation of the dataset name,
+  and any dataset served by a share, app or VM disk tree (`409`); on success it
+  records a `shares.acltype.migrate` audit entry (FR-ACL-08);
 - the preview reports `share` and `acl` layers and which one decides, and says
   it is a calculation (FR-ACL-05).
+
+### 7.2a The migration and audit details
+
+- `zfs get -H -o property,value acltype,xattr <dataset>` and
+  `zfs list -H -o name -t filesystem -r <dataset>` are the only calls the read
+  makes; a migration additionally runs `zfs snapshot -r <dataset>@naslos-acltype-pre-<nanos>`
+  then argv-only `zfs set [-r] acltype=<target> <dataset>`. No shell, no
+  concatenation; the dataset is re-validated against `validate_dataset_path`.
+- The migration never touches the pool default. `nfsv4` is not a target while
+  FR-ACL-07 is open.
+- Rollback is `zfs set acltype=<previous> <dataset>` plus
+  `zfs rollback -r <dataset>@<snapshot>`. `acltype` is not translated between
+  models, so the rollback (which restores the snapshot's exact ACL data) is the
+  reliable path; it discards writes made after the snapshot.
 
 ### 7.4 The UI (`ui/src/lib/components/ShareAclEditor.svelte`)
 
@@ -376,21 +405,55 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   (`custom` when none matches) and extra groups;
 - the four-preset picker, an LDAP group picker, an inheritance toggle and a
   recursive toggle with a typed confirmation of the target path;
+- a "Preview changes" (dry-run) action that shows the resulting mode/entries
+  without applying them (FR-ACL-09);
+- a "Dataset ACL type" panel that shows `acltype`/`xattr`, the descendant count,
+  and a "Migrate ACL type" action with a typed confirmation of the dataset name
+  that states the conversion limits and the rollback path (FR-ACL-08);
 - a user preview showing the share vs ACL layer verdicts and the deciding layer.
 
-Nothing in this slice flips `acltype`, changes FR-STO-01, enables Samba's ACL
-backend, or adds a dry-run; those remain FR-ACL-06..09.
+Nothing in this slice enables Samba's ACL backend or offers `acltype=nfsv4`
+(FR-ACL-06/07 stay open). `acltype` changes only through the explicit, audited
+migration action; the pool default stays `posix` (FR-STO-01).
 
-## 8. Remaining [OPEN] work
+## 8. Recovering from a service-account lockout
+
+The share serving identity is `10001:10000` (Samba/NFS and app containers run
+`10001:10000`). The editor's write path refuses any preset that would leave it
+without its current effective access (FR-ACL-02), so a lockout should not come
+from the editor. It can still happen out of band (a manual `setfacl`/`chmod`, a
+restored snapshot, a botched migration). If the share stops serving:
+
+1. **Confirm the ACL is the cause, not Samba/NFS.** From a trusted pod, read the
+   ACL through the agent API and check that the service identity still has
+   `r-x`/`rwx`:
+   `kubectl -n naslos-privileged exec deploy/naslos-terminal -- getfacl -p -n /var/mnt/<pool>/<dataset>`.
+   A missing or mask-narrowed `group::`/named `10000` entry for uid `10001` is
+   the lockout.
+2. **Restore the service account first, minimally.** Re-apply a `group-read` or
+   `group-write` preset through the editor (or `PUT /api/shares/acl`) on the
+   dataset root, which re-inherits the service identity's access. Prefer the
+   narrowest preset that restores serving.
+3. **If the editor itself refuses** (for example because the live ACL no longer
+   parses or the dataset's `acltype`/`xattr` is unsupported), fix the property
+   via the explicit migration action (`POST /api/shares/acl/type`) or, last
+   resort, an operator-run `setfacl` on the host after quiescing the share, then
+   re-run step 2. Every editor/migration action is audited, so the audit trail
+   records who changed what.
+4. **Rehearse it.** A lockout recovery is only "documented" once it has been
+   drilled: create a scratch dataset, break the service identity's access,
+   serve it, and walk steps 1–3. Record the drill result in the handoff.
+
+## 9. Remaining [OPEN] work
 
 | Requirement | Remaining work |
 | --- | --- |
 | FR-ACL-06 | Samba ACL backend, masks and Windows ACL mapping |
 | FR-ACL-07 | NFSv4 dataset option, Ganesha ACL support and the six-point spike above |
-| FR-ACL-08 | Migration/conversion tooling, mixed-tree handling and rollback |
-| FR-ACL-09 | Dry-run preview and a rehearsed service-account lockout recovery drill (the write path, validation and audit landed with FR-ACL-03) |
+| FR-ACL-08 | Implemented: per-dataset ACL type read + explicit `posix`/`off` migration with a rollback snapshot and a serve/attach refusal. Remaining: `nfsv4` migration once FR-ACL-07 lands. |
+| FR-ACL-09 | Implemented: write + migration audit, dry-run preview, and the lockout recovery path below. Remaining: a rehearsed lockout drill on the production node (operator task). |
 
-## 9. References
+## 10. References
 
 - `docs/spec.md` — FR-STO-01, FR-SHR-01…12, FR-ACL-01…09.
 - `docs/shares.md` — share model, Samba/NFS rendering, identity mirror.
