@@ -681,6 +681,17 @@
   />
 {/if}
 
+{#if passphraseUnlock}
+  <UnlockDatasetModal
+    dataset={passphraseUnlock}
+    onClose={() => (passphraseUnlock = '')}
+    onUnlocked={() => {
+      passphraseUnlock = '';
+      void loadDatasets();
+    }}
+  />
+{/if}
+
 {#if quotasDataset}
   <DatasetQuotasModal dataset={quotasDataset} onClose={() => (quotasDataset = '')} />
 {/if}

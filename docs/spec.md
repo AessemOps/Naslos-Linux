@@ -459,8 +459,8 @@ and `zfs change-key` only rewraps an existing key.
   written to a log or echoed in an error. Verified by the planner fixtures, the
   create-option tests in both crates,
   `passphrase_create_feeds_stdin_and_never_argv`,
-  `passphrase_creation_is_refused_before_any_zfs_call` (the refusal test for a
-  *raw key on a passphrase plan*) and `key_material_is_never_a_dataset_option`.
+  `a_short_passphrase_is_refused_before_any_zfs_call` and
+  `key_material_is_never_a_dataset_option`.
 - **FR-ENC-03** — Key custody: each encrypted dataset MUST have its own
   generated 256-bit raw key. The key MUST be held in a Kubernetes Secret in the
   dedicated `naslos-keys` namespace and MUST NOT be returned by any API,
@@ -3420,7 +3420,7 @@ the agent's command/keyfile tests (FR-ENC-05/08/09-consumers/10 remain
 | `key_material_is_never_a_dataset_option` (both crates) | FR-ENC-02/03 (a `key`/`passphrase` field is rejected and its value is not echoed) |
 | `generated_keys_are_32_bytes_and_redacted`, `secret_names_are_deterministic_and_dns_safe`, `key_secret_object_keeps_the_key_out_of_metadata`, `key_secret_parsing_refuses_mismatches_without_echoing_the_key` (`naslos_api::dataset_encryption`) | FR-ENC-03 (CSPRNG, Secret shape, deterministic names, no key in metadata/errors, redacted `Debug`) |
 | `keyfiles_are_private_and_removed`, `keyfiles_never_replace_a_directory`, `raw_keys_must_be_exactly_32_bytes` (`naslos_agent::zfs::encryption`) | FR-ENC-03/06 (0600 tmpfs file, removal, path safety, key length) |
-| `create_encrypted_dataset_never_puts_the_key_in_argv`, `create_rolls_back_a_dataset_that_did_not_verify`, `encrypted_create_requires_a_32_byte_key_and_never_runs_zfs`, `passphrase_creation_is_refused_before_any_zfs_call` (`rust/agent/tests/zfs_encryption.rs`) | FR-ENC-02/03/06 (key never in argv, exact-dataset verification/rollback, refusal before `zfs`) |
+| `create_encrypted_dataset_never_puts_the_key_in_argv`, `create_rolls_back_a_dataset_that_did_not_verify`, `encrypted_create_requires_a_32_byte_key_and_never_runs_zfs`, `a_short_passphrase_is_refused_before_any_zfs_call` (`rust/agent/tests/zfs_encryption.rs`) | FR-ENC-02/03/06 (key never in argv, exact-dataset verification/rollback, refusal before `zfs`) |
 | `unlock_loads_the_key_from_the_private_file_and_removes_it`, `unlock_is_idempotent`, `lock_is_refused_while_mounted`, `lock_refuses_a_mounted_child`, `lock_unloads_the_key_and_removes_the_keyfile`, `lock_is_idempotent` (`rust/agent/tests/zfs_encryption.rs`) | FR-ENC-04 (explicit unlock/lock, idempotence, mounted refusal, keyfile cleanup) |
 | `encryption_status_route_reports_the_raw_properties`, `unlock_response_never_echoes_the_key` (`rust/agent/tests/http_contract.rs`) | FR-ENC-03/04 (agent status contract and no key in a response) |
 | `a_raw_receive_unlock_key_is_validated_before_any_stream` (`rust/agent/tests/http_contract.rs`) | FR-ENC-07 (the receive key header requires `raw=true`, is exactly 32 hex bytes, and never mixes with `-F`) |

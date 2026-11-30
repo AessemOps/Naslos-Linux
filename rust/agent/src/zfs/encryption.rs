@@ -181,16 +181,33 @@ impl std::fmt::Debug for KeyMaterial<'_> {
     }
 }
 
+/// A transient byte buffer zeroised on drop, so passphrase copies do not
+/// linger in freed heap allocations.
+struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
 /// The bytes `zfs` reads as one line of key material on stdin.
 ///
-/// ZFS's prompt reader takes the line up to (and including) the newline, so the
-/// passphrase is followed by exactly one `\n`; it is validated to contain no
-/// other line break first.
-fn passphrase_line(passphrase: &[u8]) -> Vec<u8> {
+/// With a non-TTY stdin ZFS takes exactly one line of key material (the
+/// "re-enter to confirm" prompt only exists on the interactive, `isatty`
+/// path), so the passphrase is followed by a single `\n`; it is validated to
+/// contain no other line break first. The buffer is zeroised on drop.
+fn passphrase_line(passphrase: &[u8]) -> ZeroizingBytes {
     let mut line = Vec::with_capacity(passphrase.len() + 1);
     line.extend_from_slice(passphrase);
     line.push(b'\n');
-    line
+    ZeroizingBytes(line)
 }
 
 /// Parse and validate the encryption shape of a dataset-create request.
@@ -636,18 +653,24 @@ impl ZfsClient {
         }
 
         let mut keyfile = KeyfileGuard::new(&self.host_root, name);
-        let (argv, stdin) = match &secret {
+        // A passphrase line is held in a zeroising buffer for the duration of
+        // the create call; a raw key goes through the transient keyfile.
+        let passphrase_stdin = match &secret {
+            KeyMaterial::Passphrase(passphrase) => Some(passphrase_line(passphrase)),
+            KeyMaterial::Raw(_) => None,
+        };
+        let (argv, stdin): (Vec<String>, Option<&[u8]>) = match &secret {
             KeyMaterial::Raw(key) => {
                 let in_host = keyfile.write(key)?;
                 let location = format!("file://{in_host}");
                 (build_create_argv(name, options, Some(&location)), None)
             }
-            KeyMaterial::Passphrase(passphrase) => (
+            KeyMaterial::Passphrase(_) => (
                 build_create_argv(name, options, Some("prompt")),
-                Some(passphrase_line(passphrase)),
+                passphrase_stdin.as_ref().map(ZeroizingBytes::as_slice),
             ),
         };
-        let created = match &stdin {
+        let created = match stdin {
             Some(stdin) => self.run_with_stdin(ZFS_BIN, &argv, stdin).await,
             None => self.host_exec(ZFS_BIN, &argv).await,
         };
@@ -743,14 +766,24 @@ impl ZfsClient {
                         &super::dataset::strings(&["load-key", "-L", &location, &root]),
                     )
                     .await;
-                let _ = keyfile.remove();
+                match &result {
+                    // A successful load must not leave the 0600 keyfile
+                    // behind: propagate a failed removal (the guard's
+                    // contract) rather than silently keeping key material.
+                    Ok(_) => keyfile.remove()?,
+                    // On failure, best-effort removal; the load error below is
+                    // the actionable one.
+                    Err(_) => {
+                        let _ = keyfile.remove();
+                    }
+                }
                 result
             }
             KeyMaterial::Passphrase(passphrase) => {
                 self.run_with_stdin(
                     ZFS_BIN,
                     &super::dataset::strings(&["load-key", "-L", "prompt", &root]),
-                    &passphrase_line(passphrase),
+                    passphrase_line(passphrase).as_slice(),
                 )
                 .await
             }
@@ -847,7 +880,7 @@ impl ZfsClient {
                     "keylocation=prompt",
                     dataset,
                 ]);
-                self.run_with_stdin(ZFS_BIN, &argv, &passphrase_line(passphrase))
+                self.run_with_stdin(ZFS_BIN, &argv, passphrase_line(passphrase).as_slice())
                     .await
             }
         };
