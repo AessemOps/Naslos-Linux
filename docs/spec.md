@@ -450,15 +450,17 @@ and `zfs change-key` only rewraps an existing key.
   `key_location_is_never_caller_controlled` in both crates.
 - **FR-ENC-02** — A well-formed dataset-create request with `encryption` and
   `keyformat=raw` MUST create the dataset with the request's allow-listed
-  cipher after its key Secret exists. `keyformat=passphrase` MUST be refused
-  with an explicit `[OPEN]` error until FR-ENC-05 ships. Malformed encryption
-  requests (unknown algorithms/formats, a missing `keyformat`, a
-  request-supplied `keylocation`, `encryption=off` combined with key options,
-  or `copies=3`) MUST fail validation. No key material is accepted as a
-  dataset option, placed in argv, written to a log or echoed in an error.
-  Verified by the planner fixtures, the create-option tests in both crates,
-  `passphrase_creation_is_refused_before_any_zfs_call` and
-  `key_material_is_never_a_dataset_option`.
+  cipher after its key Secret exists. `keyformat=passphrase` MUST create a
+  passphrase-keyed dataset (FR-ENC-05) with no Secret: the operator passphrase
+  is supplied once and never persisted. Malformed encryption requests (unknown
+  algorithms/formats, a missing `keyformat`, a request-supplied `keylocation`,
+  `encryption=off` combined with key options, or `copies=3`) MUST fail
+  validation. No key material is accepted as a dataset option, placed in argv,
+  written to a log or echoed in an error. Verified by the planner fixtures, the
+  create-option tests in both crates,
+  `passphrase_create_feeds_stdin_and_never_argv`,
+  `passphrase_creation_is_refused_before_any_zfs_call` (the refusal test for a
+  *raw key on a passphrase plan*) and `key_material_is_never_a_dataset_option`.
 - **FR-ENC-03** — Key custody: each encrypted dataset MUST have its own
   generated 256-bit raw key. The key MUST be held in a Kubernetes Secret in the
   dedicated `naslos-keys` namespace and MUST NOT be returned by any API,
@@ -485,10 +487,18 @@ and `zfs change-key` only rewraps an existing key.
   `naslos_agent::zfs::encryption::tests` (`unlock_loads_the_key_from_the_private_file_and_removes_it`,
   `lock_is_refused_while_mounted`, `lock_refuses_a_mounted_child`) and
   `unlock_response_never_echoes_the_key`.
-- **FR-ENC-05** — **[OPEN]** Passphrase datasets: a passphrase MUST NOT be
-  persisted; it MUST be supplied once over the authenticated API→agent channel
-  and passed to `zfs load-key` on stdin, never in argv. The UI MUST state that a
-  reboot requires re-entry and that a lost passphrase is unrecoverable.
+- **FR-ENC-05** — Passphrase datasets: `zfs create`/`zfs load-key` with
+  `keyformat=passphrase` and `keylocation=prompt`, with the passphrase fed to
+  `zfs` on **stdin**. The passphrase MUST NOT be persisted (no Secret, no
+  keyfile, no `-o` property), MUST NOT appear in argv, the environment, a log or
+  an error, and MUST be supplied once over the authenticated API→agent channel.
+  Unlock after boot re-prompts for the passphrase; there is no automatic
+  unlock. A lost passphrase is unrecoverable. The UI MUST state both facts.
+  Verified by `passphrase_create_feeds_stdin_and_never_argv`,
+  `passphrase_unlock_feeds_stdin_and_never_argv`,
+  `a_raw_key_cannot_unlock_a_passphrase_dataset`,
+  `a_short_passphrase_is_refused_before_any_zfs_call` (agent) and
+  `passphrases_are_single_line_and_within_bounds` (both crates).
 - **FR-ENC-06** — Create atomicity: the key Secret MUST exist before the
   dataset is created, and a create MUST verify the exact dataset's
   `encryption`, `encryptionroot` and `keystatus=available` rather than trusting

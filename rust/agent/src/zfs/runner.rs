@@ -43,6 +43,24 @@ pub type Waiter = Pin<Box<dyn std::future::Future<Output = Result<(), String>> +
 pub trait Runner: Send + Sync + 'static {
     async fn run(&self, bin: &str, args: &[String]) -> Result<String, RunError>;
 
+    /// Run a command with `stdin` fed on a pipe (never argv, never a file).
+    ///
+    /// Used for `zfs create`/`load-key`/`change-key` with
+    /// `keylocation=prompt`: with a non-TTY stdin ZFS reads one line of key
+    /// material from this pipe (FR-ENC-05/10).
+    async fn run_with_stdin(
+        &self,
+        bin: &str,
+        args: &[String],
+        stdin: &[u8],
+    ) -> Result<String, RunError> {
+        let _ = (bin, args, stdin);
+        Err(RunError {
+            output: String::new(),
+            message: "stdin transport is not supported by this runner".to_string(),
+        })
+    }
+
     async fn spawn_out(&self, bin: &str, args: &[String]) -> std::io::Result<(BoxedRead, Waiter)> {
         let _ = (bin, args);
         Err(std::io::Error::new(
@@ -106,6 +124,17 @@ impl Runner for DirectRunner {
         cmd.args(args);
         run_buffered(cmd, bin, self.timeout).await
     }
+
+    async fn run_with_stdin(
+        &self,
+        bin: &str,
+        args: &[String],
+        stdin: &[u8],
+    ) -> Result<String, RunError> {
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(args);
+        run_buffered_with_stdin(cmd, bin, self.timeout, stdin).await
+    }
 }
 
 /// The shared buffered-exec path: a bounded wait, combined output, and an
@@ -127,6 +156,63 @@ async fn run_buffered(
             message: e.to_string(),
         })?;
 
+    combined_output(output)
+}
+
+/// As [`run_buffered`], but feeds `stdin` on a pipe.
+///
+/// The bytes are written to the child's stdin and never appear in argv, the
+/// environment, a temporary file or an error message. A zeroising buffer is
+/// used so the caller's key material is not left on the heap longer than
+/// necessary.
+async fn run_buffered_with_stdin(
+    mut cmd: tokio::process::Command,
+    bin: &str,
+    timeout: std::time::Duration,
+    stdin: &[u8],
+) -> Result<String, RunError> {
+    use tokio::io::AsyncWriteExt;
+
+    cmd.kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| RunError {
+        output: String::new(),
+        message: e.to_string(),
+    })?;
+    let mut pipe = child.stdin.take().expect("stdin is piped");
+    // Write in a task so a child that stops reading cannot deadlock the wait.
+    let mut input = stdin.to_vec();
+    let writer = tokio::spawn(async move {
+        let _ = pipe.write_all(&input).await;
+        let _ = pipe.shutdown().await;
+        input.fill(0);
+    });
+
+    let wait = async {
+        let output = child.wait_with_output().await.map_err(|e| RunError {
+            output: String::new(),
+            message: e.to_string(),
+        })?;
+        let _ = writer.await;
+        Ok::<_, RunError>(output)
+    };
+    let output = match tokio::time::timeout(timeout, wait).await {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(RunError {
+                output: String::new(),
+                message: format!("{bin} timed out after {}s", timeout.as_secs()),
+            })
+        }
+    };
+
+    combined_output(output)
+}
+
+fn combined_output(output: std::process::Output) -> Result<String, RunError> {
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));
 
@@ -170,6 +256,15 @@ impl RealRunner {
 impl Runner for RealRunner {
     async fn run(&self, bin: &str, args: &[String]) -> Result<String, RunError> {
         run_buffered(self.command(bin, args), bin, DEFAULT_DIRECT_TIMEOUT).await
+    }
+
+    async fn run_with_stdin(
+        &self,
+        bin: &str,
+        args: &[String],
+        stdin: &[u8],
+    ) -> Result<String, RunError> {
+        run_buffered_with_stdin(self.command(bin, args), bin, DEFAULT_DIRECT_TIMEOUT, stdin).await
     }
 
     async fn spawn_out(&self, bin: &str, args: &[String]) -> std::io::Result<(BoxedRead, Waiter)> {

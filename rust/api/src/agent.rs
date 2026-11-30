@@ -128,6 +128,10 @@ pub struct Dataset {
     /// The dataset whose key this dataset uses.
     #[serde(default, rename = "encryptionRoot")]
     pub encryption_root: String,
+    /// `zfs get keyformat`: `raw` or `passphrase` (`-` when unencrypted). The
+    /// UI uses this to prompt for a passphrase instead of reading a Secret.
+    #[serde(default, rename = "keyFormat")]
+    pub key_format: String,
     /// ZFS's stable object GUID (destroy and key-deletion binding).
     #[serde(default)]
     pub guid: String,
@@ -147,6 +151,9 @@ pub struct EncryptionStatus {
     pub keystatus: String,
     #[serde(default, rename = "encryptionRoot")]
     pub encryption_root: String,
+    /// `zfs get keyformat`: `raw` or `passphrase`.
+    #[serde(default, rename = "keyFormat")]
+    pub key_format: String,
     #[serde(default)]
     pub mounted: bool,
 }
@@ -154,6 +161,11 @@ pub struct EncryptionStatus {
 impl EncryptionStatus {
     pub fn is_encrypted(&self) -> bool {
         !self.encryption.is_empty() && self.encryption != "off" && self.encryption != "-"
+    }
+
+    /// Whether the dataset key is wrapped by an operator passphrase.
+    pub fn is_passphrase(&self) -> bool {
+        self.key_format == "passphrase"
     }
 }
 
@@ -839,6 +851,28 @@ impl Client {
         .await
     }
 
+    /// Create a passphrase-keyed encrypted dataset. The passphrase travels
+    /// once in the authenticated JSON body; it is never persisted or put in a
+    /// URL/header, and the agent feeds it to `zfs create` on stdin.
+    pub async fn create_dataset_with_passphrase(
+        &self,
+        pool: &str,
+        name: &str,
+        options: &std::collections::HashMap<String, String>,
+        passphrase: &str,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/datasets/{}", escape_component(pool)),
+            )
+            .json(
+                &serde_json::json!({ "name": name, "options": options, "passphrase": passphrase }),
+            ),
+        )
+        .await
+    }
+
     pub async fn encryption_status(&self, dataset: &str) -> Result<EncryptionStatus, AgentError> {
         self.do_json(self.request(
             reqwest::Method::GET,
@@ -851,6 +885,20 @@ impl Client {
         self.do_empty(
             self.request(reqwest::Method::POST, "/api/v1/encryption/unlock")
                 .json(&serde_json::json!({ "dataset": dataset, "key": key })),
+        )
+        .await
+    }
+
+    /// Unlock a passphrase-keyed dataset. The passphrase travels once in the
+    /// authenticated body and is fed to `zfs load-key` on stdin.
+    pub async fn unlock_dataset_with_passphrase(
+        &self,
+        dataset: &str,
+        passphrase: &str,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.request(reqwest::Method::POST, "/api/v1/encryption/unlock")
+                .json(&serde_json::json!({ "dataset": dataset, "passphrase": passphrase })),
         )
         .await
     }

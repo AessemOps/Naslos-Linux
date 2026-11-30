@@ -52,6 +52,9 @@ pub struct Dataset {
     /// The dataset whose key this dataset uses (`zfs get encryptionroot`).
     #[serde(default, rename = "encryptionRoot")]
     pub encryption_root: String,
+    /// `zfs get keyformat`: `raw` or `passphrase` (`-` when unencrypted).
+    #[serde(default, rename = "keyFormat")]
+    pub key_format: String,
     /// ZFS's stable object GUID. The API binds a destroy (and the key Secret
     /// it deletes) to this value instead of the reusable dataset name.
     #[serde(default)]
@@ -73,6 +76,10 @@ pub struct EncryptionStatus {
     pub keystatus: String,
     #[serde(default, rename = "encryptionRoot")]
     pub encryption_root: String,
+    /// `zfs get keyformat`: `raw` or `passphrase` (`-` for an unencrypted
+    /// dataset). Lets the API decide how to transport the unlock secret.
+    #[serde(default, rename = "keyFormat")]
+    pub key_format: String,
     #[serde(default)]
     pub mounted: bool,
 }
@@ -81,6 +88,11 @@ impl EncryptionStatus {
     /// Whether the dataset (or an ancestor) is encrypted.
     pub fn is_encrypted(&self) -> bool {
         !self.encryption.is_empty() && self.encryption != "off" && self.encryption != "-"
+    }
+
+    /// Whether the dataset key is wrapped by an operator passphrase.
+    pub fn is_passphrase(&self) -> bool {
+        self.key_format == "passphrase"
     }
 }
 

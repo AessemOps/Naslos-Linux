@@ -17,6 +17,7 @@
     encryption?: string;
     keystatus?: string;
     encryptionRoot?: string;
+    keyFormat?: string;
   }
 
   interface StorageSchedule {
@@ -84,7 +85,9 @@
                   variant="secondary"
                   size="sm"
                   on:click={() => dispatch('unlock', ds.name)}
-                  title="Load this dataset's key from its Secret"
+                  title={ds.keyFormat === 'passphrase'
+                    ? 'Enter the passphrase to load the key (required again after every reboot)'
+                    : "Load this dataset's key from its Secret"}
                 >
                   Unlock
                 </Button>

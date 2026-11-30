@@ -1,14 +1,18 @@
-//! ZFS native encryption: create, unlock/lock and keyfile handling (FR-ENC).
+//! ZFS native encryption: create, unlock/lock, key rotation and keyfile
+//! handling (FR-ENC).
 //!
 //! The request-side half is a pure allow-list: it parses the encryption
 //! *shape* a dataset-create request may ask for and validates it. The agent is
-//! the only component that materialises key material for ZFS: a 32-byte raw key
-//! is written to a 0600 file on the host's tmpfs, used by `zfs create` or
-//! `zfs load-key`, and removed again. Key bytes never appear in argv,
-//! environment variables, `-o` properties or logs.
+//! the only component that materialises key material for ZFS.
 //!
-//! Passphrase-keyed datasets, encrypted send/receive and raw Buddy sends remain
-//! **[OPEN]** (FR-ENC-05/07/08; see `docs/dataset-encryption.md`).
+//! A 32-byte raw key is written to a 0600 file on the host's tmpfs, used by
+//! `zfs create`, `zfs load-key` or `zfs change-key`, and removed again. An
+//! operator passphrase is fed to `zfs` on **stdin** (with `keylocation=prompt`)
+//! and never written to disk. In every path key bytes and passphrases never
+//! appear in argv, environment variables, `-o` properties, logs or errors.
+//!
+//! Encrypted send/receive and raw Buddy sends remain **[OPEN]** (FR-ENC-07/08;
+//! see `docs/dataset-encryption.md`).
 
 use super::dataset::validate_dataset_path;
 use super::runner::join_host;
@@ -26,8 +30,13 @@ pub const KEY_BYTES: usize = 32;
 /// The host tmpfs directory the agent owns for transient key files.
 pub const KEY_DIR_IN_HOST: &str = "/run/naslos-keys";
 
-/// Stable refusal text for the unimplemented passphrase-keyed path.
-pub const PASSPHRASE_NOT_IMPLEMENTED: &str = "passphrase-keyed datasets are not implemented yet: one-time passphrase entry and stdin transport are [OPEN] (FR-ENC-05)";
+/// ZFS's minimum accepted passphrase length (`MIN_PASSPHRASE_LEN`). A shorter
+/// passphrase makes `zfs` refuse the key; rejecting early keeps the error crisp
+/// and, crucially, before any host command runs.
+pub const MIN_PASSPHRASE_LEN: usize = 8;
+
+/// ZFS's maximum accepted passphrase length (`MAX_PASSPHRASE_LEN`).
+pub const MAX_PASSPHRASE_LEN: usize = 512;
 
 /// The encryption ciphers ZFS offers on the Talos ZFS build.
 ///
@@ -132,11 +141,62 @@ impl EncryptionPlan {
     }
 }
 
+/// One-time secret material for creating, unlocking or rotating a dataset key.
+///
+/// A raw key is materialised as a 0600 tmpfs file for `zfs`; a passphrase is
+/// fed to `zfs` on stdin. Neither is ever formatted into a log, an error, argv
+/// or an `-o` property.
+#[derive(Clone, Copy)]
+pub enum KeyMaterial<'a> {
+    Raw(&'a [u8]),
+    Passphrase(&'a [u8]),
+}
+
+impl<'a> KeyMaterial<'a> {
+    pub fn key_format(self) -> KeyFormat {
+        match self {
+            Self::Raw(_) => KeyFormat::Raw,
+            Self::Passphrase(_) => KeyFormat::Passphrase,
+        }
+    }
+
+    pub fn is_passphrase(self) -> bool {
+        matches!(self, Self::Passphrase(_))
+    }
+
+    pub fn validate(self) -> ZfsResult<()> {
+        match self {
+            Self::Raw(key) => validate_raw_key(key),
+            Self::Passphrase(passphrase) => validate_passphrase(passphrase),
+        }
+    }
+}
+
+impl std::fmt::Debug for KeyMaterial<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raw(_) => f.write_str("KeyMaterial::Raw(<redacted>)"),
+            Self::Passphrase(_) => f.write_str("KeyMaterial::Passphrase(<redacted>)"),
+        }
+    }
+}
+
+/// The bytes `zfs` reads as one line of key material on stdin.
+///
+/// ZFS's prompt reader takes the line up to (and including) the newline, so the
+/// passphrase is followed by exactly one `\n`; it is validated to contain no
+/// other line break first.
+fn passphrase_line(passphrase: &[u8]) -> Vec<u8> {
+    let mut line = Vec::with_capacity(passphrase.len() + 1);
+    line.extend_from_slice(passphrase);
+    line.push(b'\n');
+    line
+}
+
 /// Parse and validate the encryption shape of a dataset-create request.
 ///
 /// `Ok(None)` means the request does not ask for encryption. A malformed
-/// request is a validation error. A well-formed request returns the plan; the
-/// caller still decides whether that key format is implemented.
+/// request is a validation error. A well-formed request returns the plan.
 pub fn parse_plan(options: &HashMap<String, String>) -> ZfsResult<Option<EncryptionPlan>> {
     parse_plan_inner(options).map_err(ZfsError::Validation)
 }
@@ -204,14 +264,16 @@ fn parse_plan_inner(options: &HashMap<String, String>) -> Result<Option<Encrypti
 
 /// Validate a dataset-create option map for encryption.
 ///
-/// Raw-key encryption is implemented. A passphrase request is refused with the
-/// stable [`PASSPHRASE_NOT_IMPLEMENTED`] text; no request ever supplies the
-/// key itself (the API sends it separately over the authenticated channel).
+/// The shape is always allow-listed; both raw-key and passphrase-keyed datasets
+/// are implemented (FR-ENC-02/05). The key or passphrase itself is never part
+/// of the option map: the API sends it once, separately, over the authenticated
+/// API→agent channel.
 pub fn validate_create_options(options: &HashMap<String, String>) -> ZfsResult<()> {
     match parse_plan(options)? {
         None => Ok(()),
-        Some(plan) if plan.key_format == KeyFormat::Raw => Ok(()),
-        Some(_) => Err(ZfsError::Validation(PASSPHRASE_NOT_IMPLEMENTED.into())),
+        // A well-formed raw or passphrase plan is acceptable; materialising it
+        // is the create path's job.
+        Some(_plan) => Ok(()),
     }
 }
 
@@ -220,6 +282,34 @@ pub fn validate_raw_key(key: &[u8]) -> ZfsResult<()> {
     if key.len() != KEY_BYTES {
         return Err(invalid!(
             "a raw ZFS dataset key must be exactly {KEY_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a create/rotation passphrase before it is fed to ZFS.
+///
+/// ZFS enforces the same bounds (`validate_key` in `libzfs_crypto.c`); checking
+/// here keeps a bad passphrase from reaching a host command. The passphrase
+/// must be a single line (a newline would split it on the stdin pipe), contain
+/// no NUL, and fit ZFS's 8..=512-byte window.
+pub fn validate_passphrase(passphrase: &[u8]) -> ZfsResult<()> {
+    if passphrase
+        .iter()
+        .any(|b| *b == b'\n' || *b == b'\r' || *b == 0)
+    {
+        return Err(invalid!(
+            "a passphrase must be a single line without NUL bytes"
+        ));
+    }
+    if passphrase.len() < MIN_PASSPHRASE_LEN {
+        return Err(invalid!(
+            "a passphrase must be at least {MIN_PASSPHRASE_LEN} characters"
+        ));
+    }
+    if passphrase.len() > MAX_PASSPHRASE_LEN {
+        return Err(invalid!(
+            "a passphrase must be at most {MAX_PASSPHRASE_LEN} characters"
         ));
     }
     Ok(())
@@ -421,7 +511,7 @@ impl ZfsClient {
                     "-H",
                     "-o",
                     "property,value",
-                    "encryption,keystatus,encryptionroot,mounted",
+                    "encryption,keystatus,encryptionroot,keyformat,mounted",
                     dataset,
                 ]),
             )
@@ -447,6 +537,9 @@ impl ZfsClient {
                     .get("encryptionroot")
                     .map(String::as_str)
                     .unwrap_or(""),
+            ),
+            key_format: normalise_property(
+                props.get("keyformat").map(String::as_str).unwrap_or(""),
             ),
             mounted: props.get("mounted").map(String::as_str) == Some("yes"),
         })
@@ -490,17 +583,18 @@ impl ZfsClient {
         }
     }
 
-    /// Create an encrypted dataset with an API-supplied raw key.
+    /// Create an encrypted dataset with one-time secret material.
     ///
-    /// The key is written to a 0600 tmpfs file, used as `keylocation`, and
-    /// removed after `zfs create`. The exact dataset is verified afterwards
-    /// because `zfs create -p` succeeds without applying properties when the
-    /// target already exists (FR-ENC-06).
-    pub async fn create_dataset_with_key(
+    /// A raw key is written to a 0600 tmpfs file, used as `keylocation`, and
+    /// removed after `zfs create`. A passphrase is fed to `zfs create` on
+    /// **stdin** (`keylocation=prompt`) and never written to disk. The exact
+    /// dataset is verified afterwards because `zfs create -p` succeeds without
+    /// applying properties when the target already exists (FR-ENC-06).
+    pub async fn create_dataset_with_secret(
         &self,
         name: &str,
         options: &HashMap<String, String>,
-        key: Option<&[u8]>,
+        secret: Option<KeyMaterial<'_>>,
     ) -> ZfsResult<()> {
         super::dataset::validate_new_dataset_path(name)?;
         super::dataset::validate_dataset_options(options)?;
@@ -510,9 +604,9 @@ impl ZfsClient {
 
         let plan = parse_plan(options)?;
         let Some(plan) = plan else {
-            if key.is_some() {
+            if secret.is_some() {
                 return Err(invalid!(
-                    "a raw key was supplied for an unencrypted dataset"
+                    "key material was supplied for an unencrypted dataset"
                 ));
             }
             // A concurrent plain create must not interleave between the
@@ -524,11 +618,15 @@ impl ZfsClient {
             }
             return self.create_plain_dataset(name, options).await;
         };
-        if plan.key_format != KeyFormat::Raw {
-            return Err(invalid!("{}", PASSPHRASE_NOT_IMPLEMENTED));
+        let secret =
+            secret.ok_or_else(|| invalid!("an encrypted dataset needs its key material"))?;
+        secret.validate()?;
+        if secret.key_format() != plan.key_format {
+            return Err(invalid!(
+                "the supplied key material does not match keyformat={}",
+                plan.key_format.as_zfs_value()
+            ));
         }
-        let key = key.ok_or_else(|| invalid!("an encrypted dataset needs its raw key"))?;
-        validate_raw_key(key)?;
 
         // Serialise with pool destruction and other keyed creates: the
         // existence check and create must not interleave.
@@ -538,10 +636,21 @@ impl ZfsClient {
         }
 
         let mut keyfile = KeyfileGuard::new(&self.host_root, name);
-        let in_host = keyfile.write(key)?;
-        let location = format!("file://{in_host}");
-        let argv = build_create_argv(name, options, Some(&location));
-        let created = self.host_exec(ZFS_BIN, &argv).await;
+        let (argv, stdin) = match &secret {
+            KeyMaterial::Raw(key) => {
+                let in_host = keyfile.write(key)?;
+                let location = format!("file://{in_host}");
+                (build_create_argv(name, options, Some(&location)), None)
+            }
+            KeyMaterial::Passphrase(passphrase) => (
+                build_create_argv(name, options, Some("prompt")),
+                Some(passphrase_line(passphrase)),
+            ),
+        };
+        let created = match &stdin {
+            Some(stdin) => self.run_with_stdin(ZFS_BIN, &argv, stdin).await,
+            None => self.host_exec(ZFS_BIN, &argv).await,
+        };
         if let Err(e) = created {
             self.rollback_created_dataset(name).await;
             let _ = keyfile.remove();
@@ -558,6 +667,7 @@ impl ZfsClient {
             Ok(status)
                 if status.encryption == plan.algorithm.as_zfs_value()
                     && status.keystatus == "available"
+                    && status.key_format == plan.key_format.as_zfs_value()
                     && (status.encryption_root.is_empty() || status.encryption_root == name)
         );
         if !verified {
@@ -594,18 +704,27 @@ impl ZfsClient {
         }
     }
 
-    /// Load a dataset's raw key with `zfs load-key -L file://…` and remove the
-    /// transient file. Repeated unlock is idempotent.
+    /// Load a dataset's key and verify it became available. Repeated unlock is
+    /// idempotent.
+    ///
+    /// A raw key goes through a 0600 tmpfs file (`zfs load-key -L file://…`)
+    /// that is removed afterwards. A passphrase is fed to `zfs load-key` on
+    /// **stdin** (prompt) and never touches disk.
     pub async fn unlock_dataset(
         &self,
         dataset: &str,
-        key: &[u8],
+        secret: KeyMaterial<'_>,
     ) -> ZfsResult<super::EncryptionStatus> {
         validate_dataset_path(dataset)?;
-        validate_raw_key(key)?;
+        secret.validate()?;
         let status = self.encryption_status(dataset).await?;
         if !status.is_encrypted() {
             return Err(invalid!("dataset {dataset} is not encrypted"));
+        }
+        if status.is_passphrase() != secret.is_passphrase() {
+            return Err(invalid!(
+                "the supplied key material does not match the dataset keyformat"
+            ));
         }
         let root = Self::encryption_root(&status);
         if status.keystatus == "available" {
@@ -613,37 +732,55 @@ impl ZfsClient {
             return Ok(status);
         }
 
-        let mut keyfile = KeyfileGuard::new(&self.host_root, &root);
-        let in_host = keyfile.write(key)?;
-        let location = format!("file://{in_host}");
-        let loaded = self
-            .host_exec(
-                ZFS_BIN,
-                &super::dataset::strings(&["load-key", "-L", &location, &root]),
-            )
-            .await;
+        let loaded = match &secret {
+            KeyMaterial::Raw(key) => {
+                let mut keyfile = KeyfileGuard::new(&self.host_root, &root);
+                let in_host = keyfile.write(key)?;
+                let location = format!("file://{in_host}");
+                let result = self
+                    .host_exec(
+                        ZFS_BIN,
+                        &super::dataset::strings(&["load-key", "-L", &location, &root]),
+                    )
+                    .await;
+                let _ = keyfile.remove();
+                result
+            }
+            KeyMaterial::Passphrase(passphrase) => {
+                self.run_with_stdin(
+                    ZFS_BIN,
+                    &super::dataset::strings(&["load-key", "-L", "prompt", &root]),
+                    &passphrase_line(passphrase),
+                )
+                .await
+            }
+        };
+        self.finish_unlock(dataset, loaded).await
+    }
+
+    /// Confirm a load-key result by re-reading `keystatus`.
+    async fn finish_unlock(
+        &self,
+        dataset: &str,
+        loaded: Result<String, super::runner::RunError>,
+    ) -> ZfsResult<super::EncryptionStatus> {
         match loaded {
             Ok(_) => {
                 let after = self.encryption_status(dataset).await?;
                 if after.keystatus == "available" {
-                    keyfile.remove()?;
                     Ok(after)
                 } else {
-                    let _ = keyfile.remove();
                     Err(ZfsError::Other(format!(
                         "the key was loaded but dataset {dataset} still reports keystatus={:?}",
                         after.keystatus
                     )))
                 }
             }
-            Err(e) => {
-                let _ = keyfile.remove();
-                Err(ZfsError::Other(format!(
-                    "loading the dataset key: {}: {}",
-                    e.output.trim(),
-                    e.message
-                )))
-            }
+            Err(e) => Err(ZfsError::Other(format!(
+                "loading the dataset key: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
         }
     }
 
@@ -762,14 +899,26 @@ mod tests {
     }
 
     #[test]
-    fn raw_key_creation_is_accepted_and_passphrase_is_refused() {
+    fn raw_and_passphrase_creates_are_both_accepted() {
         let raw = options("encryption=aes-256-gcm;keyformat=raw");
         assert!(validate_create_options(&raw).is_ok());
 
         let passphrase = options("encryption=on;keyformat=passphrase");
-        let err = validate_create_options(&passphrase).unwrap_err();
-        assert!(err.is_validation());
-        assert!(err.to_string().contains("passphrase"), "{err}");
+        assert!(validate_create_options(&passphrase).is_ok());
+    }
+
+    #[test]
+    fn passphrases_are_single_line_and_within_bounds() {
+        assert!(validate_passphrase(b"correct horse battery staple").is_ok());
+        for bad in [
+            b"short".as_slice(),
+            b"with\nnewline".as_slice(),
+            b"with\rreturn".as_slice(),
+            b"with\0nul".as_slice(),
+        ] {
+            assert!(validate_passphrase(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_passphrase(&vec![b'a'; MAX_PASSPHRASE_LEN + 1]).is_err());
     }
 
     #[test]

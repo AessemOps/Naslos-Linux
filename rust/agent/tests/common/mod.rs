@@ -18,6 +18,7 @@ enum Response {
 pub struct FakeRunner {
     calls: Arc<Mutex<Vec<String>>>,
     raw_argv: Arc<Mutex<Vec<Vec<String>>>>,
+    stdin: Arc<Mutex<Vec<Vec<u8>>>>,
     responses: Mutex<Vec<Response>>,
     idx: AtomicUsize,
 }
@@ -34,6 +35,7 @@ impl FakeRunner {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
             raw_argv: Arc::new(Mutex::new(Vec::new())),
+            stdin: Arc::new(Mutex::new(Vec::new())),
             responses: Mutex::new(responses),
             idx: AtomicUsize::new(0),
         }
@@ -51,6 +53,12 @@ impl FakeRunner {
     #[allow(dead_code)]
     pub fn argv(&self) -> Arc<Mutex<Vec<Vec<String>>>> {
         self.raw_argv.clone()
+    }
+
+    /// The stdin bytes fed to each `run_with_stdin` call, in order.
+    #[allow(dead_code)]
+    pub fn stdin(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
+        self.stdin.clone()
     }
 
     fn respond(&self) -> Result<String, RunError> {
@@ -77,6 +85,23 @@ impl Runner for FakeRunner {
         }
         self.calls.lock().unwrap().push(line);
         self.raw_argv.lock().unwrap().push(args.to_vec());
+        self.respond()
+    }
+
+    async fn run_with_stdin(
+        &self,
+        bin: &str,
+        args: &[String],
+        stdin: &[u8],
+    ) -> Result<String, RunError> {
+        let mut line = bin.to_string();
+        for a in args {
+            line.push(' ');
+            line.push_str(a);
+        }
+        self.calls.lock().unwrap().push(line);
+        self.raw_argv.lock().unwrap().push(args.to_vec());
+        self.stdin.lock().unwrap().push(stdin.to_vec());
         self.respond()
     }
 }

@@ -10,8 +10,10 @@
 //! exported, put in argv or treated as a dataset option. `RawKey` redacts its
 //! `Debug` output and zeroes its buffer on drop.
 //!
-//! Passphrase-keyed datasets, encrypted send/receive and raw Buddy sends remain
-//! **[OPEN]** (FR-ENC-05/07/08; see `docs/dataset-encryption.md`).
+//! Passphrase-keyed datasets are supported: the operator passphrase travels
+//! once over the authenticated API→agent channel and is never persisted.
+//! Encrypted send/receive and raw Buddy sends remain **[OPEN]** (FR-ENC-07/08;
+//! see `docs/dataset-encryption.md`).
 
 use crate::kube::is_dns1123_subdomain;
 use base64::Engine as _;
@@ -31,9 +33,6 @@ pub const DATASET_ANNOTATION: &str = "naslos.local/dataset";
 
 /// Default namespace for dataset key Secrets (overridable in the chart).
 pub const DEFAULT_KEYS_NAMESPACE: &str = "naslos-keys";
-
-/// Stable refusal text for the unimplemented passphrase-keyed path.
-pub const PASSPHRASE_NOT_IMPLEMENTED: &str = "passphrase-keyed datasets are not implemented yet: one-time passphrase entry and stdin transport are [OPEN] (FR-ENC-05)";
 
 /// The encryption ciphers ZFS offers on the Talos ZFS build (`on` is the
 /// documented alias for `aes-256-gcm`).
@@ -351,15 +350,40 @@ pub fn parse_plan(options: &HashMap<String, String>) -> Result<Option<Encryption
 
 /// Validate a dataset-create option map for encryption.
 ///
-/// Raw-key encryption is implemented. A passphrase-keyed request is refused
-/// with the stable [`PASSPHRASE_NOT_IMPLEMENTED`] text so the UI can recognise
-/// "valid request, not implemented yet".
+/// Both raw-key and passphrase-keyed creates are supported (FR-ENC-02/05); the
+/// key or passphrase itself travels separately, never as a dataset option.
 pub fn validate_create_options(options: &HashMap<String, String>) -> Result<(), String> {
-    match parse_plan(options)? {
-        None => Ok(()),
-        Some(plan) if plan.key_format == KeyFormat::Raw => Ok(()),
-        Some(_) => Err(PASSPHRASE_NOT_IMPLEMENTED.into()),
+    // A well-formed plan (raw or passphrase) is acceptable; anything malformed
+    // is already rejected by `parse_plan`.
+    parse_plan(options).map(|_| ())
+}
+
+/// The passphrase length window ZFS enforces (`MIN/MAX_PASSPHRASE_LEN`).
+pub const MIN_PASSPHRASE_LEN: usize = 8;
+pub const MAX_PASSPHRASE_LEN: usize = 512;
+
+/// Validate an operator passphrase before it is sent to the agent.
+///
+/// The agent validates again; doing it here turns a bad passphrase into a 400
+/// before any host command runs. A passphrase must be a single line (a newline
+/// would split it on the agent's stdin pipe), contain no NUL, and fit ZFS's
+/// 8..=512-byte window. Errors never echo the value.
+pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
+    if passphrase.contains('\n') || passphrase.contains('\r') || passphrase.contains('\0') {
+        return Err("a passphrase must be a single line without NUL bytes".into());
     }
+    let len = passphrase.len();
+    if len < MIN_PASSPHRASE_LEN {
+        return Err(format!(
+            "a passphrase must be at least {MIN_PASSPHRASE_LEN} characters"
+        ));
+    }
+    if len > MAX_PASSPHRASE_LEN {
+        return Err(format!(
+            "a passphrase must be at most {MAX_PASSPHRASE_LEN} characters"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -403,12 +427,22 @@ mod tests {
     }
 
     #[test]
-    fn raw_key_creation_is_accepted_and_passphrase_is_refused() {
+    fn raw_key_and_passphrase_creates_are_both_accepted() {
         validate_create_options(&options("encryption=aes-256-gcm;keyformat=raw")).expect("raw key");
-        let err =
-            validate_create_options(&options("encryption=on;keyformat=passphrase")).unwrap_err();
-        assert!(err.contains("passphrase"), "{err}");
-        assert!(err.contains("[OPEN]"), "{err}");
+        validate_create_options(&options("encryption=on;keyformat=passphrase"))
+            .expect("passphrase dataset");
+    }
+
+    #[test]
+    fn passphrases_are_single_line_and_within_bounds() {
+        assert!(validate_passphrase("correct horse battery staple").is_ok());
+        for bad in ["short", "with\nnewline", "with\rreturn", "with\0nul"] {
+            assert!(validate_passphrase(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_passphrase(&"a".repeat(MAX_PASSPHRASE_LEN + 1)).is_err());
+        // The error never echoes the value.
+        let err = validate_passphrase("hunter").unwrap_err();
+        assert!(!err.contains("hunter"), "{err}");
     }
 
     #[test]

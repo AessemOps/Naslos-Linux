@@ -6,6 +6,7 @@ use super::error::{
 };
 use super::AppState;
 use crate::shares::Config;
+use crate::zfs::encryption::KeyMaterial;
 use crate::zfs::quota::QuotaKind;
 use crate::zfs::validation::ZfsError;
 use crate::zfs::{
@@ -595,6 +596,10 @@ struct DatasetCreateRequest {
     /// handler zeroes it after the ZFS call.
     #[serde(default)]
     key: Option<Vec<u8>>,
+    /// One-time passphrase for a `keyformat=passphrase` create. Never
+    /// persisted, logged or echoed; fed to `zfs create` on stdin.
+    #[serde(default)]
+    passphrase: Option<String>,
 }
 
 pub async fn datasets_post(
@@ -610,10 +615,27 @@ pub async fn datasets_post(
         Err(resp) => return resp,
     };
     let key = KeyBuffer(req.key.take().unwrap_or_default());
-    let key_bytes = (!key.0.is_empty()).then_some(key.0.as_slice());
+    let passphrase = KeyBuffer(
+        req.passphrase
+            .take()
+            .map(String::into_bytes)
+            .unwrap_or_default(),
+    );
+    let secret = if !key.0.is_empty() && !passphrase.0.is_empty() {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "supply either a key or a passphrase, not both",
+        );
+    } else if !key.0.is_empty() {
+        Some(KeyMaterial::Raw(key.0.as_slice()))
+    } else if !passphrase.0.is_empty() {
+        Some(KeyMaterial::Passphrase(passphrase.0.as_slice()))
+    } else {
+        None
+    };
     let dataset_name = format!("{rest}/{}", req.name);
     let result = zfs
-        .create_dataset_with_key(&dataset_name, &req.options, key_bytes)
+        .create_dataset_with_secret(&dataset_name, &req.options, secret)
         .await;
     match result {
         Ok(()) => {
@@ -683,6 +705,10 @@ struct EncryptionUnlockRequest {
     /// Raw key bytes. Never logged or echoed.
     #[serde(default)]
     key: Vec<u8>,
+    /// One-time passphrase for a passphrase-keyed dataset. Never logged or
+    /// echoed; fed to `zfs load-key` on stdin.
+    #[serde(default)]
+    passphrase: Option<String>,
 }
 
 pub async fn encryption_unlock_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
@@ -694,11 +720,32 @@ pub async fn encryption_unlock_post(State(state): State<Arc<AppState>>, body: Bo
         Err(resp) => return resp,
     };
     let key = KeyBuffer(std::mem::take(&mut req.key));
+    let passphrase = KeyBuffer(
+        req.passphrase
+            .take()
+            .map(String::into_bytes)
+            .unwrap_or_default(),
+    );
     if req.dataset.trim().is_empty() {
         return write_error(StatusCode::BAD_REQUEST, "dataset is required");
     }
+    let secret = if !key.0.is_empty() && !passphrase.0.is_empty() {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "supply either a key or a passphrase, not both",
+        );
+    } else if !key.0.is_empty() {
+        KeyMaterial::Raw(key.0.as_slice())
+    } else if !passphrase.0.is_empty() {
+        KeyMaterial::Passphrase(passphrase.0.as_slice())
+    } else {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "an unlock needs its key or passphrase",
+        );
+    };
     let dataset = req.dataset.trim().to_string();
-    let result = zfs.unlock_dataset(&dataset, &key.0).await;
+    let result = zfs.unlock_dataset(&dataset, secret).await;
     match result {
         Ok(status) => {
             tracing::info!("unlocked dataset {}", dataset);
@@ -1545,7 +1592,7 @@ pub async fn zfs_receive(
             // the replicated key before finalize so the following mount works;
             // a failed unlock keeps the received data and reports the error.
             if let Some(key) = unlock_key.as_ref() {
-                if let Err(e) = zfs.unlock_dataset(&dataset, &key.0).await {
+                if let Err(e) = zfs.unlock_dataset(&dataset, KeyMaterial::Raw(&key.0)).await {
                     tracing::warn!("received {dataset} but could not unlock it: {}", e);
                     return write_error(
                         StatusCode::UNPROCESSABLE_ENTITY,

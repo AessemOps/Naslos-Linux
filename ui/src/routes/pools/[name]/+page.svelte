@@ -15,6 +15,7 @@
   import PoolZvolsCard from '$lib/components/pools/PoolZvolsCard.svelte';
   import ResizeZvolModal from '$lib/components/pools/ResizeZvolModal.svelte';
   import ScheduleModal from '$lib/components/pools/ScheduleModal.svelte';
+  import UnlockDatasetModal from '$lib/components/pools/UnlockDatasetModal.svelte';
   import AsyncState from '$lib/components/AsyncState.svelte';
   import Button from '$lib/components/Button.svelte';
   import ErrorState from '$lib/components/ErrorState.svelte';
@@ -82,6 +83,7 @@
     encryption?: string;
     keystatus?: string;
     encryptionRoot?: string;
+    keyFormat?: string;
   }
 
   interface Zvol {
@@ -274,7 +276,16 @@
 
   // ---- Dataset actions ---------------------------------------------------
 
+  // A passphrase-keyed dataset cannot be unlocked from its Secret: prompt for
+  // the one-time passphrase (FR-ENC-05). A raw-key dataset unlocks directly.
+  let passphraseUnlock = '';
+
   async function unlockDataset(name: string) {
+    const ds = datasets.find((d) => d.name === name);
+    if (ds?.keyFormat === 'passphrase') {
+      passphraseUnlock = name;
+      return;
+    }
     actionError = '';
     try {
       await api('/api/datasets/unlock', {

@@ -1316,6 +1316,11 @@ struct CreateDatasetBody {
     name: String,
     #[serde(default)]
     options: HashMap<String, String>,
+    /// One-time passphrase for a `keyformat=passphrase` create. Never
+    /// persisted; travels once to the agent and is fed to `zfs create` on
+    /// stdin. Never logged or echoed.
+    #[serde(default)]
+    passphrase: Option<String>,
 }
 
 pub async fn datasets_get(State(state): State<Arc<AppState>>) -> Response {
@@ -1384,8 +1389,8 @@ pub async fn datasets_post(State(state): State<Arc<AppState>>, body: Body) -> Re
         };
     };
 
-    if plan.key_format != KeyFormat::Raw {
-        return bad_request(dataset_encryption::PASSPHRASE_NOT_IMPLEMENTED);
+    if plan.key_format == KeyFormat::Passphrase {
+        return create_passphrase_dataset(&state, &client, &req, plan, &full).await;
     }
 
     // The API runs one replica; this lock still prevents an encrypted create
@@ -1510,6 +1515,77 @@ fn encryption_root_of(dataset: &crate::agent::Dataset) -> String {
     }
 }
 
+/// Create a passphrase-keyed encrypted dataset (FR-ENC-05).
+///
+/// A passphrase dataset keeps no key material anywhere: no Secret is written,
+/// and the passphrase is sent once over the authenticated API→agent channel,
+/// where the agent feeds it to `zfs create` on stdin. The passphrase is never
+/// logged, echoed, put in argv or an `-o` property. A reboot requires the
+/// operator to re-enter it (there is no automatic unlock); a lost passphrase is
+/// unrecoverable.
+async fn create_passphrase_dataset(
+    state: &AppState,
+    client: &crate::agent::Client,
+    req: &CreateDatasetBody,
+    plan: crate::dataset_encryption::EncryptionPlan,
+    full: &str,
+) -> Response {
+    let Some(passphrase) = req.passphrase.as_deref().filter(|p| !p.is_empty()) else {
+        return bad_request("a passphrase-keyed dataset needs its passphrase");
+    };
+    if let Err(e) = dataset_encryption::validate_passphrase(passphrase) {
+        return bad_request(&e);
+    }
+    // A passphrase dataset owns no Secret; refuse a stale Secret for this name
+    // so a later rotate-to-raw cannot silently adopt an unrelated key.
+    if let Some(kube) = state.kube.as_ref() {
+        let namespace = dataset_encryption::keys_namespace();
+        match dataset_encryption::secret_name_for_dataset(full) {
+            Ok(secret_name) => match kube.get_json("secret", &secret_name, &namespace).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return json(
+                        StatusCode::CONFLICT,
+                        serde_json::json!({ "error": format!("the dataset key Secret {secret_name} already exists; refusing to overwrite it") }),
+                    )
+                }
+                Err(e) => {
+                    return json(
+                        StatusCode::BAD_GATEWAY,
+                        serde_json::json!({ "error": format!("checking the dataset key Secret: {e}") }),
+                    )
+                }
+            },
+            Err(e) => return bad_request(&e),
+        }
+    }
+    match client
+        .create_dataset_with_passphrase(&req.pool, &req.name, &req.options, passphrase)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "created passphrase-encrypted dataset {} ({})",
+                logsafe::field(full),
+                plan.algorithm.as_zfs_value()
+            );
+            json(
+                StatusCode::CREATED,
+                serde_json::json!({
+                    "status": "dataset created",
+                    "name": full,
+                    "encryption": plan.algorithm.as_zfs_value(),
+                    "keyformat": "passphrase",
+                    "keystatus": "available",
+                    "rebootRequiresPassphrase": true,
+                    "passphraseRecoverable": false
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
 /// The encryption roots whose keys belong to the destroyed subtree.
 ///
 /// A child that merely inherits encryption reports an ancestor as its
@@ -1587,15 +1663,23 @@ pub async fn datasets_keystatus_get(
 }
 
 #[derive(Default, Deserialize)]
-struct DatasetNameBody {
+struct DatasetUnlockBody {
     #[serde(default)]
     name: String,
+    /// One-time passphrase for a passphrase-keyed dataset. Never persisted,
+    /// logged or echoed; forwarded once to the agent over the authenticated
+    /// channel. Empty for a raw-key dataset (its key comes from its Secret).
+    #[serde(default)]
+    passphrase: Option<String>,
 }
 
 /// `POST /api/datasets/unlock` — explicit administrator unlock after boot.
-/// There is no automatic unlock; the key comes from the dataset key Secret.
+///
+/// There is no automatic unlock. A raw-key dataset's key comes from its Secret;
+/// a passphrase-keyed dataset requires the operator to re-enter the passphrase,
+/// which is forwarded once and never stored.
 pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
-    let req: DatasetNameBody = match read_json(body).await {
+    let req: DatasetUnlockBody = match read_json(body).await {
         Ok(req) => req,
         Err(resp) => return resp,
     };
@@ -1627,12 +1711,29 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
     } else {
         status.encryption_root.clone()
     };
-    let key = match read_dataset_key(&state, &root).await {
-        Ok(key) => key,
-        Err(resp) => return resp,
-    };
-    if let Err(e) = client.unlock_dataset(&root, key.as_bytes()).await {
-        return write_agent_error(&e);
+    if status.is_passphrase() {
+        let Some(passphrase) = req.passphrase.as_deref().filter(|p| !p.is_empty()) else {
+            return bad_request(
+                "this dataset is keyed by a passphrase: re-enter it to unlock after a reboot",
+            );
+        };
+        if let Err(e) = dataset_encryption::validate_passphrase(passphrase) {
+            return bad_request(&e);
+        }
+        if let Err(e) = client
+            .unlock_dataset_with_passphrase(&root, passphrase)
+            .await
+        {
+            return write_agent_error(&e);
+        }
+    } else {
+        let key = match read_dataset_key(&state, &root).await {
+            Ok(key) => key,
+            Err(resp) => return resp,
+        };
+        if let Err(e) = client.unlock_dataset(&root, key.as_bytes()).await {
+            return write_agent_error(&e);
+        }
     }
     let after = match client.encryption_status(&req.name).await {
         Ok(status) => status,
@@ -1653,6 +1754,11 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
 
 /// `POST /api/datasets/lock` — unload the key; refused while mounted.
 pub async fn datasets_lock_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    #[derive(Default, Deserialize)]
+    struct DatasetNameBody {
+        #[serde(default)]
+        name: String,
+    }
     let req: DatasetNameBody = match read_json(body).await {
         Ok(req) => req,
         Err(resp) => return resp,
@@ -2328,7 +2434,7 @@ mod tests {
     }
 
     #[test]
-    fn encryption_options_accept_raw_keys_and_refuse_passphrases() {
+    fn encryption_options_accept_raw_keys_and_passphrases() {
         let mut valid = HashMap::new();
         valid.insert("encryption".to_string(), "aes-256-gcm".to_string());
         valid.insert("keyformat".to_string(), "raw".to_string());
@@ -2337,9 +2443,8 @@ mod tests {
         let mut passphrase = HashMap::new();
         passphrase.insert("encryption".to_string(), "on".to_string());
         passphrase.insert("keyformat".to_string(), "passphrase".to_string());
-        let err = validate_dataset_create_options(&passphrase).unwrap_err();
-        assert!(err.contains("passphrase"), "{err}");
-        assert!(err.contains("[OPEN]"), "{err}");
+        validate_dataset_create_options(&passphrase)
+            .expect("passphrase-keyed datasets are implemented (FR-ENC-05)");
 
         let mut malformed = HashMap::new();
         malformed.insert("encryption".to_string(), "rot13".to_string());

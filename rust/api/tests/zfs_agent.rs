@@ -1184,3 +1184,180 @@ async fn zvols_without_an_agent_are_502() {
     let (status, _b) = call(state, "GET", "/api/zvols", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
 }
+
+// ---- dataset encryption (FR-ENC-05) -----------------------------------------
+
+/// A mock agent that records every dataset/encryption request and answers as a
+/// dataset listing, an encryption status or a create.
+async fn record_encryption_request(
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+    req: Request<Body>,
+) -> (StatusCode, Json<Value>) {
+    let (parts, body) = req.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let mut line = format!("{} {}", parts.method, parts.uri);
+    if !bytes.is_empty() {
+        line.push_str(&format!(" | {}", String::from_utf8_lossy(&bytes)));
+    }
+    requests.lock().unwrap().push(line);
+    let path = parts.uri.path().to_string();
+    let body = if path.contains("/encryption/status/") {
+        json!({
+            "name": "tank/media", "encryption": "aes-256-gcm",
+            "keystatus": "unavailable", "encryptionRoot": "tank/media",
+            "keyFormat": "passphrase", "mounted": false
+        })
+    } else if path.ends_with("/api/v1/datasets") && parts.method == axum::http::Method::GET {
+        json!([])
+    } else {
+        json!({ "status": "ok" })
+    };
+    (StatusCode::OK, Json(body))
+}
+
+async fn spawn_encryption_recorder() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/api/v1/pools",
+            get(|| async {
+                Json(json!([{
+                    "name": "tank", "size": "10G", "alloc": "1G", "free": "9G",
+                    "health": "ONLINE", "topology": "", "disks": [], "mountpoint": ""
+                }]))
+            }),
+        )
+        .route(
+            "/api/v1/datasets",
+            axum::routing::any({
+                let requests = requests.clone();
+                move |req: Request<Body>| record_encryption_request(requests.clone(), req)
+            }),
+        )
+        .route(
+            "/api/v1/datasets/{*rest}",
+            axum::routing::any({
+                let requests = requests.clone();
+                move |req: Request<Body>| record_encryption_request(requests.clone(), req)
+            }),
+        )
+        .route(
+            "/api/v1/encryption/status/{*rest}",
+            get({
+                let requests = requests.clone();
+                move |req: Request<Body>| record_encryption_request(requests.clone(), req)
+            }),
+        )
+        .route(
+            "/api/v1/encryption/unlock",
+            post({
+                let requests = requests.clone();
+                move |req: Request<Body>| record_encryption_request(requests.clone(), req)
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), requests)
+}
+
+#[tokio::test]
+async fn passphrase_create_forwards_the_passphrase_once_to_the_agent() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let mut state = state_with_agent(&base);
+    // The passphrase path reads no Secret, so no kube client is required.
+    Arc::get_mut(&mut state).expect("fresh state").kube = None;
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets",
+        Some(json!({
+            "pool": "tank", "name": "media",
+            "options": { "encryption": "on", "keyformat": "passphrase" },
+            "passphrase": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["keyformat"], "passphrase");
+    assert_eq!(body["rebootRequiresPassphrase"], true);
+    assert_eq!(body["passphraseRecoverable"], false);
+    // The response never echoes the passphrase.
+    assert!(!body.to_string().contains("correct horse"), "{body}");
+
+    let recorded = requests.lock().unwrap().clone();
+    let create = recorded
+        .iter()
+        .find(|line| line.starts_with("POST /api/v1/datasets/tank"))
+        .expect("the create reached the agent");
+    assert!(
+        create.contains("\"passphrase\":\"correct horse battery staple\""),
+        "{create}"
+    );
+    assert!(
+        !create.contains("/tank/media?"),
+        "the passphrase must not be in the URL: {create}"
+    );
+}
+
+#[tokio::test]
+async fn passphrase_unlock_forwards_the_passphrase_and_an_encrypted_dataset_needs_one() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let state = state_with_agent(&base);
+
+    // A passphrase dataset unlocked with no passphrase is refused before the agent.
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/datasets/unlock",
+        Some(json!({ "name": "tank/media" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("passphrase"),
+        "{body}"
+    );
+
+    let (status, _) = call(
+        state,
+        "POST",
+        "/api/datasets/unlock",
+        Some(json!({ "name": "tank/media", "passphrase": "correct horse battery staple" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let recorded = requests.lock().unwrap().clone();
+    let unlock = recorded
+        .iter()
+        .find(|line| line.starts_with("POST /api/v1/encryption/unlock"))
+        .expect("the unlock reached the agent");
+    assert!(unlock.contains("correct horse battery staple"), "{unlock}");
+}
+
+#[tokio::test]
+async fn a_passphrase_create_without_a_passphrase_is_refused_before_the_agent() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let state = state_with_agent(&base);
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets",
+        Some(json!({
+            "pool": "tank", "name": "media",
+            "options": { "encryption": "on", "keyformat": "passphrase" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "no agent call must run"
+    );
+}
