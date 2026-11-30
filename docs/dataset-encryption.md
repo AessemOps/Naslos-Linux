@@ -285,6 +285,30 @@ data-moving operation, not a property change.
   A `key`/`passphrase` dataset option is still rejected by the option
   allow-list.
 
+### Key rotation and key backup (FR-ENC-10)
+
+- `POST /api/datasets/change-key {name, keyformat}` rotates an encryption
+  **root**'s wrapping key with `zfs change-key`; data is not re-encrypted. A
+  non-root dataset, a locked dataset, and missing/mismatched material are
+  refused.
+  - `keyformat=raw`: the API mints a fresh 32-byte key. To survive a crash
+    between the ZFS call and the Secret write, the new key is first staged
+    beside the old one in the dataset's Secret (`data.keyNext`), then
+    `change-key` runs, then the Secret is promoted to `data.key=new`. A failed
+    rotation restores the previous Secret (or deletes the staged one when the
+    dataset had no raw key). The new key and the old key never appear in a log,
+    error or API response.
+  - `keyformat=passphrase`: the operator supplies the new passphrase once; the
+    agent feeds it to `zfs change-key` on stdin (`keylocation=prompt`) and
+    writes no file. Any stale raw-key Secret for that root is deleted.
+- **Key backup is the Secret backup**, not the config export. The encrypted
+  dataset key lives in the `naslos-keys` namespace; back it up with the rest of
+  the cluster Secrets (and the Buddy identity/KEK). The system-config export
+  never reads or contains a Secret and reports `fullRestore: false` with the
+  `backupGaps` (encrypted dataset keys first among them), so it must not be
+  treated as a disaster-recovery snapshot. A lost raw key Secret, or a lost
+  passphrase, makes the data unrecoverable.
+
 ## Open work for full implementation
 
 | Area | Requirement | Status / remaining work |
@@ -298,5 +322,5 @@ data-moving operation, not a property change.
 | Buddy raw send | FR-ENC-08 | `[OPEN]`: decide and implement `-w` for encrypted sources without changing the receiver's zero-knowledge guarantee |
 | Cloud raw send | FR-REP-11/12 | **Implemented**: encrypted sources always send raw; restore requires the dataset key and the bucket never holds plaintext |
 | Shares/apps | FR-ENC-09 | `[OPEN]`: refuse locked paths in share/app preflight and reconciliation; destroy confirmation and key deletion are implemented |
-| Key rotation/backup | FR-ENC-10 | `[OPEN]`: `zfs change-key` flow and the config/secret export story |
+| Key rotation/backup | FR-ENC-10 | **Implemented** (`zfs change-key` raw↔passphrase via `POST /api/datasets/change-key` with a crash-safe staged Secret; key backup is the documented Secret backup, and the config export reports `fullRestore:false` with `backupGaps`) |
 | Migration tooling | FR-ENC-01 | `[OPEN]`: optional guided create+send/receive migration; never an in-place conversion |

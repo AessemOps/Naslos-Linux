@@ -179,6 +179,7 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/datasets/keystatus", ADMIN),
     route!("POST", "/api/datasets/unlock", ADMIN),
     route!("POST", "/api/datasets/lock", ADMIN),
+    route!("POST", "/api/datasets/change-key", ADMIN),
     // Per-user / per-group quotas (FR-QUO).
     route!("GET", "/api/datasets/quotas", ADMIN),
     route!("PUT", "/api/datasets/quotas", ADMIN),

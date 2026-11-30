@@ -54,6 +54,14 @@ pub struct ImportDocument {
     pub ddns_entries: Vec<DdnsRecord>,
     pub apps: Vec<AppRecord>,
     pub dataset_registry: Vec<DatasetRecord>,
+    /// Present in a newer export and always `false`. Accepted so an export can
+    /// round-trip; an importer MUST NOT rely on this to mean a full restore.
+    #[serde(default)]
+    pub full_restore: bool,
+    /// The out-of-band backup gaps a newer export reports. Accepted so an
+    /// export round-trips; the importer ignores it.
+    #[serde(default)]
+    pub backup_gaps: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

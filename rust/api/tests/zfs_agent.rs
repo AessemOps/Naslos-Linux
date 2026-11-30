@@ -1201,10 +1201,26 @@ async fn record_encryption_request(
     }
     requests.lock().unwrap().push(line);
     let path = parts.uri.path().to_string();
-    let body = if path.contains("/encryption/status/") {
+    let body = if path.contains("/encryption/change-key") {
+        let target = if String::from_utf8_lossy(&bytes).contains("\"keyformat\":\"passphrase\"") {
+            "passphrase"
+        } else {
+            "raw"
+        };
+        json!({
+            "status": "key rotated", "name": "tank/media",
+            "keyFormat": target, "keystatus": "available"
+        })
+    } else if path.contains("/encryption/status/") {
+        // A "/locked" fixture dataset is not yet unlocked; everything else is.
+        let keystatus = if path.contains("locked") {
+            "unavailable"
+        } else {
+            "available"
+        };
         json!({
             "name": "tank/media", "encryption": "aes-256-gcm",
-            "keystatus": "unavailable", "encryptionRoot": "tank/media",
+            "keystatus": keystatus, "encryptionRoot": "tank/media",
             "keyFormat": "passphrase", "mounted": false
         })
     } else if path.ends_with("/api/v1/datasets") && parts.method == axum::http::Method::GET {
@@ -1250,6 +1266,13 @@ async fn spawn_encryption_recorder() -> (String, Arc<std::sync::Mutex<Vec<String
         )
         .route(
             "/api/v1/encryption/unlock",
+            post({
+                let requests = requests.clone();
+                move |req: Request<Body>| record_encryption_request(requests.clone(), req)
+            }),
+        )
+        .route(
+            "/api/v1/encryption/change-key",
             post({
                 let requests = requests.clone();
                 move |req: Request<Body>| record_encryption_request(requests.clone(), req)
@@ -1312,7 +1335,7 @@ async fn passphrase_unlock_forwards_the_passphrase_and_an_encrypted_dataset_need
         state.clone(),
         "POST",
         "/api/datasets/unlock",
-        Some(json!({ "name": "tank/media" })),
+        Some(json!({ "name": "tank/locked" })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -1328,7 +1351,7 @@ async fn passphrase_unlock_forwards_the_passphrase_and_an_encrypted_dataset_need
         state,
         "POST",
         "/api/datasets/unlock",
-        Some(json!({ "name": "tank/media", "passphrase": "correct horse battery staple" })),
+        Some(json!({ "name": "tank/locked", "passphrase": "correct horse battery staple" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1359,5 +1382,87 @@ async fn a_passphrase_create_without_a_passphrase_is_refused_before_the_agent() 
     assert!(
         requests.lock().unwrap().is_empty(),
         "no agent call must run"
+    );
+}
+
+#[tokio::test]
+async fn change_key_to_passphrase_forwards_once_and_drops_the_stale_secret() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let mut state = state_with_agent(&base);
+    // No passphrase rotation touches a Secret; no kube client is needed.
+    Arc::get_mut(&mut state).expect("fresh state").kube = None;
+
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({
+            "name": "tank/media", "keyformat": "passphrase",
+            "passphrase": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["keyformat"], "passphrase");
+    assert_eq!(body["rebootRequiresPassphrase"], true);
+    assert_eq!(body["passphraseRecoverable"], false);
+    assert!(!body.to_string().contains("correct horse"), "{body}");
+
+    let recorded = requests.lock().unwrap().clone();
+    let rotate = recorded
+        .iter()
+        .find(|line| line.starts_with("POST /api/v1/encryption/change-key"))
+        .expect("the rotation reached the agent");
+    assert!(rotate.contains("\"keyformat\":\"passphrase\""), "{rotate}");
+}
+
+#[tokio::test]
+async fn a_passphrase_rotation_without_a_passphrase_is_refused_before_the_agent() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let state = state_with_agent(&base);
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({ "name": "tank/media", "keyformat": "passphrase" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("passphrase"),
+        "{body}"
+    );
+    // Only the status probe ran; no change-key reached the agent.
+    let recorded = requests.lock().unwrap().clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|line| line.contains("/encryption/change-key")),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn change_key_rejects_an_unknown_keyformat_before_the_agent() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let state = state_with_agent(&base);
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({ "name": "tank/media", "keyformat": "hex" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/encryption/change-key")),
+        "no rotation must reach the agent"
     );
 }

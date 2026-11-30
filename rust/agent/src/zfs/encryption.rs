@@ -784,6 +784,97 @@ impl ZfsClient {
         }
     }
 
+    /// Rotate a dataset's key with `zfs change-key`, optionally switching the
+    /// key format (FR-ENC-10).
+    ///
+    /// A raw target key is minted by the caller (the API) and arrives as
+    /// [`KeyMaterial::Raw`]; a passphrase target arrives as
+    /// [`KeyMaterial::Passphrase`]. The material is fed to `zfs change-key` the
+    /// same way as create/unlock: raw over a 0600 tmpfs file, passphrase on
+    /// stdin. Only an encryption root can be rotated; a locked dataset must be
+    /// unlocked first, and the key must be loaded. Rotation changes the
+    /// wrapping key without re-encrypting data.
+    pub async fn change_key(
+        &self,
+        dataset: &str,
+        target: KeyMaterial<'_>,
+    ) -> ZfsResult<super::EncryptionStatus> {
+        validate_dataset_path(dataset)?;
+        target.validate()?;
+        let status = self.encryption_status(dataset).await?;
+        if !status.is_encrypted() {
+            return Err(invalid!("dataset {dataset} is not encrypted"));
+        }
+        // A child that inherits an ancestor's key is not a root: rewrapping it
+        // is rejected by ZFS and would confuse the key-custody model.
+        let root = Self::encryption_root(&status);
+        if root != dataset && !status.encryption_root.is_empty() {
+            return Err(invalid!(
+                "dataset {dataset} inherits its key from {root}; rotate the encryption root instead"
+            ));
+        }
+        if status.keystatus != "available" {
+            return Err(invalid!(
+                "dataset {dataset} is locked; unlock it before changing its key"
+            ));
+        }
+
+        let format = target.key_format().as_zfs_value();
+        let _key_guard = self.lock_dataset_mutation(dataset).await;
+        let run = match &target {
+            KeyMaterial::Raw(key) => {
+                let mut keyfile = KeyfileGuard::new(&self.host_root, dataset);
+                let in_host = keyfile.write(key)?;
+                let location = format!("file://{in_host}");
+                let argv = super::dataset::strings(&[
+                    "change-key",
+                    "-o",
+                    &format!("keyformat={format}"),
+                    "-o",
+                    &format!("keylocation={location}"),
+                    dataset,
+                ]);
+                let result = self.host_exec(ZFS_BIN, &argv).await;
+                let _ = keyfile.remove();
+                result
+            }
+            KeyMaterial::Passphrase(passphrase) => {
+                let argv = super::dataset::strings(&[
+                    "change-key",
+                    "-o",
+                    &format!("keyformat={format}"),
+                    "-o",
+                    "keylocation=prompt",
+                    dataset,
+                ]);
+                self.run_with_stdin(ZFS_BIN, &argv, &passphrase_line(passphrase))
+                    .await
+            }
+        };
+        if let Err(e) = run {
+            return Err(ZfsError::Other(format!(
+                "changing the dataset key: {}: {}",
+                e.output.trim(),
+                e.message
+            )));
+        }
+
+        let after = self.encryption_status(dataset).await?;
+        if after.key_format != format {
+            return Err(ZfsError::Other(format!(
+                "change-key reported success but dataset {dataset} still shows keyformat={:?}",
+                after.key_format
+            )));
+        }
+        if after.keystatus != "available" {
+            return Err(ZfsError::Other(format!(
+                "change-key reported success but dataset {dataset} shows keystatus={:?}",
+                after.keystatus
+            )));
+        }
+        Ok(after)
+    }
+
     /// Unload a dataset's key. Refused while the dataset or a descendant is
     /// mounted; repeated lock is idempotent.
     pub async fn lock_dataset(&self, dataset: &str) -> ZfsResult<super::EncryptionStatus> {

@@ -554,11 +554,30 @@ and `zfs change-key` only rewraps an existing key.
   rather than served empty or served from the parent dataset. Verified by
   `datasets_delete` (confirm + GUID verification + post-destroy Secret
   deletion) and `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`.
-- **FR-ENC-10** — **[OPEN]** Key lifecycle: the owner MUST be able to rotate an
-  encrypted dataset's key with `zfs change-key` (raw→passphrase and back) and
-  MUST be able to back up/restore the key material without exposing it to the
-  API's normal responses. The system-config export MUST either include the keys
-  encrypted or refuse to claim the export is a full restore.
+- **FR-ENC-10** — Key lifecycle: the owner MUST be able to rotate an
+  encryption root's key with `zfs change-key` (raw→passphrase and back) through
+  `POST /api/datasets/change-key`. A raw target key is minted by the API into
+  the dataset's `naslos-keys` Secret; a passphrase target is supplied once,
+  fed to `zfs change-key` on stdin, and leaves no Secret. Rotation MUST refuse
+  a non-root dataset, a locked dataset, and a missing/mismatched target key
+  material. The raw-key Secret MUST be updated so a crash during rotation is
+  recoverable: the new key is staged beside the old (`data.keyNext`) before
+  `zfs change-key` runs and promoted only after it succeeds; a failed rotation
+  restores the previous Secret. Key material MUST NOT appear in any normal API
+  response, log or error, and the passphrase path MUST NOT persist it. The
+  system-config export MUST refuse to claim it is a full restore: it reports
+  `fullRestore: false` and names the out-of-band `backupGaps` (encrypted
+  dataset keys included). Key backup is the documented Secret-backup step, not
+  a plaintext export. Verified by `change_key_to_passphrase_feeds_stdin_and_never_argv`,
+  `change_key_to_raw_uses_a_tmpfs_keyfile_and_removes_it`,
+  `change_key_refuses_a_locked_dataset`,
+  `change_key_refuses_a_child_that_inherits_the_root_key`,
+  `staged_rotation_secret_keeps_both_keys_and_never_claims_a_full_restore` (API),
+  `change_key_to_passphrase_forwards_once_and_drops_the_stale_secret`,
+  `a_passphrase_rotation_without_a_passphrase_is_refused_before_the_agent`,
+  `change_key_rejects_an_unknown_keyformat_before_the_agent`, and the
+  `config_export_requires_an_admin_and_emits_the_versioned_shape` refusal
+  assertions.
 - **FR-ENC-11** — The documentation MUST state the threat model: ZFS native
   encryption protects data at rest on stolen media and raw backups, not against
   a compromised node, agent, API, Secret/etcd reader, or an unlocked dataset;
@@ -2722,7 +2741,11 @@ follow-up.
   `schemaVersion: 1`, a UTC `generatedAt`, the `naslosVersion` and the
   `baseDomain`, plus the `shares`, `storageSchedules`, `buddySchedules`,
   `cloudDestinations`, `cloudSchedules`, `domains`, `ddnsEntries`, `apps` and
-  `datasetRegistry` sections. The response
+  `datasetRegistry` sections. It MUST also carry `fullRestore: false` and a
+  non-empty `backupGaps` naming the out-of-band material (encrypted dataset
+  keys, provider credentials, secret app values, Buddy identity/KEK) that the
+  export does not contain, so no reader can mistake it for a disaster-recovery
+  snapshot (FR-CFG-05, FR-ENC-10). The response
   MUST carry a `Content-Disposition` attachment filename and
   `Cache-Control: no-store`. *(config export tests:
   `export_shape_uses_an_allow_list_and_deterministic_arrays`,
@@ -2827,7 +2850,9 @@ follow-up.
   only way to rebuild a lost control plane; it contains no application
   records. The config export is an owner-gated, versioned JSON document of
   declarative application records and contains no PKI, kubeconfig or Secret
-  material, so it cannot recreate a node. Neither format supersedes the other.
+  material, so it cannot recreate a node and explicitly reports
+  `fullRestore: false` with the `backupGaps` an operator must back up
+  out-of-band. Neither format supersedes the other.
 - **FR-CFG-06** — Import is a declarative-record restore, not an app reinstall
   or a credential restore. Installing exported app records, restoring provider
   credentials, and automatically pushing the restored Samba/NFS configuration

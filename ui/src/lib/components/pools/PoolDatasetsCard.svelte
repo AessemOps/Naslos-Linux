@@ -36,6 +36,7 @@
     delete: string;
     unlock: string;
     lock: string;
+    rotate: string;
     schedule: string;
     quotas: string;
   }>();
@@ -99,6 +100,14 @@
                   title="Unload the key; the data stays on disk"
                 >
                   Lock
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  on:click={() => dispatch('rotate', ds.name)}
+                  title="Rotate the wrapping key (raw↔passphrase)"
+                >
+                  Rotate key
                 </Button>
               {/if}
             {/if}

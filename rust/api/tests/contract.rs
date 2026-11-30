@@ -2174,6 +2174,18 @@ async fn config_export_requires_an_admin_and_emits_the_versioned_shape() {
         serde_json::json!(["adminPassword"])
     );
     assert_eq!(body["datasetRegistry"][0]["name"], "media");
+    // FR-ENC-10: the export MUST NOT claim it is a full restore.
+    assert_eq!(body["fullRestore"], false, "{body}");
+    assert!(
+        body["backupGaps"]
+            .as_array()
+            .is_some_and(|gaps| gaps.iter().any(|g| g
+                .as_str()
+                .unwrap_or_default()
+                .contains("encrypted dataset keys"))),
+        "the export must name the dataset-key backup gap: {}",
+        body["backupGaps"]
+    );
 
     let raw = String::from_utf8_lossy(&bytes);
     assert!(!raw.contains("CANARY-SECRET-MUST-NOT-EXPORT"), "{raw}");
@@ -2194,7 +2206,9 @@ fn import_document() -> Value {
         "domains": [],
         "ddnsEntries": [],
         "apps": [],
-        "datasetRegistry": []
+        "datasetRegistry": [],
+        "fullRestore": false,
+        "backupGaps": []
     })
 }
 

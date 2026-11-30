@@ -911,6 +911,35 @@ impl Client {
         .await
     }
 
+    /// Rotate an encryption root's key to a new raw key (sent in the body).
+    pub async fn change_dataset_key_raw(
+        &self,
+        dataset: &str,
+        key: &[u8],
+    ) -> Result<EncryptionStatus, AgentError> {
+        self.do_json(
+            self.request(reqwest::Method::POST, "/api/v1/encryption/change-key")
+                .json(&serde_json::json!({ "dataset": dataset, "keyformat": "raw", "key": key })),
+        )
+        .await
+    }
+
+    /// Rotate an encryption root's key to a new passphrase, which the agent
+    /// feeds to `zfs change-key` on stdin and never stores.
+    pub async fn change_dataset_key_passphrase(
+        &self,
+        dataset: &str,
+        passphrase: &str,
+    ) -> Result<EncryptionStatus, AgentError> {
+        self.do_json(
+            self.request(reqwest::Method::POST, "/api/v1/encryption/change-key")
+                .json(&serde_json::json!({
+                    "dataset": dataset, "keyformat": "passphrase", "passphrase": passphrase
+                })),
+        )
+        .await
+    }
+
     pub async fn destroy_dataset(&self, name: &str, recursive: bool) -> Result<(), AgentError> {
         // VM delete calls this path directly; the handler-owned destroy does
         // its own locking and calls `destroy_dataset_with_guid` instead.

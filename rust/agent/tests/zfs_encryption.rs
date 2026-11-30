@@ -374,3 +374,117 @@ async fn lock_is_idempotent() {
     assert_eq!(status.keystatus, "unavailable");
     assert_eq!(calls.lock().unwrap().len(), 1, "no unload-key must run");
 }
+
+#[tokio::test]
+async fn change_key_to_passphrase_feeds_stdin_and_never_argv() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[
+        &encrypted_status_with_format("available", "no", "raw"),
+        "",
+        &encrypted_status_with_format("available", "no", "passphrase"),
+    ]));
+    let calls = runner.calls();
+    let argv = runner.argv();
+    let stdin = runner.stdin();
+    let c = client(&host, runner);
+
+    let status = c
+        .change_key("tank/media", KeyMaterial::Passphrase(PASSPHRASE))
+        .await
+        .expect("rotate to passphrase");
+    assert_eq!(status.key_format, "passphrase");
+
+    let all = calls.lock().unwrap();
+    assert_eq!(
+        all[1],
+        "/usr/local/sbin/zfs change-key -o keyformat=passphrase -o keylocation=prompt tank/media"
+    );
+    let pass = String::from_utf8_lossy(PASSPHRASE);
+    for args in argv.lock().unwrap().iter() {
+        for arg in args {
+            assert!(!arg.contains(pass.as_ref()), "the passphrase reached argv");
+        }
+    }
+    let stdin_calls = stdin.lock().unwrap();
+    assert_eq!(
+        stdin_calls.len(),
+        1,
+        "change-key reads the passphrase on stdin"
+    );
+    let mut expected = PASSPHRASE.to_vec();
+    expected.push(b'\n');
+    assert_eq!(stdin_calls[0], expected);
+}
+
+#[tokio::test]
+async fn change_key_to_raw_uses_a_tmpfs_keyfile_and_removes_it() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[
+        &encrypted_status_with_format("available", "no", "passphrase"),
+        "",
+        &encrypted_status_with_format("available", "no", "raw"),
+    ]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+
+    let status = c
+        .change_key("tank/media", KeyMaterial::Raw(KEY))
+        .await
+        .expect("rotate to raw");
+    assert_eq!(status.key_format, "raw");
+
+    let all = calls.lock().unwrap();
+    assert!(all[1].contains("change-key"), "{}", all[1]);
+    assert!(all[1].contains("keyformat=raw"), "{}", all[1]);
+    assert!(
+        all[1].contains("keylocation=file:///run/naslos-keys/tank/media.key"),
+        "{}",
+        all[1]
+    );
+    assert!(
+        !host.root.join("run/naslos-keys/tank/media.key").exists(),
+        "the transient keyfile must be removed"
+    );
+}
+
+#[tokio::test]
+async fn change_key_refuses_a_locked_dataset() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[&encrypted_status_with_format(
+        "unavailable",
+        "no",
+        "raw",
+    )]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+
+    let err = c
+        .change_key("tank/media", KeyMaterial::Raw(KEY))
+        .await
+        .expect_err("locked");
+    assert!(err.to_string().contains("unlock it before"), "{err}");
+    assert_eq!(calls.lock().unwrap().len(), 1, "no change-key must run");
+}
+
+#[tokio::test]
+async fn change_key_refuses_a_child_that_inherits_the_root_key() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[&encrypted_status_with_format(
+        "available",
+        "no",
+        "raw",
+    )
+    .replace("encryptionroot\ttank/media", "encryptionroot\ttank")]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+
+    let err = c
+        .change_key("tank/media", KeyMaterial::Raw(KEY))
+        .await
+        .expect_err("inherited");
+    assert!(
+        err.to_string().contains("rotate the encryption root"),
+        "{err}"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1, "no change-key must run");
+}

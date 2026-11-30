@@ -263,6 +263,44 @@ pub fn key_secret_object(
     }))
 }
 
+/// A Secret that holds the current key (`data.key`) and a staged next key
+/// (`data.keyNext`) during a raw-key rotation (FR-ENC-10).
+///
+/// Storing both keys makes a rotation crash-safe: if the process dies after
+/// `zfs change-key` but before the Secret is promoted, both the old and new key
+/// are still on disk, and the old key can be restored. When there was no
+/// previous raw key (a passphrase-keyed dataset), only `data.keyNext` is
+/// written; the promotion step rewrites it as `data.key`.
+pub fn key_secret_object_with_next(
+    dataset: &str,
+    previous: Option<&RawKey>,
+    next: &RawKey,
+    namespace: &str,
+) -> Result<serde_json::Value, String> {
+    let name = secret_name_for_dataset(dataset)?;
+    let mut data = std::collections::BTreeMap::new();
+    if let Some(previous) = previous {
+        data.insert("key", previous.to_base64());
+    }
+    data.insert("keyNext", next.to_base64());
+    Ok(json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {
+                "app.kubernetes.io/name": "naslos",
+                "app.kubernetes.io/component": "dataset-key",
+                "naslos.local/component": "dataset-key"
+            },
+            "annotations": { "naslos.local/dataset": dataset }
+        },
+        "type": "Opaque",
+        "data": data
+    }))
+}
+
 /// Extract and validate the raw key from a `kubectl get secret -o json` object.
 ///
 /// The dataset annotation must match exactly: a hash collision or a renamed
@@ -568,5 +606,30 @@ mod tests {
         short["data"]["key"] = json!(base64::engine::general_purpose::STANDARD.encode([1u8; 31]));
         let err = parse_key_secret(&short, "tank/media").unwrap_err();
         assert!(err.contains("32 bytes"), "{err}");
+    }
+
+    #[test]
+    fn staged_rotation_secret_keeps_both_keys_and_never_claims_a_full_restore() {
+        let old = RawKey::from_slice(&[1u8; 32]).unwrap();
+        let next = RawKey::from_slice(&[2u8; 32]).unwrap();
+
+        // A raw dataset keeps the old key at data.key and stages the new one.
+        let staged =
+            key_secret_object_with_next("tank/media", Some(&old), &next, "naslos-keys").unwrap();
+        assert_eq!(staged["data"]["key"], json!(old.to_base64()));
+        assert_eq!(staged["data"]["keyNext"], json!(next.to_base64()));
+        // The promoted key parses as the dataset key.
+        let promoted = key_secret_object("tank/media", &next, "naslos-keys").unwrap();
+        assert_eq!(
+            parse_key_secret(&promoted, "tank/media")
+                .unwrap()
+                .as_bytes(),
+            next.as_bytes()
+        );
+
+        // A passphrase dataset (no previous key) stages only the next key.
+        let first = key_secret_object_with_next("tank/media", None, &next, "naslos-keys").unwrap();
+        assert!(first["data"].get("key").is_none(), "{first}");
+        assert_eq!(first["data"]["keyNext"], json!(next.to_base64()));
     }
 }

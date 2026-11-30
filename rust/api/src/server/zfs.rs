@@ -1802,6 +1802,239 @@ pub async fn datasets_lock_post(State(state): State<Arc<AppState>>, body: Body) 
     )
 }
 
+/// `POST /api/datasets/change-key` — rotate an encryption root's key
+/// (FR-ENC-10).
+///
+/// `{name, keyformat}` rotates to a fresh API-minted raw key (a new Secret in
+/// `naslos-keys`, and the old Secret's bytes are replaced) or to an
+/// operator-supplied passphrase (no Secret; the passphrase travels once and is
+/// never persisted). `zfs change-key` rewraps the key without re-encrypting
+/// data. The response never echoes the key or passphrase.
+pub async fn datasets_change_key_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    #[derive(Default, Deserialize)]
+    struct ChangeKeyBody {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        keyformat: String,
+        /// Required for `keyformat=passphrase`. Never persisted or echoed.
+        #[serde(default)]
+        passphrase: Option<String>,
+    }
+    let req: ChangeKeyBody = match read_json(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_dataset_path(&req.name) {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let status = match client.encryption_status(&req.name).await {
+        Ok(status) => status,
+        Err(e) => return write_agent_error(&e),
+    };
+    if !status.is_encrypted() {
+        return bad_request("dataset is not encrypted");
+    }
+    let root = if status.encryption_root.is_empty() {
+        status.name.clone()
+    } else {
+        status.encryption_root.clone()
+    };
+    if root != req.name && !status.encryption_root.is_empty() {
+        return bad_request(&format!(
+            "{0} inherits its key from {1}; rotate the encryption root instead",
+            req.name, root
+        ));
+    }
+    if status.keystatus != "available" {
+        return bad_request(&format!(
+            "dataset {} is locked; unlock it before changing its key",
+            req.name
+        ));
+    }
+
+    match req.keyformat.trim() {
+        "raw" => rotate_key_to_raw(&state, &client, &root).await,
+        "passphrase" => {
+            let Some(passphrase) = req.passphrase.as_deref().filter(|p| !p.is_empty()) else {
+                return bad_request("a passphrase key rotation needs the new passphrase");
+            };
+            if let Err(e) = dataset_encryption::validate_passphrase(passphrase) {
+                return bad_request(&e);
+            }
+            match client
+                .change_dataset_key_passphrase(&root, passphrase)
+                .await
+            {
+                Ok(status) => {
+                    // A passphrase key owns no Secret; drop any stale one so a
+                    // later rotate-to-raw starts clean.
+                    if let Some(kube) = state.kube.as_ref() {
+                        if let Ok(secret_name) = dataset_encryption::secret_name_for_dataset(&root)
+                        {
+                            let _ = kube
+                                .delete(
+                                    "secret",
+                                    &secret_name,
+                                    &dataset_encryption::keys_namespace(),
+                                )
+                                .await;
+                        }
+                    }
+                    tracing::info!(
+                        "rotated the key of dataset {} to keyformat=passphrase",
+                        logsafe::field(&root)
+                    );
+                    json(
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "status": "key rotated",
+                            "name": status.name,
+                            "keyformat": status.key_format,
+                            "rebootRequiresPassphrase": true,
+                            "passphraseRecoverable": false
+                        }),
+                    )
+                }
+                Err(e) => write_agent_error(&e),
+            }
+        }
+        other => bad_request(&format!(
+            "keyformat must be raw or passphrase, not {other:?}"
+        )),
+    }
+}
+
+/// Rotate to a fresh API-minted raw key.
+///
+/// Ordering keeps the key recoverable at every step (FR-ENC-06/10): if a raw
+/// key Secret already exists, the new key is first written beside the old one
+/// (`data.keyNext`) so a crash after `zfs change-key` still leaves both keys on
+/// disk; only after the agent confirms the rotation is the Secret promoted to
+/// the new key. A failure before the rotation restores the original Secret. If
+/// the dataset was passphrase-keyed (no Secret), the new key is stored first and
+/// removed again if the rotation fails.
+async fn rotate_key_to_raw(
+    state: &Arc<AppState>,
+    client: &crate::agent::Client,
+    root: &str,
+) -> Response {
+    let Some(kube) = state.kube.as_ref() else {
+        return json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "dataset encryption needs the Kubernetes client; none is configured" }),
+        );
+    };
+    let namespace = dataset_encryption::keys_namespace();
+    let secret_name = match dataset_encryption::secret_name_for_dataset(root) {
+        Ok(name) => name,
+        Err(e) => return bad_request(&e),
+    };
+    let existing = match kube.get_json("secret", &secret_name, &namespace).await {
+        Ok(secret) => secret,
+        Err(e) => {
+            return json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({ "error": format!("reading the dataset key Secret: {e}") }),
+            )
+        }
+    };
+    let previous = match existing.as_ref() {
+        Some(secret) => match dataset_encryption::parse_key_secret(secret, root) {
+            Ok(key) => Some(key),
+            Err(e) => return json(StatusCode::CONFLICT, serde_json::json!({ "error": e })),
+        },
+        None => None,
+    };
+    let key = match RawKey::generate() {
+        Ok(key) => key,
+        Err(e) => {
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            )
+        }
+    };
+
+    // Stage the new key durably before ZFS starts depending on it.
+    let pending = match dataset_encryption::key_secret_object_with_next(
+        root,
+        previous.as_ref(),
+        &key,
+        &namespace,
+    ) {
+        Ok(object) => object,
+        Err(e) => return bad_request(&e),
+    };
+    if let Err(e) = kube.apply(&pending).await {
+        return json(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "error": format!("staging the new dataset key Secret: {e}") }),
+        );
+    }
+
+    match client.change_dataset_key_raw(root, key.as_bytes()).await {
+        Ok(status) => {
+            let promoted = match dataset_encryption::key_secret_object(root, &key, &namespace) {
+                Ok(object) => object,
+                Err(e) => return bad_request(&e),
+            };
+            if let Err(e) = kube.apply(&promoted).await {
+                // Both keys are still in the Secret (data.key=old,
+                // data.keyNext=new), so the data is recoverable; say so.
+                tracing::error!(
+                    "rotated the key of {} but could not promote its Secret {}: {}",
+                    logsafe::field(root),
+                    logsafe::field(&secret_name),
+                    e
+                );
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "error": format!("the key was rotated; the Secret {secret_name} still holds the old key as data.key and the new key as data.keyNext: {e}"),
+                        "keyformat": "raw",
+                        "secretUpdated": false
+                    }),
+                );
+            }
+            tracing::info!(
+                "rotated the key of dataset {} to keyformat=raw",
+                logsafe::field(root)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "key rotated",
+                    "name": status.name,
+                    "keyformat": status.key_format,
+                    "secretUpdated": true
+                }),
+            )
+        }
+        Err(e) => {
+            // ZFS kept the old key. Restore the Secret it had before staging.
+            let restored = match &previous {
+                Some(old) => dataset_encryption::key_secret_object(root, old, &namespace).ok(),
+                None => None,
+            };
+            match restored {
+                Some(object) => {
+                    let _ = kube.apply(&object).await;
+                }
+                None => {
+                    // The dataset was passphrase-keyed: drop the staged Secret.
+                    let _ = kube.delete("secret", &secret_name, &namespace).await;
+                }
+            }
+            write_agent_error(&e)
+        }
+    }
+}
+
 pub async fn datasets_delete(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
