@@ -485,20 +485,23 @@ FR-ACL-07 is open.
 the dataset's `acltype`. It is explicit: `target` must be `posix` or `off`, an
 unchanged type is refused (`400`), and `confirm` must equal the **exact dataset
 name** from the read (a missing/mismatched value is a `400`, and no host call
-runs). A dataset that an enabled share serves, an app mounts, or a VM disk tree
-owns is refused with `409`; quiesce the consumer first. On success the agent
-snapshots the dataset (`naslos-acltype-pre-<nanos>`) and runs an argv-only
-`zfs set acltype=<target> [-r] <dataset>`; the response
+runs). A dataset that a share serves (enabled or disabled — the record still
+owns the path), an app mounts, or a VM disk tree owns is refused with `409`;
+with `recursive: true` every descendant dataset is checked too. Quiesce or
+detach the consumer first. On success the agent snapshots the dataset
+(`naslos-acltype-pre-<nanos>`, recursive only when `recursive` is set) and runs
+an argv-only `zfs set acltype=<target> [-r] <dataset>`; the response
 `{dataset, path, previousAcltype, acltype, recursive, snapshot, rollback}` gives
-the operator rollback instructions. The change is recorded as a
+the operator rollback instructions whose scope matches the snapshot. The change
+is recorded as a
 `shares.acltype.migrate` audit entry.
 
 The conversion limits are real: POSIX ACL entries are **not** translated when
 `acltype` changes, so a dataset converted `off→posix` or `posix→off` keeps its
 xattr state but its ACLs are reinterpreted; converting `posix↔off` does not
 rewrite `getfacl` output. Rollback is `zfs set acltype=<previous>` plus
-`zfs rollback -r <dataset>@<snapshot>`, and the rollback discards writes made
-after the snapshot. See [acl.md](acl.md).
+`zfs rollback [-r] <dataset>@<snapshot>` (`-r` only for a recursive migration),
+and the rollback discards writes made after the snapshot. See [acl.md](acl.md).
 
 ### Buddy Backup (see also [buddy-backup.md](buddy-backup.md))
 

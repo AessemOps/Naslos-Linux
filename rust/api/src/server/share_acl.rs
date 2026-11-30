@@ -312,6 +312,17 @@ pub struct AclResponse {
     pub dry_run: bool,
 }
 
+/// The mode a preset would produce, keeping the live setuid/setgid/sticky bits.
+///
+/// A preset only sets the `rwx` classes; a preview that dropped the live special
+/// bits would show `0770` for a directory that stays `2770` after the write.
+fn preview_mode(preset: AclPreset, live_mode: &str) -> String {
+    let special = u32::from_str_radix(live_mode.trim(), 8)
+        .map(|m| m & 0o7000)
+        .unwrap_or(0);
+    format!("{:04o}", special | u32::from(preset.mode_bits()))
+}
+
 impl AclResponse {
     fn from_view(share: Option<String>, view: AgentAclView) -> Self {
         let access = from_agent_entries(&view.access);
@@ -364,7 +375,7 @@ impl AclResponse {
             path: path.to_string(),
             owner: live.owner.clone(),
             group: live.group.clone(),
-            mode: format!("{:04o}", preset.mode_bits()),
+            mode: preview_mode(preset, &live.mode),
             is_directory: live.is_directory,
             preset: Some(preset.as_str().to_string()),
             access: entries.access.clone(),
@@ -724,6 +735,23 @@ async fn write_acl_response(state: &Arc<AppState>, share: Share, req: AclPutRequ
         return bad_request(e.to_string());
     }
 
+    // The checks the agent's write would apply, run here so a dry-run and a
+    // real write refuse identically and a preview never claims a write that
+    // would fail (FR-ACL-09). The agent re-checks both before `setfacl`.
+    if !live.acl_supported {
+        let reason = if live.acl_support_error.is_empty() {
+            "the dataset does not support POSIX ACLs".to_string()
+        } else {
+            live.acl_support_error.clone()
+        };
+        return bad_request(reason);
+    }
+    if entries.default.as_deref().is_some_and(|d| !d.is_empty()) && !live.is_directory {
+        return bad_request(format!(
+            "only a directory can carry default (inheritable) ACL entries: {path}"
+        ));
+    }
+
     // A dry-run returns the mode/entries a write WOULD produce, without
     // contacting the agent's write path and without recording a write audit
     // (FR-ACL-09). It still runs the full validation above, so a preview that
@@ -905,19 +933,25 @@ pub struct AclTypeMigrateRequest {
     pub confirm: Option<String>,
 }
 
+/// Canonicalise an `acltype` value: lowercase, with `posixacl` folded to
+/// `posix`. The API forwards this form, so `POSIX`/`posixacl` never reach the
+/// agent as an unrecognised value.
+fn normalize_acltype(v: &str) -> String {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "posix" | "posixacl" => "posix".to_string(),
+        "off" => "off".to_string(),
+        "nfsv4" => "nfsv4".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Whether `target` may be set given `current` (FR-ACL-08). Only `posix` and
 /// `off` are offered; `nfsv4` stays refused while FR-ACL-07 is open, and an
-/// unchanged type is a no-op. This mirrors the agent's rule so the API refuses
-/// before any host call.
+/// unchanged type is refused rather than a silent no-op. This mirrors the
+/// agent's rule so the API refuses before any host call.
 fn migration_refusal(current: &str, target: &str) -> Option<String> {
-    let normalized = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
-        "posix" | "posixacl" => Some("posix".to_string()),
-        "off" => Some("off".to_string()),
-        "nfsv4" => Some("nfsv4".to_string()),
-        other => Some(other.to_string()),
-    };
-    let current = normalized(current)?;
-    let target = normalized(target)?;
+    let current = normalize_acltype(current);
+    let target = normalize_acltype(target);
     if target == "nfsv4" {
         return Some(
             "acltype=nfsv4 is not offered: NFSv4 datasets require Samba's ACL backend, Ganesha NFSv4 ACL support and Windows identity mapping (FR-ACL-07 remains open)".to_string(),
@@ -927,7 +961,9 @@ fn migration_refusal(current: &str, target: &str) -> Option<String> {
         return Some(format!("acltype {target:?} is not an allowed target"));
     }
     if target == current {
-        return Some(format!("the dataset already uses acltype={current}"));
+        return Some(format!(
+            "the dataset already uses acltype={current}; a migration must change the type (refused rather than treated as a silent no-op)"
+        ));
     }
     None
 }
@@ -949,7 +985,7 @@ pub async fn share_acl_type_migrate(State(state): State<Arc<AppState>>, body: Bo
     if !path_confined_to(&clean, &base) {
         return bad_request(format!("path must be inside {base}"));
     }
-    let target = req.target.trim().to_string();
+    let target = normalize_acltype(&req.target);
     if target.is_empty() {
         return bad_request("target acltype is required");
     }
@@ -985,6 +1021,25 @@ pub async fn share_acl_type_migrate(State(state): State<Arc<AppState>>, body: Bo
                 )
             }),
         );
+    }
+    // A recursive change also touches every descendant dataset, so each must be
+    // free of a consumer too; checking only the base would let `-r` re-type a
+    // dataset that a share or app is serving (FR-ACL-08).
+    if req.recursive {
+        for descendant in &current.descendants {
+            if let Err(reason) =
+                super::zfs::dataset_consumer_conflict(&state, descendant, &datasets)
+            {
+                return json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": format!(
+                            "refusing a recursive ACL-type migration: descendant dataset {descendant} is in use ({reason}); quiesce it or migrate non-recursively"
+                        )
+                    }),
+                );
+            }
+        }
     }
     // The explicit confirmation is the dataset name: an operator cannot flip
     // acltype without typing the exact target, and this is never a default.

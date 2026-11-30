@@ -400,35 +400,60 @@ async fn acl_type_migration_refuses_a_path_outside_the_share_root() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Prove the guard is path confinement, not a confirm mismatch that would
+    // also fail: `tank/media` does not equal `/etc/passwd`, so isolate the
+    // confinement error text and require no agent read to have happened.
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("path must be inside"),
+        "{body}"
+    );
     assert!(requests.lock().unwrap().is_empty());
 }
 
 // ---- FR-ACL-09: dry-run preview records no write -------------------------
 
 /// A fake agent that answers the live ACL read and records any write attempt.
-async fn spawn_dryrun_agent() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+/// `mode` is the live path's mode (so a test can cover setgid/sticky bits) and
+/// `supported` controls the dataset ACL support the read reports.
+async fn spawn_dryrun_agent(
+    mode: &str,
+    supported: bool,
+) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let writes = requests.clone();
+    let mode = mode.to_string();
+    let support_error = if supported {
+        String::new()
+    } else {
+        "the dataset does not support POSIX ACLs: acltype is \"nfsv4\"".to_string()
+    };
     let app = Router::new().route(
         "/api/v1/shares/acl",
-        get(|| async {
-            Json(serde_json::json!({
-                "path": "/var/mnt/tank/media",
-                "owner": "10001",
-                "group": "10000",
-                "mode": "0770",
-                "isDirectory": true,
-                "access": [
-                    {"tag": "user", "read": true, "write": true, "execute": true},
-                    {"tag": "group", "read": true, "write": true, "execute": true},
-                    {"tag": "mask", "read": true, "write": true, "execute": true},
-                    {"tag": "other", "read": false, "write": false, "execute": false}
-                ],
-                "acltype": "posix",
-                "xattr": "sa",
-                "aclSupported": true,
-                "aclSupportError": ""
-            }))
+        get(move || {
+            let mode = mode.clone();
+            let support_error = support_error.clone();
+            async move {
+                Json(serde_json::json!({
+                    "path": "/var/mnt/tank/media",
+                    "owner": "10001",
+                    "group": "10000",
+                    "mode": mode,
+                    "isDirectory": true,
+                    "access": [
+                        {"tag": "user", "read": true, "write": true, "execute": true},
+                        {"tag": "group", "read": true, "write": true, "execute": true},
+                        {"tag": "mask", "read": true, "write": true, "execute": true},
+                        {"tag": "other", "read": false, "write": false, "execute": false}
+                    ],
+                    "acltype": if supported { "posix" } else { "nfsv4" },
+                    "xattr": "sa",
+                    "aclSupported": supported,
+                    "aclSupportError": support_error
+                }))
+            }
         })
         .put({
             let writes = writes.clone();
@@ -458,7 +483,7 @@ async fn spawn_dryrun_agent() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
 
 #[tokio::test]
 async fn a_dry_run_previews_the_mode_and_entries_without_a_write() {
-    let (base, writes) = spawn_dryrun_agent().await;
+    let (base, writes) = spawn_dryrun_agent("0770", true).await;
     let state = state_with_agent(&base);
     let (status, body) = call_acltype(
         state,
@@ -479,6 +504,59 @@ async fn a_dry_run_previews_the_mode_and_entries_without_a_write() {
         writes.lock().unwrap().is_empty(),
         "a dry-run must not write: {:?}",
         writes.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_dry_run_keeps_the_live_setgid_and_sticky_bits() {
+    let (base, _writes) = spawn_dryrun_agent("2770", true).await;
+    let state = state_with_agent(&base);
+    let (status, body) = call_acltype(
+        state,
+        "PUT",
+        "/api/shares/acl",
+        Some(serde_json::json!({
+            "path": "/var/mnt/tank/media",
+            "preset": "group-write",
+            "dryRun": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["mode"], "2770",
+        "the preview must keep the live setgid bit: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_dry_run_refuses_what_the_write_would_refuse() {
+    // A dataset without POSIX ACL support: the write refuses it, so the dry-run
+    // must refuse it identically rather than preview a bogus result.
+    let (base, writes) = spawn_dryrun_agent("0770", false).await;
+    let state = state_with_agent(&base);
+    let (status, body) = call_acltype(
+        state,
+        "PUT",
+        "/api/shares/acl",
+        Some(serde_json::json!({
+            "path": "/var/mnt/tank/media",
+            "preset": "group-write",
+            "dryRun": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not support POSIX ACLs"),
+        "{body}"
+    );
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "a refused dry-run must not write"
     );
 }
 
@@ -533,5 +611,102 @@ async fn acl_type_migration_refuses_a_dataset_a_share_is_serving() {
     assert!(
         requests.lock().unwrap().is_empty(),
         "a blocked migration must not reach the agent's write path"
+    );
+}
+
+#[tokio::test]
+async fn a_recursive_migration_refuses_a_served_descendant() {
+    // The base dataset is not served, but a descendant is a share path; a
+    // recursive migration would re-type it, so it must be refused.
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base = spawn_acltype_agent(AclTypeAgent {
+        read: serde_json::json!({
+            "dataset": "tank/media",
+            "path": "/var/mnt/tank/media",
+            "acltype": "posix",
+            "xattr": "sa",
+            "descendants": ["tank/media/photos"],
+            "supportedTargets": ["posix", "off"]
+        }),
+        requests: requests.clone(),
+    })
+    .await;
+    let mut state = AppState::for_test(SECRET);
+    state.agent = Some(Arc::new(
+        naslos_api::agent::Client::new(&base, "token", "").unwrap(),
+    ));
+    state.shares = std::sync::Mutex::new(naslos_api::shares::Manager::new("", "/var/mnt"));
+    state
+        .shares
+        .lock()
+        .unwrap()
+        .create(&naslos_api::shares::CreateShareRequest {
+            name: "photos".into(),
+            path: "/var/mnt/tank/media/photos".into(),
+            protocol: naslos_api::shares::Protocol::Smb,
+            browseable: Some(true),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .expect("share");
+    let state = Arc::new(state);
+
+    let (status, body) = call_acltype(
+        state,
+        "POST",
+        "/api/shares/acl/type",
+        Some(serde_json::json!({
+            "path": "/var/mnt/tank/media",
+            "target": "off",
+            "recursive": true,
+            "confirm": "tank/media"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("tank/media/photos"),
+        "{body}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn acl_type_migration_forwards_the_normalized_target() {
+    // `POSIX` is accepted as an input spelling but must reach the agent as the
+    // canonical `posix` (never a raw value the agent would reject).
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base = spawn_acltype_agent(AclTypeAgent {
+        read: serde_json::json!({
+            "dataset": "tank/media",
+            "path": "/var/mnt/tank/media",
+            "acltype": "off",
+            "xattr": "sa",
+            "descendants": [],
+            "supportedTargets": ["posix", "off"]
+        }),
+        requests: requests.clone(),
+    })
+    .await;
+    let (status, body) = call_acltype(
+        acltype_state(&base),
+        "POST",
+        "/api/shares/acl/type",
+        Some(serde_json::json!({
+            "path": "/var/mnt/tank/media",
+            "target": "POSIX",
+            "confirm": "tank/media"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent = requests.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("\"target\":\"posix\""),
+        "the agent must receive the normalized target: {sent:?}"
     );
 }

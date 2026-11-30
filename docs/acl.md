@@ -372,15 +372,18 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   share's `readOnly` flag to pick `r-x` vs `rwx`;
 - a recursive apply requires `confirm_path == path`;
 - a `shares.acl.set` audit event is recorded through the existing hash chain;
-- a `dry_run: true` PUT validates the whole request and returns the mode/entries
-  a write would produce, with `dryRun: true`, without applying and without a
+- a `dry_run: true` PUT validates the whole request and runs the same
+  ACL-support and default-on-file checks as the write, so it refuses exactly
+  what the write would; it returns the resulting mode/entries (keeping the live
+  setgid/sticky bits) with `dryRun: true`, without applying and without a
   write-audit entry (FR-ACL-09);
 - `GET /api/shares/acl/type` exposes the dataset's `zfs get acltype`, its
   descendants and the offered targets (`posix`, `off`; never `nfsv4`), and
   `POST /api/shares/acl/type` performs the explicit migration: it refuses
   `nfsv4`, an unchanged type, a missing typed confirmation of the dataset name,
-  and any dataset served by a share, app or VM disk tree (`409`); on success it
-  records a `shares.acltype.migrate` audit entry (FR-ACL-08);
+  and any dataset a share, app or VM disk tree owns (`409`); a recursive change
+  checks every descendant too. On success it records a
+  `shares.acltype.migrate` audit entry (FR-ACL-08);
 - the preview reports `share` and `acl` layers and which one decides, and says
   it is a calculation (FR-ACL-05).
 
@@ -388,15 +391,19 @@ effective-access preview are live; FR-ACL-06..09 stay open.
 
 - `zfs get -H -o property,value acltype,xattr <dataset>` and
   `zfs list -H -o name -t filesystem -r <dataset>` are the only calls the read
-  makes; a migration additionally runs `zfs snapshot -r <dataset>@naslos-acltype-pre-<nanos>`
-  then argv-only `zfs set [-r] acltype=<target> <dataset>`. No shell, no
+  makes; a migration additionally runs `zfs snapshot [-r] <dataset>@naslos-acltype-pre-<nanos>`
+  (recursive only when the change is recursive) then argv-only
+  `zfs set [-r] acltype=<target> <dataset>`. No shell, no
   concatenation; the dataset is re-validated against `validate_dataset_path`.
 - The migration never touches the pool default. `nfsv4` is not a target while
   FR-ACL-07 is open.
 - Rollback is `zfs set acltype=<previous> <dataset>` plus
-  `zfs rollback -r <dataset>@<snapshot>`. `acltype` is not translated between
-  models, so the rollback (which restores the snapshot's exact ACL data) is the
-  reliable path; it discards writes made after the snapshot.
+  `zfs rollback [ -r ] <dataset>@<snapshot>`, where `-r` appears only when the
+  migration was recursive (the snapshot's scope matches: `zfs snapshot [-r]`).
+  `acltype` is not translated between models, so the rollback (which restores
+  the snapshot's exact ACL data) is the reliable path; it discards writes made
+  after the snapshot. With no snapshot name there is no automatic rollback, and
+  the response says so and gives the manual path.
 
 ### 7.4 The UI (`ui/src/lib/components/ShareAclEditor.svelte`)
 
@@ -408,8 +415,9 @@ effective-access preview are live; FR-ACL-06..09 stay open.
 - a "Preview changes" (dry-run) action that shows the resulting mode/entries
   without applying them (FR-ACL-09);
 - a "Dataset ACL type" panel that shows `acltype`/`xattr`, the descendant count,
-  and a "Migrate ACL type" action with a typed confirmation of the dataset name
-  that states the conversion limits and the rollback path (FR-ACL-08);
+  and a "Migrate ACL type" action with a recursive toggle (default off) and a
+  typed confirmation of the dataset name whose text and rollback command match
+  the `recursive` value actually sent (FR-ACL-08);
 - a user preview showing the share vs ACL layer verdicts and the deciding layer.
 
 Nothing in this slice enables Samba's ACL backend or offers `acltype=nfsv4`

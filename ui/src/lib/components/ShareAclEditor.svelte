@@ -108,6 +108,8 @@
   let aclTypeError = '';
   let migrateTarget = '';
   let migrateBusy = false;
+  // Default off: a non-recursive migration changes only this dataset.
+  let migrateRecursive = false;
 
   function message(e: unknown): string {
     return e instanceof Error ? e.message : String(e);
@@ -324,20 +326,26 @@
   }
 
   // Explicit migration only: the operator picks a target and must confirm; the
-  // confirmation states the conversion limits and the planned rollback.
+  // confirmation states the conversion limits and the planned rollback, and its
+  // scope text matches the `recursive` value actually sent.
   async function migrateAclType() {
     if (!aclType || !migrateTarget) return;
+    const rollback = migrateRecursive
+      ? `\`zfs rollback -r ${aclType.dataset}@<snapshot>\``
+      : `\`zfs rollback ${aclType.dataset}@<snapshot>\``;
+    const scope = migrateRecursive
+      ? aclType.descendants.length > 0
+        ? `This changes the dataset and all ${aclType.descendants.length} descendant dataset(s) recursively.`
+        : 'This changes the dataset and every descendant dataset recursively (none are listed now, but any created before the change are included).'
+      : 'Only this dataset is changed; existing child datasets keep their ACL type.';
     const ok = await confirmAction({
       title: 'Change the dataset ACL type',
       message:
         `Convert “${aclType.dataset}” from acltype=${aclType.acltype} to ` +
         `acltype=${migrateTarget}? Existing POSIX ACL entries are NOT translated: ` +
         'the new type reinterprets them, and files may lose or change effective ' +
-        'permissions. A snapshot is taken first; to roll back, run ' +
-        `\`zfs rollback -r ${aclType.dataset}@<snapshot>\`, which discards writes made after it. ` +
-        (aclType.descendants.length > 0
-          ? `This changes the dataset and ${aclType.descendants.length} descendant dataset(s).`
-          : 'Only this dataset is changed.'),
+        `permissions. A snapshot is taken first; to roll back, run ${rollback}, which discards writes made after it. ` +
+        scope,
       confirmLabel: 'Migrate ACL type',
       tone: 'danger',
       typedConfirmation: aclType.dataset
@@ -353,7 +361,7 @@
         body: JSON.stringify({
           path: aclType.path,
           target: migrateTarget,
-          recursive: false,
+          recursive: migrateRecursive,
           confirm: aclType.dataset
         })
       });
@@ -365,6 +373,17 @@
     } finally {
       migrateBusy = false;
     }
+  }
+
+  // A preview is only valid for the selection that produced it. Any change to
+  // the preset, groups, inheritance or scope clears it so the panel never shows
+  // a stale result.
+  let dryRunKey = '';
+  $: currentDryRunKey = JSON.stringify([selectedPreset, [...selectedGroups].sort(), inherit, recursive]);
+  $: if (currentDryRunKey !== dryRunKey) {
+    dryRunKey = currentDryRunKey;
+    dryRun = null;
+    dryRunError = '';
   }
 
   onMount(async () => {
@@ -610,6 +629,20 @@
               disabled={!migrateTarget}
             >Migrate ACL type</Button>
           </div>
+          <label class="mt-3 flex items-start gap-2 text-sm">
+            <input type="checkbox" bind:checked={migrateRecursive} class="mt-1" />
+            <span>
+              <span class="font-medium">Also change descendant datasets (recursive)</span>
+              <span class="block text-xs text-gray-500">
+                {#if aclType.descendants.length > 0}
+                  Apply the same ACL type to {aclType.descendants.length} descendant dataset(s).
+                {:else}
+                  No descendant datasets are listed now; any created before the change are included.
+                {/if}
+                The snapshot and rollback scope match this choice.
+              </span>
+            </span>
+          </label>
         {:else}
           <p class="mt-2 text-xs text-gray-500">No other target is offered for this dataset.</p>
         {/if}

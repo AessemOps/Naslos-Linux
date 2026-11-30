@@ -503,6 +503,16 @@ async fn migrate_dataset_acltype_snapshots_then_sets_the_property() {
     assert!(result.rollback.contains("zfs set acltype=posix tank/media"));
 
     let calls = zfs_runner.calls().lock().unwrap().clone();
+    let snapshot = calls
+        .iter()
+        .find(|c| c.contains("zfs snapshot"))
+        .expect("snapshot taken");
+    // Non-recursive migrations must not widen the snapshot scope.
+    assert!(
+        snapshot.contains("zfs snapshot tank/media@pre-acltype"),
+        "a non-recursive migration must snapshot only the dataset: {snapshot}"
+    );
+    assert!(!snapshot.contains("-r"), "{snapshot}");
     let snapshot_at = calls
         .iter()
         .position(|c| c.contains("zfs snapshot"))
@@ -514,6 +524,60 @@ async fn migrate_dataset_acltype_snapshots_then_sets_the_property() {
     assert!(
         snapshot_at < set_at,
         "the rollback snapshot must be taken before the change: {calls:?}"
+    );
+    assert!(
+        result
+            .rollback
+            .contains("zfs rollback tank/media@pre-acltype"),
+        "a non-recursive rollback must not use -r: {}",
+        result.rollback
+    );
+}
+
+/// A recursive migration snapshots and sets the whole tree (`-r`), and its
+/// rollback matches that scope.
+#[tokio::test]
+async fn migrate_dataset_acltype_recursive_uses_the_recursive_scope() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
+        "acltype\tposix\nxattr\tsa\n", // zfs get (before)
+        "",                            // zfs snapshot -r
+        "",                            // zfs set -r
+        "acltype\toff\nxattr\tsa\n",   // zfs get (after)
+    ]));
+    let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+    let result = c
+        .migrate_dataset_acltype("/var/mnt/tank/media", "off", true, "pre-acltype")
+        .await
+        .expect("migration");
+    assert!(result.recursive);
+
+    let calls = zfs_runner.calls().lock().unwrap().clone();
+    let snapshot = calls
+        .iter()
+        .find(|c| c.contains("zfs snapshot"))
+        .expect("snapshot taken");
+    assert!(
+        snapshot.contains("zfs snapshot -r tank/media@pre-acltype"),
+        "a recursive migration must snapshot the tree: {snapshot}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains("zfs set -r acltype=off tank/media")),
+        "{calls:?}"
+    );
+    assert!(
+        result
+            .rollback
+            .contains("zfs rollback -r tank/media@pre-acltype"),
+        "{}",
+        result.rollback
     );
 }
 
