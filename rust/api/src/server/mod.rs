@@ -177,6 +177,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
             post(zfs::pool_special_post),
         )
         .route(
+            "/api/volumes/zfs/{pool}/log",
+            post(zfs::pool_log_post).delete(zfs::pool_log_delete),
+        )
+        .route(
             "/api/volumes/zfs/{pool}",
             get(zfs::pool_detail_get).delete(zfs::pool_detail_delete),
         )

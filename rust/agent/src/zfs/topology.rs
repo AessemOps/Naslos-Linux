@@ -137,7 +137,34 @@ pub fn has_vdev_group(health: &PoolHealth, group: &str) -> bool {
     if group.eq_ignore_ascii_case("spares") || group.eq_ignore_ascii_case("spare") {
         return !health.spares.is_empty();
     }
+    if group.eq_ignore_ascii_case("logs") || group.eq_ignore_ascii_case("log") {
+        return !health.logs.is_empty();
+    }
     false
+}
+
+/// The top-level members of the pool's `logs` (SLOG/ZIL) group, as the vdev
+/// names `zpool remove` accepts: a plain log disk (`sdf`) or a whole mirrored
+/// log (`mirror-1`). Empty when the pool has no separate log (FR-STO-15).
+pub fn log_vdevs(health: &PoolHealth) -> Vec<String> {
+    health
+        .logs
+        .iter()
+        .map(|member| member.name.clone())
+        .collect()
+}
+
+/// The leaf disks under the pool's `logs` group (`sdf`, `sdg`, …), used to
+/// match a caller's `/dev/...` path to the vdev that contains it.
+pub fn log_leaf_disks(health: &PoolHealth) -> Vec<String> {
+    let mut disks = Vec::new();
+    for member in &health.logs {
+        match member.devices.as_deref() {
+            Some(children) => disks.extend(children.iter().map(|child| child.name.clone())),
+            None => disks.push(member.name.clone()),
+        }
+    }
+    disks
 }
 
 /// The last path component of a disk name (`/dev/sdf` -> `sdf`), so a spare
@@ -505,6 +532,147 @@ impl ZfsClient {
             Ok(_) => Ok(()),
             Err(e) => Err(ZfsError::Other(format!(
                 "adding a special mirror to pool {pool}: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Add one whole disk as a separate log (SLOG/ZIL) vdev:
+    /// `zpool add <pool> log <dev>` (FR-STO-15).
+    ///
+    /// This reuses the `add_spare` guards: the pool must exist, the disk must
+    /// belong to no active or exported pool, it must not be mounted/held, and a
+    /// RAIDZ expansion may not be in flight. The operation is optional and
+    /// reversible in the sense that an idle log can be removed, but a pool only
+    /// gets one `logs` group.
+    pub async fn add_log_vdev(&self, pool: &str, disk: &str, force: bool) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("disk path is required".into()));
+        }
+        if self
+            .host_exec(ZPOOL_BIN, &args2("list", pool))
+            .await
+            .is_err()
+        {
+            return Err(invalid!("pool {:?} not found", pool));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        if health.expand.as_ref().is_some_and(|e| e.in_progress) {
+            return Err(crate::conflict!(
+                "a RAIDZ expansion is in progress on pool {pool}; add the log vdev after it finishes"
+            ));
+        }
+        if has_vdev_group(&health, "logs") {
+            return Err(invalid!(
+                "pool {pool} already has a separate log (SLOG) vdev; ZFS allows only one logs group"
+            ));
+        }
+
+        let members = self.pool_members_strict().await?;
+        let importable = self.importable_members().await?;
+        let clean =
+            self.normalize_disk_set_for_host(std::slice::from_ref(&disk.to_string()), &members)?;
+        let dev = &clean[0];
+        if let Some(owner) = importable.get(dev) {
+            return Err(invalid!(
+                "disk {} belongs to exported pool {:?}; import or destroy that pool first",
+                dev,
+                owner
+            ));
+        }
+        if let Some(reason) = disk_in_use(&self.host_root, dev) {
+            return Err(crate::conflict!(
+                "refusing to add {dev} as a log vdev to pool {pool}: {reason}"
+            ));
+        }
+
+        let mut argv: Vec<String> = vec!["add".into()];
+        if force {
+            argv.push("-f".into());
+        }
+        argv.push(pool.to_string());
+        argv.push("log".into());
+        argv.push(dev.clone());
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "adding log vdev {dev} to pool {pool}: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Remove a separate log vdev: `zpool remove <pool> <log>` (FR-STO-15).
+    ///
+    /// Only a plain, top-level log member (a single disk, not a mirrored group)
+    /// may be removed, matched against the pool's `logs` group. Removing a whole
+    /// `mirror-N` log group is refused: the caller must name the log device, and
+    /// a failed/removed member of a log mirror is a `zpool replace`, not a
+    /// `zpool remove`. A disk not in the `logs` group is refused so this route
+    /// can never tear out a data vdev.
+    pub async fn remove_log_vdev(&self, pool: &str, disk: &str) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("log disk is required".into()));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        let logs = log_vdevs(&health);
+        if logs.is_empty() {
+            return Err(invalid!("pool {pool} has no separate log (SLOG) vdev"));
+        }
+        if let Some(reason) = attach_blocker(&health) {
+            return Err(crate::conflict!("{reason}"));
+        }
+
+        // `zpool status` names a log member by the path stored in its label: a
+        // bare node (`sdf`) for a created pool, `/dev/disk/by-id/...` for an
+        // imported one, or a `mirror-N` group row. Match the caller's path by
+        // basename or resolved device node, and hand `zpool remove` the printed
+        // name.
+        let caller_base = disk_basename(disk);
+        let caller_node = resolved_basename(&self.host_root, disk);
+        let member = logs
+            .iter()
+            .find(|log| {
+                if log.as_str() == disk || disk_basename(log) == caller_base {
+                    return true;
+                }
+                match (&caller_node, resolved_basename(&self.host_root, log)) {
+                    (Some(want), Some(got)) => *want == got,
+                    _ => false,
+                }
+            })
+            .cloned();
+        let Some(member) = member else {
+            return Err(invalid!(
+                "disk {} is not a plain log member of pool {pool} (logs: {}); a mirrored log is replaced, not removed",
+                disk,
+                logs.join(", ")
+            ));
+        };
+        if member.to_ascii_lowercase().starts_with("mirror") {
+            return Err(invalid!(
+                "{member} is a mirrored log vdev; remove a plain log disk, or replace a failed log member with zpool replace"
+            ));
+        }
+
+        match self
+            .host_exec(ZPOOL_BIN, &args(&["remove", pool, &member]))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "removing log vdev {disk} from pool {pool}: {}: {}",
                 e.output.trim(),
                 e.message
             ))),

@@ -1109,6 +1109,16 @@ impl Store {
                 "bytes",
                 pool.free as f64,
             ));
+            // Fragmentation is recorded only when the agent reported it; a
+            // missing value is skipped, never synthesized as a zero (FR-RPT-05).
+            if let Some(fragmentation) = pool.fragmentation_percent {
+                values.push((
+                    format!("zfs.{name}.fragmentation_percent"),
+                    "zfs",
+                    "percent",
+                    fragmentation,
+                ));
+            }
         }
 
         if let Some(report) = disk {
@@ -1677,6 +1687,7 @@ mod tests {
                     free: 600,
                     usage_percent: 40.0,
                     health: "ONLINE".into(),
+                    fragmentation_percent: Some(17.0),
                 }]),
             },
             ..Default::default()
@@ -2125,6 +2136,51 @@ mod tests {
             .unwrap();
         assert_eq!(response.series.len(), 2);
         assert_eq!(response.series[0].points[0].3, 41.0);
+    }
+
+    #[test]
+    fn zfs_pool_fragmentation_is_recorded_from_the_agent_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open_store(&dir);
+        store.ingest(0, &sample(), None).unwrap();
+        let response = store
+            .query(
+                ReportRange::Hours24,
+                &["zfs.tank.fragmentation_percent".to_string()],
+                0,
+            )
+            .unwrap();
+        assert_eq!(response.series.len(), 1, "{:?}", response.series);
+        assert_eq!(response.series[0].unit, "percent");
+        assert_eq!(response.series[0].points[0].3, 17.0);
+    }
+
+    #[test]
+    fn a_pool_without_fragmentation_records_no_zero_series() {
+        // FR-RPT-05: a pool the agent could not report fragmentation for must
+        // not get a synthesized zero series.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open_store(&dir);
+        let mut metrics = sample();
+        if let Some(pools) = metrics.zfs.pools.as_mut() {
+            pools[0].fragmentation_percent = None;
+        }
+        store.ingest(0, &metrics, None).unwrap();
+        let response = store
+            .query(
+                ReportRange::Hours24,
+                &["zfs.tank.fragmentation_percent".to_string()],
+                0,
+            )
+            .unwrap();
+        assert!(response.series.is_empty(), "{:?}", response.series);
+        assert!(
+            response
+                .ignored
+                .contains(&"zfs.tank.fragmentation_percent".to_string()),
+            "{:?}",
+            response.ignored
+        );
     }
 
     #[test]

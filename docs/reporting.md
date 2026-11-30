@@ -57,7 +57,7 @@ default file cap (chart value `api.reporting.maxBytes`).
 | CPU | `cpu.usage_percent`, `cpu.load1`, `cpu.load5`, `cpu.load15`, `cpu.temperature_c` | 5 |
 | Memory | `memory.total_bytes`, `memory.used_bytes`, `memory.available_bytes`, `memory.usage_percent`, `memory.swap_used_bytes`, `memory.arc_bytes` | 6 |
 | Network | `network.<if>.rx_bytes_per_s`, `network.<if>.tx_bytes_per_s` | 16 interfaces × 2 |
-| ZFS pools | `zfs.<pool>.used_bytes`, `.alloc_bytes`, `.free_bytes` | 8 pools × 3 |
+| ZFS pools | `zfs.<pool>.used_bytes`, `.alloc_bytes`, `.free_bytes`, `.fragmentation_percent` (only when the agent reports it) | 8 pools × 4 |
 | Disks | `disk.<device>.temperature_c`, `disk.<device>.wear_percent` | 64 disks × 2 |
 
 Rules:
@@ -260,8 +260,10 @@ inventory. `cargo test -p naslos-api`, `npm run check`, `npm run build` and
 
 ## 10. Remaining `[OPEN]`
 
-- FR-RPT-05: `fragmentation_percent` is in the design's optional ZFS set but is
-  not exposed by the agent pool list; do not synthesize it.
+- FR-RPT-05 is implemented: `fragmentation_percent` is read from the agent pool
+  inventory (`zpool list -Hp -o name,fragmentation`), carried on `PoolMetrics`
+  and recorded as `zfs.<pool>.fragmentation_percent`. A pool the agent cannot
+  report fragmentation for records no series; it is never synthesized as a zero.
 - FR-RPT-06: live drill comparing one hour of history with `/api/metrics` on
   the production node and confirming the size cap across a restart.
 - FR-RPT-07: a dedicated Reporting page (beyond the dashboard card) and

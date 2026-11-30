@@ -370,6 +370,32 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs_agent::add_special_requires_a_two_disk_mirror`,
   `zfs_agent::add_special_needs_the_pool_name_when_the_data_tolerates_two_failures`,
   `zfs_agent::add_special_builds_the_special_mirror_argv`)*
+- **FR-STO-15** — A pool MAY be given a **separate log (SLOG/ZIL) vdev**
+  (`zpool add <pool> log <disk>`) and an idle plain log vdev MUST be removable
+  (`zpool remove <pool> <log>`). A pool has at most one `logs` group; a second
+  add MUST be refused. The routes MUST apply the FR-STO-08 disk guards (refuse a
+  disk already in use, a disk owned by an exported pool, and a non-`/dev`
+  path), MUST answer `409` while a RAIDZ expansion is running, and MUST refuse
+  removing a device that is not a plain top-level `logs` member (a whole
+  `mirror-N` log group is replaced with `zpool replace`, not removed). The
+  agent MUST expose the `logs` vdevs as their own field on the pool status model
+  (the data `config` tree stays free of group rows). The UI MUST state, before
+  the operation, that losing the SLOG costs write performance only (ZFS falls
+  back to the main vdevs), never data. *(tests:
+  `zfs_agent::the_logs_group_is_exposed_beside_the_data_tree`,
+  `zfs_agent::add_log_builds_the_log_argv`,
+  `zfs_agent::add_log_refuses_a_second_logs_group_without_running_add`,
+  `zfs_agent::add_log_refuses_while_an_expansion_is_in_progress`,
+  `zfs_agent::add_log_refuses_a_disk_in_use`,
+  `zfs_agent::add_log_refuses_a_disk_of_an_exported_pool`,
+  `zfs_agent::remove_log_removes_a_plain_log_member_only`,
+  `zfs_agent::remove_log_refuses_a_non_log_disk`,
+  `zfs_agent::remove_log_refuses_a_mirrored_log_group`,
+  `zfs_agent::remove_log_refuses_when_the_pool_has_no_logs`,
+  `log_add_forwards_a_dev_path_to_the_agent`,
+  `log_add_refuses_a_path_outside_dev`,
+  `log_add_is_refused_while_an_expansion_runs`,
+  `log_remove_requires_a_dev_path`)*
 
 ### 3.1.1 Disk health (`FR-DHK`)
 
@@ -1863,11 +1889,21 @@ Prometheus, Grafana or an external time-series service.
   dashboard History card; tests `server::reports::tests::*`,
   `ranges_are_an_enum_not_a_duration`.*
 
+- **FR-RPT-05** — ZFS pool `fragmentation_percent` MUST come from the agent
+  pool inventory (`zpool list -Hp -o name,fragmentation`) through the pool
+  struct and `PoolMetrics`, and MUST be recorded as a per-pool
+  `zfs.<pool>.fragmentation_percent` series (unit `percent`). It MUST NOT be
+  synthesized: a pool whose fragmentation `zpool` cannot report (`-`) or a
+  failed read leaves the field absent and records no series.
+  *Implemented (`rust/agent/src/zfs/operations.rs` `pool_fragmentation`,
+  `rust/api/src/reporting.rs`); tests
+  `zfs::operations::tests::fragmentation_is_parsed_exactly_and_never_invented`,
+  `zfs_agent::pools_expose_the_fragmentation_percent`,
+  `reporting::tests::zfs_pool_fragmentation_is_recorded_from_the_agent_value`,
+  `reporting::tests::a_pool_without_fragmentation_records_no_zero_series`.*
+
 Remaining `[OPEN]` for reporting:
 
-- **FR-RPT-05** — **[OPEN]** ZFS pool `fragmentation_percent` is part of the
-  design's optional series set but the agent pool list does not expose it yet;
-  it MUST NOT be synthesized. *(no test yet; owner: agent pool inventory)*
 - **FR-RPT-06** — **[OPEN]** A live drill MUST compare one hour of recorded
   history with `/api/metrics` on the production node and confirm the store stays
   under its size cap across a restart. *(no test yet; requires the node)*
@@ -3004,6 +3040,7 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
 | `/api/volumes/zfs/{pool}/raidz/expand` | POST | Attach one disk to a RAIDZ vdev (`?confirm=<disk>` in the body; `409` while a scrub/resilver/expansion runs) (FR-STO-12) |
 | `/api/volumes/zfs/{pool}/spares` | POST, DELETE | Add / remove (`?disk=`) a hot spare (not auto-activated: no ZED service) (FR-STO-13) |
 | `/api/volumes/zfs/{pool}/special` | POST | Add a mirrored special vdev (two disks; typed confirm on RAIDZ2/3) (FR-STO-14) |
+| `/api/volumes/zfs/{pool}/log` | POST, DELETE | Add (`{disk}`) / remove (`?disk=`) a separate log (SLOG/ZIL) vdev; one logs group, `409` during a RAIDZ expansion (FR-STO-15) |
 | `/api/volumes/zfs/{pool}/scrub` | POST | Start a scrub now (`202`; `409` when a scrub/resilver is running) (FR-STO-11) |
 | `/api/storage/schedules` | GET, POST, DELETE | Snapshot and scrub schedules: list / create-or-update / delete (`?id=`) (FR-STO-10/11) |
 | `/api/datasets/quotas?dataset=` | GET, PUT, DELETE | Per-user/per-group quotas by directory name or numeric id (FR-QUO): list usage/quotas, set `{dataset,kind,name\|id,size}`, clear (`?dataset=&kind=&name=\|id=`) |

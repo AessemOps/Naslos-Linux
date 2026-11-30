@@ -12,7 +12,8 @@ use naslos_agent::zfs::operations::{
 };
 use naslos_agent::zfs::runner::{RunError, Runner};
 use naslos_agent::zfs::topology::{
-    attach_blocker, data_tolerance, raidz_vdevs, spare_members, vdev_tolerance,
+    attach_blocker, data_tolerance, has_vdev_group, log_leaf_disks, log_vdevs, raidz_vdevs,
+    spare_members, vdev_tolerance,
 };
 use naslos_agent::zfs::{ZfsClient, ZfsError};
 use std::collections::HashMap;
@@ -140,9 +141,24 @@ errors: No known data errors
     .to_string()
 }
 
+/// A status with a separate log (SLOG) vdev: a plain log disk when `mirrored`
+/// is false, a two-disk log mirror otherwise.
+fn status_with_logs(mirrored: bool) -> String {
+    let extra = if mirrored {
+        "\tlogs\n\t  mirror-1    ONLINE       0     0     0\n\t    sdg       ONLINE       0     0     0\n\t    sdh       ONLINE       0     0     0\n"
+    } else {
+        "\tlogs\n\t  sdf         ONLINE       0     0     0\n"
+    };
+    status(false, false).replace(
+        "\nerrors: No known data errors\n",
+        &format!("{extra}\nerrors: No known data errors\n"),
+    )
+}
+
 fn replies(pool_status: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("list -H", "tank\t10T\t1T\t9T\tONLINE\n".to_string()),
+        ("list -Hp -o", "tank\t12.500000\n".to_string()),
+        ("list -H -o", "tank\t10T\t1T\t9T\tONLINE\n".to_string()),
         ("list tank", String::new()),
         ("status -L", pool_status.to_string()),
         ("status tank", pool_status.to_string()),
@@ -563,5 +579,250 @@ async fn add_special_builds_the_special_mirror_argv() {
             "/dev/sdg".to_string(),
             "/dev/sdh".to_string()
         ]
+    );
+}
+
+#[test]
+fn the_logs_group_is_exposed_beside_the_data_tree() {
+    // A plain log member is its own `logs` field and never a top-level `config`
+    // entry; `has_vdev_group` sees it so a second logs group is refused.
+    let page = parse_pool_health("tank", &status_with_logs(false));
+    assert_eq!(log_vdevs(&page), vec!["sdf"]);
+    assert_eq!(log_leaf_disks(&page), vec!["sdf"]);
+    assert!(has_vdev_group(&page, "logs"));
+    let names: Vec<&str> = page.config.iter().map(|d| d.name.as_str()).collect();
+    assert!(!names.contains(&"logs"), "{names:?}");
+
+    // A log mirror's leaves are the disks, but the top-level member names the
+    // whole `mirror-N` group that `zpool remove` would need.
+    let mirror = parse_pool_health("tank", &status_with_logs(true));
+    assert_eq!(log_vdevs(&mirror), vec!["mirror-1"]);
+    assert_eq!(log_leaf_disks(&mirror), vec!["sdg", "sdh"]);
+    assert!(has_vdev_group(&mirror, "log"));
+
+    // No logs group at all.
+    let plain = parse_pool_health("tank", &status(false, false));
+    assert!(log_vdevs(&plain).is_empty());
+    assert!(!has_vdev_group(&plain, "logs"));
+}
+
+#[tokio::test]
+async fn add_log_builds_the_log_argv() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdf"]);
+    c.add_log_vdev("tank", "/dev/sdf", false)
+        .await
+        .expect("add log vdev");
+
+    let recorded = calls.lock().unwrap().clone();
+    let add = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("add"))
+        .expect("a zpool add ran");
+    assert_eq!(
+        add,
+        &vec![
+            "add".to_string(),
+            "tank".to_string(),
+            "log".to_string(),
+            "/dev/sdf".to_string()
+        ],
+        "the disk and the `log` keyword must be separate argv entries"
+    );
+}
+
+#[tokio::test]
+async fn add_log_refuses_a_second_logs_group_without_running_add() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status_with_logs(false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdg"]);
+    let err = c
+        .add_log_vdev("tank", "/dev/sdg", false)
+        .await
+        .expect_err("a pool has at most one logs group");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("add")));
+}
+
+#[tokio::test]
+async fn add_log_refuses_while_an_expansion_is_in_progress() {
+    let host = FakeHost::new();
+    let runner = make_runner(&expanding_status());
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdf"]);
+    let err = c
+        .add_log_vdev("tank", "/dev/sdf", false)
+        .await
+        .expect_err("a reflow blocks a log add");
+    assert!(matches!(err, ZfsError::Conflict(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("add")));
+}
+
+#[tokio::test]
+async fn add_log_refuses_a_disk_in_use() {
+    let host = FakeHost::new();
+    // The fake host's mount table names sdg as mounted, so it is in use; it is
+    // not a member of the fixture pool.
+    std::fs::write(
+        host.root.join("proc/mounts"),
+        "/dev/sdg /var/mnt/old zfs rw 0 0\n",
+    )
+    .unwrap();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdg"]);
+
+    let err = c
+        .add_log_vdev("tank", "/dev/sdg", false)
+        .await
+        .expect_err("a mounted disk must not become a log device");
+    assert!(matches!(err, ZfsError::Conflict(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("add")));
+}
+
+#[tokio::test]
+async fn add_log_refuses_a_disk_of_an_exported_pool() {
+    let host = FakeHost::new();
+    let mut owned = replies(&status(false, false));
+    owned.push((
+        "import",
+        "   pool: backup\n     id: 1\n  state: ONLINE\n config:\n\n        NAME        STATE     READ WRITE CKSUM\n        backup      ONLINE       0     0     0\n          /dev/sdf  ONLINE       0     0     0\n\n"
+            .to_string(),
+    ));
+    let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let runner = Arc::new(DispatchRunner::new(&borrowed));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    seed(&host, &["sdf"]);
+    let err = c
+        .add_log_vdev("tank", "/dev/sdf", false)
+        .await
+        .expect_err("an exported pool's disk must be refused");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("add")));
+}
+
+#[tokio::test]
+async fn remove_log_removes_a_plain_log_member_only() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status_with_logs(false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    // The caller passes `/dev/sdf`; `zpool status` printed the bare node, and
+    // `zpool remove` gets the printed name.
+    c.remove_log_vdev("tank", "/dev/sdf").await.expect("remove");
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|a| a == &vec!["remove".to_string(), "tank".to_string(), "sdf".to_string()]),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn remove_log_refuses_a_non_log_disk() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status_with_logs(false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    let err = c
+        .remove_log_vdev("tank", "/dev/sdg")
+        .await
+        .expect_err("sdg is not a log member");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("remove")));
+}
+
+#[tokio::test]
+async fn remove_log_refuses_a_mirrored_log_group() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status_with_logs(true));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    // Naming the whole mirror group is refused: a log mirror is replaced, not
+    // removed.
+    let err = c
+        .remove_log_vdev("tank", "mirror-1")
+        .await
+        .expect_err("a mirrored log is not removed wholesale");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("remove")));
+}
+
+#[tokio::test]
+async fn remove_log_refuses_when_the_pool_has_no_logs() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    let err = c
+        .remove_log_vdev("tank", "/dev/sdf")
+        .await
+        .expect_err("there is no log to remove");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("remove")));
+}
+
+#[tokio::test]
+async fn pools_expose_the_fragmentation_percent() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    let pools = c.pools().await.expect("list pools");
+    assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].fragmentation_percent, Some(12.5));
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a == &vec!["list", "-Hp", "-o", "name,fragmentation"]),
+        "fragmentation must come from zpool list, not be synthesized"
     );
 }

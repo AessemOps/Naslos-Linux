@@ -9,6 +9,7 @@
   import PoolDatasetsCard from '$lib/components/pools/PoolDatasetsCard.svelte';
   import PoolHealthSummary from '$lib/components/pools/PoolHealthSummary.svelte';
   import PoolSchedulesCard from '$lib/components/pools/PoolSchedulesCard.svelte';
+  import PoolLogsCard from '$lib/components/pools/PoolLogsCard.svelte';
   import PoolSparesCard from '$lib/components/pools/PoolSparesCard.svelte';
   import PoolTopologyModal from '$lib/components/pools/PoolTopologyModal.svelte';
   import PoolZvolsCard from '$lib/components/pools/PoolZvolsCard.svelte';
@@ -61,6 +62,14 @@
       }>;
     };
     spares?: Array<{ name: string; state: string }>;
+    logs?: Array<{
+      name: string;
+      state: string;
+      read?: string;
+      write?: string;
+      cksum?: string;
+      devices?: Array<{ name: string; state: string }>;
+    }>;
   }
 
   interface Dataset {
@@ -132,8 +141,9 @@
   let scheduleTarget = '';
   let scheduleExisting: StorageSchedule | null = null;
   let showAddDriveModal = false;
-  let topologyMode: 'expand' | 'spare' | 'special' | null = null;
+  let topologyMode: 'expand' | 'spare' | 'special' | 'log' | null = null;
   let spareBusy = false;
+  let logBusy = false;
 
   // The pool's top-level RAIDZ vdevs and data-vdev tolerance, from the health
   // snapshot. The server repeats every check; these only drive the dialog.
@@ -142,6 +152,8 @@
     .map((d) => d.name);
   $: hasSpecial = !!health?.special;
   $: spares = health?.spares ?? [];
+  $: logs = health?.logs ?? [];
+  $: hasLog = logs.length > 0;
   $: dataTolerance = Math.max(0, ...(health?.config[0]?.devices ?? []).map((d) => {
     const n = d.name.toLowerCase();
     if (n.startsWith('raidz3')) return 3;
@@ -444,6 +456,32 @@
     }
   }
 
+  async function removeLog(disk: string) {
+    if (
+      !(await confirmAction({
+        title: 'Remove SLOG vdev',
+        message: `Remove the separate log device ${disk} from ${poolName}? The ZIL moves back to the main pool; the disk becomes free. A mirrored log is replaced, not removed.`,
+        confirmLabel: 'Remove log vdev',
+        tone: 'danger'
+      }))
+    ) {
+      return;
+    }
+    logBusy = true;
+    actionError = '';
+    try {
+      await api(
+        `/api/volumes/zfs/${encodeURIComponent(poolName)}/log?disk=${encodeURIComponent(disk)}`,
+        { method: 'DELETE' }
+      );
+      await loadHealth(true);
+    } catch (e) {
+      actionError = message(e, 'Could not remove the log vdev.');
+    } finally {
+      logBusy = false;
+    }
+  }
+
   async function runScrubNow() {
     scrubRunning = true;
     scrubMessage = '';
@@ -500,6 +538,13 @@
         on:click={() => (topologyMode = 'special')}
       >
         Add Special Vdev
+      </Button>
+      <Button
+        variant="secondary"
+        disabled={hasLog}
+        on:click={() => (topologyMode = 'log')}
+      >
+        Add SLOG (log) Vdev
       </Button>
       <Button on:click={() => (showDatasetModal = true)}>New Dataset</Button>
     </div>
@@ -558,6 +603,14 @@
         busy={spareBusy}
         onAdd={() => (topologyMode = 'spare')}
         on:remove={(e) => removeSpare(e.detail.name)}
+      />
+
+      <PoolLogsCard
+        {logs}
+        {poolName}
+        busy={logBusy}
+        onAdd={() => (topologyMode = 'log')}
+        on:remove={(e) => removeLog(e.detail.name)}
       />
 
       <PoolZvolsCard

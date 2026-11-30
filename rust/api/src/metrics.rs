@@ -143,6 +143,10 @@ pub struct PoolMetrics {
     #[serde(rename = "usagePercent")]
     pub usage_percent: f64,
     pub health: String,
+    /// Exact pool fragmentation percent from `zpool list -p -o fragmentation`.
+    /// Absent when the agent could not read it; never synthesized (FR-RPT-05).
+    #[serde(default, rename = "fragmentationPercent")]
+    pub fragmentation_percent: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

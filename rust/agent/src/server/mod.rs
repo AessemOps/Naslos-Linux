@@ -121,6 +121,10 @@ impl Server {
                 post(handlers::pool_special_post),
             )
             .route(
+                "/api/v1/pools/{pool}/log",
+                post(handlers::pool_log_post).delete(handlers::pool_log_delete),
+            )
+            .route(
                 "/api/v1/pools/{pool}",
                 get(handlers::pool_detail_get).delete(handlers::pool_detail_delete),
             )
@@ -295,6 +299,7 @@ pub(crate) fn is_destructive_host_mutation(method: &Method, path: &str) -> bool 
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/raidz/expand"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/special"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/spares"))
+                || (path.starts_with("/api/v1/pools/") && path.ends_with("/log"))
         }
         Method::PUT => {
             path == "/api/v1/zvols"
@@ -363,6 +368,8 @@ mod tests {
             (Method::POST, "/api/v1/pools/tank/raidz/expand"),
             (Method::POST, "/api/v1/pools/tank/spares"),
             (Method::POST, "/api/v1/pools/tank/special"),
+            (Method::POST, "/api/v1/pools/tank/log"),
+            (Method::DELETE, "/api/v1/pools/tank/log"),
             (Method::DELETE, "/api/v1/pools/tank/spares"),
             (Method::DELETE, "/api/v1/pools/tank"),
             (Method::POST, "/api/v1/datasets/tank"),

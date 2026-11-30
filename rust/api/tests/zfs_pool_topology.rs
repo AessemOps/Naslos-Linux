@@ -136,6 +136,21 @@ async fn spawn(health: Health) -> Harness {
                     record("special", r.clone(), Some(path), req)
                 }
             }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/log",
+            post({
+                let r = requests.clone();
+                move |path: Path<String>, req: Request<Body>| {
+                    record("log-add", r.clone(), Some(path), req)
+                }
+            })
+            .delete({
+                let r = requests.clone();
+                move |path: Path<String>, req: Request<Body>| {
+                    record("log-remove", r.clone(), Some(path), req)
+                }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -387,6 +402,8 @@ async fn every_topology_route_is_admin_only() {
             ("POST", "/api/volumes/zfs/tank/spares"),
             ("DELETE", "/api/volumes/zfs/tank/spares?disk=%2Fdev%2Fsdd"),
             ("POST", "/api/volumes/zfs/tank/special"),
+            ("POST", "/api/volumes/zfs/tank/log"),
+            ("DELETE", "/api/volumes/zfs/tank/log?disk=%2Fdev%2Fsdd"),
         ] {
             let req = Request::builder()
                 .method(method)
@@ -408,4 +425,78 @@ async fn every_topology_route_is_admin_only() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn log_add_forwards_a_dev_path_to_the_agent() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/log",
+        Some(json!({ "disk": "/dev/sdf" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("log-add tank"), "{requests:?}");
+    assert!(requests[0].contains("/dev/sdf"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn log_add_refuses_a_path_outside_dev() {
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/log",
+        Some(json!({ "disk": "../etc/passwd" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn log_add_is_refused_while_an_expansion_runs() {
+    let h = spawn(Health {
+        expand_in_progress: true,
+        scrubbing: false,
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/log",
+        Some(json!({ "disk": "/dev/sdf" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(h.requests.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn log_remove_requires_a_dev_path() {
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "DELETE",
+        "/api/volumes/zfs/tank/log?disk=not-a-disk",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+
+    let (status, _body) = call(
+        state(&h.base),
+        "DELETE",
+        "/api/volumes/zfs/tank/log?disk=%2Fdev%2Fsdf",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let requests = h.requests.lock().unwrap().clone();
+    assert!(requests[0].starts_with("log-remove tank"), "{requests:?}");
 }
