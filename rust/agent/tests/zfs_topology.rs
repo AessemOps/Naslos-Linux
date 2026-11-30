@@ -826,3 +826,69 @@ async fn pools_expose_the_fragmentation_percent() {
         "fragmentation must come from zpool list, not be synthesized"
     );
 }
+
+#[test]
+fn a_pool_named_like_group_is_not_treated_as_that_group() {
+    // A pool may itself be named `logs`/`log` (a valid pool name). Its own pool
+    // row/name must never be classified as the `logs` group, or its data vdevs
+    // would move into `PoolHealth.logs` and `zpool remove` could target them.
+    let out = "  pool: logs
+ state: ONLINE
+config:
+
+\tNAME          STATE     READ WRITE CKSUM
+\tlogs          ONLINE       0     0     0
+\t  raidz2-0    ONLINE       0     0     0
+\t    sdb       ONLINE       0     0     0
+\t    sdc       ONLINE       0     0     0
+\t    sdd       ONLINE       0     0     0
+\t    sde       ONLINE       0     0     0
+
+errors: No known data errors
+";
+    for pool_name in ["logs", "log", "spares", "special"] {
+        let health = parse_pool_health(
+            pool_name,
+            &out.replace("pool: logs", &format!("pool: {pool_name}"))
+                .replace(
+                    "\tlogs          ONLINE",
+                    &format!("\t{pool_name}          ONLINE"),
+                ),
+        );
+        assert_eq!(health.config.len(), 1, "the pool row must survive");
+        assert_eq!(health.config[0].name, pool_name);
+        assert!(log_vdevs(&health).is_empty(), "no logs group");
+        assert!(!has_vdev_group(&health, "logs"));
+        assert!(spare_members(&health).is_empty(), "no spares group");
+        assert!(health.special.is_none(), "no special group");
+        let children: Vec<&str> = health.config[0]
+            .devices
+            .as_ref()
+            .expect("data vdevs stay in the tree")
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(children, vec!["raidz2-0"], "{children:?}");
+    }
+}
+
+#[tokio::test]
+async fn add_log_refuses_while_a_scrub_runs() {
+    let host = FakeHost::new();
+    let scrub = "  pool: tank\n state: ONLINE\n  scan: scrub in progress since Sun Jan  4 01:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n\nerrors: No known data errors\n";
+    let runner = make_runner(scrub);
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdf"]);
+
+    let err = c
+        .add_log_vdev("tank", "/dev/sdf", false)
+        .await
+        .expect_err("a scan blocks a log add");
+    assert!(matches!(err, ZfsError::Conflict(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("add")));
+}

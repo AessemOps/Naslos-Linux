@@ -375,7 +375,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   (`zpool remove <pool> <log>`). A pool has at most one `logs` group; a second
   add MUST be refused. The routes MUST apply the FR-STO-08 disk guards (refuse a
   disk already in use, a disk owned by an exported pool, and a non-`/dev`
-  path), MUST answer `409` while a RAIDZ expansion is running, and MUST refuse
+  path), MUST answer `409` while a RAIDZ expansion, scrub or resilver is
+  running, and MUST refuse
   removing a device that is not a plain top-level `logs` member (a whole
   `mirror-N` log group is replaced with `zpool replace`, not removed). The
   agent MUST expose the `logs` vdevs as their own field on the pool status model
@@ -386,6 +387,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs_agent::add_log_builds_the_log_argv`,
   `zfs_agent::add_log_refuses_a_second_logs_group_without_running_add`,
   `zfs_agent::add_log_refuses_while_an_expansion_is_in_progress`,
+  `zfs_agent::add_log_refuses_while_a_scrub_runs`,
+  `zfs_agent::a_pool_named_like_group_is_not_treated_as_that_group`,
   `zfs_agent::add_log_refuses_a_disk_in_use`,
   `zfs_agent::add_log_refuses_a_disk_of_an_exported_pool`,
   `zfs_agent::remove_log_removes_a_plain_log_member_only`,
@@ -395,7 +398,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   `log_add_forwards_a_dev_path_to_the_agent`,
   `log_add_refuses_a_path_outside_dev`,
   `log_add_is_refused_while_an_expansion_runs`,
-  `log_remove_requires_a_dev_path`)*
+  `log_remove_requires_a_dev_path_or_a_bare_node`,
+  `log_remove_accepts_the_bare_node_the_health_endpoint_printed`)*
 
 ### 3.1.1 Disk health (`FR-DHK`)
 

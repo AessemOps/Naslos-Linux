@@ -562,10 +562,8 @@ impl ZfsClient {
 
         let _guard = self.mutation_lock.lock().await;
         let health = self.topology_health(pool).await?;
-        if health.expand.as_ref().is_some_and(|e| e.in_progress) {
-            return Err(crate::conflict!(
-                "a RAIDZ expansion is in progress on pool {pool}; add the log vdev after it finishes"
-            ));
+        if let Some(reason) = attach_blocker(&health) {
+            return Err(crate::conflict!("{reason}"));
         }
         if has_vdev_group(&health, "logs") {
             return Err(invalid!(

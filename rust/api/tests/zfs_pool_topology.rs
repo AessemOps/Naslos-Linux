@@ -477,12 +477,13 @@ async fn log_add_is_refused_while_an_expansion_runs() {
 }
 
 #[tokio::test]
-async fn log_remove_requires_a_dev_path() {
+async fn log_remove_requires_a_dev_path_or_a_bare_node() {
     let h = spawn(Health::idle()).await;
+    // A traversal/relative path is refused before the agent is called.
     let (status, _body) = call(
         state(&h.base),
         "DELETE",
-        "/api/volumes/zfs/tank/log?disk=not-a-disk",
+        "/api/volumes/zfs/tank/log?disk=..%2Fetc%2Fpasswd",
         None,
     )
     .await;
@@ -499,4 +500,22 @@ async fn log_remove_requires_a_dev_path() {
     assert_eq!(status, StatusCode::OK);
     let requests = h.requests.lock().unwrap().clone();
     assert!(requests[0].starts_with("log-remove tank"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn log_remove_accepts_the_bare_node_the_health_endpoint_printed() {
+    // The health response prints a created pool's log by bare node (`sdf`);
+    // the page sends that name back and the API forwards it as `/dev/sdf`.
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "DELETE",
+        "/api/volumes/zfs/tank/log?disk=sdf",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let requests = h.requests.lock().unwrap().clone();
+    assert!(requests[0].starts_with("log-remove tank"), "{requests:?}");
+    assert!(requests[0].contains("/dev/sdf"), "{requests:?}");
 }

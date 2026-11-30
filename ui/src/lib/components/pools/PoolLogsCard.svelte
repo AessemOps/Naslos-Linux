@@ -5,6 +5,7 @@
   // costs write performance, not data: the ZIL falls back to the main pool.
   import { createEventDispatcher } from 'svelte';
   import Button from '$lib/components/Button.svelte';
+  import StatusBadge from '$lib/components/StatusBadge.svelte';
 
   interface LogVdev {
     name: string;
@@ -57,7 +58,7 @@
         <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-naslos-dark p-3">
           <div class="flex items-center gap-3">
             <span class="font-mono font-medium">{log.name}</span>
-            <span class="badge badge-ok">{log.state}</span>
+            <StatusBadge state={log.state} unknownTone="bad" />
             {#if mirrored(log)}
               <span class="text-xs text-gray-400">mirror of {leaves(log)}</span>
             {:else}

@@ -1,10 +1,11 @@
 # Historical reporting (FR-RPT)
 
 **Status:** implemented subset. A bounded, embedded, append-only store records
-CPU, memory, network, ZFS pool and disk SMART history on the node; the API and
-the dashboard expose 24 h / 7 d / 30 d views. Remaining gaps are listed at the
-end. Normative requirements are FR-RPT-01…04 (implemented) and FR-RPT-05…07
-(`[OPEN]`) in [spec.md](spec.md#372-historical-reporting-fr-rpt).
+CPU, memory, network, ZFS pool (including `fragmentation_percent`) and disk
+SMART history on the node; the API and the dashboard expose 24 h / 7 d / 30 d
+views. Remaining gaps are listed at the end. Normative requirements FR-RPT-01…05
+are implemented; FR-RPT-06…07 are `[OPEN]` in
+[spec.md](spec.md#372-historical-reporting-fr-rpt).
 
 Naslos shows live metrics from the 5-second collector ([monitoring.md](monitoring.md)).
 This document describes the local time-series store that keeps a short history:
@@ -69,6 +70,11 @@ Rules:
   are excluded), sorted and capped at 16. The filter is deliberately
   conservative: an unusual virtual name may still be recorded, but the cap
   bounds the damage.
+- FR-RPT-05 is implemented: `fragmentation_percent` is read from the agent pool
+  inventory (`zpool list -Hp -o name,fragmentation`), carried on `PoolMetrics`
+  and recorded as `zfs.<pool>.fragmentation_percent` (unit `percent`). A pool the
+  agent cannot report fragmentation for records no series; it is never
+  synthesized as a zero.
 - Pool and disk names are sanitized into one series component (`[A-Za-z0-9._-]`,
   other characters collapse to `_`, 40-character limit); after the 256-series
   cap, new keys are skipped with a single warning and never merged.
@@ -260,10 +266,6 @@ inventory. `cargo test -p naslos-api`, `npm run check`, `npm run build` and
 
 ## 10. Remaining `[OPEN]`
 
-- FR-RPT-05 is implemented: `fragmentation_percent` is read from the agent pool
-  inventory (`zpool list -Hp -o name,fragmentation`), carried on `PoolMetrics`
-  and recorded as `zfs.<pool>.fragmentation_percent`. A pool the agent cannot
-  report fragmentation for records no series; it is never synthesized as a zero.
 - FR-RPT-06: live drill comparing one hour of history with `/api/metrics` on
   the production node and confirming the size cap across a restart.
 - FR-RPT-07: a dedicated Reporting page (beyond the dashboard card) and
