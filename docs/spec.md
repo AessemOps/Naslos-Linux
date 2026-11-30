@@ -389,6 +389,7 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs_agent::add_log_refuses_while_an_expansion_is_in_progress`,
   `zfs_agent::add_log_refuses_while_a_scrub_runs`,
   `zfs_agent::a_pool_named_like_group_is_not_treated_as_that_group`,
+  `zfs_agent::a_pool_named_logs_with_a_real_logs_group_surfaces_both`,
   `zfs_agent::add_log_refuses_a_disk_in_use`,
   `zfs_agent::add_log_refuses_a_disk_of_an_exported_pool`,
   `zfs_agent::remove_log_removes_a_plain_log_member_only`,

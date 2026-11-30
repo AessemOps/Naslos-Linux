@@ -828,6 +828,50 @@ async fn pools_expose_the_fragmentation_percent() {
 }
 
 #[test]
+fn a_pool_named_logs_with_a_real_logs_group_surfaces_both() {
+    // The collision case: a pool named `logs` AND a real `logs` group prints two
+    // rows named `logs` (the pool row first, then the group). The pool row must
+    // keep its data vdevs, and the real group must surface in PoolHealth.logs.
+    let out = "  pool: logs
+ state: ONLINE
+config:
+
+\tNAME          STATE     READ WRITE CKSUM
+\tlogs          ONLINE       0     0     0
+\t  raidz2-0    ONLINE       0     0     0
+\t    sdb       ONLINE       0     0     0
+\t    sdc       ONLINE       0     0     0
+\t    sdd       ONLINE       0     0     0
+\t    sde       ONLINE       0     0     0
+\tlogs
+\t  mirror-1    ONLINE       0     0     0
+\t    sdg       ONLINE       0     0     0
+\t    sdh       ONLINE       0     0     0
+
+errors: No known data errors
+";
+    let health = parse_pool_health("logs", out);
+    assert_eq!(health.config.len(), 1, "only the pool row stays in config");
+    assert_eq!(health.config[0].name, "logs");
+    let children: Vec<&str> = health.config[0]
+        .devices
+        .as_ref()
+        .expect("data vdevs stay in the tree")
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(children, vec!["raidz2-0"], "{children:?}");
+
+    assert_eq!(
+        log_vdevs(&health),
+        vec!["mirror-1"],
+        "the real group surfaces"
+    );
+    assert_eq!(log_leaf_disks(&health), vec!["sdg", "sdh"]);
+    assert!(has_vdev_group(&health, "logs"));
+}
+
+#[test]
 fn a_pool_named_like_group_is_not_treated_as_that_group() {
     // A pool may itself be named `logs`/`log` (a valid pool name). Its own pool
     // row/name must never be classified as the `logs` group, or its data vdevs

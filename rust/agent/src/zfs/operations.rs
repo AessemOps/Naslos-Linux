@@ -920,12 +920,15 @@ fn split_vdev_groups(health: &mut PoolHealth) {
     // cache/logs/dedup members used to render as children of the pool row;
     // keep that shape so the page's device list does not lose them.
     let mut folded: Vec<PoolDevice> = Vec::new();
-    for dev in health.config.drain(..) {
-        // `config[0]` is the pool row itself and keeps its name. A pool may be
-        // named `log`/`logs`/`special`/… (a valid pool name), so never classify
-        // the pool row as a vdev group: doing so would move its data vdevs into
-        // the group field and let `zpool remove` target a data disk.
-        if dev.name.eq_ignore_ascii_case(&health.name) {
+    for (index, dev) in health.config.drain(..).enumerate() {
+        // `config[0]` is always the pool row (the `zpool status` contract), and
+        // it keeps its name. Identify it by POSITION, not name: a pool may be
+        // named `log`/`logs`/`spares`/`special`/… (all valid pool names), and
+        // such a pool with a real matching group prints TWO rows with that
+        // name. Skipping by name would fold the real group row into `kept` and
+        // hide it, and classifying the pool row by name would move its data
+        // vdevs into the group field and let `zpool remove` target a data disk.
+        if index == 0 {
             kept.push(dev);
             continue;
         }
