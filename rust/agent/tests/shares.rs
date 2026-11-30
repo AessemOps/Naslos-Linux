@@ -525,11 +525,13 @@ async fn migrate_dataset_acltype_snapshots_then_sets_the_property() {
         snapshot_at < set_at,
         "the rollback snapshot must be taken before the change: {calls:?}"
     );
+    // `zfs rollback -r` destroys newer snapshots on the named dataset; it is the
+    // correct recovery command and does not imply tree recursion.
     assert!(
         result
             .rollback
-            .contains("zfs rollback tank/media@pre-acltype"),
-        "a non-recursive rollback must not use -r: {}",
+            .contains("zfs rollback -r tank/media@pre-acltype"),
+        "a non-recursive rollback restores the one dataset: {}",
         result.rollback
     );
 }
@@ -546,6 +548,7 @@ async fn migrate_dataset_acltype_recursive_uses_the_recursive_scope() {
         "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
         "acltype\tposix\nxattr\tsa\n", // zfs get (before)
         "",                            // zfs snapshot -r
+        "tank/media\ntank/media/photos\ntank/media/photos/2026\n", // zfs list -r (descendants)
         "",                            // zfs set -r
         "acltype\toff\nxattr\tsa\n",   // zfs get (after)
     ]));
@@ -572,10 +575,30 @@ async fn migrate_dataset_acltype_recursive_uses_the_recursive_scope() {
             .any(|c| c.contains("zfs set -r acltype=off tank/media")),
         "{calls:?}"
     );
+    // A recursive rollback restores each snapshotted dataset individually, and
+    // the response names them (rollback does not recurse by itself).
+    assert_eq!(
+        result.descendants,
+        vec!["tank/media/photos", "tank/media/photos/2026"]
+    );
     assert!(
         result
             .rollback
             .contains("zfs rollback -r tank/media@pre-acltype"),
+        "{}",
+        result.rollback
+    );
+    assert!(
+        result
+            .rollback
+            .contains("zfs rollback -r tank/media/photos@pre-acltype"),
+        "{}",
+        result.rollback
+    );
+    assert!(
+        result
+            .rollback
+            .contains("zfs rollback -r tank/media/photos/2026@pre-acltype"),
         "{}",
         result.rollback
     );

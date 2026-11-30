@@ -1298,18 +1298,23 @@ NFSv4 ACLs is a separate, explicit decision, never a silent default change.
   `POST /api/shares/acl/type` refuses unless the target is `posix`/`off`
   (`nfsv4` stays out under FR-ACL-07), an unchanged type is refused (never a silent no-op), and the
   caller confirms with the exact dataset name. It snapshots the dataset first
-  (`naslos-acltype-pre-<nanos>`) and returns operator rollback instructions
-  (`zfs set acltype=<previous>` plus `zfs rollback -r <dataset>@<snapshot>`),
-  stating that `acltype` is not translated and the rollback discards later
-  writes. A dataset that any share record owns, an app mounts, or a VM disk tree
-  owns is refused (`409`); a recursive change also refuses when a descendant is
-  in use, so the consumer is quiesced first. The snapshot and its rollback
-  match `recursive` (`-r` only for a recursive change; no snapshot name is ever
-  emitted for a rollback). The target is normalized (`POSIX`/`posixacl` →
-  `posix`) before it reaches the agent. The pool default stays the `posix` of
-  FR-STO-01; `zfs` is argv-only.
+  (`naslos-acltype-pre-<nanos>`, `-r` for a recursive change) and returns
+  operator rollback instructions that state `acltype` is not translated and that
+  the rollback discards later writes. A dataset that any share record owns, an
+  app mounts, or a VM disk tree owns is refused (`409`); a recursive change also
+  refuses when a descendant is in use, so the consumer is quiesced first.
+  Because `acltype` is inheritable, a non-recursive change leaves inheriting
+  descendants following the new value (though only the changed dataset is
+  snapshotted). In `zfs rollback`, `-r` deletes snapshots newer than the target
+  on the named dataset and does **not** recurse, so a recursive migration's
+  rollback names the base **and every snapshotted descendant** individually (no
+  empty snapshot name is ever emitted; with none, the response says there is no
+  automatic rollback). The target is normalized (`POSIX`/`posixacl` → `posix`)
+  before it reaches the agent. The pool default stays the `posix` of FR-STO-01;
+  `zfs` is argv-only.
   *(tests: `agent shares::acl::tests::acltype_migration_only_offers_posix_and_off`,
-  `...rollback_instructions_match_the_snapshot_scope`,
+  `...rollback_instructions_use_zfs_flag_semantics`,
+  `...rollback_instructions_name_every_snapshotted_descendant`,
   `...rollback_instructions_never_emit_an_empty_snapshot`,
   `rust/agent/tests/shares.rs::read_dataset_acltype_reports_the_type_and_descendants`,
   `...migrate_dataset_acltype_snapshots_then_sets_the_property`,
@@ -1332,11 +1337,13 @@ NFSv4 ACLs is a separate, explicit decision, never a silent default change.
   fully and returns the mode/entries a write WOULD produce without applying and
   without a write-audit entry; the service-account lockout recovery is
   documented in [acl.md](acl.md#8-recovering-from-a-service-account-lockout).
-  The dry-run runs the same ACL-support and default-on-file checks as the write,
-  so it refuses identically and keeps the live setgid/sticky bits in the preview.
+  The dry-run runs the same ACL-support and default-on-file pre-checks as the
+  write, so it refuses those identically (a recursive write also needs
+  `confirm_path`, which a dry-run skips because it changes nothing) and keeps the
+  live setuid/setgid/sticky bits in the preview.
   *(tests: `rust/api/tests/share_acl.rs::a_dry_run_previews_the_mode_and_entries_without_a_write`,
   `...a_dry_run_refuses_what_the_write_would_refuse`,
-  `...a_dry_run_keeps_the_live_setgid_and_sticky_bits`,
+  `...a_dry_run_keeps_the_live_setuid_setgid_and_sticky_bits`,
   `...acl_type_migration_sends_the_snapshot_and_records_an_audit_entry`)*
 
 ### 3.4 App catalog & install (`FR-APP`)
@@ -3354,7 +3361,7 @@ Dynamic DNS and the provider registry are verified by
 | `app_usage::tests::*` | FR-APP-22 (summary parsing, rate baselines, pod→app attribution, aggregation) |
 | `shares::acl::tests::*` | FR-ACL-01/02 (fixed preset allow-list, POSIX mode/entry mapping, no world-write, owner/group/other resolution, service-account lockout refusal) |
 | `agent shares::acl::tests::acltype_*`, `rollback_instructions_*`, `rust/agent/tests/shares.rs::*dataset_acltype*`, `rust/api/tests/share_acl.rs::acl_type_*` | FR-ACL-08 (per-dataset ACL type, explicit `posix`/`off` migration with a rollback snapshot, serve/attach refusal, argv-only `zfs`) |
-| `rust/api/tests/share_acl.rs::a_dry_run_previews_the_mode_and_entries_without_a_write`, `...a_dry_run_refuses_what_the_write_would_refuse`, `...a_dry_run_keeps_the_live_setgid_and_sticky_bits`, `...acl_type_migration_sends_the_snapshot_and_records_an_audit_entry` | FR-ACL-09 (dry-run applies nothing, refuses like the write, keeps special bits; ACL writes and migrations are audited) |
+| `rust/api/tests/share_acl.rs::a_dry_run_previews_the_mode_and_entries_without_a_write`, `...a_dry_run_refuses_what_the_write_would_refuse`, `...a_dry_run_keeps_the_live_setuid_setgid_and_sticky_bits`, `...acl_type_migration_sends_the_snapshot_and_records_an_audit_entry` | FR-ACL-09 (dry-run applies nothing, refuses the write's pre-checks, keeps special bits; ACL writes and migrations are audited) |
 | `apps::dataset_layout_tests::*` | FR-APP-20 (selection normalisation, one claim/hostPath entry per dataset, client value stripping, chart support scan) |
 | `apps::resource_quantity_tests::*` | FR-APP-25 (flat and per-component resources, quantity grammar, non-quantity types, unrelated keys) |
 | `apps::lifecycle_hardening_tests::*` | FR-APP-28/30/31 (nested pointer redaction, no-catalog fail-closed, persisted pointers, nested null restore, transactional store, field-wise exposure, orphan label sweep) |

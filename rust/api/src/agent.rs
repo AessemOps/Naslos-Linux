@@ -1141,6 +1141,9 @@ pub struct AclTypeMigration {
     pub acltype: String,
     #[serde(default)]
     pub recursive: bool,
+    /// The descendants captured by a recursive snapshot and re-typed.
+    #[serde(default)]
+    pub descendants: Vec<String>,
     #[serde(default)]
     pub snapshot: String,
     #[serde(default)]

@@ -508,8 +508,8 @@ async fn a_dry_run_previews_the_mode_and_entries_without_a_write() {
 }
 
 #[tokio::test]
-async fn a_dry_run_keeps_the_live_setgid_and_sticky_bits() {
-    let (base, _writes) = spawn_dryrun_agent("2770", true).await;
+async fn a_dry_run_keeps_the_live_setuid_setgid_and_sticky_bits() {
+    let (base, _writes) = spawn_dryrun_agent("3770", true).await;
     let state = state_with_agent(&base);
     let (status, body) = call_acltype(
         state,
@@ -524,8 +524,8 @@ async fn a_dry_run_keeps_the_live_setgid_and_sticky_bits() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        body["mode"], "2770",
-        "the preview must keep the live setgid bit: {body}"
+        body["mode"], "3770",
+        "the preview must keep the live setuid/setgid/sticky bits: {body}"
     );
 }
 
@@ -616,59 +616,43 @@ async fn acl_type_migration_refuses_a_dataset_a_share_is_serving() {
 
 #[tokio::test]
 async fn a_recursive_migration_refuses_a_served_descendant() {
-    // The base dataset is not served, but a descendant is a share path; a
-    // recursive migration would re-type it, so it must be refused.
+    // The BASE dataset is clean, but a descendant is a VM disk tree; a
+    // recursive migration would re-type it, so it must be refused by the
+    // descendant loop (not the base check, which would pass here).
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let base = spawn_acltype_agent(AclTypeAgent {
         read: serde_json::json!({
-            "dataset": "tank/media",
-            "path": "/var/mnt/tank/media",
+            "dataset": "tank",
+            "path": "/var/mnt/tank",
             "acltype": "posix",
             "xattr": "sa",
-            "descendants": ["tank/media/photos"],
+            "descendants": ["tank/vms/disk0"],
             "supportedTargets": ["posix", "off"]
         }),
         requests: requests.clone(),
     })
     .await;
-    let mut state = AppState::for_test(SECRET);
-    state.agent = Some(Arc::new(
-        naslos_api::agent::Client::new(&base, "token", "").unwrap(),
-    ));
-    state.shares = std::sync::Mutex::new(naslos_api::shares::Manager::new("", "/var/mnt"));
-    state
-        .shares
-        .lock()
-        .unwrap()
-        .create(&naslos_api::shares::CreateShareRequest {
-            name: "photos".into(),
-            path: "/var/mnt/tank/media/photos".into(),
-            protocol: naslos_api::shares::Protocol::Smb,
-            browseable: Some(true),
-            enabled: Some(true),
-            ..Default::default()
-        })
-        .expect("share");
-    let state = Arc::new(state);
+    let state = acltype_state(&base);
 
     let (status, body) = call_acltype(
         state,
         "POST",
         "/api/shares/acl/type",
         Some(serde_json::json!({
-            "path": "/var/mnt/tank/media",
+            "path": "/var/mnt/tank",
             "target": "off",
             "recursive": true,
-            "confirm": "tank/media"
+            "confirm": "tank"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let error = body["error"].as_str().unwrap();
+    // Assert on the descendant-specific text, not a base message that merely
+    // happens to name the path: removing the loop must fail this test.
     assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("tank/media/photos"),
+        error.contains("refusing a recursive ACL-type migration")
+            && error.contains("descendant dataset tank/vms/disk0"),
         "{body}"
     );
     assert!(requests.lock().unwrap().is_empty());

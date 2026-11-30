@@ -489,19 +489,25 @@ runs). A dataset that a share serves (enabled or disabled — the record still
 owns the path), an app mounts, or a VM disk tree owns is refused with `409`;
 with `recursive: true` every descendant dataset is checked too. Quiesce or
 detach the consumer first. On success the agent snapshots the dataset
-(`naslos-acltype-pre-<nanos>`, recursive only when `recursive` is set) and runs
-an argv-only `zfs set acltype=<target> [-r] <dataset>`; the response
-`{dataset, path, previousAcltype, acltype, recursive, snapshot, rollback}` gives
-the operator rollback instructions whose scope matches the snapshot. The change
-is recorded as a
-`shares.acltype.migrate` audit entry.
+(`naslos-acltype-pre-<nanos>`; a recursive change uses `zfs snapshot -r`) and
+runs an argv-only `zfs set acltype=<target> [-r] <dataset>`. The response
+`{dataset, path, previousAcltype, acltype, recursive, descendants, snapshot,
+rollback}` gives the operator rollback instructions.
+
+`acltype` is an **inheritable** ZFS property: a non-recursive change sets a
+local value on one dataset, yet inheriting descendants follow it and are
+reinterpreted too — but only the changed dataset was snapshotted. A recursive
+change sets a local value on `descendants` as well and snapshots them.
 
 The conversion limits are real: POSIX ACL entries are **not** translated when
 `acltype` changes, so a dataset converted `off→posix` or `posix→off` keeps its
-xattr state but its ACLs are reinterpreted; converting `posix↔off` does not
-rewrite `getfacl` output. Rollback is `zfs set acltype=<previous>` plus
-`zfs rollback [-r] <dataset>@<snapshot>` (`-r` only for a recursive migration),
-and the rollback discards writes made after the snapshot. See [acl.md](acl.md).
+xattr state but its ACLs are reinterpreted. Rollback restores the previous type
+with `zfs set acltype=<previous> [-r]`, then rolls back each snapshotted dataset.
+In `zfs rollback`, `-r` deletes snapshots **newer than the target on the named
+dataset** (a plain `zfs rollback` fails once any newer snapshot exists); it does
+not recurse, so a recursive migration's rollback names every snapshotted dataset
+individually (see [acl.md](acl.md)). Each rollback discards writes made after the
+migration snapshot, and datasets created after it are not removed.
 
 ### Buddy Backup (see also [buddy-backup.md](buddy-backup.md))
 
