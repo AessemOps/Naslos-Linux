@@ -410,7 +410,11 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   that snapshot (a child created between the snapshot and the re-type cannot
   yield a rollback target that does not exist). If the snapshot set cannot be
   enumerated, the migration aborts **before** `zfs set -r` instead of claiming
-  a base-only recovery.
+  a base-only recovery, and it best-effort destroys the just-taken
+  `<dataset>@<snapshot>` (which has no rollback value because no type changed),
+  naming it if the destroy itself fails. A `zfs set` failure keeps the snapshot
+  instead — a partial change may have landed, so it is the only pre-change
+  recovery — and names it in the error.
 - Rollback is `zfs set acltype=<previous> [-r]`, then `zfs rollback -r` per
   snapshotted dataset. In `zfs rollback`, `-r` deletes snapshots **newer than
   the target on the named dataset** (a plain `zfs rollback` fails once any

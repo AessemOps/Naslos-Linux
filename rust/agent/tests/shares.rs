@@ -655,6 +655,7 @@ async fn migrate_dataset_acltype_aborts_when_the_snapshot_set_is_unknown() {
         "acltype\tposix\nxattr\tsa\n", // zfs get (before)
         "",                            // zfs snapshot -r
         "ERR:list failed",             // zfs list -t snapshot -r
+        "",                            // zfs destroy (cleanup)
     ]));
     let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
 
@@ -663,13 +664,50 @@ async fn migrate_dataset_acltype_aborts_when_the_snapshot_set_is_unknown() {
         .await
         .expect_err("must abort");
     assert!(err.contains("rollback set"), "{err}");
+    let calls = zfs_runner.calls().lock().unwrap().clone();
     assert!(
-        !zfs_runner
-            .calls()
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| call.contains("zfs set -r acltype")),
+        !calls.iter().any(|call| call.contains("zfs set -r acltype")),
         "the migration must not re-type the tree without a known rollback set"
+    );
+    // The tree-wide snapshot is removed because no type was applied.
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains("zfs destroy -r tank/media@pre-acltype")),
+        "the leftover snapshot must be destroyed: {calls:?}"
+    );
+    assert!(err.contains("was removed"), "{err}");
+}
+
+/// A failed `zfs set` keeps the rollback snapshot (a partial change may have
+/// landed) and names it, rather than orphaning or destroying it (FR-ACL-08).
+#[tokio::test]
+async fn migrate_dataset_acltype_keeps_the_snapshot_on_a_set_failure() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
+        "acltype\tposix\nxattr\tsa\n", // zfs get (before)
+        "",                            // zfs snapshot
+        "ERR:set failed",              // zfs set
+    ]));
+    let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+    let err = c
+        .migrate_dataset_acltype("/var/mnt/tank/media", "off", false, "pre-acltype")
+        .await
+        .expect_err("must fail");
+    assert!(err.contains("setting acltype on tank/media"), "{err}");
+    assert!(err.contains("was kept for recovery"), "{err}");
+    assert!(
+        err.contains("tank/media@pre-acltype"),
+        "the kept snapshot must be named: {err}"
+    );
+    let calls = zfs_runner.calls().lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|c| c.contains("zfs destroy")),
+        "a partial set must not destroy the rollback snapshot: {calls:?}"
     );
 }

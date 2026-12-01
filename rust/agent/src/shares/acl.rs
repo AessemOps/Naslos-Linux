@@ -841,7 +841,16 @@ impl SharesClient {
                 .await
                 .map_err(|e| format!("creating the rollback snapshot {snap}: {e}"))?;
             if recursive {
-                captured = self.snapshotted_datasets(&dataset, snapshot).await?;
+                match self.snapshotted_datasets(&dataset, snapshot).await {
+                    Ok(list) => captured = list,
+                    Err(e) => {
+                        // The tree-wide snapshot already exists but no type was
+                        // applied, so it has no rollback value. Destroy it so a
+                        // failed migration leaves nothing behind and the error
+                        // names exactly what happened.
+                        return Err(self.with_snapshot_cleanup(e, &snap, recursive).await);
+                    }
+                }
             }
         }
 
@@ -852,9 +861,18 @@ impl SharesClient {
         }
         args.push(&target_value);
         args.push(dataset.as_str());
-        self.run_zfs(&args)
-            .await
-            .map_err(|e| format!("setting acltype on {dataset}: {e}"))?;
+        if let Err(e) = self.run_zfs(&args).await {
+            // Keep the rollback snapshot here: a partial `zfs set` may have
+            // re-typed part of the tree, so this snapshot is the only pre-change
+            // recovery. Name it so the operator can act (never orphan silently).
+            let snap = format!("{dataset}@{snapshot}");
+            let err = if snapshot.is_empty() {
+                format!("setting acltype on {dataset}: {e}")
+            } else {
+                format!("setting acltype on {dataset}: {e}; the rollback snapshot {snap} was kept for recovery")
+            };
+            return Err(err);
+        }
 
         let after = self.dataset_acl_properties(&dataset).await?;
         Ok(AclTypeMigration {
@@ -877,6 +895,26 @@ impl SharesClient {
                 &captured,
             ),
         })
+    }
+
+    /// Prefix `err` with the outcome of destroying a rollback snapshot that has
+    /// no value because the migration did not complete. Best-effort: a failed
+    /// destroy is reported with the exact command so the operator can clean up.
+    async fn with_snapshot_cleanup(&self, err: String, snap: &str, recursive: bool) -> String {
+        let mut args: Vec<&str> = vec!["destroy"];
+        if recursive {
+            args.push("-r");
+        }
+        args.push(snap);
+        match self.run_zfs(&args).await {
+            Ok(_) => format!(
+                "{err}; the rollback snapshot {snap} was removed because no ACL type was changed"
+            ),
+            Err(ce) => format!(
+                "{err}; the rollback snapshot {snap} could not be removed automatically ({ce}) - delete it with `zfs destroy{flag} {snap}`",
+                flag = if recursive { " -r" } else { "" }
+            ),
+        }
     }
 
     /// The datasets that carry `<snapshot>`, derived from the snapshot list

@@ -486,15 +486,18 @@ the dataset's `acltype`. It is explicit: `target` must be `posix` or `off`, an
 unchanged type is refused (`400`), and `confirm` must equal the **exact dataset
 name** from the read (a missing/mismatched value is a `400`, and no host call
 runs). A dataset that a share serves (enabled or disabled — the record still
-owns the path), an app mounts, or a VM disk tree owns is refused with `409`;
-with `recursive: true` every descendant dataset is checked too. Quiesce or
-detach the consumer first. On success the agent snapshots the dataset
+owns the path), an app mounts, or a VM disk tree owns is refused with `409`
+(a share/app mountpoint under a descendant is caught by the base subtree scan);
+with `recursive: true` every descendant dataset is checked too, which additionally
+catches a VM-named descendant (`<pool>/vms/…`) the base scan cannot see. Quiesce
+or detach the consumer first. On success the agent snapshots the dataset
 (`naslos-acltype-pre-<nanos>`; a recursive change uses `zfs snapshot -r`) and
 runs an argv-only `zfs set acltype=<target> [-r] <dataset>`. The response
 `{dataset, path, previousAcltype, acltype, recursive, descendants, snapshot,
 rollback}` gives the operator rollback instructions. The rollback set is derived
 from the snapshot listing (`zfs list -t snapshot -r`, filtered on the snapshot),
-and a recursive migration aborts before applying if it cannot be enumerated.
+and a recursive migration aborts before applying if it cannot be enumerated
+(removing the just-taken snapshot, since no type changed).
 
 `acltype` is an **inheritable** ZFS property: a non-recursive change sets a
 local value on one dataset, yet inheriting descendants follow it and are

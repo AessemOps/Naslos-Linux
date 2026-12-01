@@ -1302,7 +1302,8 @@ NFSv4 ACLs is a separate, explicit decision, never a silent default change.
   operator rollback instructions that state `acltype` is not translated and that
   the rollback discards later writes. A dataset that any share record owns, an
   app mounts, or a VM disk tree owns is refused (`409`); a recursive change also
-  refuses when a descendant is in use, so the consumer is quiesced first.
+  refuses when a VM-named descendant (which the base subtree scan cannot see) is
+  a VM disk tree, so the consumer is quiesced first.
   Because `acltype` is inheritable, a non-recursive change leaves inheriting
   descendants following the new value (though only the changed dataset is
   snapshotted). In `zfs rollback`, `-r` deletes snapshots newer than the target
@@ -1326,9 +1327,9 @@ NFSv4 ACLs is a separate, explicit decision, never a silent default change.
   `...acl_type_migration_refuses_a_path_outside_the_share_root`,
   `...acl_type_migration_refuses_a_dataset_a_share_is_serving`,
   `...a_recursive_migration_refuses_a_vm_tree_descendant`,
-  `...a_recursive_migration_refuses_a_share_served_descendant`,
   `...acl_type_migration_forwards_the_normalized_target`,
   `rust/agent/tests/shares.rs::migrate_dataset_acltype_aborts_when_the_snapshot_set_is_unknown`,
+  `rust/agent/tests/shares.rs::migrate_dataset_acltype_keeps_the_snapshot_on_a_set_failure`,
   `...acl_type_migration_sends_the_snapshot_and_records_an_audit_entry`)*
 - **FR-ACL-09** — Live ACL writes MUST be validated in the API and applied by
   the privileged agent, never by the unprivileged API or by a browser-supplied
