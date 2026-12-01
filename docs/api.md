@@ -422,6 +422,8 @@ the allow-listed presets `private`, `group-read`, `group-write`, `public-read`
 | GET | `/api/shares/acl?path=…` | Live ACL of any path under `/var/mnt` |
 | PUT | `/api/shares/acl` | Apply a preset to a raw path (`{path, preset, groups?, inherit?, recursive?, confirm_path?}`) |
 | GET | `/api/shares/acl/presets` | The preset allow-list (`id`, `label`, `description`, `mode`) |
+| GET | `/api/shares/acl/type?path=…` | The dataset's ACL type (`zfs get acltype`), `xattr`, descendant datasets, and the offered migration targets |
+| POST | `/api/shares/acl/type` | Explicitly migrate a dataset's `acltype` (`{path, target, recursive?, confirm}`) |
 | GET | `/api/shares/{name}/acl?path=…` | Live ACL of a share (optionally a subfolder within it) |
 | PUT | `/api/shares/{name}/acl` | Apply a preset to a share or subfolder |
 | POST | `/api/shares/{name}/acl/preview` | Effective access for one user (`{user, path?}`) |
@@ -440,6 +442,10 @@ the editor preserved from a live ACL that had no matching LDAP name, so a
 `setfacl --set` write does not silently revoke them. `inherit` adds the
 matching default (inheritable) entries; it is refused for a regular file.
 `recursive` requires `confirm_path` to equal the resolved path (FR-ACL-04).
+`dry_run: true` (camelCase `dryRun` also accepted) validates the whole request
+and returns the mode/entries a write **would** produce, with `dryRun: true`,
+without applying anything and without a write-audit entry (FR-ACL-09). A
+recursive dry-run does not need `confirm_path`, since it changes nothing.
 
 Every write reads the live ACL first, then enforces the service-account guard
 (FR-ACL-02) against the path's **real** owner/group and the live effective
@@ -467,6 +473,48 @@ decidedBy, layers:[{layer:"share"|"acl", grants, reason}]}`. It is a
 **calculation**, not a live probe: it evaluates the share's
 `validUsers`/`validGroups` gate and the filesystem ACL, and does not model SMB
 masks, `acl_xattr` or NFS `AUTH_SYS` identity differences (FR-ACL-05).
+
+#### Dataset ACL type (FR-ACL-08)
+
+`GET /api/shares/acl/type?path=…` returns
+`{dataset, path, acltype, xattr, descendants, supportedTargets}` where
+`acltype` is the value `zfs get acltype` reports (`posix` on OpenZFS) and
+`descendants` lists the filesystem datasets a recursive change would touch.
+`supportedTargets` is `["posix","off"]`: `nfsv4` is deliberately absent while
+FR-ACL-07 is open.
+
+`POST /api/shares/acl/type` with `{path, target, recursive?, confirm}` changes
+the dataset's `acltype`. It is explicit: `target` must be `posix` or `off`, an
+unchanged type is refused (`400`), and `confirm` must equal the **exact dataset
+name** from the read (a missing/mismatched value is a `400`, and no host call
+runs). A dataset that a share serves (enabled or disabled — the record still
+owns the path), an app mounts, or a VM disk tree owns is refused with `409`
+(a share/app mountpoint under a descendant is caught by the base subtree scan);
+with `recursive: true` every descendant dataset is checked too, which additionally
+catches a VM-named descendant (`<pool>/vms/…`) the base scan cannot see. Quiesce
+or detach the consumer first. On success the agent snapshots the dataset
+(`naslos-acltype-pre-<nanos>`; a recursive change uses `zfs snapshot -r`) and
+runs an argv-only `zfs set acltype=<target> [-r] <dataset>`. The response
+`{dataset, path, previousAcltype, acltype, recursive, descendants, snapshot,
+rollback}` gives the operator rollback instructions. The rollback set is derived
+from the snapshot listing (`zfs list -t snapshot -r`, filtered on the snapshot),
+and a recursive migration aborts before applying if it cannot be enumerated
+(removing the just-taken snapshot, since no type changed).
+
+`acltype` is an **inheritable** ZFS property: a non-recursive change sets a
+local value on one dataset, yet inheriting descendants follow it and are
+reinterpreted too — but only the changed dataset was snapshotted. A recursive
+change sets a local value on `descendants` as well and snapshots them.
+
+The conversion limits are real: POSIX ACL entries are **not** translated when
+`acltype` changes, so a dataset converted `off→posix` or `posix→off` keeps its
+xattr state but its ACLs are reinterpreted. Rollback restores the previous type
+with `zfs set acltype=<previous> [-r]`, then rolls back each snapshotted dataset.
+In `zfs rollback`, `-r` deletes snapshots **newer than the target on the named
+dataset** (a plain `zfs rollback` fails once any newer snapshot exists); it does
+not recurse, so a recursive migration's rollback names every snapshotted dataset
+individually (see [acl.md](acl.md)). Each rollback discards writes made after the
+migration snapshot, and datasets created after it are not removed.
 
 ### Buddy Backup (see also [buddy-backup.md](buddy-backup.md))
 

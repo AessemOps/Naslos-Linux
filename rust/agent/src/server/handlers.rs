@@ -1251,6 +1251,72 @@ pub async fn shares_acl_put(State(state): State<Arc<AppState>>, body: Body) -> R
     }
 }
 
+/// `GET /api/v1/shares/acltype?path=…` — read the dataset's ACL type and the
+/// descendants a recursive migration would touch (FR-ACL-08). Read-only.
+pub async fn shares_acltype_get(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<QueryMap>,
+) -> Response {
+    let Some(shares) = state.shares.as_ref() else {
+        return shares_unavailable("share ACLs");
+    };
+    let path = query.get("path").cloned().unwrap_or_default();
+    match shares.read_dataset_acltype(&path).await {
+        Ok(view) => json_response(StatusCode::OK, &view),
+        Err(msg) => write_error(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct AclTypeMigrationRequest {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    recursive: bool,
+    /// Optional snapshot name; created before the change so a rollback can
+    /// restore the exact prior ACLs.
+    #[serde(default)]
+    snapshot: String,
+}
+
+/// `PUT /api/v1/shares/acltype` — explicitly change a dataset's `acltype`
+/// (FR-ACL-08). The caller (API) has already confirmed the conversion limits;
+/// the agent still refuses `nfsv4` and an unchanged type, and takes a snapshot
+/// for the documented rollback.
+pub async fn shares_acltype_put(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(shares) = state.shares.as_ref() else {
+        return shares_unavailable("share ACLs");
+    };
+    let req: AclTypeMigrationRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if req.path.trim().is_empty() {
+        return write_error(StatusCode::BAD_REQUEST, "path is required");
+    }
+    if req.target.trim().is_empty() {
+        return write_error(StatusCode::BAD_REQUEST, "target acltype is required");
+    }
+    match shares
+        .migrate_dataset_acltype(&req.path, &req.target, req.recursive, &req.snapshot)
+        .await
+    {
+        Ok(result) => {
+            tracing::info!(
+                dataset = %result.dataset,
+                previous = %result.previous_acltype,
+                target = %result.acltype,
+                recursive = result.recursive,
+                "migrated a dataset ACL type"
+            );
+            json_response(StatusCode::OK, &result)
+        }
+        Err(msg) => write_error(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
 // ---- Backup streams ------------------------------------------------------
 
 pub async fn zfs_send(

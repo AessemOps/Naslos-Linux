@@ -348,7 +348,7 @@ impl ZfsClient {
                     "-H",
                     "-p",
                     "-o",
-                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,guid",
+                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,guid,acltype",
                     "-t",
                     "filesystem",
                     "-r",
@@ -391,6 +391,12 @@ impl ZfsClient {
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
+                acltype: fields
+                    .get(10)
+                    .copied()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
             });
         }
         Ok(datasets)
@@ -406,7 +412,7 @@ impl ZfsClient {
                     "list",
                     "-H",
                     "-o",
-                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,guid",
+                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,guid,acltype",
                     "-r",
                     pool,
                 ]),
@@ -441,6 +447,12 @@ impl ZfsClient {
                 ),
                 guid: fields
                     .get(9)
+                    .copied()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                acltype: fields
+                    .get(10)
                     .copied()
                     .unwrap_or_default()
                     .trim()

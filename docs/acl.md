@@ -158,6 +158,12 @@ are. The only change is that an editor can write presets onto existing
 `acltype=posix` datasets once the write path exists. That is the main reason this
 option is attractive.
 
+The default is never flipped silently. An operator can explicitly change one
+dataset's `acltype` (`posix`↔`off`) through the migration action in §7, which
+confirms the conversion limits, snapshots the dataset first, and returns
+rollback instructions. The pool and every other dataset keep `acltype=posix`
+(FR-STO-01).
+
 ### 3.7 Trade-offs
 
 **Pros**
@@ -366,8 +372,59 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   share's `readOnly` flag to pick `r-x` vs `rwx`;
 - a recursive apply requires `confirm_path == path`;
 - a `shares.acl.set` audit event is recorded through the existing hash chain;
+- a `dry_run: true` PUT validates the whole request and runs the same
+  ACL-support and default-on-file pre-checks as the write, so it refuses those
+  cases identically; it returns the resulting mode/entries (keeping the live
+  setuid/setgid/sticky bits) with `dryRun: true`, without applying and without a
+  write-audit entry. (A recursive *write* also requires `confirm_path`; a
+  recursive dry-run deliberately skips that gate because it changes nothing.)
+  (FR-ACL-09);
+- `GET /api/shares/acl/type` exposes the dataset's `zfs get acltype`, its
+  descendants and the offered targets (`posix`, `off`; never `nfsv4`), and
+  `POST /api/shares/acl/type` performs the explicit migration: it refuses
+  `nfsv4`, an unchanged type, a missing typed confirmation of the dataset name,
+  and any dataset a share, app or VM disk tree owns (`409`); a recursive change
+  checks every descendant too. On success it returns the snapshot and rollback
+  instructions (which the editor shows) and records a `shares.acltype.migrate`
+  audit entry that also carries them (FR-ACL-08);
 - the preview reports `share` and `acl` layers and which one decides, and says
   it is a calculation (FR-ACL-05).
+
+### 7.2a The migration and audit details
+
+- `zfs get -H -o property,value acltype,xattr <dataset>` and
+  `zfs list -H -o name -t filesystem -r <dataset>` are the only calls the read
+  makes; a migration additionally runs `zfs snapshot -r <dataset>@naslos-acltype-pre-<nanos>`
+  for a recursive change (plain `zfs snapshot` otherwise) then argv-only
+  `zfs set [-r] acltype=<target> <dataset>`. No shell, no concatenation; the
+  dataset is re-validated against `validate_dataset_path`.
+- The migration never touches the pool default. `nfsv4` is not a target while
+  FR-ACL-07 is open.
+- `acltype` is an **inheritable** ZFS property: a non-recursive `zfs set`
+  gives one dataset a local value, but inheriting descendants follow it and are
+  reinterpreted too — only the changed dataset was snapshotted. A recursive
+  change gives the base and `descendants` a local value and snapshots them.
+- The rollback set is read back from the snapshot listing itself
+  (`zfs list -t snapshot -r <dataset>`, filtered on `@<snapshot>`) rather than a
+  fresh live dataset listing, so every named rollback target actually carries
+  that snapshot (a child created between the snapshot and the re-type cannot
+  yield a rollback target that does not exist). If the snapshot set cannot be
+  enumerated, the migration aborts **before** `zfs set -r` instead of claiming
+  a base-only recovery, and it best-effort destroys the just-taken
+  `<dataset>@<snapshot>` (which has no rollback value because no type changed),
+  naming it if the destroy itself fails. A `zfs set` failure keeps the snapshot
+  instead — a partial change may have landed, so it is the only pre-change
+  recovery — and names it in the error.
+- Rollback is `zfs set acltype=<previous> [-r]`, then `zfs rollback -r` per
+  snapshotted dataset. In `zfs rollback`, `-r` deletes snapshots **newer than
+  the target on the named dataset** (a plain `zfs rollback` fails once any
+  newer snapshot exists); it does **not** recurse, and `zfs rollback -R` does
+  not restore descendant data either, so a recursive migration's rollback names
+  the base **and every snapshotted descendant** individually. Each rollback
+  discards writes made after the migration snapshot, and datasets created after
+  it are not removed by rollback. `acltype` is not translated between models,
+  so the snapshot rollback is the reliable path. With no snapshot name there is
+  no automatic rollback, and the response says so and gives the manual path.
 
 ### 7.4 The UI (`ui/src/lib/components/ShareAclEditor.svelte`)
 
@@ -376,21 +433,59 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   (`custom` when none matches) and extra groups;
 - the four-preset picker, an LDAP group picker, an inheritance toggle and a
   recursive toggle with a typed confirmation of the target path;
+- a "Preview changes" (dry-run) action that shows the resulting mode/entries
+  without applying them (FR-ACL-09);
+- a "Dataset ACL type" panel that shows `acltype`/`xattr`, the descendant count,
+  and a "Migrate ACL type" action with a recursive toggle (default off) and a
+  typed confirmation of the dataset name whose text matches the `recursive`
+  value actually sent (including that inheriting descendants follow a
+  non-recursive change). After the change the returned `snapshot` and
+  `rollback` are shown, copyable, so the recovery path is actionable
+  (FR-ACL-08);
 - a user preview showing the share vs ACL layer verdicts and the deciding layer.
 
-Nothing in this slice flips `acltype`, changes FR-STO-01, enables Samba's ACL
-backend, or adds a dry-run; those remain FR-ACL-06..09.
+Nothing in this slice enables Samba's ACL backend or offers `acltype=nfsv4`
+(FR-ACL-06/07 stay open). `acltype` changes only through the explicit, audited
+migration action; the pool default stays `posix` (FR-STO-01).
 
-## 8. Remaining [OPEN] work
+## 8. Recovering from a service-account lockout
+
+The share serving identity is `10001:10000` (Samba/NFS and app containers run
+`10001:10000`). The editor's write path refuses any preset that would leave it
+without its current effective access (FR-ACL-02), so a lockout should not come
+from the editor. It can still happen out of band (a manual `setfacl`/`chmod`, a
+restored snapshot, a botched migration). If the share stops serving:
+
+1. **Confirm the ACL is the cause, not Samba/NFS.** From a trusted pod, read the
+   ACL through the agent API and check that the service identity still has
+   `r-x`/`rwx`:
+   `kubectl -n naslos-privileged exec deploy/naslos-terminal -- getfacl -p -n /var/mnt/<pool>/<dataset>`.
+   A missing or mask-narrowed `group::`/named `10000` entry for uid `10001` is
+   the lockout.
+2. **Restore the service account first, minimally.** Re-apply a `group-read` or
+   `group-write` preset through the editor (or `PUT /api/shares/acl`) on the
+   dataset root, which re-inherits the service identity's access. Prefer the
+   narrowest preset that restores serving.
+3. **If the editor itself refuses** (for example because the live ACL no longer
+   parses or the dataset's `acltype`/`xattr` is unsupported), fix the property
+   via the explicit migration action (`POST /api/shares/acl/type`) or, last
+   resort, an operator-run `setfacl` on the host after quiescing the share, then
+   re-run step 2. Every editor/migration action is audited, so the audit trail
+   records who changed what.
+4. **Rehearse it.** A lockout recovery is only "documented" once it has been
+   drilled: create a scratch dataset, break the service identity's access,
+   serve it, and walk steps 1–3. Record the drill result in the handoff.
+
+## 9. Remaining [OPEN] work
 
 | Requirement | Remaining work |
 | --- | --- |
 | FR-ACL-06 | Samba ACL backend, masks and Windows ACL mapping |
 | FR-ACL-07 | NFSv4 dataset option, Ganesha ACL support and the six-point spike above |
-| FR-ACL-08 | Migration/conversion tooling, mixed-tree handling and rollback |
-| FR-ACL-09 | Dry-run preview and a rehearsed service-account lockout recovery drill (the write path, validation and audit landed with FR-ACL-03) |
+| FR-ACL-08 | Implemented: per-dataset ACL type read + explicit `posix`/`off` migration with a rollback snapshot and a serve/attach refusal. Remaining: `nfsv4` migration once FR-ACL-07 lands. |
+| FR-ACL-09 | Implemented: write + migration audit, dry-run preview, and the lockout recovery path below. Remaining: a rehearsed lockout drill on the production node (operator task). |
 
-## 9. References
+## 10. References
 
 - `docs/spec.md` — FR-STO-01, FR-SHR-01…12, FR-ACL-01…09.
 - `docs/shares.md` — share model, Samba/NFS rendering, identity mirror.

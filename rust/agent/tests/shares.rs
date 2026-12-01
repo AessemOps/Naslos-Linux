@@ -314,7 +314,7 @@ other::---
         std::fs::write(root.path().join("var/mnt/tank/media/note.txt"), b"x").unwrap();
         let acl_runner = Arc::new(common::FakeRunner::new(&[text]));
         let zfs_runner = Arc::new(common::FakeRunner::new(&[
-            "tank\t/var/mnt/tank\ton\n",
+            "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
             "acltype\tposix\nxattr\tsa\n",
         ]));
         let c = SharesClient::new(root.path())
@@ -434,4 +434,280 @@ fn setfacl_argv_is_unchanged_by_the_effective_fix() {
     ] {
         assert!(!argv.iter().any(|a| a == "-E"), "{argv:?}");
     }
+}
+
+/// The per-dataset ACL type read is read-only and reports every descendant a
+/// recursive migration would touch (FR-ACL-08).
+#[tokio::test]
+async fn read_dataset_acltype_reports_the_type_and_descendants() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media/photos")).unwrap();
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n", // zfs list (mountpoints)
+        "acltype\tposix\nxattr\tsa\n",                                    // zfs get
+        "tank/media\ntank/media/photos\ntank/media/photos/2026\n",        // zfs list -r
+    ]));
+    let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+    let view = c
+        .read_dataset_acltype("/var/mnt/tank/media")
+        .await
+        .expect("ACL type read");
+    assert_eq!(view.dataset, "tank/media");
+    assert_eq!(view.acltype, "posix");
+    assert_eq!(view.xattr, "sa");
+    assert_eq!(
+        view.descendants,
+        vec!["tank/media/photos", "tank/media/photos/2026"]
+    );
+    assert_eq!(
+        view.supported_targets,
+        vec!["posix".to_string(), "off".to_string()],
+        "nfsv4 must not be offered while FR-ACL-07 is open"
+    );
+
+    // A read must never mutate the property.
+    let calls = zfs_runner.calls().lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|call| call.contains(" set ")),
+        "read must not set a property: {calls:?}"
+    );
+}
+
+/// A migration takes the rollback snapshot first, then sets `acltype` with
+/// argv-only `zfs set`, and reports how to roll back (FR-ACL-08).
+#[tokio::test]
+async fn migrate_dataset_acltype_snapshots_then_sets_the_property() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n", // zfs list (dataset_for_path)
+        "acltype\tposix\nxattr\tsa\n",                                    // zfs get (before)
+        "",                                                               // zfs snapshot
+        "",                                                               // zfs set
+        "acltype\toff\nxattr\tsa\n",                                      // zfs get (after)
+    ]));
+    let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+    let result = c
+        .migrate_dataset_acltype("/var/mnt/tank/media", "off", false, "pre-acltype")
+        .await
+        .expect("migration");
+    assert_eq!(result.previous_acltype, "posix");
+    assert_eq!(result.acltype, "off");
+    assert_eq!(result.snapshot, "tank/media@pre-acltype");
+    assert!(result.rollback.contains("zfs set acltype=posix tank/media"));
+
+    let calls = zfs_runner.calls().lock().unwrap().clone();
+    let snapshot = calls
+        .iter()
+        .find(|c| c.contains("zfs snapshot"))
+        .expect("snapshot taken");
+    // Non-recursive migrations must not widen the snapshot scope.
+    assert!(
+        snapshot.contains("zfs snapshot tank/media@pre-acltype"),
+        "a non-recursive migration must snapshot only the dataset: {snapshot}"
+    );
+    assert!(!snapshot.contains("-r"), "{snapshot}");
+    let snapshot_at = calls
+        .iter()
+        .position(|c| c.contains("zfs snapshot"))
+        .expect("snapshot taken");
+    let set_at = calls
+        .iter()
+        .position(|c| c.contains("zfs set acltype=off tank/media"))
+        .expect("set applied");
+    assert!(
+        snapshot_at < set_at,
+        "the rollback snapshot must be taken before the change: {calls:?}"
+    );
+    // `zfs rollback -r` destroys newer snapshots on the named dataset; it is the
+    // correct recovery command and does not imply tree recursion.
+    assert!(
+        result
+            .rollback
+            .contains("zfs rollback -r tank/media@pre-acltype"),
+        "a non-recursive rollback restores the one dataset: {}",
+        result.rollback
+    );
+}
+
+/// A recursive migration snapshots and sets the whole tree (`-r`), and its
+/// rollback matches that scope.
+#[tokio::test]
+async fn migrate_dataset_acltype_recursive_uses_the_recursive_scope() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
+        "acltype\tposix\nxattr\tsa\n", // zfs get (before)
+        "",                            // zfs snapshot -r
+        // zfs list -t snapshot -r: the captured set is read back from here.
+        "tank/media@pre-acltype\ntank/media/photos@pre-acltype\ntank/media/photos/2026@pre-acltype\ntank/media/other@later\n",
+        "",                            // zfs set -r
+        "acltype\toff\nxattr\tsa\n",   // zfs get (after)
+    ]));
+    let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+    let result = c
+        .migrate_dataset_acltype("/var/mnt/tank/media", "off", true, "pre-acltype")
+        .await
+        .expect("migration");
+    assert!(result.recursive);
+
+    let calls = zfs_runner.calls().lock().unwrap().clone();
+    let snapshot = calls
+        .iter()
+        .find(|c| c.contains("zfs snapshot"))
+        .expect("snapshot taken");
+    assert!(
+        snapshot.contains("zfs snapshot -r tank/media@pre-acltype"),
+        "a recursive migration must snapshot the tree: {snapshot}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains("zfs set -r acltype=off tank/media")),
+        "{calls:?}"
+    );
+    // A recursive rollback restores each snapshotted dataset individually, and
+    // the response names them (rollback does not recurse by itself). The set is
+    // derived from the snapshot listing, so `tank/media/other` — which carries a
+    // different snapshot — is not included.
+    assert_eq!(
+        result.descendants,
+        vec!["tank/media/photos", "tank/media/photos/2026"]
+    );
+    assert!(
+        result
+            .rollback
+            .contains("zfs rollback -r tank/media@pre-acltype"),
+        "{}",
+        result.rollback
+    );
+    assert!(
+        result
+            .rollback
+            .contains("zfs rollback -r tank/media/photos@pre-acltype"),
+        "{}",
+        result.rollback
+    );
+    assert!(
+        result
+            .rollback
+            .contains("zfs rollback -r tank/media/photos/2026@pre-acltype"),
+        "{}",
+        result.rollback
+    );
+}
+
+/// The migration refuses `nfsv4` and an unchanged type, and never calls
+/// `zfs set` for a refused request (FR-ACL-07/08).
+#[tokio::test]
+async fn migrate_dataset_acltype_refuses_nfsv4_and_a_no_op() {
+    use std::sync::Arc;
+
+    for (target, want) in [
+        ("nfsv4", "not offered"),
+        ("posix", "already uses acltype=posix"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+        let zfs_runner = Arc::new(common::FakeRunner::new(&[
+            "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
+            "acltype\tposix\nxattr\tsa\n",
+        ]));
+        let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+        let err = c
+            .migrate_dataset_acltype("/var/mnt/tank/media", target, false, "")
+            .await
+            .expect_err(target);
+        assert!(err.contains(want), "{target}: {err}");
+        assert!(
+            !zfs_runner
+                .calls()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.contains("zfs set")),
+            "{target}: a refused migration must not set a property"
+        );
+    }
+}
+
+/// A recursive migration aborts before `zfs set -r` when the snapshotted set
+/// cannot be enumerated, rather than emitting a base-only rollback (FR-ACL-08).
+#[tokio::test]
+async fn migrate_dataset_acltype_aborts_when_the_snapshot_set_is_unknown() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
+        "acltype\tposix\nxattr\tsa\n", // zfs get (before)
+        "",                            // zfs snapshot -r
+        "ERR:list failed",             // zfs list -t snapshot -r
+        "",                            // zfs destroy (cleanup)
+    ]));
+    let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+    let err = c
+        .migrate_dataset_acltype("/var/mnt/tank/media", "off", true, "pre-acltype")
+        .await
+        .expect_err("must abort");
+    assert!(err.contains("rollback set"), "{err}");
+    let calls = zfs_runner.calls().lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|call| call.contains("zfs set -r acltype")),
+        "the migration must not re-type the tree without a known rollback set"
+    );
+    // The tree-wide snapshot is removed because no type was applied.
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains("zfs destroy -r tank/media@pre-acltype")),
+        "the leftover snapshot must be destroyed: {calls:?}"
+    );
+    assert!(err.contains("was removed"), "{err}");
+}
+
+/// A failed `zfs set` keeps the rollback snapshot (a partial change may have
+/// landed) and names it, rather than orphaning or destroying it (FR-ACL-08).
+#[tokio::test]
+async fn migrate_dataset_acltype_keeps_the_snapshot_on_a_set_failure() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
+        "acltype\tposix\nxattr\tsa\n", // zfs get (before)
+        "",                            // zfs snapshot
+        "ERR:set failed",              // zfs set
+    ]));
+    let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+    let err = c
+        .migrate_dataset_acltype("/var/mnt/tank/media", "off", false, "pre-acltype")
+        .await
+        .expect_err("must fail");
+    assert!(err.contains("setting acltype on tank/media"), "{err}");
+    assert!(err.contains("was kept for recovery"), "{err}");
+    assert!(
+        err.contains("tank/media@pre-acltype"),
+        "the kept snapshot must be named: {err}"
+    );
+    let calls = zfs_runner.calls().lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|c| c.contains("zfs destroy")),
+        "a partial set must not destroy the rollback snapshot: {calls:?}"
+    );
 }

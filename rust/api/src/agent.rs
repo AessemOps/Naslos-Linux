@@ -131,6 +131,10 @@ pub struct Dataset {
     /// ZFS's stable object GUID (destroy and key-deletion binding).
     #[serde(default)]
     pub guid: String,
+    /// `zfs get acltype` for this dataset (`posix`, `off` or `nfsv4`), so a
+    /// mixed ACL tree is visible (FR-ACL-08).
+    #[serde(default)]
+    pub acltype: String,
 }
 
 /// The agent's encryption state for one dataset.
@@ -1063,6 +1067,40 @@ impl Client {
         )
         .await
     }
+
+    /// Read a dataset's ACL type and the descendants a recursive migration
+    /// would touch (FR-ACL-08). Read-only.
+    pub async fn get_share_acltype(&self, path: &str) -> Result<AgentAclTypeView, AgentError> {
+        self.do_json(self.request(
+            reqwest::Method::GET,
+            &format!("/api/v1/shares/acltype?path={}", query_escape(path)),
+        ))
+        .await
+    }
+
+    /// Explicitly change a dataset's `acltype` (FR-ACL-08).
+    ///
+    /// This is a host mutation and may be recursive, so it uses the
+    /// no-total-deadline client like the ACL write.
+    pub async fn migrate_share_acltype(
+        &self,
+        path: &str,
+        target: &str,
+        recursive: bool,
+        snapshot: &str,
+    ) -> Result<AclTypeMigration, AgentError> {
+        let payload = serde_json::json!({
+            "path": path,
+            "target": target,
+            "recursive": recursive,
+            "snapshot": snapshot,
+        });
+        self.do_json(
+            self.mutation_request(reqwest::Method::PUT, "/api/v1/shares/acltype")
+                .json(&payload),
+        )
+        .await
+    }
 }
 
 /// One typed ACL entry as the agent exchanges it (`user`/`group`/`mask`/`other`
@@ -1105,6 +1143,45 @@ pub struct AgentAclView {
     pub acl_supported: bool,
     #[serde(default, rename = "aclSupportError")]
     pub acl_support_error: String,
+}
+
+/// A dataset's ACL type and the scope a migration would touch (FR-ACL-08).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentAclTypeView {
+    #[serde(default)]
+    pub dataset: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub acltype: String,
+    #[serde(default)]
+    pub xattr: String,
+    #[serde(default)]
+    pub descendants: Vec<String>,
+    #[serde(default, rename = "supportedTargets")]
+    pub supported_targets: Vec<String>,
+}
+
+/// The outcome of an explicit ACL-type migration (FR-ACL-08).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AclTypeMigration {
+    #[serde(default)]
+    pub dataset: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, rename = "previousAcltype")]
+    pub previous_acltype: String,
+    #[serde(default)]
+    pub acltype: String,
+    #[serde(default)]
+    pub recursive: bool,
+    /// The descendants captured by a recursive snapshot and re-typed.
+    #[serde(default)]
+    pub descendants: Vec<String>,
+    #[serde(default)]
+    pub snapshot: String,
+    #[serde(default)]
+    pub rollback: String,
 }
 
 #[derive(Deserialize)]

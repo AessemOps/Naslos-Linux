@@ -56,6 +56,11 @@ pub struct Dataset {
     /// it deletes) to this value instead of the reusable dataset name.
     #[serde(default)]
     pub guid: String,
+    /// `zfs get acltype`: the dataset's own ACL type (`posix` reported by
+    /// OpenZFS, `off`, or `nfsv4`). Exposing it per dataset is what makes a
+    /// mixed ACL tree visible (FR-ACL-08).
+    #[serde(default)]
+    pub acltype: String,
 }
 
 /// The encryption state of one dataset (`GET /api/v1/encryption/status/…`).

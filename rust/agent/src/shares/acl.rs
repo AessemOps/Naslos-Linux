@@ -81,6 +81,42 @@ impl AclType {
             Self::Posix => "posix",
         }
     }
+
+    /// Whether this type is an allowed migration target (FR-ACL-08).
+    ///
+    /// Only `posix` and `off` are offered: `nfsv4` is deliberately excluded
+    /// until FR-ACL-07's spike is proven, so the API/agent never expose a
+    /// target the rest of the stack cannot serve.
+    pub const fn is_migration_target(self) -> bool {
+        matches!(self, Self::Posix | Self::Off)
+    }
+}
+
+/// Why `target` is not an allowed migration target for `current`, or `None`
+/// when the migration may proceed.
+///
+/// Pure and argv-free so the API can reuse the same refusal text: `nfsv4` is
+/// refused (FR-ACL-07 stays open), an unchanged type is a no-op, and only
+/// `posix`/`off` are accepted.
+pub fn acltype_migration_error(current: AclType, target: AclType) -> Option<String> {
+    if target == AclType::Nfsv4 {
+        return Some(
+            "acltype=nfsv4 is not offered: NFSv4 datasets require Samba's ACL backend, Ganesha NFSv4 ACL support and Windows identity mapping (FR-ACL-07 remains open)".to_string(),
+        );
+    }
+    if !target.is_migration_target() {
+        return Some(format!(
+            "acltype {:?} is not an allowed target",
+            target.as_str()
+        ));
+    }
+    if target == current {
+        return Some(format!(
+            "the dataset already uses acltype={}",
+            current.as_str()
+        ));
+    }
+    None
 }
 
 /// A parsed ZFS `xattr`.
@@ -397,6 +433,115 @@ pub struct AclProperties {
     pub parsed_xattr: Xattr,
 }
 
+/// The ACL type of one dataset, with the scope a migration would touch
+/// (FR-ACL-08). Read-only: nothing here changes a property.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetAclTypeView {
+    /// The ZFS dataset whose mountpoint holds the requested path.
+    pub dataset: String,
+    /// The canonical in-host path that was resolved.
+    pub path: String,
+    /// The raw `acltype` value `zfs` reports (`posix`, `off` or `nfsv4`).
+    pub acltype: String,
+    /// The raw `xattr` value, so the editor can show the storage form.
+    pub xattr: String,
+    /// Descendant filesystem datasets a recursive migration would also change.
+    #[serde(default)]
+    pub descendants: Vec<String>,
+    /// The targets this build may migrate to (`posix`, `off`; never `nfsv4`
+    /// while FR-ACL-07 is open).
+    #[serde(default, rename = "supportedTargets")]
+    pub supported_targets: Vec<String>,
+}
+
+/// The outcome of an explicit ACL-type migration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclTypeMigration {
+    pub dataset: String,
+    pub path: String,
+    /// The `acltype` before the change, so a rollback can restore it.
+    #[serde(rename = "previousAcltype")]
+    pub previous_acltype: String,
+    /// The `acltype` after the change.
+    pub acltype: String,
+    /// Whether descendant datasets were changed too.
+    pub recursive: bool,
+    /// The descendant datasets captured by a recursive snapshot and re-typed
+    /// (empty for a non-recursive migration).
+    #[serde(default)]
+    pub descendants: Vec<String>,
+    /// The snapshot taken for the rollback, or empty when none was needed.
+    #[serde(default)]
+    pub snapshot: String,
+    /// How to restore the previous ACLs (rollback instructions).
+    pub rollback: String,
+}
+
+/// The ACL-type targets this build offers (FR-ACL-07 keeps `nfsv4` out).
+pub fn supported_acltype_targets() -> Vec<String> {
+    [AclType::Posix, AclType::Off]
+        .iter()
+        .map(|t| t.as_str().to_string())
+        .collect()
+}
+
+/// The rollback instructions for a migration.
+///
+/// Setting `acltype` back does **not** translate ACL entries, so the exact
+/// restoration is a snapshot rollback, which discards writes made after the
+/// snapshot. Both facts are stated so the operator can choose.
+///
+/// ZFS flag semantics are deliberately explicit, because `-r` here means
+/// "delete snapshots newer than the target on the **named** dataset", not
+/// "recurse into children": a plain `zfs rollback <ds>@<snap>` fails once a
+/// newer snapshot exists, so every instruction uses `zfs rollback -r`. A
+/// recursive migration snapshotted and re-typed the whole tree with `zfs
+/// snapshot -r`/`zfs set -r`, and `zfs rollback -r` restores only one dataset,
+/// so the rollback loops over the base **and every snapshotted descendant**
+/// (`zfs rollback -R` also fails to restore descendants and is not used). A
+/// dataset created after the snapshot is not removed by rollback. An empty
+/// snapshot name never yields a bogus `…@` target — it states there is no
+/// automatic rollback and gives the manual path instead.
+///
+/// `descendants` are the datasets captured by a recursive snapshot; they are
+/// ignored for a non-recursive migration (only the base was snapshotted).
+pub fn rollback_instructions(
+    dataset: &str,
+    previous: &str,
+    snapshot: &str,
+    recursive: bool,
+    descendants: &[String],
+) -> String {
+    if snapshot.trim().is_empty() {
+        return format!(
+            "No automatic rollback snapshot was taken. To restore the previous ACLs manually: run `zfs set acltype={previous} [-r] {dataset}` to set the type back, then re-apply the previous ACL entries with the editor (or `setfacl` on the host after quiescing the share). Setting acltype back alone does not restore or translate entries, because POSIX ACLs are not converted."
+        );
+    }
+    let set = if recursive {
+        format!("zfs set acltype={previous} -r {dataset}")
+    } else {
+        format!("zfs set acltype={previous} {dataset}")
+    };
+    if recursive {
+        // Per-dataset rollback: each captured dataset must be rolled back
+        // individually because `zfs rollback -r` does not descend.
+        let mut members = vec![dataset.to_string()];
+        members.extend(descendants.iter().cloned());
+        let steps: Vec<String> = members
+            .iter()
+            .map(|member| format!("`zfs rollback -r {member}@{snapshot}`"))
+            .collect();
+        format!(
+            "To restore the previous ACLs: run `{set}`, then roll back each snapshotted dataset individually (rollback does not recurse): {}. Each rollback destroys snapshots newer than the target on that dataset and discards writes made after the migration snapshot; datasets created after the snapshot are not removed by rollback. Setting acltype back alone does not translate entries, because POSIX ACLs are not converted.",
+            steps.join(", then ")
+        )
+    } else {
+        format!(
+            "To restore the previous ACLs: run `{set}`, then `zfs rollback -r {dataset}@{snapshot}`. The rollback destroys snapshots newer than the target on {dataset} and discards writes made after the migration snapshot; inheriting descendant datasets follow the base dataset's acltype but were not snapshotted, so a recursive migration is the way to capture their ACL data too. Setting acltype back alone does not translate entries, because POSIX ACLs are not converted."
+        )
+    }
+}
+
 impl AclProperties {
     /// Why a dataset cannot carry a POSIX ACL write, or `None` when it can.
     pub fn support_error(&self) -> Option<String> {
@@ -501,7 +646,8 @@ impl SharesClient {
             view.default = None;
         }
 
-        let properties = self.dataset_acl_properties(&clean).await?;
+        let dataset = self.dataset_for_path(&clean).await?;
+        let properties = self.dataset_acl_properties(&dataset).await?;
         view.acl_support_error = properties.support_error().unwrap_or_default();
         view.acl_supported = view.acl_support_error.is_empty();
         view.acltype = properties.acltype;
@@ -541,7 +687,8 @@ impl SharesClient {
         let is_directory = meta.is_dir();
 
         // Refuse before writing when the dataset would ignore the ACL.
-        let properties = self.dataset_acl_properties(&clean).await?;
+        let dataset = self.dataset_for_path(&clean).await?;
+        let properties = self.dataset_acl_properties(&dataset).await?;
         if let Some(err) = properties.support_error() {
             return Err(err);
         }
@@ -583,9 +730,9 @@ impl SharesClient {
         self.read_acl(&clean).await
     }
 
-    /// Read the `acltype` and `xattr` of the dataset holding `clean`.
-    async fn dataset_acl_properties(&self, clean: &str) -> Result<AclProperties, String> {
-        let dataset = self.dataset_for_path(clean).await?;
+    /// Read the `acltype` and `xattr` of a dataset already resolved for this
+    /// path.
+    async fn dataset_acl_properties(&self, dataset: &str) -> Result<AclProperties, String> {
         let out = self
             .run_zfs(&[
                 "get",
@@ -593,11 +740,210 @@ impl SharesClient {
                 "-o",
                 "property,value",
                 "acltype,xattr",
-                dataset.as_str(),
+                dataset,
             ])
             .await
             .map_err(|e| format!("reading ACL properties of {dataset}: {e}"))?;
         parse_acl_properties(&out).map_err(|e| format!("reading ACL properties of {dataset}: {e}"))
+    }
+
+    /// Read the ACL type of the dataset holding `path`, plus the descendant
+    /// datasets a recursive migration would touch (FR-ACL-08).
+    ///
+    /// Read-only: it runs `zfs get`/`zfs list`, never `zfs set`. The targets
+    /// list keeps `nfsv4` out while FR-ACL-07 is open.
+    pub async fn read_dataset_acltype(&self, path: &str) -> Result<DatasetAclTypeView, String> {
+        let clean = self.clean_folder_path(path)?;
+        let dataset = self.dataset_for_path(&clean).await?;
+        let properties = self.dataset_acl_properties(&dataset).await?;
+
+        // A recursive migration changes every filesystem descendant; list them
+        // so the confirmation can state the real scope.
+        let out = self
+            .run_zfs(&[
+                "list",
+                "-H",
+                "-o",
+                "name",
+                "-t",
+                "filesystem",
+                "-r",
+                dataset.as_str(),
+            ])
+            .await
+            .map_err(|e| format!("listing descendants of {dataset}: {e}"))?;
+        let prefix = format!("{dataset}/");
+        let descendants: Vec<String> = out
+            .lines()
+            .map(str::trim)
+            .filter(|name| name.starts_with(&prefix))
+            .map(str::to_string)
+            .collect();
+
+        Ok(DatasetAclTypeView {
+            dataset,
+            path: clean,
+            acltype: properties.acltype,
+            xattr: properties.xattr,
+            descendants,
+            supported_targets: supported_acltype_targets(),
+        })
+    }
+
+    /// Explicitly change the `acltype` of the dataset holding `path`
+    /// (FR-ACL-08).
+    ///
+    /// Nothing here runs unless the caller has already confirmed the
+    /// conversion limits; the agent re-checks that `target` is allowed
+    /// (`posix`/`off`, never `nfsv4`) and that it actually changes the type. A
+    /// snapshot named here is created first so the operator can roll back to
+    /// the exact prior ACL data. All `zfs` calls are argv-only.
+    pub async fn migrate_dataset_acltype(
+        &self,
+        path: &str,
+        target: &str,
+        recursive: bool,
+        snapshot: &str,
+    ) -> Result<AclTypeMigration, String> {
+        let clean = self.clean_folder_path(path)?;
+        let dataset = self.dataset_for_path(&clean).await?;
+        let properties = self.dataset_acl_properties(&dataset).await?;
+        let target = AclType::parse(target)?;
+        if let Some(err) = acltype_migration_error(properties.parsed_acltype, target) {
+            return Err(err);
+        }
+        if !snapshot.is_empty() {
+            super::super::zfs::backup::validate_snapshot_name(snapshot)
+                .map_err(|e| format!("invalid rollback snapshot name {snapshot:?}: {e}"))?;
+        }
+
+        // A recursive change is `zfs set -r`; ZFS applies it to the dataset and
+        // every descendant property. Validate the resolved dataset first so a
+        // malformed name never reaches argv.
+        super::super::zfs::dataset::validate_dataset_path(&dataset).map_err(|e| e.to_string())?;
+
+        // Capture the pre-migration ACLs in a snapshot so the rollback restores
+        // exactly what existed, not a re-typed approximation. A recursive
+        // migration snapshots the whole tree (`-r`), then reads the captured
+        // set back from the snapshot list so the rollback names exactly the
+        // datasets that carry `@<snapshot>` — a fresh live listing could miss a
+        // dataset created after the snapshot (whose rollback target would not
+        // exist) or double-count one created later (never snapshotted).
+        let mut captured: Vec<String> = Vec::new();
+        if !snapshot.is_empty() {
+            let snap = format!("{dataset}@{snapshot}");
+            let mut args: Vec<&str> = vec!["snapshot"];
+            if recursive {
+                args.push("-r");
+            }
+            args.push(&snap);
+            self.run_zfs(&args)
+                .await
+                .map_err(|e| format!("creating the rollback snapshot {snap}: {e}"))?;
+            if recursive {
+                match self.snapshotted_datasets(&dataset, snapshot).await {
+                    Ok(list) => captured = list,
+                    Err(e) => {
+                        // The tree-wide snapshot already exists but no type was
+                        // applied, so it has no rollback value. Destroy it so a
+                        // failed migration leaves nothing behind and the error
+                        // names exactly what happened.
+                        return Err(self.with_snapshot_cleanup(e, &snap, recursive).await);
+                    }
+                }
+            }
+        }
+
+        let target_value = format!("acltype={}", target.as_str());
+        let mut args: Vec<&str> = vec!["set"];
+        if recursive {
+            args.push("-r");
+        }
+        args.push(&target_value);
+        args.push(dataset.as_str());
+        if let Err(e) = self.run_zfs(&args).await {
+            // Keep the rollback snapshot here: a partial `zfs set` may have
+            // re-typed part of the tree, so this snapshot is the only pre-change
+            // recovery. Name it so the operator can act (never orphan silently).
+            let snap = format!("{dataset}@{snapshot}");
+            let err = if snapshot.is_empty() {
+                format!("setting acltype on {dataset}: {e}")
+            } else {
+                format!("setting acltype on {dataset}: {e}; the rollback snapshot {snap} was kept for recovery")
+            };
+            return Err(err);
+        }
+
+        let after = self.dataset_acl_properties(&dataset).await?;
+        Ok(AclTypeMigration {
+            dataset: dataset.clone(),
+            path: clean,
+            previous_acltype: properties.acltype.clone(),
+            acltype: after.acltype,
+            recursive,
+            descendants: captured.clone(),
+            snapshot: if snapshot.is_empty() {
+                String::new()
+            } else {
+                format!("{dataset}@{snapshot}")
+            },
+            rollback: rollback_instructions(
+                &dataset,
+                &properties.acltype,
+                snapshot,
+                recursive,
+                &captured,
+            ),
+        })
+    }
+
+    /// Prefix `err` with the outcome of destroying a rollback snapshot that has
+    /// no value because the migration did not complete. Best-effort: a failed
+    /// destroy is reported with the exact command so the operator can clean up.
+    async fn with_snapshot_cleanup(&self, err: String, snap: &str, recursive: bool) -> String {
+        let mut args: Vec<&str> = vec!["destroy"];
+        if recursive {
+            args.push("-r");
+        }
+        args.push(snap);
+        match self.run_zfs(&args).await {
+            Ok(_) => format!(
+                "{err}; the rollback snapshot {snap} was removed because no ACL type was changed"
+            ),
+            Err(ce) => format!(
+                "{err}; the rollback snapshot {snap} could not be removed automatically ({ce}) - delete it with `zfs destroy{flag} {snap}`",
+                flag = if recursive { " -r" } else { "" }
+            ),
+        }
+    }
+
+    /// The datasets that carry `<snapshot>`, derived from the snapshot list
+    /// itself rather than a live dataset listing.
+    ///
+    /// `zfs list -H -o name -t snapshot -r <dataset>` returns
+    /// `<dataset>@<snap>` lines; the descendants are those under `<dataset>/`.
+    /// Failing to enumerate is an error (the caller aborts before `zfs set -r`),
+    /// never an empty list that would imply a complete base-only rollback.
+    async fn snapshotted_datasets(
+        &self,
+        dataset: &str,
+        snapshot: &str,
+    ) -> Result<Vec<String>, String> {
+        let out = self
+            .run_zfs(&["list", "-H", "-o", "name", "-t", "snapshot", "-r", dataset])
+            .await
+            .map_err(|e| {
+                format!("listing snapshots to build the rollback set for {dataset}: {e}")
+            })?;
+        let suffix = format!("@{snapshot}");
+        let prefix = format!("{dataset}/");
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_suffix(&suffix))
+            .filter(|name| name.starts_with(&prefix))
+            .map(str::to_string)
+            .collect())
     }
 
     /// The ZFS dataset whose mountpoint contains `clean`.
@@ -1067,5 +1413,95 @@ default:other::---
         assert!(confined_path("/var/mnt").is_ok());
         assert!(confined_path("/etc/passwd").is_err());
         assert!(confined_path("/var/mntx/no").is_err());
+    }
+
+    #[test]
+    fn acltype_migration_only_offers_posix_and_off() {
+        // Only the two implementable targets are exposed as migration targets.
+        assert!(AclType::Posix.is_migration_target());
+        assert!(AclType::Off.is_migration_target());
+        assert!(!AclType::Nfsv4.is_migration_target());
+        assert_eq!(supported_acltype_targets(), vec!["posix", "off"]);
+    }
+
+    #[test]
+    fn acltype_migration_refuses_nfsv4_and_a_no_op() {
+        // nfsv4 is refused (FR-ACL-07 stays open) and an unchanged type is a
+        // no-op rather than a silent rewrite.
+        let err = acltype_migration_error(AclType::Posix, AclType::Nfsv4).unwrap();
+        assert!(err.contains("not offered"), "{err}");
+        assert!(err.contains("FR-ACL-07"), "{err}");
+        let err = acltype_migration_error(AclType::Posix, AclType::Posix).unwrap();
+        assert!(err.contains("already uses acltype=posix"), "{err}");
+        assert!(acltype_migration_error(AclType::Posix, AclType::Off).is_none());
+        assert!(acltype_migration_error(AclType::Off, AclType::Posix).is_none());
+    }
+
+    #[test]
+    fn rollback_instructions_use_zfs_flag_semantics() {
+        // `zfs rollback -r` destroys newer snapshots on the named dataset; a
+        // plain rollback would fail once a newer snapshot exists, so the
+        // instruction always uses `-r`.
+        let single = rollback_instructions("tank/media", "posix", "pre-acltype", false, &[]);
+        assert!(
+            single.contains("zfs set acltype=posix tank/media"),
+            "{single}"
+        );
+        assert!(
+            single.contains("zfs rollback -r tank/media@pre-acltype"),
+            "{single}"
+        );
+        // A non-recursive migration restores only the one dataset (no
+        // per-descendant rollback steps) and must never imply a plain
+        // (no-flag) rollback.
+        assert_eq!(
+            single.matches("zfs rollback -r ").count(),
+            1,
+            "one rollback target only: {single}"
+        );
+        assert!(
+            !single.contains("then `zfs rollback -r tank/media/"),
+            "{single}"
+        );
+        assert!(single.contains("does not translate entries"), "{single}");
+    }
+
+    #[test]
+    fn rollback_instructions_name_every_snapshotted_descendant() {
+        // A recursive snapshot captures the whole tree, but `zfs rollback -r`
+        // restores only the named dataset, so each member is rolled back.
+        let descendants = vec![
+            "tank/media/photos".to_string(),
+            "tank/media/photos/2026".to_string(),
+        ];
+        let text = rollback_instructions("tank/media", "posix", "pre-acltype", true, &descendants);
+        assert!(
+            text.contains("zfs set acltype=posix -r tank/media"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rollback -r tank/media@pre-acltype"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rollback -r tank/media/photos@pre-acltype"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rollback -r tank/media/photos/2026@pre-acltype"),
+            "{text}"
+        );
+        assert!(text.contains("does not recurse"), "{text}");
+    }
+
+    #[test]
+    fn rollback_instructions_never_emit_an_empty_snapshot() {
+        let text = rollback_instructions("tank/media", "posix", "", false, &[]);
+        assert!(
+            !text.contains('@'),
+            "must not name an empty snapshot: {text}"
+        );
+        assert!(text.contains("No automatic rollback snapshot"), "{text}");
+        assert!(text.contains("zfs set acltype=posix"), "{text}");
     }
 }
