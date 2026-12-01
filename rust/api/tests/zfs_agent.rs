@@ -1212,17 +1212,32 @@ async fn record_encryption_request(
             "keyFormat": target, "keystatus": "available"
         })
     } else if path.contains("/encryption/status/") {
-        // A "/locked" fixture dataset is not yet unlocked; everything else is.
-        let keystatus = if path.contains("locked") {
-            "unavailable"
+        // Fixtures: a "child" inherits tank/locked's key and reports no
+        // keyformat of its own; a "locked" dataset is a passphrase root; the
+        // rest are available passphrase roots.
+        if path.contains("child") {
+            json!({
+                "name": "tank/child", "encryption": "aes-256-gcm",
+                "keystatus": "unavailable", "encryptionRoot": "tank/locked",
+                "keyFormat": "", "mounted": false
+            })
         } else {
-            "available"
-        };
-        json!({
-            "name": "tank/media", "encryption": "aes-256-gcm",
-            "keystatus": keystatus, "encryptionRoot": "tank/media",
-            "keyFormat": "passphrase", "mounted": false
-        })
+            let keystatus = if path.contains("locked") {
+                "unavailable"
+            } else {
+                "available"
+            };
+            let name = if path.contains("locked") {
+                "tank/locked"
+            } else {
+                "tank/media"
+            };
+            json!({
+                "name": name, "encryption": "aes-256-gcm",
+                "keystatus": keystatus, "encryptionRoot": name,
+                "keyFormat": "passphrase", "mounted": false
+            })
+        }
     } else if path.ends_with("/api/v1/datasets") && parts.method == axum::http::Method::GET {
         json!([])
     } else {
@@ -1513,5 +1528,43 @@ async fn a_passphrase_on_a_non_passphrase_create_is_refused_before_the_agent() {
             .iter()
             .any(|line| line.starts_with("POST /api/v1/datasets/tank")),
         "no create must reach the agent"
+    );
+}
+
+#[tokio::test]
+async fn unlocking_a_child_of_a_passphrase_root_uses_the_root_format() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let state = state_with_agent(&base);
+
+    // The child reports no keyformat of its own; the root is passphrase-keyed.
+    // Classifying by the child would take the raw (Secret) path and fail.
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/unlock",
+        Some(json!({ "name": "tank/child" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("passphrase"),
+        "the child must be classified from its passphrase root: {body}"
+    );
+
+    let recorded = requests.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|line| line.contains("/encryption/status/tank/locked")),
+        "the root's status must be read: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|line| line.contains("/encryption/unlock")),
+        "no unlock may run without a passphrase: {recorded:?}"
     );
 }

@@ -1,0 +1,334 @@
+//! FR-ENC-10 crash-safety: a raw-key rotation stages the new key as
+//! `data.keyNext` before `zfs change-key`. If the process dies between the ZFS
+//! call and the Secret promotion, unlock must reconcile by trying `data.key`
+//! then `data.keyNext` and promoting whichever key ZFS accepts.
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Path};
+use axum::http::{Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use naslos_api::agent::Client as AgentClient;
+use naslos_api::metrics::Manager;
+use naslos_api::server::build_router;
+use naslos_api::shares::{Manager as SharesManager, SambaUserStore};
+use naslos_api::state::{AppState, Cidr};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+const SECRET: &str = "test-proxy-secret";
+const DATASET: &str = "tank/media";
+
+fn state_with_agent(base_url: &str) -> Arc<AppState> {
+    let agent = AgentClient::new(base_url, "token", "").unwrap();
+    Arc::new(AppState {
+        proxy_secret: SECRET.to_string(),
+        trusted_cidrs: vec![Cidr::parse("0.0.0.0/0").unwrap()],
+        audit: naslos_api::audit::AuditLog::for_test(),
+        metrics: Manager::new(),
+        talos: None,
+        agent: Some(Arc::new(agent)),
+        vmd: None,
+        vms: Arc::new(naslos_api::virt::Store::new("")),
+        shares: Mutex::new(SharesManager::new("", "/var/mnt")),
+        samba_users: Mutex::new(SambaUserStore::new("")),
+        charts: None,
+        catalog: Arc::new(naslos_api::state::CatalogHolder::new()),
+        app_manager: None,
+        app_jobs: Arc::new(naslos_api::server::app_jobs::AppJobManager::new()),
+        base_domain: String::new(),
+        providers: Arc::new(naslos_api::providers::Registry::load("")),
+        domains: Arc::new(naslos_api::certs::Store::new("")),
+        certs: None,
+        sso: None,
+        kube: None,
+        sso_domains: Vec::new(),
+        apps_namespace: "naslos-apps".to_string(),
+        ddns: None,
+        ..AppState::for_test(SECRET)
+    })
+}
+
+async fn call(
+    state: Arc<AppState>,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("X-Naslos-Proxy-Secret", SECRET)
+        .header("Remote-User", "admin")
+        .header("Remote-Groups", "naslos_admins");
+    let req = match body {
+        Some(v) => {
+            b = b.header("content-type", "application/json");
+            b.body(Body::from(v.to_string())).unwrap()
+        }
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let mut req = req;
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let resp = build_router(state).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// The console output of the mock agent's `unlock` call is captured here so the
+/// test can assert the API tried both keys.
+#[derive(Default)]
+struct UnlockLog {
+    tried: Mutex<Vec<Vec<u8>>>,
+    unlocked: AtomicBool,
+}
+
+async fn spawn_agent(log: Arc<UnlockLog>, old_key: Vec<u8>, new_key: Vec<u8>) -> String {
+    let status = {
+        let log = log.clone();
+        move |Path(_): Path<String>| {
+            let log = log.clone();
+            async move {
+                let available = log.unlocked.load(Ordering::SeqCst);
+                Json(json!({
+                    "name": DATASET,
+                    "encryption": "aes-256-gcm",
+                    "keystatus": if available { "available" } else { "unavailable" },
+                    "encryptionRoot": DATASET,
+                    "keyFormat": "raw",
+                    "mounted": false
+                }))
+            }
+        }
+    };
+    let old_key = Arc::new(old_key);
+    let new_key = Arc::new(new_key);
+    let unlock = {
+        let log = log.clone();
+        move |body: String| {
+            let log = log.clone();
+            let old_key = old_key.clone();
+            let new_key = new_key.clone();
+            async move {
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let key: Vec<u8> = parsed["key"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_u64().map(|n| n as u8))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log.tried.lock().unwrap().push(key.clone());
+                // The dataset was rewrapped to the NEW key before the crash, so
+                // only the new key unlocks it.
+                if key == *new_key {
+                    log.unlocked.store(true, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "status": "unlocked", "keystatus": "available" })),
+                    )
+                } else {
+                    let _ = old_key; // old key is deliberately rejected
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "incorrect key" })),
+                    )
+                }
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/api/v1/encryption/status/{*rest}", get(status))
+        .route("/api/v1/encryption/unlock", post(unlock));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A `kubectl` stub: returns the given Secret for any `get`, appends each
+/// `apply` stdin to `applies`, and treats `delete` as success.
+fn kubectl_stub(dir: &std::path::Path, secret_name: &str, secret: &Value) -> std::path::PathBuf {
+    let applies = dir.join("applies.jsonl");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = get ]; then\n\
+           name='{name}'\n\
+           case \"$3\" in\n\
+             \"$name\") cat <<'JSON'\n{secret}\nJSON\n               exit 0 ;;\n\
+             *) exit 1 ;;\n\
+           esac\n\
+         fi\n\
+         if [ \"$1\" = apply ]; then\n\
+           cat >> '{applies}'\n\
+           echo >> '{applies}'\n\
+           exit 0\n\
+         fi\n\
+         cat >/dev/null 2>&1\n\
+         exit 0\n",
+        name = secret_name,
+        secret = secret,
+        applies = applies.display(),
+    );
+    let path = dir.join("kubectl");
+    std::fs::write(&path, script).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+static KUBECTL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn unlock_reconciles_a_crashed_rotation_and_promotes_the_staged_key() {
+    let _guard = KUBECTL_LOCK.lock().await;
+
+    let old_key = vec![1u8; 32];
+    let new_key = vec![2u8; 32];
+    let namespace = naslos_api::dataset_encryption::keys_namespace();
+    let secret_name = naslos_api::dataset_encryption::secret_name_for_dataset(DATASET).unwrap();
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": secret_name,
+            "namespace": namespace,
+            "annotations": { "naslos.local/dataset": DATASET }
+        },
+        "type": "Opaque",
+        "data": {
+            "key": base64_encode(&old_key),
+            "keyNext": base64_encode(&new_key)
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("naslos-enc-recover-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stub = kubectl_stub(&dir, &secret_name, &secret);
+    let applies_path = dir.join("applies.jsonl");
+
+    let log = Arc::new(UnlockLog::default());
+    let base = spawn_agent(log.clone(), old_key.clone(), new_key.clone()).await;
+
+    let previous = std::env::var_os("KUBECTL_BIN");
+    std::env::set_var("KUBECTL_BIN", &stub);
+
+    let mut state = state_with_agent(&base);
+    Arc::get_mut(&mut state).unwrap().kube =
+        Some(Arc::new(naslos_api::kube::Client::new(&namespace)));
+
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/unlock",
+        Some(json!({ "name": DATASET })),
+    )
+    .await;
+
+    match previous {
+        Some(value) => std::env::set_var("KUBECTL_BIN", value),
+        None => std::env::remove_var("KUBECTL_BIN"),
+    }
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The unlock tried the stale data.key first, then the staged data.keyNext.
+    let tried = log.tried.lock().unwrap().clone();
+    assert_eq!(
+        tried.len(),
+        2,
+        "both candidate keys must be tried: {tried:?}"
+    );
+    assert_eq!(tried[0], old_key, "data.key is tried first");
+    assert_eq!(tried[1], new_key, "then data.keyNext");
+
+    // The staged key was promoted into data.key (and keyNext is gone).
+    let applies = std::fs::read_to_string(&applies_path).unwrap_or_default();
+    let promoted: Vec<Value> = applies
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let last = promoted.last().expect("a promote apply");
+    assert_eq!(last["data"]["key"], json!(base64_encode(&new_key)));
+    assert!(
+        last["data"].get("keyNext").is_none(),
+        "the promoted Secret keeps only data.key: {last}"
+    );
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[tokio::test]
+async fn rotation_refuses_an_unreconciled_staged_key() {
+    let _guard = KUBECTL_LOCK.lock().await;
+
+    let old_key = vec![3u8; 32];
+    let new_key = vec![4u8; 32];
+    let namespace = naslos_api::dataset_encryption::keys_namespace();
+    let secret_name = naslos_api::dataset_encryption::secret_name_for_dataset(DATASET).unwrap();
+    // The Secret still holds a staged keyNext from an interrupted rotation.
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": secret_name,
+            "namespace": namespace,
+            "annotations": { "naslos.local/dataset": DATASET }
+        },
+        "type": "Opaque",
+        "data": {
+            "key": base64_encode(&old_key),
+            "keyNext": base64_encode(&new_key)
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("naslos-enc-retry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stub = kubectl_stub(&dir, &secret_name, &secret);
+
+    // An agent whose dataset is available and raw-keyed.
+    let log = Arc::new(UnlockLog::default());
+    log.unlocked.store(true, Ordering::SeqCst);
+    let base = spawn_agent(log, old_key, new_key).await;
+
+    let previous = std::env::var_os("KUBECTL_BIN");
+    std::env::set_var("KUBECTL_BIN", &stub);
+
+    let mut state = state_with_agent(&base);
+    Arc::get_mut(&mut state).unwrap().kube =
+        Some(Arc::new(naslos_api::kube::Client::new(&namespace)));
+
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({ "name": DATASET, "keyformat": "raw" })),
+    )
+    .await;
+
+    match previous {
+        Some(value) => std::env::set_var("KUBECTL_BIN", value),
+        None => std::env::remove_var("KUBECTL_BIN"),
+    }
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unreconciled"),
+        "the retry must refuse over an unreconciled keyNext: {body}"
+    );
+}

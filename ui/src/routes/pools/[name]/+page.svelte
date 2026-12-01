@@ -194,6 +194,8 @@
     showDatasetModal = false;
     showZvolModal = false;
     quotasDataset = '';
+    passphraseUnlock = '';
+    rotateKey = '';
     resizeZvol = null;
     showScheduleModal = false;
     showAddDriveModal = false;
@@ -669,7 +671,7 @@
   />
 {/if}
 
-{#if rotateKey}
+{#if rotateKey && datasets.some((d) => d.name === rotateKey)}
   <RotateKeyModal
     dataset={rotateKey}
     currentFormat={datasets.find((d) => d.name === rotateKey)?.keyFormat ?? ''}
@@ -684,7 +686,7 @@
 <!-- FR-ENC-05: passphraseUnlock is set by unlockDataset(); this mount is the
      only place a passphrase-keyed dataset can be unlocked, so a refactor must
      not remove it without adding another entry point. -->
-{#if passphraseUnlock}
+{#if passphraseUnlock && datasets.some((d) => d.name === passphraseUnlock)}
   <UnlockDatasetModal
     dataset={passphraseUnlock}
     onClose={() => (passphraseUnlock = '')}

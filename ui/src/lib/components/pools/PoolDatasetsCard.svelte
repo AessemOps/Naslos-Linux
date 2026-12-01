@@ -101,14 +101,18 @@
                 >
                   Lock
                 </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  on:click={() => dispatch('rotate', ds.name)}
-                  title="Rotate the wrapping key (raw↔passphrase)"
-                >
-                  Rotate key
-                </Button>
+                {#if (!ds.encryptionRoot || ds.encryptionRoot === ds.name) && ds.keystatus === 'available'}
+                  <!-- Only an unlocked encryption root can rotate; a child that
+                       inherits an ancestor's key is refused by the API. -->
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    on:click={() => dispatch('rotate', ds.name)}
+                    title="Rotate the wrapping key (raw↔passphrase)"
+                  >
+                    Rotate key
+                  </Button>
+                {/if}
               {/if}
             {/if}
             <Button

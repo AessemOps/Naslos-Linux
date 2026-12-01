@@ -875,7 +875,14 @@ impl ZfsClient {
                     dataset,
                 ]);
                 let result = self.host_exec(ZFS_BIN, &argv).await;
-                let _ = keyfile.remove();
+                match &result {
+                    // Never leave the 0600 keyfile on tmpfs after a successful
+                    // rotation: propagate a failed removal.
+                    Ok(_) => keyfile.remove()?,
+                    Err(_) => {
+                        let _ = keyfile.remove();
+                    }
+                }
                 result
             }
             KeyMaterial::Passphrase(passphrase) => {

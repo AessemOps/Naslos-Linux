@@ -52,7 +52,7 @@
         id="unlock-passphrase"
         type="password"
         bind:value={passphrase}
-        autocomplete="current-password"
+        autocomplete="off"
         class="input w-full"
         required
       />

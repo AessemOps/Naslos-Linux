@@ -324,6 +324,58 @@ pub fn parse_key_secret(secret: &serde_json::Value, dataset: &str) -> Result<Raw
     RawKey::from_slice(&decoded)
 }
 
+/// Where a candidate key came from in a dataset-key Secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    /// `data.key` — the promoted current key.
+    Current,
+    /// `data.keyNext` — staged by an interrupted rotation. If ZFS already
+    /// applied it, this is the real current key; the next successful unlock
+    /// promotes it.
+    Next,
+}
+
+/// Every usable key in a dataset-key Secret, current first then any staged
+/// `keyNext`.
+///
+/// A raw-key rotation stages the new key as `data.keyNext` before
+/// `zfs change-key` and promotes it afterwards. If the process dies in between,
+/// the Secret keeps the old `data.key` and the new `data.keyNext`; returning
+/// both lets an unlock try the new key and recover, instead of failing on a
+/// stale `data.key`. Errors never include the encoded key.
+pub fn parse_key_secret_candidates(
+    secret: &serde_json::Value,
+    dataset: &str,
+) -> Result<Vec<(KeySource, RawKey)>, String> {
+    let annotated = secret
+        .pointer("/metadata/annotations")
+        .and_then(|a| a.get(DATASET_ANNOTATION))
+        .and_then(|v| v.as_str());
+    if annotated != Some(dataset) {
+        return Err("the dataset key Secret does not belong to this dataset".into());
+    }
+
+    let mut candidates = Vec::new();
+    for (field, source) in [("key", KeySource::Current), ("keyNext", KeySource::Next)] {
+        let Some(encoded) = secret
+            .pointer(&format!("/data/{field}"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| format!("the dataset key Secret {field} is not valid base64"))?;
+        let key = RawKey::from_slice(&decoded)
+            .map_err(|e| format!("the dataset key Secret {field} is invalid: {e}"))?;
+        candidates.push((source, key));
+    }
+    if candidates.is_empty() {
+        return Err("the dataset key Secret has no key material".into());
+    }
+    Ok(candidates)
+}
+
 /// Parse and validate the encryption shape of a dataset-create request.
 ///
 /// `Ok(None)` means the request does not ask for encryption. A malformed
@@ -631,5 +683,27 @@ mod tests {
         let first = key_secret_object_with_next("tank/media", None, &next, "naslos-keys").unwrap();
         assert!(first["data"].get("key").is_none(), "{first}");
         assert_eq!(first["data"]["keyNext"], json!(next.to_base64()));
+    }
+
+    #[test]
+    fn candidates_return_the_current_key_then_a_staged_next_key() {
+        let old = RawKey::from_slice(&[1u8; 32]).unwrap();
+        let next = RawKey::from_slice(&[2u8; 32]).unwrap();
+        let staged =
+            key_secret_object_with_next("tank/media", Some(&old), &next, "naslos-keys").unwrap();
+
+        let candidates = parse_key_secret_candidates(&staged, "tank/media").unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].0, KeySource::Current);
+        assert_eq!(candidates[0].1.as_bytes(), old.as_bytes());
+        assert_eq!(candidates[1].0, KeySource::Next);
+        assert_eq!(candidates[1].1.as_bytes(), next.as_bytes());
+
+        // The candidate parser never echoes key bytes in its errors.
+        let mut wrong = staged;
+        wrong["metadata"]["annotations"]["naslos.local/dataset"] = json!("tank/other");
+        let err = parse_key_secret_candidates(&wrong, "tank/media").unwrap_err();
+        assert!(err.contains("does not belong"), "{err}");
+        assert!(!err.contains(&old.to_base64()), "{err}");
     }
 }

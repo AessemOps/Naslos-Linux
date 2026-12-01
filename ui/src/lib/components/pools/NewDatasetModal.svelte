@@ -155,7 +155,7 @@
           id="pool-field-passphrase"
           type="password"
           bind:value={passphrase}
-          autocomplete="new-password"
+          autocomplete="off"
           class="input w-full"
         />
       </FormField>

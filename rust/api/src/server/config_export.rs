@@ -71,7 +71,7 @@ pub struct Export {
 
 /// The out-of-band backup gaps the config export always reports.
 pub const BACKUP_GAPS: &[&str] = &[
-    "encrypted dataset keys (Kubernetes Secret in the dataset-keys namespace)",
+    "encrypted dataset keys (Kubernetes Secret in the naslos-keys namespace)",
     "cloud, DDNS and domain provider credentials",
     "app values the catalog marks secret",
     "Buddy peer identity and KEK",

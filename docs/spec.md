@@ -562,10 +562,17 @@ and `zfs change-key` only rewraps an existing key.
   the dataset's `naslos-keys` Secret; a passphrase target is supplied once,
   fed to `zfs change-key` on stdin, and leaves no Secret. Rotation MUST refuse
   a non-root dataset, a locked dataset, and a missing/mismatched target key
-  material. The raw-key Secret MUST be updated so a crash during rotation is
-  recoverable: the new key is staged beside the old (`data.keyNext`) before
-  `zfs change-key` runs and promoted only after it succeeds; a failed rotation
-  restores the previous Secret. Key material MUST NOT appear in any normal API
+  material. The whole status→stage→`zfs change-key`→promote sequence for a
+  root MUST be serialized so concurrent rotations cannot desynchronise the
+  Secret from ZFS. The raw-key Secret MUST be updated so a crash during
+  rotation is recoverable: the new key is staged beside the old (`data.keyNext`)
+  before `zfs change-key` runs and promoted only after it succeeds. Because
+  `zfs change-key` may apply the new key even when the call errors or times out,
+  a failed rotation MUST keep BOTH keys (`data.key` + `data.keyNext`) rather than
+  restore/delete one it cannot prove is unused; a later unlock reconciles by
+  trying `data.key` then `data.keyNext` and promoting the one ZFS accepts, and a
+  rotation MUST refuse to restage over an unreconciled `data.keyNext` until the
+  dataset is locked+unlocked. Key material MUST NOT appear in any normal API
   response, log or error, and the passphrase path MUST NOT persist it. The
   system-config export MUST refuse to claim it is a full restore: it reports
   `fullRestore: false` and names the out-of-band `backupGaps` (encrypted
@@ -574,12 +581,15 @@ and `zfs change-key` only rewraps an existing key.
   `change_key_to_raw_uses_a_tmpfs_keyfile_and_removes_it`,
   `change_key_refuses_a_locked_dataset`,
   `change_key_refuses_a_child_that_inherits_the_root_key`,
-  `staged_rotation_secret_keeps_both_keys_and_never_claims_a_full_restore` (API),
+  `staged_rotation_secret_keeps_both_keys_and_never_claims_a_full_restore`,
+  `candidates_return_the_current_key_then_a_staged_next_key` (API),
   `change_key_to_passphrase_forwards_once_and_drops_the_stale_secret`,
   `a_passphrase_rotation_without_a_passphrase_is_refused_before_the_agent`,
   `change_key_rejects_an_unknown_keyformat_before_the_agent`, and the
   `config_export_requires_an_admin_and_emits_the_versioned_shape` refusal
-  assertions.
+  assertions. Unlock MUST classify the key format from the encryption root, not
+  the requested child, verified by
+  `unlocking_a_child_of_a_passphrase_root_uses_the_root_format`.
 - **FR-ENC-11** — The documentation MUST state the threat model: ZFS native
   encryption protects data at rest on stolen media and raw backups, not against
   a compromised node, agent, API, Secret/etcd reader, or an unlocked dataset;

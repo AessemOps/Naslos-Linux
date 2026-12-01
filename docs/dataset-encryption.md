@@ -294,13 +294,23 @@ data-moving operation, not a property change.
   - `keyformat=raw`: the API mints a fresh 32-byte key. To survive a crash
     between the ZFS call and the Secret write, the new key is first staged
     beside the old one in the dataset's Secret (`data.keyNext`), then
-    `change-key` runs, then the Secret is promoted to `data.key=new`. A failed
-    rotation restores the previous Secret (or deletes the staged one when the
-    dataset had no raw key). The new key and the old key never appear in a log,
-    error or API response.
+    `change-key` runs, then the Secret is promoted to `data.key=new`. Because
+    `zfs change-key` can apply the new key even when the call errors or times
+    out, a failed rotation keeps **both** keys (`data.key` + `data.keyNext`)
+    rather than restore/delete one it cannot prove unused; the dataset reports
+    `reconciliationRequired: true`. Unlock reconciles: it tries `data.key` then
+    `data.keyNext` and promotes whichever ZFS accepts, so a crashed rotation
+    recovers on the next unlock. A rotation refuses to restage over an
+    unreconciled `data.keyNext` until the dataset is locked and unlocked. The
+    whole sequence is serialized per root, so concurrent rotations cannot leave
+    the Secret holding a different key than ZFS uses. The new key and the old
+    key never appear in a log, error or API response.
   - `keyformat=passphrase`: the operator supplies the new passphrase once; the
     agent feeds it to `zfs change-key` on stdin (`keylocation=prompt`) and
-    writes no file. Any stale raw-key Secret for that root is deleted.
+    writes no file. Any stale raw-key Secret for that root is deleted; if that
+    delete fails the response is a `502` with `staleSecretRemoved: false` and an
+    error naming the Secret, not a clean `200`, because the no-Secret contract
+    is broken until it is removed.
 - **Key backup is the Secret backup**, not the config export. The encrypted
   dataset key lives in the `naslos-keys` namespace; back it up with the rest of
   the cluster Secrets (and the Buddy identity/KEK). The system-config export

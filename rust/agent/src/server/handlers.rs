@@ -863,7 +863,9 @@ pub async fn encryption_change_key_post(
                 &json!({
                     "status": "key rotated",
                     "name": status.name,
-                    "keyformat": status.key_format,
+                    // camelCase to match EncryptionStatus's serde rename; the
+                    // API deserializes this into `keyFormat`.
+                    "keyFormat": status.key_format,
                     "keystatus": status.keystatus
                 }),
             )
