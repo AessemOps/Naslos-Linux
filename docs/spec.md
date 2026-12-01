@@ -589,7 +589,9 @@ and `zfs change-key` only rewraps an existing key.
   `change_key_rejects_an_unknown_keyformat_before_the_agent`,
   `unlock_reconciles_a_crashed_rotation_and_promotes_the_staged_key`,
   `rotation_refuses_an_unreconciled_staged_key`,
-  `a_failed_rotation_is_reconciled_by_lock_then_unlock_and_retried`, and the
+  `a_failed_rotation_is_reconciled_by_lock_then_unlock_and_retried`,
+  `passphrase_lock_then_unlock_clears_a_stale_staged_key_and_unblocks_a_raw_rotation`,
+  `a_failed_stale_secret_delete_after_passphrase_rotation_is_a_502`, and the
   `config_export_requires_an_admin_and_emits_the_versioned_shape` refusal
   assertions. Unlock MUST classify the key format from the encryption root, not
   the requested child, verified by

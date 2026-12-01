@@ -1854,6 +1854,47 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
         {
             return write_agent_error(&e);
         }
+        // A passphrase-keyed root owns no Secret, but an interrupted raw
+        // rotation could have left one with a staged `data.keyNext`; the
+        // rotation retry guard refuses any Secret with `keyNext`, so the
+        // "lock then unlock" remedy must clear it here too.
+        if let Some(kube) = state.kube.as_ref() {
+            if let Ok(secret_name) = dataset_encryption::secret_name_for_dataset(&root) {
+                let namespace = dataset_encryption::keys_namespace();
+                match kube.get_json("secret", &secret_name, &namespace).await {
+                    Ok(Some(secret))
+                        if secret.pointer("/data/keyNext").is_some()
+                            || secret.pointer("/data/key").is_some() =>
+                    {
+                        if let Err(e) = kube.delete("secret", &secret_name, &namespace).await {
+                            tracing::error!(
+                                "unlocked passphrase dataset {} but could not delete its stale key Secret {}: {}",
+                                logsafe::field(&root),
+                                logsafe::field(&secret_name),
+                                e
+                            );
+                            return json(
+                                StatusCode::BAD_GATEWAY,
+                                serde_json::json!({
+                                    "status": "unlocked; stale Secret remains",
+                                    "name": root,
+                                    "staleSecretRemoved": false,
+                                    "error": format!("the dataset unlocked but a stale raw-key Secret for {root} could not be deleted; remove it so a later rotation is not blocked"),
+                                }),
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            "checking for a stale key Secret for {} after passphrase unlock: {}",
+                            logsafe::field(&root),
+                            e
+                        );
+                    }
+                }
+            }
+        }
     } else if let Err(resp) = unlock_root_with_candidates(&state, &client, &root).await {
         return resp;
     }
@@ -2031,9 +2072,11 @@ pub async fn datasets_change_key_post(State(state): State<Arc<AppState>>, body: 
                     // until it is removed, so report it as a partial success the
                     // operator must act on.
                     let mut stale_secret_removed = true;
+                    let mut stale_secret_name = String::new();
                     if let Some(kube) = state.kube.as_ref() {
                         if let Ok(secret_name) = dataset_encryption::secret_name_for_dataset(&root)
                         {
+                            stale_secret_name = secret_name.clone();
                             if let Err(e) = kube
                                 .delete(
                                     "secret",
@@ -2060,7 +2103,7 @@ pub async fn datasets_change_key_post(State(state): State<Arc<AppState>>, body: 
                                 "name": status.name,
                                 "keyformat": status.key_format,
                                 "staleSecretRemoved": false,
-                                "error": format!("the dataset is now passphrase-keyed but the old raw-key Secret for {root} could not be deleted; remove it manually so a later rotation does not reuse it"),
+                                "error": format!("the dataset is now passphrase-keyed but the old raw-key Secret {stale_secret_name} for {root} could not be deleted; remove it manually so a later rotation does not reuse it"),
                             }),
                         );
                     }

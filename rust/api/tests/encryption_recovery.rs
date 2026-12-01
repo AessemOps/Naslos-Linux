@@ -350,7 +350,7 @@ fn kubectl_stateful(
         "case \"$1\" in".to_string(),
         "  get)".to_string(),
         "    if [ \"$3\" = \"$sp\" ] && [ -f \"$sf\" ]; then cat \"$sf\"; exit 0; fi".to_string(),
-        "    exit 1 ;;".to_string(),
+        "    echo 'Error from server (NotFound): secret not found' 1>&2; exit 1 ;;".to_string(),
         "  apply)".to_string(),
         "    cat > \"$sf\"; exit 0 ;;".to_string(),
         "  delete)".to_string(),
@@ -543,4 +543,227 @@ async fn a_failed_rotation_is_reconciled_by_lock_then_unlock_and_retried() {
         Some(value) => std::env::set_var("KUBECTL_BIN", value),
         None => std::env::remove_var("KUBECTL_BIN"),
     }
+}
+
+/// An agent whose dataset is passphrase-keyed: unlock accepts any passphrase,
+/// lock flips to unavailable, change-key reports the requested format. Used to
+/// prove the "lock then unlock" reconcile works for a passphrase root that
+/// still holds a stale raw-key Secret from an interrupted rotation.
+async fn spawn_agent_passphrase() -> String {
+    let locked = Arc::new(AtomicBool::new(false));
+    let status = {
+        let locked = locked.clone();
+        move || {
+            let locked = locked.clone();
+            async move {
+                Json(json!({
+                    "name": DATASET, "encryption": "aes-256-gcm",
+                    "keystatus": if locked.load(Ordering::SeqCst) { "unavailable" } else { "available" },
+                    "encryptionRoot": DATASET, "keyFormat": "passphrase",
+                    "mounted": !locked.load(Ordering::SeqCst)
+                }))
+            }
+        }
+    };
+    let unlock = {
+        let locked = locked.clone();
+        move || {
+            let locked = locked.clone();
+            async move {
+                locked.store(false, Ordering::SeqCst);
+                Json(json!({ "status": "unlocked", "keystatus": "available" }))
+            }
+        }
+    };
+    let lock = {
+        let locked = locked.clone();
+        move || {
+            let locked = locked.clone();
+            async move {
+                locked.store(true, Ordering::SeqCst);
+                Json(json!({ "status": "locked", "keystatus": "unavailable" }))
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/api/v1/encryption/status/{*rest}", get(status))
+        .route("/api/v1/encryption/unlock", post(unlock))
+        .route("/api/v1/encryption/lock", post(lock))
+        .route(
+            "/api/v1/encryption/change-key",
+            post(|| async {
+                Json(json!({ "status": "key rotated", "name": DATASET, "keystatus": "available", "keyFormat": "raw" }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn passphrase_lock_then_unlock_clears_a_stale_staged_key_and_unblocks_a_raw_rotation() {
+    let _guard = KUBECTL_LOCK.lock().await;
+
+    let namespace = naslos_api::dataset_encryption::keys_namespace();
+    let secret_name = naslos_api::dataset_encryption::secret_name_for_dataset(DATASET).unwrap();
+    let dir = std::env::temp_dir().join(format!("naslos-enc-pass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret_path = dir.join("secret.json");
+    let log_path = dir.join("kubectl.log");
+    // A passphrase-keyed root that still holds a stale raw-key Secret (only
+    // data.keyNext) from an interrupted raw rotation.
+    std::fs::write(
+        &secret_path,
+        serde_json::to_string(&json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {
+                "name": secret_name, "namespace": namespace,
+                "annotations": { "naslos.local/dataset": DATASET }
+            },
+            "type": "Opaque",
+            "data": { "keyNext": base64_encode(&[9u8; 32]) }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stub = kubectl_stateful(&dir, &secret_name, &secret_path, &log_path);
+
+    let base = spawn_agent_passphrase().await;
+    let previous = std::env::var_os("KUBECTL_BIN");
+    std::env::set_var("KUBECTL_BIN", &stub);
+
+    let mut state = state_with_agent(&base);
+    Arc::get_mut(&mut state).unwrap().kube =
+        Some(Arc::new(naslos_api::kube::Client::new(&namespace)));
+
+    // A raw rotation is blocked while the stale keyNext is present.
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({ "name": DATASET, "keyformat": "raw" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unreconciled"),
+        "{body}"
+    );
+
+    // lock then unlock (passphrase) clears the stale Secret.
+    let _ = call(
+        state.clone(),
+        "POST",
+        "/api/datasets/lock",
+        Some(json!({ "name": DATASET })),
+    )
+    .await;
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/datasets/unlock",
+        Some(json!({ "name": DATASET, "passphrase": "correct horse battery staple" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !secret_path.exists(),
+        "the stale raw-key Secret must be deleted on passphrase unlock"
+    );
+
+    // The raw rotation now succeeds.
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({ "name": DATASET, "keyformat": "raw" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the raw rotation must succeed after reconcile: {body}"
+    );
+
+    match previous {
+        Some(value) => std::env::set_var("KUBECTL_BIN", value),
+        None => std::env::remove_var("KUBECTL_BIN"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_stale_secret_delete_after_passphrase_rotation_is_a_502() {
+    let _guard = KUBECTL_LOCK.lock().await;
+
+    let namespace = naslos_api::dataset_encryption::keys_namespace();
+    let secret_name = naslos_api::dataset_encryption::secret_name_for_dataset(DATASET).unwrap();
+    let dir = std::env::temp_dir().join(format!("naslos-enc-del-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret_path = dir.join("secret.json");
+    std::fs::write(
+        &secret_path,
+        serde_json::to_string(&json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": { "name": secret_name, "namespace": namespace,
+                "annotations": { "naslos.local/dataset": DATASET } },
+            "type": "Opaque",
+            "data": { "key": base64_encode(&[1u8; 32]) }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // A stub whose `delete` FAILS.
+    let del_log = dir.join("delete.log");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = get ]; then cat '{}'; exit 0; fi\nif [ \"$1\" = delete ]; then echo \"$3\" >> '{}'; exit 1; fi\ncat >/dev/null 2>&1; exit 0\n",
+        secret_path.display(),
+        del_log.display()
+    );
+    let stub = dir.join("kubectl");
+    std::fs::write(&stub, script).unwrap();
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+
+    let base = spawn_agent_passphrase().await;
+    let previous = std::env::var_os("KUBECTL_BIN");
+    std::env::set_var("KUBECTL_BIN", &stub);
+
+    let mut state = state_with_agent(&base);
+    Arc::get_mut(&mut state).unwrap().kube =
+        Some(Arc::new(naslos_api::kube::Client::new(&namespace)));
+
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({ "name": DATASET, "keyformat": "passphrase", "passphrase": "correct horse battery staple" })),
+    )
+    .await;
+
+    match previous {
+        Some(value) => std::env::set_var("KUBECTL_BIN", value),
+        None => std::env::remove_var("KUBECTL_BIN"),
+    }
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["staleSecretRemoved"], false, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&secret_name),
+        "the error must name the Secret: {body}"
+    );
+    // Exactly one delete attempt was made.
+    let attempts = std::fs::read_to_string(&del_log).unwrap_or_default();
+    assert_eq!(
+        attempts.lines().count(),
+        1,
+        "exactly one delete attempt: {attempts}"
+    );
 }
