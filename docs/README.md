@@ -47,7 +47,7 @@ order for the full picture, or jump to the topic you need.
 | [dynamic-dns.md](dynamic-dns.md) | Dynamic DNS and declarative DNS providers: provider YAML, entries, credential Secrets, drivers, egress | New |
 | [mcp.md](mcp.md) | MCP server: Streamable HTTP endpoint, scoped tokens, destructive-tool guard, audit | New |
 | [monitoring.md](monitoring.md) | Live metrics API and dashboard; node/workload measurement without Prometheus | New |
-| [reporting.md](reporting.md) | Bounded historical reporting (24 h / 7 d / 30 d, embedded append-only store, API and dashboard card, no Prometheus) | Implemented subset (`FR-RPT-05…07` `[OPEN]`) |
+| [reporting.md](reporting.md) | Bounded historical reporting (24 h / 7 d / 30 d, embedded append-only store, API and dashboard card, no Prometheus) | Implemented subset (`FR-RPT-06…07` `[OPEN]`) |
 | [notifications.md](notifications.md) | ntfy + webhook + SMTP + syslog alert channels: routing, severities, defaults, target policy | New |
 | [deployment.md](deployment.md) | Prerequisites, Make targets, Helm values walkthrough | New |
 | [installer-contract.md](installer-contract.md) | Install pack format and stable interfaces for the desktop installer (FR-INSTALL) | New |

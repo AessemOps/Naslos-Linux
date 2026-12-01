@@ -487,8 +487,72 @@ pub async fn pool_special_post(
     }
 }
 
-// ---- Datasets ------------------------------------------------------------
+#[derive(Default, Deserialize)]
+struct LogRequest {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    force: bool,
+}
 
+/// `POST /api/v1/pools/{pool}/log` — add one disk as a separate log (SLOG/ZIL)
+/// vdev (`zpool add <pool> log <disk>`, FR-STO-15).
+pub async fn pool_log_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: LogRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.add_log_vdev(&pool, &req.disk, req.force).await {
+        Ok(()) => {
+            tracing::info!("added log vdev {} to pool {}", req.disk, pool);
+            json_response(
+                StatusCode::CREATED,
+                &json!({ "status": "log vdev added", "pool": pool, "disk": req.disk }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `DELETE /api/v1/pools/{pool}/log` — remove a plain (unmirrored) log vdev.
+pub async fn pool_log_delete(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: LogRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.remove_log_vdev(&pool, &req.disk).await {
+        Ok(()) => {
+            tracing::info!("removed log vdev {} from pool {}", req.disk, pool);
+            json_response(
+                StatusCode::OK,
+                &json!({ "status": "log vdev removed", "pool": pool, "disk": req.disk }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+// ---- Datasets ------------------------------------------------------------
 pub async fn datasets_all_get(State(state): State<Arc<AppState>>) -> Response {
     let Some(zfs) = state.zfs.as_ref() else {
         return zfs_unavailable();

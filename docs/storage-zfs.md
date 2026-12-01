@@ -306,9 +306,9 @@ design:
 Both the API and the agent check these, so the guardrails hold even when the UI
 is bypassed.
 
-### Widening, spares and a special vdev
+### Widening, spares, a special vdev and a SLOG
 
-Three further topology changes are on the pool page (details and the operator
+Four further topology changes are on the pool page (details and the operator
 procedure are in [operations.md](operations.md#changing-a-pools-vdev-layout)):
 
 | Action | Command | Route |
@@ -316,6 +316,7 @@ procedure are in [operations.md](operations.md#changing-a-pools-vdev-layout)):
 | Expand a RAIDZ vdev by one disk | `zpool attach <pool> <raidzN-M> <disk>` | `POST /api/volumes/zfs/{pool}/raidz/expand` |
 | Add / remove a hot spare | `zpool add <pool> spare <disk>` / `zpool remove <pool> <disk>` | `POST` / `DELETE /api/volumes/zfs/{pool}/spares` |
 | Add a mirrored special vdev | `zpool add <pool> special mirror <d1> <d2>` | `POST /api/volumes/zfs/{pool}/special` |
+| Add / remove a separate log (SLOG) vdev | `zpool add <pool> log <disk>` / `zpool remove <pool> <log>` | `POST` / `DELETE /api/volumes/zfs/{pool}/log` |
 
 RAIDZ expansion is permanent (`zpool detach` is refused for an expanded RAIDZ
 vdev) and reflows data in the background; `zpool status`'s `expand:` block is
@@ -324,6 +325,11 @@ auto-activated**: the `siderolabs/zfs` extension ships the `zed` binary but no
 service starts it (only `ext-zfs-service`, which imports pools, runs), so a failed
 disk is replaced by hand with `zpool replace`. A special vdev must be a two-disk
 mirror and, on a RAIDZ pool, can never be removed — losing it loses the pool.
+A separate log (SLOG/ZIL) vdev absorbs synchronous writes: a pool has at most one
+`logs` group, only a plain (unmirrored) log disk can be removed from the page,
+and losing the SLOG costs write performance only, never data, because ZFS falls
+back to the main vdevs (FR-STO-15). A mirrored log is replaced with
+`zpool replace`, not removed.
 
 ### AGENT-side dataset/device endpoints
 
@@ -331,7 +337,8 @@ mirror and, on a RAIDZ pool, can never be removed — losing it loses the pool.
 - `GET/POST/PUT/DELETE /api/v1/zvols` (list `?pool=`, create, resize, destroy; FR-ZVOL)
 - `GET/POST /api/v1/pools/{pool}/devices` (list disks that are free / attach a vdev)
 - `POST /api/v1/pools/{pool}/raidz/expand`, `POST|DELETE /api/v1/pools/{pool}/spares`,
-  `POST /api/v1/pools/{pool}/special` (FR-STO-12/13/14)
+  `POST /api/v1/pools/{pool}/special`, `POST|DELETE /api/v1/pools/{pool}/log`
+  (FR-STO-12/13/14/15)
 
 ## Storage classes & app data
 

@@ -20,7 +20,7 @@
   }
 
   export let poolName = '';
-  export let mode: 'expand' | 'spare' | 'special' = 'expand';
+  export let mode: 'expand' | 'spare' | 'special' | 'log' = 'expand';
   /// The pool's top-level RAIDZ vdevs, from the health response.
   export let raidzVdevs: string[] = [];
   /// The pool's data-vdev failure tolerance (0 for a stripe).
@@ -44,7 +44,9 @@
       ? `Expand RAIDZ vdev by one disk`
       : mode === 'spare'
         ? `Add a hot spare`
-        : `Add a mirrored special vdev`;
+        : mode === 'log'
+          ? `Add a separate log (SLOG) vdev`
+          : `Add a mirrored special vdev`;
 
   async function loadDisks() {
     disksLoading = true;
@@ -103,6 +105,12 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ disk: selected[0] })
         });
+      } else if (mode === 'log') {
+        await api(`/api/volumes/zfs/${encodeURIComponent(poolName)}/log`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ disk: selected[0] })
+        });
       } else {
         await api(`/api/volumes/zfs/${encodeURIComponent(poolName)}/special`, {
           method: 'POST',
@@ -142,6 +150,14 @@
       disk fails. After a
       failure, replace the failed disk by hand with
       <code class="font-mono text-xs">zpool replace &lt;pool&gt; &lt;failed&gt; &lt;spare&gt;</code>.
+    </div>
+  {:else if mode === 'log'}
+    <div role="alert" class="callout callout-warn">
+      A separate log (SLOG/ZIL) absorbs synchronous writes. Losing it costs
+      write performance, not data: ZFS falls back to the pool's main vdevs. A
+      pool has <strong>only one</strong> logs group, and a mirrored log is
+      replaced with <code class="font-mono text-xs">zpool replace</code>, never
+      removed wholesale.
     </div>
   {:else}
     <div role="alert" class="callout callout-bad">
@@ -246,7 +262,13 @@
       variant={mode === 'special' ? 'danger' : 'primary'}
       on:click={submit}
     >
-      {mode === 'expand' ? 'Expand vdev' : mode === 'spare' ? 'Add spare' : 'Add special vdev'}
+      {mode === 'expand'
+        ? 'Expand vdev'
+        : mode === 'spare'
+          ? 'Add spare'
+          : mode === 'log'
+            ? 'Add log vdev'
+            : 'Add special vdev'}
     </Button>
   </div>
 </Modal>

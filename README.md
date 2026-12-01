@@ -44,9 +44,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   discovery of pools already on disk via `zpool import`.
 - **Grow a pool without rebuilding it.** Widen a RAIDZ vdev by one disk
   (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
-  replacement only — the extension ships `zed` but starts no ZED service), and
-  add a mirrored special (metadata) vdev with a `special_small_blocks`
-  dataset option.
+  replacement only — the extension ships `zed` but starts no ZED service), add
+  a mirrored special (metadata) vdev with a `special_small_blocks` dataset
+  option, and add or remove a separate log (SLOG/ZIL) vdev. A cache (L2ARC)
+  disk is supported at pool creation.
 - **Encryption at rest.** Raw-key ZFS native encryption is created with the
   dataset: the API generates the 32-byte key into a Secret in `naslos-keys`,
   and an administrator explicitly unlocks after boot (no auto-unlock).

@@ -415,6 +415,7 @@ async fn collect_once(state: &AppState, talos: &naslos_api::talos::TalosClient) 
                             free,
                             usage_percent,
                             health: p.health,
+                            fragmentation_percent: p.fragmentation_percent,
                         }
                     })
                     .collect(),

@@ -70,6 +70,24 @@ pub struct PoolCreateReport {
     pub repair: Vec<String>,
 }
 
+/// Parse one `zpool list` fragmentation cell into a percent.
+///
+/// `zpool list -Hp -o fragmentation` prints the exact numeric percent (`12` or
+/// `12.34`); a human-readable run may also print `12%`. `-` (and an empty cell)
+/// means ZFS cannot report fragmentation yet, so the caller keeps the field
+/// absent instead of inventing a zero (FR-RPT-05).
+pub fn parse_fragmentation(value: &str) -> Option<f64> {
+    let value = value.trim().trim_end_matches('%').trim();
+    if value.is_empty() || value == "-" {
+        return None;
+    }
+    let percent: f64 = value.parse().ok()?;
+    if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+        return None;
+    }
+    Some(percent)
+}
+
 /// The mountpoint an imported dataset must have. The pool root lives at
 /// `/var/mnt/<pool>`; every child repeats its path below the pool.
 pub fn imported_mountpoint(pool: &str, dataset: &str) -> Option<String> {
@@ -104,6 +122,12 @@ impl ZfsClient {
                 pool.disks = if disks.is_empty() { None } else { Some(disks) };
             }
         }
+        // Fragmentation is a numeric `zpool list` property; it is attached
+        // best-effort and stays `None` when ZFS cannot report it (FR-RPT-05).
+        let fragmentation = self.pool_fragmentation().await;
+        for pool in &mut pools {
+            pool.fragmentation_percent = fragmentation.get(&pool.name).copied();
+        }
         Ok(pools)
     }
 
@@ -115,6 +139,37 @@ impl ZfsClient {
             pool.disks = if disks.is_empty() { None } else { Some(disks) };
         }
         Ok(pools)
+    }
+
+    /// Per-pool `fragmentation` from `zpool list -Hp -o name,fragmentation`.
+    ///
+    /// `-p` prints the exact percent (no `%` and no display rounding), and `-`
+    /// means the pool cannot report it yet (for example an empty pool). A read
+    /// failure yields an empty map: fragmentation is display/history data and
+    /// MUST NOT be synthesized as a zero (FR-RPT-05), so a failed read simply
+    /// leaves the field absent.
+    async fn pool_fragmentation(&self) -> HashMap<String, f64> {
+        let out = match self
+            .host_exec(
+                ZPOOL_BIN,
+                &args(&["list", "-Hp", "-o", "name,fragmentation"]),
+            )
+            .await
+        {
+            Ok(out) => out,
+            Err(_) => return HashMap::new(),
+        };
+        let mut map = HashMap::new();
+        for line in out.trim().split('\n') {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() < 2 || fields[0].is_empty() {
+                continue;
+            }
+            if let Some(percent) = parse_fragmentation(fields[1]) {
+                map.insert(fields[0].to_string(), percent);
+            }
+        }
+        map
     }
 
     /// `zpool list` rows, without per-pool status.
@@ -865,11 +920,27 @@ fn split_vdev_groups(health: &mut PoolHealth) {
     // cache/logs/dedup members used to render as children of the pool row;
     // keep that shape so the page's device list does not lose them.
     let mut folded: Vec<PoolDevice> = Vec::new();
-    for dev in health.config.drain(..) {
+    for (index, dev) in health.config.drain(..).enumerate() {
+        // `config[0]` is always the pool row (the `zpool status` contract), and
+        // it keeps its name. Identify it by POSITION, not name: a pool may be
+        // named `log`/`logs`/`spares`/`special`/… (all valid pool names), and
+        // such a pool with a real matching group prints TWO rows with that
+        // name. Skipping by name would fold the real group row into `kept` and
+        // hide it, and classifying the pool row by name would move its data
+        // vdevs into the group field and let `zpool remove` target a data disk.
+        if index == 0 {
+            kept.push(dev);
+            continue;
+        }
         if dev.name.eq_ignore_ascii_case("spares") || dev.name.eq_ignore_ascii_case("spare") {
             health.spares.extend(dev.devices.unwrap_or_default());
         } else if dev.name.eq_ignore_ascii_case("special") {
             health.special = Some(dev);
+        } else if dev.name.eq_ignore_ascii_case("logs") || dev.name.eq_ignore_ascii_case("log") {
+            // The separate log (SLOG) group is exposed as its own field so the
+            // pool page can show and remove it (FR-STO-15). Its members (a
+            // plain disk or a mirror) do not render inside the data tree.
+            health.logs.extend(dev.devices.unwrap_or_default());
         } else if is_vdev_group(&dev.name) {
             folded.extend(dev.devices.unwrap_or_default());
         } else {
@@ -1249,5 +1320,21 @@ tank        1.2T   3.4T
         assert_eq!(stats.write_ops, "", "a short pool row must be ignored");
         assert_eq!(stats.read_bw, "", "a short pool row must be ignored");
         assert_eq!(stats.write_bw, "", "a short pool row must be ignored");
+    }
+
+    #[test]
+    fn fragmentation_is_parsed_exactly_and_never_invented() {
+        // `-p` prints the exact numeric percent; a human run may add `%`.
+        assert_eq!(parse_fragmentation("12.5"), Some(12.5));
+        assert_eq!(parse_fragmentation("12.500000"), Some(12.5));
+        assert_eq!(parse_fragmentation("0"), Some(0.0));
+        assert_eq!(parse_fragmentation("100"), Some(100.0));
+        assert_eq!(parse_fragmentation("7%"), Some(7.0));
+        // `zpool` prints `-` when the pool cannot report it yet: absent, not 0.
+        assert_eq!(parse_fragmentation("-"), None);
+        assert_eq!(parse_fragmentation(""), None);
+        assert_eq!(parse_fragmentation("n/a"), None);
+        assert_eq!(parse_fragmentation("150"), None);
+        assert_eq!(parse_fragmentation("-1"), None);
     }
 }

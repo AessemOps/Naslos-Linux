@@ -143,6 +143,14 @@ pub struct PoolMetrics {
     #[serde(rename = "usagePercent")]
     pub usage_percent: f64,
     pub health: String,
+    /// Exact pool fragmentation percent from `zpool list -p -o fragmentation`.
+    /// Absent when the agent could not read it; never synthesized (FR-RPT-05).
+    #[serde(
+        default,
+        rename = "fragmentationPercent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fragmentation_percent: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -245,7 +253,9 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_zfs_size, CpuCore, CpuMetrics, Manager, MemoryMetrics, SystemMetrics};
+    use super::{
+        parse_zfs_size, CpuCore, CpuMetrics, Manager, MemoryMetrics, PoolMetrics, SystemMetrics,
+    };
 
     #[test]
     fn dashboard_cpu_carries_temperature_and_per_core() {
@@ -309,5 +319,31 @@ mod tests {
         );
         assert_eq!(parse_zfs_size("123"), Some(123));
         assert_eq!(parse_zfs_size("-"), None);
+    }
+
+    #[test]
+    fn pool_fragmentation_is_absent_when_unknown() {
+        // FR-RPT-05: absent, never a synthesized zero or an explicit null.
+        let pool = PoolMetrics {
+            name: "tank".into(),
+            size: 1_000,
+            alloc: 400,
+            free: 600,
+            usage_percent: 40.0,
+            health: "ONLINE".into(),
+            fragmentation_percent: None,
+        };
+        let json = serde_json::to_value(&pool).unwrap();
+        assert!(
+            json.get("fragmentationPercent").is_none(),
+            "{json} must omit the field, not send null"
+        );
+
+        let pool = PoolMetrics {
+            fragmentation_percent: Some(12.5),
+            ..pool
+        };
+        let json = serde_json::to_value(&pool).unwrap();
+        assert_eq!(json["fragmentationPercent"], 12.5);
     }
 }

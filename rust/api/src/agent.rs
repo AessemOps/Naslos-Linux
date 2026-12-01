@@ -68,6 +68,10 @@ pub struct Pool {
     pub disks: Vec<String>,
     #[serde(default)]
     pub mountpoint: String,
+    /// Exact pool fragmentation percent (`zpool list -p -o fragmentation`);
+    /// absent when ZFS cannot report it, never synthesized (FR-RPT-05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragmentation_percent: Option<f64>,
 }
 
 /// `POST /api/v1/pools` request.
@@ -228,6 +232,9 @@ pub struct PoolHealth {
     /// The pool's hot spares, each with its `AVAIL`/`INUSE` state (FR-STO-13).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spares: Vec<PoolDevice>,
+    /// The pool's separate log (SLOG/ZIL) vdevs (FR-STO-15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<PoolDevice>,
 }
 
 /// The `expand:` block of `zpool status` (mirrors the agent's `PoolExpand`).
@@ -733,6 +740,33 @@ impl Client {
             self.mutation_request(
                 reqwest::Method::DELETE,
                 &format!("/api/v1/pools/{pool}/spares"),
+            )
+            .json(&serde_json::json!({ "disk": disk })),
+        )
+        .await
+    }
+
+    /// Add one disk as a separate log (SLOG/ZIL) vdev
+    /// (`zpool add <pool> log <disk>`, FR-STO-15).
+    pub async fn add_pool_log(
+        &self,
+        pool: &str,
+        disk: &str,
+        force: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(reqwest::Method::POST, &format!("/api/v1/pools/{pool}/log"))
+                .json(&serde_json::json!({ "disk": disk, "force": force })),
+        )
+        .await
+    }
+
+    /// Remove a plain log vdev (`zpool remove <pool> <log>`, FR-STO-15).
+    pub async fn remove_pool_log(&self, pool: &str, disk: &str) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::DELETE,
+                &format!("/api/v1/pools/{pool}/log"),
             )
             .json(&serde_json::json!({ "disk": disk })),
         )

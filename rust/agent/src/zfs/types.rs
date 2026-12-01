@@ -21,6 +21,11 @@ pub struct Pool {
     pub disks: Option<Vec<String>>,
     #[serde(default)]
     pub mountpoint: String,
+    /// `zpool list -Hp -o fragmentation`, when the pool reports it. `None` when
+    /// the agent could not read it or `zpool` printed `-`; never a synthesized
+    /// zero (FR-RPT-05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragmentation_percent: Option<f64>,
 }
 
 /// A ZFS dataset.
@@ -145,6 +150,11 @@ pub struct PoolHealth {
     /// `AVAIL`/`INUSE` state. Empty when the pool has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spares: Vec<PoolDevice>,
+    /// The pool's separate log (SLOG/ZIL) vdevs, each a top-level member of the
+    /// `logs` group (a plain disk or a `mirror-N`). Empty when the pool has
+    /// none (FR-STO-15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<PoolDevice>,
 }
 
 /// The `expand:` block of `zpool status` (OpenZFS RAIDZ expansion).

@@ -1119,6 +1119,131 @@ pub async fn pool_special_post(
     }
 }
 
+/// Normalize a log member the caller named into an absolute `/dev` path.
+///
+/// The health response prints a log member by its label: a bare node (`sdf`)
+/// for a created pool, `/dev/disk/by-id/...` for an imported one. A bare name
+/// is only a single safe component (no `/`, no traversal); anything else must
+/// already be an absolute `/dev/...` path.
+fn normalize_member_path(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with("/dev/") {
+        return Some(raw.to_string());
+    }
+    let safe = !raw.contains('/')
+        && !raw.contains('\\')
+        && raw != "."
+        && raw != ".."
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if safe {
+        Some(format!("/dev/{raw}"))
+    } else {
+        None
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct LogBody {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST /api/volumes/zfs/{pool}/log` — add one whole disk as a separate log
+/// (SLOG/ZIL) vdev (FR-STO-15).
+///
+/// A pool has at most one `logs` group; the agent refuses a second one. The
+/// disk must be an absolute `/dev` path, and a RAIDZ expansion in flight is a
+/// `409`.
+pub async fn pool_log_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: LogBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let disk = req.disk.trim().to_string();
+    if !disk.starts_with("/dev/") {
+        return bad_request(&format!(
+            "disk {disk:?} must be an absolute path under /dev"
+        ));
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    if let Err(resp) = ensure_pool_idle(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.add_pool_log(&pool, &disk, req.force).await {
+        Ok(()) => {
+            tracing::info!(
+                "added log vdev {} to pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::CREATED,
+                serde_json::json!({ "status": "log vdev added", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `DELETE /api/volumes/zfs/{pool}/log?disk=<path>` — remove a plain log vdev
+/// (FR-STO-15). A non-log disk and a whole `mirror-N` log group are refused.
+pub async fn pool_log_delete(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    // The health endpoint reports a log member by the name its label stores: a
+    // bare node (`sdf`) for a created pool, a `/dev/...` path for an imported
+    // one. Accept either, prefixing `/dev/` for a bare node, so the page can
+    // remove the member `zpool status` printed.
+    let raw = query.get("disk").map(|d| d.trim()).unwrap_or_default();
+    let disk = normalize_member_path(raw);
+    let Some(disk) = disk else {
+        return bad_request("a log disk path under /dev (or a bare device name) is required");
+    };
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.remove_pool_log(&pool, &disk).await {
+        Ok(()) => {
+            tracing::info!(
+                "removed log vdev {} from pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "log vdev removed", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
 async fn validate_add_disks(
     state: &AppState,
     topology: &str,

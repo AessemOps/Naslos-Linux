@@ -420,7 +420,7 @@ SATA/NVMe disk should report a health status; a virtio disk will not.
 
 ## Changing a pool's vdev layout
 
-The pool page (`/pools/<name>`) offers three topology changes beyond "Add
+The pool page (`/pools/<name>`) offers four topology changes beyond "Add
 Drive". Each starts from the page header and states its consequences before it
 runs; all of them are refused while a scrub or resilver is running.
 
@@ -478,6 +478,25 @@ metadata a single point of failure.
   two-disk mirror tolerates fewer failures than the data.
 - Set the block threshold per dataset with `special_small_blocks` (for example
   `32K`) when creating a dataset; `0`/`none` disables it.
+
+### Separate log (SLOG / ZIL) vdev
+
+`zpool add <pool> log <disk>` moves the ZFS Intent Log (the write cache for
+synchronous writes) onto its own fast device; `zpool remove <pool> <log>`
+removes a plain log device again. This is **not L2ARC** — a cache (L2ARC) disk is
+already supported at pool creation and is a separate `cache` vdev.
+
+- A pool has **exactly one** `logs` group; a second add is refused. Only a
+  plain, unmirrored log disk can be removed from the page. A mirrored log is
+  replaced member-by-member with `zpool replace`, never removed wholesale.
+- **Losing the SLOG costs write performance, not data.** ZFS falls back to the
+  pool's main vdevs if the log device fails; the pool page says this before the
+  button. It still writes to the disk: the same whole-disk, ownership and
+  mount guards as "Add Drive" apply, and the operation is refused while a RAIDZ
+  expansion or a scrub/resilver runs.
+- Removal is refused while a scan is in flight, and a device that is not a
+  top-level `logs` member is refused, so this route can never pull out a data
+  vdev.
 
 ## Troubleshooting
 
