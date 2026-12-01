@@ -1401,11 +1401,9 @@ async fn a_passphrase_create_without_a_passphrase_is_refused_before_the_agent() 
 }
 
 #[tokio::test]
-async fn change_key_to_passphrase_forwards_once_and_drops_the_stale_secret() {
+async fn change_key_to_passphrase_forwards_exactly_once() {
     let (base, requests) = spawn_encryption_recorder().await;
-    let mut state = state_with_agent(&base);
-    // No passphrase rotation touches a Secret; no kube client is needed.
-    Arc::get_mut(&mut state).expect("fresh state").kube = None;
+    let state = state_with_agent(&base);
 
     let (status, body) = call(
         state,
@@ -1424,11 +1422,52 @@ async fn change_key_to_passphrase_forwards_once_and_drops_the_stale_secret() {
     assert!(!body.to_string().contains("correct horse"), "{body}");
 
     let recorded = requests.lock().unwrap().clone();
-    let rotate = recorded
+    let rotations: Vec<&String> = recorded
         .iter()
-        .find(|line| line.starts_with("POST /api/v1/encryption/change-key"))
-        .expect("the rotation reached the agent");
-    assert!(rotate.contains("\"keyformat\":\"passphrase\""), "{rotate}");
+        .filter(|line| line.starts_with("POST /api/v1/encryption/change-key"))
+        .collect();
+    assert_eq!(
+        rotations.len(),
+        1,
+        "exactly one rotation must be sent: {recorded:?}"
+    );
+    assert!(
+        rotations[0].contains("\"keyformat\":\"passphrase\""),
+        "{}",
+        rotations[0]
+    );
+}
+
+#[tokio::test]
+async fn a_passphrase_sent_with_a_raw_rotation_is_refused_before_the_agent() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let state = state_with_agent(&base);
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({
+            "name": "tank/media", "keyformat": "raw",
+            "passphrase": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keyformat=passphrase"),
+        "{body}"
+    );
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/encryption/change-key")),
+        "no rotation must reach the agent"
+    );
 }
 
 #[tokio::test]

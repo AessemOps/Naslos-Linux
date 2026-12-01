@@ -332,3 +332,215 @@ async fn rotation_refuses_an_unreconciled_staged_key() {
         "the retry must refuse over an unreconciled keyNext: {body}"
     );
 }
+
+/// A stateful `kubectl` stub: the Secret at `secret_path` (JSON) is returned by
+/// `get`, replaced by any `apply` stdin, and removed by `delete`; every
+/// subcommand is appended to `log_path`.
+fn kubectl_stateful(
+    dir: &std::path::Path,
+    secret_name: &str,
+    secret_path: &std::path::Path,
+    log_path: &std::path::Path,
+) -> std::path::PathBuf {
+    let lines = [
+        "#!/bin/sh".to_string(),
+        format!("echo \"$1\" >> '{}'", log_path.display()),
+        format!("sp='{}'", secret_name),
+        format!("sf='{}'", secret_path.display()),
+        "case \"$1\" in".to_string(),
+        "  get)".to_string(),
+        "    if [ \"$3\" = \"$sp\" ] && [ -f \"$sf\" ]; then cat \"$sf\"; exit 0; fi".to_string(),
+        "    exit 1 ;;".to_string(),
+        "  apply)".to_string(),
+        "    cat > \"$sf\"; exit 0 ;;".to_string(),
+        "  delete)".to_string(),
+        "    rm -f \"$sf\"; exit 0 ;;".to_string(),
+        "  *)".to_string(),
+        "    cat >/dev/null 2>&1; exit 0 ;;".to_string(),
+        "esac".to_string(),
+    ];
+    let script = lines.join("\n") + "\n";
+    let path = dir.join("kubectl");
+    std::fs::write(&path, script).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+/// An agent that reports an available raw-keyed dataset, unlocks only
+/// `live_key`, accepts `lock`/`change-key`, and records every key it is offered.
+/// `locked` flips to true on lock and false on unlock so the reconcile path
+/// (which only runs when not already available) is exercised.
+async fn spawn_agent_live(live_key: Vec<u8>, unlock_log: Arc<UnlockLog>) -> String {
+    let locked = Arc::new(AtomicBool::new(false));
+    let status = {
+        let locked = locked.clone();
+        move || {
+            let locked = locked.clone();
+            async move {
+                Json(json!({
+                    "name": DATASET, "encryption": "aes-256-gcm",
+                    "keystatus": if locked.load(Ordering::SeqCst) { "unavailable" } else { "available" },
+                    "encryptionRoot": DATASET, "keyFormat": "raw", "mounted": !locked.load(Ordering::SeqCst)
+                }))
+            }
+        }
+    };
+    let live = Arc::new(live_key);
+    let unlock = {
+        let unlock_log = unlock_log.clone();
+        let locked = locked.clone();
+        move |body: String| {
+            let unlock_log = unlock_log.clone();
+            let live = live.clone();
+            let locked = locked.clone();
+            async move {
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let key: Vec<u8> = parsed["key"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_u64().map(|n| n as u8))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                unlock_log.tried.lock().unwrap().push(key.clone());
+                if key == *live {
+                    locked.store(false, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "status": "unlocked", "keystatus": "available" })),
+                    )
+                } else {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "incorrect key" })),
+                    )
+                }
+            }
+        }
+    };
+    let lock = {
+        let locked = locked.clone();
+        move || {
+            let locked = locked.clone();
+            async move {
+                locked.store(true, Ordering::SeqCst);
+                Json(json!({ "status": "locked", "keystatus": "unavailable" }))
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/api/v1/encryption/status/{*rest}", get(status))
+        .route("/api/v1/encryption/unlock", post(unlock))
+        .route("/api/v1/encryption/lock", post(lock))
+        .route(
+            "/api/v1/encryption/change-key",
+            post(|| async {
+                Json(json!({ "status": "key rotated", "name": DATASET, "keystatus": "available", "keyFormat": "raw" }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_failed_rotation_is_reconciled_by_lock_then_unlock_and_retried() {
+    let _guard = KUBECTL_LOCK.lock().await;
+
+    // The rotation never applied: the CURRENT (old) key is still live and the
+    // staged keyNext is dead.
+    let old_key = vec![5u8; 32];
+    let new_key = vec![6u8; 32];
+    let namespace = naslos_api::dataset_encryption::keys_namespace();
+    let secret_name = naslos_api::dataset_encryption::secret_name_for_dataset(DATASET).unwrap();
+    let dir = std::env::temp_dir().join(format!("naslos-enc-retry-ok-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret_path = dir.join("secret.json");
+    let log_path = dir.join("kubectl.log");
+    std::fs::write(
+        &secret_path,
+        serde_json::to_string(&json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {
+                "name": secret_name, "namespace": namespace,
+                "annotations": { "naslos.local/dataset": DATASET }
+            },
+            "type": "Opaque",
+            "data": { "key": base64_encode(&old_key), "keyNext": base64_encode(&new_key) }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stub = kubectl_stateful(&dir, &secret_name, &secret_path, &log_path);
+
+    let unlock_log = Arc::new(UnlockLog::default());
+    let base = spawn_agent_live(old_key.clone(), unlock_log.clone()).await;
+
+    let previous = std::env::var_os("KUBECTL_BIN");
+    std::env::set_var("KUBECTL_BIN", &stub);
+
+    let mut state = state_with_agent(&base);
+    Arc::get_mut(&mut state).unwrap().kube =
+        Some(Arc::new(naslos_api::kube::Client::new(&namespace)));
+
+    // 1) A retry now is refused (unreconciled keyNext).
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({ "name": DATASET, "keyformat": "raw" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // 2) lock then unlock reconciles: the current key wins and keyNext is
+    //    cleared from the Secret.
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/datasets/lock",
+        Some(json!({ "name": DATASET })),
+    )
+    .await;
+    // lock may succeed or be refused while mounted; the reconciliation happens
+    // on unlock regardless.
+    let _ = (status, body);
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/datasets/unlock",
+        Some(json!({ "name": DATASET })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let promoted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&secret_path).unwrap()).unwrap();
+    assert!(
+        promoted["data"].get("keyNext").is_none(),
+        "unlock must clear the stale keyNext: {promoted}"
+    );
+    assert_eq!(promoted["data"]["key"], json!(base64_encode(&old_key)));
+
+    // 3) The retry now succeeds.
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets/change-key",
+        Some(json!({ "name": DATASET, "keyformat": "raw" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the retry must succeed after reconcile: {body}"
+    );
+
+    match previous {
+        Some(value) => std::env::set_var("KUBECTL_BIN", value),
+        None => std::env::remove_var("KUBECTL_BIN"),
+    }
+}

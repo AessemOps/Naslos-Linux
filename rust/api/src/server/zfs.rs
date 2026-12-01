@@ -1693,26 +1693,52 @@ async fn unlock_root_with_candidates(
     root: &str,
 ) -> Result<(), Response> {
     let candidates = read_dataset_key_candidates(state, root).await?;
+    // Whether a staged `keyNext` was present, so we know to clean it up when the
+    // current key wins (an interrupted rotation that never applied).
+    let had_staged = candidates
+        .iter()
+        .any(|(source, _)| *source == dataset_encryption::KeySource::Next);
     let mut last_error: Option<Response> = None;
     for (source, key) in candidates {
         match client.unlock_dataset(root, key.as_bytes()).await {
             Ok(()) => {
-                if source == dataset_encryption::KeySource::Next {
-                    // The staged key was the one ZFS uses: promote it so the
-                    // Secret and ZFS agree again.
-                    if let Some(kube) = state.kube.as_ref() {
-                        let namespace = dataset_encryption::keys_namespace();
-                        if let Ok(object) =
-                            dataset_encryption::key_secret_object(root, &key, &namespace)
-                        {
-                            if let Err(e) = kube.apply(&object).await {
-                                tracing::warn!(
-                                    "unlocked {} with its staged key but could not promote the Secret: {}",
-                                    logsafe::field(root),
-                                    e
-                                );
+                if let Some(kube) = state.kube.as_ref() {
+                    let namespace = dataset_encryption::keys_namespace();
+                    match source {
+                        // The staged key was the one ZFS uses: promote it so the
+                        // Secret and ZFS agree again.
+                        dataset_encryption::KeySource::Next => {
+                            if let Ok(object) =
+                                dataset_encryption::key_secret_object(root, &key, &namespace)
+                            {
+                                if let Err(e) = kube.apply(&object).await {
+                                    tracing::warn!(
+                                        "unlocked {} with its staged key but could not promote the Secret: {}",
+                                        logsafe::field(root),
+                                        e
+                                    );
+                                }
                             }
                         }
+                        // The current key works and a staged key was left over:
+                        // the interrupted rotation never applied, so the staged
+                        // key is dead. Rewrite the Secret from the current key to
+                        // clear `data.keyNext`; otherwise the retry guard would
+                        // block every future rotation permanently.
+                        dataset_encryption::KeySource::Current if had_staged => {
+                            if let Ok(object) =
+                                dataset_encryption::key_secret_object(root, &key, &namespace)
+                            {
+                                if let Err(e) = kube.apply(&object).await {
+                                    tracing::warn!(
+                                        "unlocked {} but could not clear its stale staged key: {}",
+                                        logsafe::field(root),
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        dataset_encryption::KeySource::Current => {}
                     }
                 }
                 return Ok(());
@@ -1977,7 +2003,16 @@ pub async fn datasets_change_key_post(State(state): State<Arc<AppState>>, body: 
     }
 
     match req.keyformat.trim() {
-        "raw" => rotate_key_to_raw(&state, &client, &root).await,
+        "raw" => {
+            // Fail closed: a passphrase supplied for a raw rotation would be
+            // silently discarded, contradicting the operator's intent.
+            if req.passphrase.as_deref().is_some_and(|p| !p.is_empty()) {
+                return bad_request(
+                    "a passphrase is only accepted for a keyformat=passphrase rotation",
+                );
+            }
+            rotate_key_to_raw(&state, &client, &root).await
+        }
         "passphrase" => {
             let Some(passphrase) = req.passphrase.as_deref().filter(|p| !p.is_empty()) else {
                 return bad_request("a passphrase key rotation needs the new passphrase");
@@ -2099,7 +2134,7 @@ async fn rotate_key_to_raw(
             return json(
                 StatusCode::CONFLICT,
                 serde_json::json!({
-                    "error": format!("the key Secret for {root} holds an unreconciled staged key (data.keyNext) from an interrupted rotation; lock and unlock the dataset to reconcile it, then retry the rotation")
+                    "error": format!("the key Secret for {root} holds an unreconciled staged key (data.keyNext) from an interrupted rotation; run lock then unlock on the dataset, which reconciles it (the working key is promoted and data.keyNext is cleared), then retry the rotation")
                 }),
             );
         }

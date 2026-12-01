@@ -1,10 +1,13 @@
 # Dataset encryption at rest (FR-ENC)
 
 **Status:** raw-key custody, encrypted dataset create, `keystatus`, explicit
-unlock and lock, passphrase-keyed datasets (create + unlock over stdin) and
-encrypted (raw) replication are implemented (FR-ENC-01/02/03/04/05/06/07).
-Raw Buddy sends, live consumer refusal, key rotation/export and migration
-tooling remain `[OPEN]`. The normative requirements and their markers are in
+unlock and lock, passphrase-keyed datasets (create + unlock over stdin), key
+rotation (`zfs change-key`, raw↔passphrase) and a config export that refuses to
+claim a full restore, and encrypted (raw) replication are implemented
+(FR-ENC-01/02/03/04/05/06/07/10). Key backup is the documented Secret-backup
+path; the config export reports `fullRestore:false` with the `backupGaps`.
+Raw Buddy sends, live consumer refusal (FR-ENC-08/09) and migration tooling
+(FR-ENC-01) remain `[OPEN]`. The normative requirements and their markers are in
 [spec.md](spec.md#312-dataset-encryption-at-rest-fr-enc).
 
 This document records the decision the parity backlog asked for (key custody for
