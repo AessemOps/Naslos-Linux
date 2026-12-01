@@ -681,6 +681,9 @@
   />
 {/if}
 
+<!-- FR-ENC-05: passphraseUnlock is set by unlockDataset(); this mount is the
+     only place a passphrase-keyed dataset can be unlocked, so a refactor must
+     not remove it without adding another entry point. -->
 {#if passphraseUnlock}
   <UnlockDatasetModal
     dataset={passphraseUnlock}

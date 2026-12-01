@@ -1466,3 +1466,52 @@ async fn change_key_rejects_an_unknown_keyformat_before_the_agent() {
         "no rotation must reach the agent"
     );
 }
+
+#[tokio::test]
+async fn a_passphrase_on_a_non_passphrase_create_is_refused_before_the_agent() {
+    let (base, requests) = spawn_encryption_recorder().await;
+    let state = state_with_agent(&base);
+
+    // Raw-key plan with a stray passphrase.
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/datasets",
+        Some(json!({
+            "pool": "tank", "name": "media",
+            "options": { "encryption": "on", "keyformat": "raw" },
+            "passphrase": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keyformat=passphrase"),
+        "{body}"
+    );
+
+    // An unencrypted create with a stray passphrase.
+    let (status, body) = call(
+        state,
+        "POST",
+        "/api/datasets",
+        Some(json!({
+            "pool": "tank", "name": "media",
+            "options": {},
+            "passphrase": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("POST /api/v1/datasets/tank")),
+        "no create must reach the agent"
+    );
+}

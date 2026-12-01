@@ -199,10 +199,17 @@ impl Drop for ZeroizingBytes {
 
 /// The bytes `zfs` reads as one line of key material on stdin.
 ///
-/// With a non-TTY stdin ZFS takes exactly one line of key material (the
-/// "re-enter to confirm" prompt only exists on the interactive, `isatty`
-/// path), so the passphrase is followed by a single `\n`; it is validated to
-/// contain no other line break first. The buffer is zeroised on drop.
+/// With a non-TTY stdin ZFS takes **exactly one line** of key material and does
+/// not prompt again: `get_key_material` only calls the interactive
+/// `get_key_interactive` (which asks to re-enter the key) when
+/// `isatty(stdin)`; otherwise it reads one line via `get_key_material_stream`.
+/// This was verified empirically against zfs 2.4.4 with a piped stdin:
+/// `printf 'passphrase\n' | zfs create … keylocation=prompt` then
+/// `printf 'passphrase\n' | zfs load-key` both succeed. So the passphrase is
+/// followed by a single `\n`; do not "fix" this by writing two lines. The
+/// passphrase is validated to contain no other line break first, and the
+/// buffer is zeroised on drop. Pinned by
+/// `passphrase_create_writes_exactly_one_stdin_line`.
 fn passphrase_line(passphrase: &[u8]) -> ZeroizingBytes {
     let mut line = Vec::with_capacity(passphrase.len() + 1);
     line.extend_from_slice(passphrase);
@@ -1043,6 +1050,25 @@ mod tests {
             assert!(validate_passphrase(bad).is_err(), "{bad:?}");
         }
         assert!(validate_passphrase(&vec![b'a'; MAX_PASSPHRASE_LEN + 1]).is_err());
+    }
+
+    #[test]
+    fn passphrase_create_writes_exactly_one_stdin_line() {
+        // Non-TTY `zfs` reads one line and does not prompt to confirm, so the
+        // pipe must carry exactly `<passphrase>\n` and nothing more.
+        let line = passphrase_line(b"correct horse battery staple");
+        let bytes = line.as_slice();
+        assert_eq!(
+            bytes.last(),
+            Some(&b'\n'),
+            "the line must end in one newline"
+        );
+        assert_eq!(
+            bytes.iter().filter(|b| **b == b'\n').count(),
+            1,
+            "exactly one newline, never a second confirmation line"
+        );
+        assert_eq!(&bytes[..bytes.len() - 1], b"correct horse battery staple");
     }
 
     #[test]

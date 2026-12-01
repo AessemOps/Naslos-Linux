@@ -494,11 +494,13 @@ and `zfs change-key` only rewraps an existing key.
   an error, and MUST be supplied once over the authenticated API→agent channel.
   Unlock after boot re-prompts for the passphrase; there is no automatic
   unlock. A lost passphrase is unrecoverable. The UI MUST state both facts.
-  Verified by `passphrase_create_feeds_stdin_and_never_argv`,
+  A passphrase supplied for a non-passphrase create MUST be refused, never
+  silently dropped. Verified by `passphrase_create_feeds_stdin_and_never_argv`,
   `passphrase_unlock_feeds_stdin_and_never_argv`,
   `a_raw_key_cannot_unlock_a_passphrase_dataset`,
-  `a_short_passphrase_is_refused_before_any_zfs_call` (agent) and
-  `passphrases_are_single_line_and_within_bounds` (both crates).
+  `a_short_passphrase_is_refused_before_any_zfs_call` (agent),
+  `passphrases_are_single_line_and_within_bounds` (both crates) and
+  `a_passphrase_on_a_non_passphrase_create_is_refused_before_the_agent` (API).
 - **FR-ENC-06** — Create atomicity: the key Secret MUST exist before the
   dataset is created, and a create MUST verify the exact dataset's
   `encryption`, `encryptionroot` and `keystatus=available` rather than trusting

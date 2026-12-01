@@ -1357,6 +1357,17 @@ pub async fn datasets_post(State(state): State<Arc<AppState>>, body: Body) -> Re
         Ok(plan) => plan,
         Err(e) => return bad_request(&e),
     };
+    // Fail closed on stray secret material: a passphrase is only meaningful for
+    // a passphrase-keyed create. Silently dropping it for a raw-key or
+    // unencrypted create would hide a client bug and discard the operator's
+    // input.
+    if req.passphrase.as_deref().is_some_and(|p| !p.is_empty())
+        && plan.as_ref().map(|p| p.key_format) != Some(KeyFormat::Passphrase)
+    {
+        return bad_request(
+            "a passphrase is only accepted for a keyformat=passphrase encrypted dataset",
+        );
+    }
     let full = format!("{}/{}", req.pool, req.name);
     // Hold this for the whole check → Secret → create sequence. The agent
     // locks the same name too, so a destroy cannot race the create.
