@@ -1826,6 +1826,11 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
     } else {
         status.encryption_root.clone()
     };
+    // Hold the same per-root lock rotation takes, so the passphrase-unlock
+    // Secret cleanup cannot delete a key a concurrent `change-key` just
+    // promoted (which would leave the dataset unrecoverable after reboot). A
+    // concurrent rotation queues behind this unlock.
+    let _unlock_guard = lock_dataset(&root).await;
     // Classify by the encryption ROOT, not the requested (possibly child)
     // dataset: `zfs get keyformat` on a child that inherits an ancestor's key
     // reports no key format, so a passphrase root unlocked through a child
