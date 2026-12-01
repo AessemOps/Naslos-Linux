@@ -548,7 +548,8 @@ async fn migrate_dataset_acltype_recursive_uses_the_recursive_scope() {
         "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
         "acltype\tposix\nxattr\tsa\n", // zfs get (before)
         "",                            // zfs snapshot -r
-        "tank/media\ntank/media/photos\ntank/media/photos/2026\n", // zfs list -r (descendants)
+        // zfs list -t snapshot -r: the captured set is read back from here.
+        "tank/media@pre-acltype\ntank/media/photos@pre-acltype\ntank/media/photos/2026@pre-acltype\ntank/media/other@later\n",
         "",                            // zfs set -r
         "acltype\toff\nxattr\tsa\n",   // zfs get (after)
     ]));
@@ -576,7 +577,9 @@ async fn migrate_dataset_acltype_recursive_uses_the_recursive_scope() {
         "{calls:?}"
     );
     // A recursive rollback restores each snapshotted dataset individually, and
-    // the response names them (rollback does not recurse by itself).
+    // the response names them (rollback does not recurse by itself). The set is
+    // derived from the snapshot listing, so `tank/media/other` — which carries a
+    // different snapshot — is not included.
     assert_eq!(
         result.descendants,
         vec!["tank/media/photos", "tank/media/photos/2026"]
@@ -637,4 +640,36 @@ async fn migrate_dataset_acltype_refuses_nfsv4_and_a_no_op() {
             "{target}: a refused migration must not set a property"
         );
     }
+}
+
+/// A recursive migration aborts before `zfs set -r` when the snapshotted set
+/// cannot be enumerated, rather than emitting a base-only rollback (FR-ACL-08).
+#[tokio::test]
+async fn migrate_dataset_acltype_aborts_when_the_snapshot_set_is_unknown() {
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("var/mnt/tank/media")).unwrap();
+    let zfs_runner = Arc::new(common::FakeRunner::new(&[
+        "tank\t/var/mnt/tank\ton\ntank/media\t/var/mnt/tank/media\ton\n",
+        "acltype\tposix\nxattr\tsa\n", // zfs get (before)
+        "",                            // zfs snapshot -r
+        "ERR:list failed",             // zfs list -t snapshot -r
+    ]));
+    let c = SharesClient::new(root.path()).with_runner(zfs_runner.clone());
+
+    let err = c
+        .migrate_dataset_acltype("/var/mnt/tank/media", "off", true, "pre-acltype")
+        .await
+        .expect_err("must abort");
+    assert!(err.contains("rollback set"), "{err}");
+    assert!(
+        !zfs_runner
+            .calls()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.contains("zfs set -r acltype")),
+        "the migration must not re-type the tree without a known rollback set"
+    );
 }

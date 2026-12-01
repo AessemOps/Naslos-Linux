@@ -824,8 +824,11 @@ impl SharesClient {
 
         // Capture the pre-migration ACLs in a snapshot so the rollback restores
         // exactly what existed, not a re-typed approximation. A recursive
-        // migration snapshots the whole tree (`-r`) and records which datasets
-        // it captured, because `zfs rollback -r` restores only one dataset.
+        // migration snapshots the whole tree (`-r`), then reads the captured
+        // set back from the snapshot list so the rollback names exactly the
+        // datasets that carry `@<snapshot>` — a fresh live listing could miss a
+        // dataset created after the snapshot (whose rollback target would not
+        // exist) or double-count one created later (never snapshotted).
         let mut captured: Vec<String> = Vec::new();
         if !snapshot.is_empty() {
             let snap = format!("{dataset}@{snapshot}");
@@ -838,7 +841,7 @@ impl SharesClient {
                 .await
                 .map_err(|e| format!("creating the rollback snapshot {snap}: {e}"))?;
             if recursive {
-                captured = self.list_descendants(&dataset).await;
+                captured = self.snapshotted_datasets(&dataset, snapshot).await?;
             }
         }
 
@@ -876,30 +879,33 @@ impl SharesClient {
         })
     }
 
-    /// The filesystem descendant datasets of `dataset` (not including it).
-    async fn list_descendants(&self, dataset: &str) -> Vec<String> {
-        let out = match self
-            .run_zfs(&[
-                "list",
-                "-H",
-                "-o",
-                "name",
-                "-t",
-                "filesystem",
-                "-r",
-                dataset,
-            ])
+    /// The datasets that carry `<snapshot>`, derived from the snapshot list
+    /// itself rather than a live dataset listing.
+    ///
+    /// `zfs list -H -o name -t snapshot -r <dataset>` returns
+    /// `<dataset>@<snap>` lines; the descendants are those under `<dataset>/`.
+    /// Failing to enumerate is an error (the caller aborts before `zfs set -r`),
+    /// never an empty list that would imply a complete base-only rollback.
+    async fn snapshotted_datasets(
+        &self,
+        dataset: &str,
+        snapshot: &str,
+    ) -> Result<Vec<String>, String> {
+        let out = self
+            .run_zfs(&["list", "-H", "-o", "name", "-t", "snapshot", "-r", dataset])
             .await
-        {
-            Ok(out) => out,
-            Err(_) => return Vec::new(),
-        };
+            .map_err(|e| {
+                format!("listing snapshots to build the rollback set for {dataset}: {e}")
+            })?;
+        let suffix = format!("@{snapshot}");
         let prefix = format!("{dataset}/");
-        out.lines()
+        Ok(out
+            .lines()
             .map(str::trim)
+            .filter_map(|line| line.strip_suffix(&suffix))
             .filter(|name| name.starts_with(&prefix))
             .map(str::to_string)
-            .collect()
+            .collect())
     }
 
     /// The ZFS dataset whose mountpoint contains `clean`.

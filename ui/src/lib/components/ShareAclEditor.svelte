@@ -126,6 +126,12 @@
     return e instanceof Error ? e.message : String(e);
   }
 
+  // `rollback_instructions` is prose with backtick-delimited commands. Pull the
+  // commands out so the panel can show copyable shell lines, not a paragraph.
+  function rollbackCommands(text: string): string[] {
+    return Array.from(text.matchAll(/`([^`]+)`/g)).map((m) => m[1].trim());
+  }
+
   function permLabel(p: { read: boolean; write: boolean; execute: boolean }): string {
     return `${p.read ? 'r' : '-'}${p.write ? 'w' : '-'}${p.execute ? 'x' : '-'}`;
   }
@@ -372,7 +378,10 @@
     migrateBusy = true;
     actionError = '';
     actionOk = '';
-    migrateResult = null;
+    // Do not clear `migrateResult` before the request: a refused retry must not
+    // erase the snapshot/rollback of a migration that already happened (this
+    // panel is the only place that command is shown). It is replaced only after
+    // a successful response.
     try {
       const result = await api<{
         previousAcltype: string;
@@ -671,7 +680,7 @@
             </span>
           </label>
           {#if migrateResult}
-            <div class="mt-4 rounded border border-naslos-border bg-naslos-dark p-3 text-xs">
+            <div class="mt-4 rounded border border-naslos-border bg-naslos-surface-raised p-3 text-xs">
               <h4 class="mb-2 font-semibold text-gray-300">Migration applied — keep this to roll back</h4>
               <p class="mb-1 text-gray-400">
                 Dataset <code>{aclType.dataset}</code>: <code>{migrateResult.previousAcltype}</code> →
@@ -682,11 +691,18 @@
               </p>
               {#if migrateResult.snapshot}
                 <p class="mb-1 text-gray-400">Snapshot: <code>{migrateResult.snapshot}</code></p>
+                <p class="mb-1 text-gray-400">Rollback (run in order):</p>
+                <pre class="overflow-x-auto rounded bg-naslos-dark p-2 font-mono text-gray-300 select-all whitespace-pre-wrap">{rollbackCommands(migrateResult.rollback).join('\n')}</pre>
+                <p class="mt-1 text-gray-500">
+                  Each <code>zfs rollback -r</code> destroys newer snapshots on that dataset and discards writes made after the migration snapshot; datasets created after it are not removed.
+                </p>
               {:else}
-                <p class="mb-1 text-warn">No snapshot was taken; there is no automatic rollback.</p>
+                <div role="alert" class="callout callout-warn mt-1">
+                  No snapshot was taken, so there is no automatic rollback. Set the type back with
+                  <code>zfs set acltype={migrateResult.previousAcltype} {aclType.dataset}</code>
+                  and restore the ACL entries with the editor.
+                </div>
               {/if}
-              <p class="mb-1 text-gray-400">Rollback:</p>
-              <pre class="overflow-x-auto rounded bg-naslos-black p-2 font-mono text-gray-300 select-all whitespace-pre-wrap">{migrateResult.rollback}</pre>
             </div>
           {/if}
         {:else}

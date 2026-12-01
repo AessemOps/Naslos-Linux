@@ -492,7 +492,9 @@ detach the consumer first. On success the agent snapshots the dataset
 (`naslos-acltype-pre-<nanos>`; a recursive change uses `zfs snapshot -r`) and
 runs an argv-only `zfs set acltype=<target> [-r] <dataset>`. The response
 `{dataset, path, previousAcltype, acltype, recursive, descendants, snapshot,
-rollback}` gives the operator rollback instructions.
+rollback}` gives the operator rollback instructions. The rollback set is derived
+from the snapshot listing (`zfs list -t snapshot -r`, filtered on the snapshot),
+and a recursive migration aborts before applying if it cannot be enumerated.
 
 `acltype` is an **inheritable** ZFS property: a non-recursive change sets a
 local value on one dataset, yet inheriting descendants follow it and are

@@ -384,9 +384,9 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   `POST /api/shares/acl/type` performs the explicit migration: it refuses
   `nfsv4`, an unchanged type, a missing typed confirmation of the dataset name,
   and any dataset a share, app or VM disk tree owns (`409`); a recursive change
-  checks every descendant too. On success it returns and records the snapshot
-  and rollback instructions (shown in the editor) and records a
-  `shares.acltype.migrate` audit entry (FR-ACL-08);
+  checks every descendant too. On success it returns the snapshot and rollback
+  instructions (which the editor shows) and records a `shares.acltype.migrate`
+  audit entry that also carries them (FR-ACL-08);
 - the preview reports `share` and `acl` layers and which one decides, and says
   it is a calculation (FR-ACL-05).
 
@@ -404,6 +404,13 @@ effective-access preview are live; FR-ACL-06..09 stay open.
   gives one dataset a local value, but inheriting descendants follow it and are
   reinterpreted too — only the changed dataset was snapshotted. A recursive
   change gives the base and `descendants` a local value and snapshots them.
+- The rollback set is read back from the snapshot listing itself
+  (`zfs list -t snapshot -r <dataset>`, filtered on `@<snapshot>`) rather than a
+  fresh live dataset listing, so every named rollback target actually carries
+  that snapshot (a child created between the snapshot and the re-type cannot
+  yield a rollback target that does not exist). If the snapshot set cannot be
+  enumerated, the migration aborts **before** `zfs set -r` instead of claiming
+  a base-only recovery.
 - Rollback is `zfs set acltype=<previous> [-r]`, then `zfs rollback -r` per
   snapshotted dataset. In `zfs rollback`, `-r` deletes snapshots **newer than
   the target on the named dataset** (a plain `zfs rollback` fails once any

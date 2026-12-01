@@ -1023,8 +1023,10 @@ pub async fn share_acl_type_migrate(State(state): State<Arc<AppState>>, body: Bo
         );
     }
     // A recursive change also touches every descendant dataset, so each must be
-    // free of a consumer too; checking only the base would let `-r` re-type a
-    // dataset that a share or app is serving (FR-ACL-08).
+    // free of a consumer too (FR-ACL-08). A share/app mountpoint under a
+    // descendant already overlaps the base subtree scan above (mountpoint-based),
+    // but a VM-reserved dataset such as `<pool>/vms/<name>` is name-based and
+    // would otherwise escape it, so `-r` re-typing it must be refused here.
     if req.recursive {
         for descendant in &current.descendants {
             if let Err(reason) =
