@@ -1,10 +1,13 @@
 # Dataset encryption at rest (FR-ENC)
 
 **Status:** raw-key custody, encrypted dataset create, `keystatus`, explicit
-unlock and lock, and encrypted (raw) replication are implemented
-(FR-ENC-01/02/03/04/06/07). Passphrase keys, raw Buddy sends, live consumer
-refusal, key rotation/export and migration tooling remain `[OPEN]`. The
-normative requirements and their markers are in
+unlock and lock, passphrase-keyed datasets (create + unlock over stdin), key
+rotation (`zfs change-key`, raw↔passphrase) and a config export that refuses to
+claim a full restore, and encrypted (raw) replication are implemented
+(FR-ENC-01/02/03/04/05/06/07/10). Key backup is the documented Secret-backup
+path; the config export reports `fullRestore:false` with the `backupGaps`.
+Raw Buddy sends, live consumer refusal (FR-ENC-08/09) and migration tooling
+(FR-ENC-01) remain `[OPEN]`. The normative requirements and their markers are in
 [spec.md](spec.md#312-dataset-encryption-at-rest-fr-enc).
 
 This document records the decision the parity backlog asked for (key custody for
@@ -77,8 +80,8 @@ That makes the unlock model a product decision, not an implementation detail.
 generated 32-byte raw key, stored in a `naslos-dataset-key-*` Secret in the
 dedicated `naslos-keys` namespace. After boot an administrator explicitly
 unlocks the dataset;
-there is no automatic unlock by default. A per-dataset passphrase remains an
-option later for data that must survive a Secret/etcd compromise, at the cost of
+there is no automatic unlock by default. A per-dataset passphrase is now
+also offered for data that must survive a Secret/etcd compromise, at the cost of
 a human on every boot.
 
 | | Keyfile in a K8s Secret + explicit unlock (chosen) | Passphrase only |
@@ -126,9 +129,9 @@ Issuer rendered there references them by name.
 
 ### Implemented shape
 
-- **Create:** the API validates the shape and refuses `keyformat=passphrase`
-  (FR-ENC-05), checks that the exact dataset and its key Secret do not already
-  exist, then generates 32 random bytes with `getrandom`. It writes an Opaque
+- **Create:** the API validates the shape, checks that the exact dataset and its
+  key Secret do not already exist, then generates 32 random bytes with
+  `getrandom`. It writes an Opaque
   Secret named `naslos-dataset-key-<slug>-<sha256-prefix>` (a single DNS-1123
   label of at most 63 characters) with the key in
   `data.key` and the exact dataset in the `naslos.local/dataset` annotation, and
@@ -139,6 +142,15 @@ Issuer rendered there references them by name.
   `keystatus=available`, and removes the file. It refuses a dataset that already
   exists before creating, and destroys only the exact dataset it just created
   when verification fails.
+- **Passphrase create/unlock (FR-ENC-05):** with `keyformat=passphrase` the API
+  validates the passphrase (single line, no NUL, 8–512 bytes) and sends it once
+  in the JSON body over the authenticated channel; it writes no Secret. The
+  agent runs `zfs create -p -o keyformat=passphrase -o keylocation=prompt` and
+  feeds the passphrase plus one `\n` to `zfs` on **stdin**, never a keyfile,
+  argv, environment, `-o` property or log line. Unlock after boot re-prompts:
+  `POST /api/datasets/unlock {name, passphrase}` routes to
+  `zfs load-key -L prompt` on stdin. The UI states that a reboot requires
+  re-entry and that a lost passphrase is unrecoverable.
 - **Create failure:** the agent rolls back its own partial dataset. The API
   deletes the Secret only when the agent's dataset list confirms the exact
   dataset is absent; if it exists (or existence cannot be established), the
@@ -276,18 +288,52 @@ data-moving operation, not a property change.
   A `key`/`passphrase` dataset option is still rejected by the option
   allow-list.
 
+### Key rotation and key backup (FR-ENC-10)
+
+- `POST /api/datasets/change-key {name, keyformat}` rotates an encryption
+  **root**'s wrapping key with `zfs change-key`; data is not re-encrypted. A
+  non-root dataset, a locked dataset, and missing/mismatched material are
+  refused.
+  - `keyformat=raw`: the API mints a fresh 32-byte key. To survive a crash
+    between the ZFS call and the Secret write, the new key is first staged
+    beside the old one in the dataset's Secret (`data.keyNext`), then
+    `change-key` runs, then the Secret is promoted to `data.key=new`. Because
+    `zfs change-key` can apply the new key even when the call errors or times
+    out, a failed rotation keeps **both** keys (`data.key` + `data.keyNext`)
+    rather than restore/delete one it cannot prove unused; the dataset reports
+    `reconciliationRequired: true`. Unlock reconciles: it tries `data.key` then
+    `data.keyNext` and promotes whichever ZFS accepts, so a crashed rotation
+    recovers on the next unlock. A rotation refuses to restage over an
+    unreconciled `data.keyNext` until the dataset is locked and unlocked. The
+    whole sequence is serialized per root, so concurrent rotations cannot leave
+    the Secret holding a different key than ZFS uses. The new key and the old
+    key never appear in a log, error or API response.
+  - `keyformat=passphrase`: the operator supplies the new passphrase once; the
+    agent feeds it to `zfs change-key` on stdin (`keylocation=prompt`) and
+    writes no file. Any stale raw-key Secret for that root is deleted; if that
+    delete fails the response is a `502` with `staleSecretRemoved: false` and an
+    error naming the Secret, not a clean `200`, because the no-Secret contract
+    is broken until it is removed.
+- **Key backup is the Secret backup**, not the config export. The encrypted
+  dataset key lives in the `naslos-keys` namespace; back it up with the rest of
+  the cluster Secrets (and the Buddy identity/KEK). The system-config export
+  never reads or contains a Secret and reports `fullRestore: false` with the
+  `backupGaps` (encrypted dataset keys first among them), so it must not be
+  treated as a disaster-recovery snapshot. A lost raw key Secret, or a lost
+  passphrase, makes the data unrecoverable.
+
 ## Open work for full implementation
 
 | Area | Requirement | Status / remaining work |
 | --- | --- | --- |
 | Key custody | FR-ENC-03 | **Implemented** (API CSPRNG generation, Secret in `naslos-keys`, 0600 tmpfs file, no-log/no-argv tests, zeroized `RawKey`) |
 | Unlock/lock | FR-ENC-04 | **Implemented** (explicit admin routes, idempotence, mounted refusal, boot lock state) |
-| Passphrase option | FR-ENC-05 | `[OPEN]`: stdin transport through the agent runner, UI one-time entry, no-persistence tests |
+| Passphrase option | FR-ENC-05 | **Implemented** (stdin transport through the agent runner, one-time entry in the UI, no-persistence tests) |
 | Status/UI | FR-ENC-04 | **Implemented** (`encryption`/`keystatus`/`encryptionRoot`, keystatus route, pool UI Unlock/Lock) |
 | Create atomicity | FR-ENC-06 | **Implemented** (Secret-first ordering, exact-dataset verification, agent rollback, safe Secret cleanup) |
 | Encrypted send | FR-ENC-07 | **Implemented** (raw-only local replication, destination created by the first raw send, same-key Secret copy, unlock-before-mount, mixed-chain refusal, single-root rule) |
 | Buddy raw send | FR-ENC-08 | `[OPEN]`: decide and implement `-w` for encrypted sources without changing the receiver's zero-knowledge guarantee |
 | Cloud raw send | FR-REP-11/12 | **Implemented**: encrypted sources always send raw; restore requires the dataset key and the bucket never holds plaintext |
 | Shares/apps | FR-ENC-09 | `[OPEN]`: refuse locked paths in share/app preflight and reconciliation; destroy confirmation and key deletion are implemented |
-| Key rotation/backup | FR-ENC-10 | `[OPEN]`: `zfs change-key` flow and the config/secret export story |
+| Key rotation/backup | FR-ENC-10 | **Implemented** (`zfs change-key` raw↔passphrase via `POST /api/datasets/change-key` with a crash-safe staged Secret; key backup is the documented Secret backup, and the config export reports `fullRestore:false` with `backupGaps`) |
 | Migration tooling | FR-ENC-01 | `[OPEN]`: optional guided create+send/receive migration; never an in-place conversion |

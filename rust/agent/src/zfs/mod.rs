@@ -86,6 +86,20 @@ impl ZfsClient {
         self.runner.run(bin, args).await
     }
 
+    /// Run a host command with secret material fed on **stdin**.
+    ///
+    /// Used only for passphrase-backed `zfs create`/`load-key`/`change-key`
+    /// (`keylocation=prompt`): the bytes never reach argv, the environment, an
+    /// `-o` property, a temporary file or an error message.
+    pub(crate) async fn run_with_stdin(
+        &self,
+        bin: &str,
+        args: &[String],
+        stdin: &[u8],
+    ) -> Result<String, runner::RunError> {
+        self.runner.run_with_stdin(bin, args, stdin).await
+    }
+
     /// `hostRoot + <in-host path>`.
     pub(crate) fn host_path(&self, in_host: &str) -> PathBuf {
         join_host(&self.host_root, in_host)

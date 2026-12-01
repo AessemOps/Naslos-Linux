@@ -348,7 +348,7 @@ impl ZfsClient {
                     "-H",
                     "-p",
                     "-o",
-                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,guid,acltype",
+                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype",
                     "-t",
                     "filesystem",
                     "-r",
@@ -385,14 +385,15 @@ impl ZfsClient {
                 encryption_root: normalise_encryption_root(
                     fields.get(8).copied().unwrap_or_default(),
                 ),
+                key_format: normalise_encryption_root(fields.get(9).copied().unwrap_or_default()),
                 guid: fields
-                    .get(9)
+                    .get(10)
                     .copied()
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
                 acltype: fields
-                    .get(10)
+                    .get(11)
                     .copied()
                     .unwrap_or_default()
                     .trim()
@@ -412,7 +413,7 @@ impl ZfsClient {
                     "list",
                     "-H",
                     "-o",
-                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,guid,acltype",
+                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype",
                     "-r",
                     pool,
                 ]),
@@ -445,14 +446,15 @@ impl ZfsClient {
                 encryption_root: normalise_encryption_root(
                     fields.get(8).copied().unwrap_or_default(),
                 ),
+                key_format: normalise_encryption_root(fields.get(9).copied().unwrap_or_default()),
                 guid: fields
-                    .get(9)
+                    .get(10)
                     .copied()
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
                 acltype: fields
-                    .get(10)
+                    .get(11)
                     .copied()
                     .unwrap_or_default()
                     .trim()
@@ -464,15 +466,15 @@ impl ZfsClient {
 
     /// Create a dataset (`-p` so nested names create their parents).
     ///
-    /// An encryption request needs a raw key, so it must go through
-    /// [`Self::create_dataset_with_key`]; this entry point refuses one instead
-    /// of creating a dataset whose key would be lost on the next boot.
+    /// An encryption request needs key material, so it must go through
+    /// [`Self::create_dataset_with_secret`]; this entry point refuses one
+    /// instead of creating a dataset whose key would be lost on the next boot.
     pub async fn create_dataset(
         &self,
         name: &str,
         options: &std::collections::HashMap<String, String>,
     ) -> ZfsResult<()> {
-        self.create_dataset_with_key(name, options, None).await
+        self.create_dataset_with_secret(name, options, None).await
     }
 
     /// Destroy a dataset, recovering from the AV-8 stale-mount "busy" case.
@@ -1147,9 +1149,7 @@ mod tests {
             ("encryption".to_string(), "aes-256-gcm".to_string()),
             ("keyformat".to_string(), "passphrase".to_string()),
         ]);
-        let err = validate_dataset_options(&passphrase).unwrap_err();
-        assert!(err.is_validation());
-        assert!(err.to_string().contains("passphrase"), "{err}");
+        validate_dataset_options(&passphrase).expect("passphrase-keyed encryption is accepted");
 
         for (key, value) in [
             ("encryption", "rot13"),

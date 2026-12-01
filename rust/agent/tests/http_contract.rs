@@ -551,6 +551,42 @@ async fn unlock_response_never_echoes_the_key() {
 }
 
 #[tokio::test]
+async fn change_key_route_reports_the_new_keyformat() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[
+        // status before rotation
+        "encryption\taes-256-gcm\nkeystatus\tavailable\nencryptionroot\ttank/media\nkeyformat\traw\nmounted\tno\n",
+        // the change-key command
+        "",
+        // status after rotation
+        "encryption\taes-256-gcm\nkeystatus\tavailable\nencryptionroot\ttank/media\nkeyformat\tpassphrase\nmounted\tno\n",
+    ]));
+    let zfs = ZfsClient::new(runner, host.root.clone());
+    let server = server_with(Some(zfs), None, TOKEN);
+
+    let payload = serde_json::json!({
+        "dataset": "tank/media",
+        "keyformat": "passphrase",
+        "passphrase": "correct horse battery staple"
+    })
+    .to_string();
+    let (status, body) = send(
+        &server,
+        post_json("/api/v1/encryption/change-key", &payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The API deserializes `keyFormat`; an empty value means the reply used the
+    // wrong key name.
+    assert_eq!(body["keyFormat"], "passphrase", "{body}");
+    assert_eq!(body["keystatus"], "available", "{body}");
+    assert!(
+        !body.to_string().contains("correct horse"),
+        "the response echoed the passphrase: {body}"
+    );
+}
+
+#[tokio::test]
 async fn dataset_delete_forwards_the_expected_guid() {
     let host = FakeHost::new();
     let runner = Arc::new(FakeRunner::new(&["filesystem\t42\n", ""]));

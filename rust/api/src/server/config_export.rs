@@ -56,7 +56,26 @@ pub struct Export {
     pub ddns_entries: Vec<DdnsEntryExport>,
     pub apps: Vec<AppExport>,
     pub dataset_registry: Vec<DatasetExport>,
+    /// Whether this document, applied on a fresh node, restores every secret-
+    /// bearing part of the system. It is always `false`: the export never reads
+    /// or contains Secret material (FR-CFG-01/05, FR-ENC-10), so encrypted
+    /// dataset keys, credentials and per-app secrets must be backed up
+    /// separately. An importer MUST NOT treat the result as a disaster-recovery
+    /// snapshot.
+    pub full_restore: bool,
+    /// The sections of state that must be backed up out-of-band for a complete
+    /// recovery. Empty at `fullRestore: false` is not an error; it names the
+    /// gaps so an operator cannot read the export as a full restore.
+    pub backup_gaps: Vec<&'static str>,
 }
+
+/// The out-of-band backup gaps the config export always reports.
+pub const BACKUP_GAPS: &[&str] = &[
+    "encrypted dataset keys (Kubernetes Secret in the naslos-keys namespace)",
+    "cloud, DDNS and domain provider credentials",
+    "app values the catalog marks secret",
+    "Buddy peer identity and KEK",
+];
 
 /// A share definition without the server-owned `createdAt` timestamp.
 #[derive(Debug, Serialize)]
@@ -469,6 +488,8 @@ pub fn build(state: &AppState, now: DateTime<Utc>) -> Export {
         generated_at: now,
         naslos_version: state.system.release.naslos_version.clone(),
         base_domain: state.base_domain.clone(),
+        full_restore: false,
+        backup_gaps: BACKUP_GAPS.to_vec(),
         shares: shares.iter().map(ShareExport::project).collect(),
         storage_schedules: state
             .storage_schedules
@@ -736,6 +757,8 @@ mod tests {
         "ddnsEntries",
         "apps",
         "datasetRegistry",
+        "fullRestore",
+        "backupGaps",
     ];
     const SHARE_KEYS: &[&str] = &[
         "name",

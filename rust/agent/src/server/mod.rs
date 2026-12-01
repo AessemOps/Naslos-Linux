@@ -148,6 +148,10 @@ impl Server {
                 post(handlers::encryption_lock_post),
             )
             .route(
+                "/api/v1/encryption/change-key",
+                post(handlers::encryption_change_key_post),
+            )
+            .route(
                 "/api/v1/zvols",
                 get(handlers::zvols_get)
                     .post(handlers::zvols_post)

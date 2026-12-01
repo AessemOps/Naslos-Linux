@@ -10,8 +10,10 @@
 //! exported, put in argv or treated as a dataset option. `RawKey` redacts its
 //! `Debug` output and zeroes its buffer on drop.
 //!
-//! Passphrase-keyed datasets, encrypted send/receive and raw Buddy sends remain
-//! **[OPEN]** (FR-ENC-05/07/08; see `docs/dataset-encryption.md`).
+//! Passphrase-keyed datasets are supported: the operator passphrase travels
+//! once over the authenticated API→agent channel and is never persisted.
+//! Encrypted send/receive and raw Buddy sends remain **[OPEN]** (FR-ENC-07/08;
+//! see `docs/dataset-encryption.md`).
 
 use crate::kube::is_dns1123_subdomain;
 use base64::Engine as _;
@@ -31,9 +33,6 @@ pub const DATASET_ANNOTATION: &str = "naslos.local/dataset";
 
 /// Default namespace for dataset key Secrets (overridable in the chart).
 pub const DEFAULT_KEYS_NAMESPACE: &str = "naslos-keys";
-
-/// Stable refusal text for the unimplemented passphrase-keyed path.
-pub const PASSPHRASE_NOT_IMPLEMENTED: &str = "passphrase-keyed datasets are not implemented yet: one-time passphrase entry and stdin transport are [OPEN] (FR-ENC-05)";
 
 /// The encryption ciphers ZFS offers on the Talos ZFS build (`on` is the
 /// documented alias for `aes-256-gcm`).
@@ -264,6 +263,44 @@ pub fn key_secret_object(
     }))
 }
 
+/// A Secret that holds the current key (`data.key`) and a staged next key
+/// (`data.keyNext`) during a raw-key rotation (FR-ENC-10).
+///
+/// Storing both keys makes a rotation crash-safe: if the process dies after
+/// `zfs change-key` but before the Secret is promoted, both the old and new key
+/// are still on disk, and the old key can be restored. When there was no
+/// previous raw key (a passphrase-keyed dataset), only `data.keyNext` is
+/// written; the promotion step rewrites it as `data.key`.
+pub fn key_secret_object_with_next(
+    dataset: &str,
+    previous: Option<&RawKey>,
+    next: &RawKey,
+    namespace: &str,
+) -> Result<serde_json::Value, String> {
+    let name = secret_name_for_dataset(dataset)?;
+    let mut data = std::collections::BTreeMap::new();
+    if let Some(previous) = previous {
+        data.insert("key", previous.to_base64());
+    }
+    data.insert("keyNext", next.to_base64());
+    Ok(json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {
+                "app.kubernetes.io/name": "naslos",
+                "app.kubernetes.io/component": "dataset-key",
+                "naslos.local/component": "dataset-key"
+            },
+            "annotations": { "naslos.local/dataset": dataset }
+        },
+        "type": "Opaque",
+        "data": data
+    }))
+}
+
 /// Extract and validate the raw key from a `kubectl get secret -o json` object.
 ///
 /// The dataset annotation must match exactly: a hash collision or a renamed
@@ -285,6 +322,58 @@ pub fn parse_key_secret(secret: &serde_json::Value, dataset: &str) -> Result<Raw
         .decode(encoded)
         .map_err(|_| "the dataset key Secret key is not valid base64".to_string())?;
     RawKey::from_slice(&decoded)
+}
+
+/// Where a candidate key came from in a dataset-key Secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    /// `data.key` — the promoted current key.
+    Current,
+    /// `data.keyNext` — staged by an interrupted rotation. If ZFS already
+    /// applied it, this is the real current key; the next successful unlock
+    /// promotes it.
+    Next,
+}
+
+/// Every usable key in a dataset-key Secret, current first then any staged
+/// `keyNext`.
+///
+/// A raw-key rotation stages the new key as `data.keyNext` before
+/// `zfs change-key` and promotes it afterwards. If the process dies in between,
+/// the Secret keeps the old `data.key` and the new `data.keyNext`; returning
+/// both lets an unlock try the new key and recover, instead of failing on a
+/// stale `data.key`. Errors never include the encoded key.
+pub fn parse_key_secret_candidates(
+    secret: &serde_json::Value,
+    dataset: &str,
+) -> Result<Vec<(KeySource, RawKey)>, String> {
+    let annotated = secret
+        .pointer("/metadata/annotations")
+        .and_then(|a| a.get(DATASET_ANNOTATION))
+        .and_then(|v| v.as_str());
+    if annotated != Some(dataset) {
+        return Err("the dataset key Secret does not belong to this dataset".into());
+    }
+
+    let mut candidates = Vec::new();
+    for (field, source) in [("key", KeySource::Current), ("keyNext", KeySource::Next)] {
+        let Some(encoded) = secret
+            .pointer(&format!("/data/{field}"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| format!("the dataset key Secret {field} is not valid base64"))?;
+        let key = RawKey::from_slice(&decoded)
+            .map_err(|e| format!("the dataset key Secret {field} is invalid: {e}"))?;
+        candidates.push((source, key));
+    }
+    if candidates.is_empty() {
+        return Err("the dataset key Secret has no key material".into());
+    }
+    Ok(candidates)
 }
 
 /// Parse and validate the encryption shape of a dataset-create request.
@@ -351,15 +440,40 @@ pub fn parse_plan(options: &HashMap<String, String>) -> Result<Option<Encryption
 
 /// Validate a dataset-create option map for encryption.
 ///
-/// Raw-key encryption is implemented. A passphrase-keyed request is refused
-/// with the stable [`PASSPHRASE_NOT_IMPLEMENTED`] text so the UI can recognise
-/// "valid request, not implemented yet".
+/// Both raw-key and passphrase-keyed creates are supported (FR-ENC-02/05); the
+/// key or passphrase itself travels separately, never as a dataset option.
 pub fn validate_create_options(options: &HashMap<String, String>) -> Result<(), String> {
-    match parse_plan(options)? {
-        None => Ok(()),
-        Some(plan) if plan.key_format == KeyFormat::Raw => Ok(()),
-        Some(_) => Err(PASSPHRASE_NOT_IMPLEMENTED.into()),
+    // A well-formed plan (raw or passphrase) is acceptable; anything malformed
+    // is already rejected by `parse_plan`.
+    parse_plan(options).map(|_| ())
+}
+
+/// The passphrase length window ZFS enforces (`MIN/MAX_PASSPHRASE_LEN`).
+pub const MIN_PASSPHRASE_LEN: usize = 8;
+pub const MAX_PASSPHRASE_LEN: usize = 512;
+
+/// Validate an operator passphrase before it is sent to the agent.
+///
+/// The agent validates again; doing it here turns a bad passphrase into a 400
+/// before any host command runs. A passphrase must be a single line (a newline
+/// would split it on the agent's stdin pipe), contain no NUL, and fit ZFS's
+/// 8..=512-byte window. Errors never echo the value.
+pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
+    if passphrase.contains('\n') || passphrase.contains('\r') || passphrase.contains('\0') {
+        return Err("a passphrase must be a single line without NUL bytes".into());
     }
+    let len = passphrase.len();
+    if len < MIN_PASSPHRASE_LEN {
+        return Err(format!(
+            "a passphrase must be at least {MIN_PASSPHRASE_LEN} characters"
+        ));
+    }
+    if len > MAX_PASSPHRASE_LEN {
+        return Err(format!(
+            "a passphrase must be at most {MAX_PASSPHRASE_LEN} characters"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -403,12 +517,22 @@ mod tests {
     }
 
     #[test]
-    fn raw_key_creation_is_accepted_and_passphrase_is_refused() {
+    fn raw_key_and_passphrase_creates_are_both_accepted() {
         validate_create_options(&options("encryption=aes-256-gcm;keyformat=raw")).expect("raw key");
-        let err =
-            validate_create_options(&options("encryption=on;keyformat=passphrase")).unwrap_err();
-        assert!(err.contains("passphrase"), "{err}");
-        assert!(err.contains("[OPEN]"), "{err}");
+        validate_create_options(&options("encryption=on;keyformat=passphrase"))
+            .expect("passphrase dataset");
+    }
+
+    #[test]
+    fn passphrases_are_single_line_and_within_bounds() {
+        assert!(validate_passphrase("correct horse battery staple").is_ok());
+        for bad in ["short", "with\nnewline", "with\rreturn", "with\0nul"] {
+            assert!(validate_passphrase(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_passphrase(&"a".repeat(MAX_PASSPHRASE_LEN + 1)).is_err());
+        // The error never echoes the value.
+        let err = validate_passphrase("hunter").unwrap_err();
+        assert!(!err.contains("hunter"), "{err}");
     }
 
     #[test]
@@ -534,5 +658,52 @@ mod tests {
         short["data"]["key"] = json!(base64::engine::general_purpose::STANDARD.encode([1u8; 31]));
         let err = parse_key_secret(&short, "tank/media").unwrap_err();
         assert!(err.contains("32 bytes"), "{err}");
+    }
+
+    #[test]
+    fn staged_rotation_secret_keeps_both_keys_and_never_claims_a_full_restore() {
+        let old = RawKey::from_slice(&[1u8; 32]).unwrap();
+        let next = RawKey::from_slice(&[2u8; 32]).unwrap();
+
+        // A raw dataset keeps the old key at data.key and stages the new one.
+        let staged =
+            key_secret_object_with_next("tank/media", Some(&old), &next, "naslos-keys").unwrap();
+        assert_eq!(staged["data"]["key"], json!(old.to_base64()));
+        assert_eq!(staged["data"]["keyNext"], json!(next.to_base64()));
+        // The promoted key parses as the dataset key.
+        let promoted = key_secret_object("tank/media", &next, "naslos-keys").unwrap();
+        assert_eq!(
+            parse_key_secret(&promoted, "tank/media")
+                .unwrap()
+                .as_bytes(),
+            next.as_bytes()
+        );
+
+        // A passphrase dataset (no previous key) stages only the next key.
+        let first = key_secret_object_with_next("tank/media", None, &next, "naslos-keys").unwrap();
+        assert!(first["data"].get("key").is_none(), "{first}");
+        assert_eq!(first["data"]["keyNext"], json!(next.to_base64()));
+    }
+
+    #[test]
+    fn candidates_return_the_current_key_then_a_staged_next_key() {
+        let old = RawKey::from_slice(&[1u8; 32]).unwrap();
+        let next = RawKey::from_slice(&[2u8; 32]).unwrap();
+        let staged =
+            key_secret_object_with_next("tank/media", Some(&old), &next, "naslos-keys").unwrap();
+
+        let candidates = parse_key_secret_candidates(&staged, "tank/media").unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].0, KeySource::Current);
+        assert_eq!(candidates[0].1.as_bytes(), old.as_bytes());
+        assert_eq!(candidates[1].0, KeySource::Next);
+        assert_eq!(candidates[1].1.as_bytes(), next.as_bytes());
+
+        // The candidate parser never echoes key bytes in its errors.
+        let mut wrong = staged;
+        wrong["metadata"]["annotations"]["naslos.local/dataset"] = json!("tank/other");
+        let err = parse_key_secret_candidates(&wrong, "tank/media").unwrap_err();
+        assert!(err.contains("does not belong"), "{err}");
+        assert!(!err.contains(&old.to_base64()), "{err}");
     }
 }

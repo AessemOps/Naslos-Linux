@@ -15,6 +15,8 @@
   import PoolZvolsCard from '$lib/components/pools/PoolZvolsCard.svelte';
   import ResizeZvolModal from '$lib/components/pools/ResizeZvolModal.svelte';
   import ScheduleModal from '$lib/components/pools/ScheduleModal.svelte';
+  import RotateKeyModal from '$lib/components/pools/RotateKeyModal.svelte';
+  import UnlockDatasetModal from '$lib/components/pools/UnlockDatasetModal.svelte';
   import AsyncState from '$lib/components/AsyncState.svelte';
   import Button from '$lib/components/Button.svelte';
   import ErrorState from '$lib/components/ErrorState.svelte';
@@ -82,6 +84,7 @@
     encryption?: string;
     keystatus?: string;
     encryptionRoot?: string;
+    keyFormat?: string;
   }
 
   interface Zvol {
@@ -191,6 +194,8 @@
     showDatasetModal = false;
     showZvolModal = false;
     quotasDataset = '';
+    passphraseUnlock = '';
+    rotateKey = '';
     resizeZvol = null;
     showScheduleModal = false;
     showAddDriveModal = false;
@@ -274,7 +279,17 @@
 
   // ---- Dataset actions ---------------------------------------------------
 
+  // A passphrase-keyed dataset cannot be unlocked from its Secret: prompt for
+  // the one-time passphrase (FR-ENC-05). A raw-key dataset unlocks directly.
+  let passphraseUnlock = '';
+  let rotateKey = '';
+
   async function unlockDataset(name: string) {
+    const ds = datasets.find((d) => d.name === name);
+    if (ds?.keyFormat === 'passphrase') {
+      passphraseUnlock = name;
+      return;
+    }
     actionError = '';
     try {
       await api('/api/datasets/unlock', {
@@ -592,6 +607,7 @@
         on:new={() => (showDatasetModal = true)}
         on:delete={(e) => deleteDataset(e.detail)}
         on:unlock={(e) => unlockDataset(e.detail)}
+        on:rotate={(e) => (rotateKey = e.detail)}
         on:lock={(e) => lockDataset(e.detail)}
         on:schedule={(e) => openScheduleForDataset(e.detail)}
         on:quotas={(e) => (quotasDataset = e.detail)}
@@ -650,6 +666,32 @@
     onClose={() => (showDatasetModal = false)}
     onCreated={() => {
       showDatasetModal = false;
+      void loadDatasets();
+    }}
+  />
+{/if}
+
+{#if rotateKey && datasets.some((d) => d.name === rotateKey)}
+  <RotateKeyModal
+    dataset={rotateKey}
+    currentFormat={datasets.find((d) => d.name === rotateKey)?.keyFormat ?? ''}
+    onClose={() => (rotateKey = '')}
+    onRotated={() => {
+      rotateKey = '';
+      void loadDatasets();
+    }}
+  />
+{/if}
+
+<!-- FR-ENC-05: passphraseUnlock is set by unlockDataset(); this mount is the
+     only place a passphrase-keyed dataset can be unlocked, so a refactor must
+     not remove it without adding another entry point. -->
+{#if passphraseUnlock && datasets.some((d) => d.name === passphraseUnlock)}
+  <UnlockDatasetModal
+    dataset={passphraseUnlock}
+    onClose={() => (passphraseUnlock = '')}
+    onUnlocked={() => {
+      passphraseUnlock = '';
       void loadDatasets();
     }}
   />

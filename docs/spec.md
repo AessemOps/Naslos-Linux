@@ -450,14 +450,16 @@ and `zfs change-key` only rewraps an existing key.
   `key_location_is_never_caller_controlled` in both crates.
 - **FR-ENC-02** — A well-formed dataset-create request with `encryption` and
   `keyformat=raw` MUST create the dataset with the request's allow-listed
-  cipher after its key Secret exists. `keyformat=passphrase` MUST be refused
-  with an explicit `[OPEN]` error until FR-ENC-05 ships. Malformed encryption
-  requests (unknown algorithms/formats, a missing `keyformat`, a
-  request-supplied `keylocation`, `encryption=off` combined with key options,
-  or `copies=3`) MUST fail validation. No key material is accepted as a
-  dataset option, placed in argv, written to a log or echoed in an error.
-  Verified by the planner fixtures, the create-option tests in both crates,
-  `passphrase_creation_is_refused_before_any_zfs_call` and
+  cipher after its key Secret exists. `keyformat=passphrase` MUST create a
+  passphrase-keyed dataset (FR-ENC-05) with no Secret: the operator passphrase
+  is supplied once and never persisted. Malformed encryption requests (unknown
+  algorithms/formats, a missing `keyformat`, a request-supplied `keylocation`,
+  `encryption=off` combined with key options, or `copies=3`) MUST fail
+  validation. No key material is accepted as a dataset option, placed in argv,
+  written to a log or echoed in an error. Verified by the planner fixtures, the
+  create-option tests in both crates,
+  `passphrase_create_feeds_stdin_and_never_argv`,
+  `a_short_passphrase_is_refused_before_any_zfs_call` and
   `key_material_is_never_a_dataset_option`.
 - **FR-ENC-03** — Key custody: each encrypted dataset MUST have its own
   generated 256-bit raw key. The key MUST be held in a Kubernetes Secret in the
@@ -485,10 +487,20 @@ and `zfs change-key` only rewraps an existing key.
   `naslos_agent::zfs::encryption::tests` (`unlock_loads_the_key_from_the_private_file_and_removes_it`,
   `lock_is_refused_while_mounted`, `lock_refuses_a_mounted_child`) and
   `unlock_response_never_echoes_the_key`.
-- **FR-ENC-05** — **[OPEN]** Passphrase datasets: a passphrase MUST NOT be
-  persisted; it MUST be supplied once over the authenticated API→agent channel
-  and passed to `zfs load-key` on stdin, never in argv. The UI MUST state that a
-  reboot requires re-entry and that a lost passphrase is unrecoverable.
+- **FR-ENC-05** — Passphrase datasets: `zfs create`/`zfs load-key` with
+  `keyformat=passphrase` and `keylocation=prompt`, with the passphrase fed to
+  `zfs` on **stdin**. The passphrase MUST NOT be persisted (no Secret, no
+  keyfile, no `-o` property), MUST NOT appear in argv, the environment, a log or
+  an error, and MUST be supplied once over the authenticated API→agent channel.
+  Unlock after boot re-prompts for the passphrase; there is no automatic
+  unlock. A lost passphrase is unrecoverable. The UI MUST state both facts.
+  A passphrase supplied for a non-passphrase create MUST be refused, never
+  silently dropped. Verified by `passphrase_create_feeds_stdin_and_never_argv`,
+  `passphrase_unlock_feeds_stdin_and_never_argv`,
+  `a_raw_key_cannot_unlock_a_passphrase_dataset`,
+  `a_short_passphrase_is_refused_before_any_zfs_call` (agent),
+  `passphrases_are_single_line_and_within_bounds` (both crates) and
+  `a_passphrase_on_a_non_passphrase_create_is_refused_before_the_agent` (API).
 - **FR-ENC-06** — Create atomicity: the key Secret MUST exist before the
   dataset is created, and a create MUST verify the exact dataset's
   `encryption`, `encryptionroot` and `keystatus=available` rather than trusting
@@ -544,11 +556,46 @@ and `zfs change-key` only rewraps an existing key.
   rather than served empty or served from the parent dataset. Verified by
   `datasets_delete` (confirm + GUID verification + post-destroy Secret
   deletion) and `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`.
-- **FR-ENC-10** — **[OPEN]** Key lifecycle: the owner MUST be able to rotate an
-  encrypted dataset's key with `zfs change-key` (raw→passphrase and back) and
-  MUST be able to back up/restore the key material without exposing it to the
-  API's normal responses. The system-config export MUST either include the keys
-  encrypted or refuse to claim the export is a full restore.
+- **FR-ENC-10** — Key lifecycle: the owner MUST be able to rotate an
+  encryption root's key with `zfs change-key` (raw→passphrase and back) through
+  `POST /api/datasets/change-key`. A raw target key is minted by the API into
+  the dataset's `naslos-keys` Secret; a passphrase target is supplied once,
+  fed to `zfs change-key` on stdin, and leaves no Secret. Rotation MUST refuse
+  a non-root dataset, a locked dataset, and a missing/mismatched target key
+  material. The whole status→stage→`zfs change-key`→promote sequence for a
+  root MUST be serialized so concurrent rotations cannot desynchronise the
+  Secret from ZFS. The raw-key Secret MUST be updated so a crash during
+  rotation is recoverable: the new key is staged beside the old (`data.keyNext`)
+  before `zfs change-key` runs and promoted only after it succeeds. Because
+  `zfs change-key` may apply the new key even when the call errors or times out,
+  a failed rotation MUST keep BOTH keys (`data.key` + `data.keyNext`) rather than
+  restore/delete one it cannot prove is unused; a later unlock reconciles by
+  trying `data.key` then `data.keyNext` and promoting the one ZFS accepts, and a
+  rotation MUST refuse to restage over an unreconciled `data.keyNext` until the
+  dataset is locked+unlocked. Key material MUST NOT appear in any normal API
+  response, log or error, and the passphrase path MUST NOT persist it. The
+  system-config export MUST refuse to claim it is a full restore: it reports
+  `fullRestore: false` and names the out-of-band `backupGaps` (encrypted
+  dataset keys included). Key backup is the documented Secret-backup step, not
+  a plaintext export. Verified by `change_key_to_passphrase_feeds_stdin_and_never_argv`,
+  `change_key_to_raw_uses_a_tmpfs_keyfile_and_removes_it`,
+  `change_key_refuses_a_locked_dataset`,
+  `change_key_refuses_a_child_that_inherits_the_root_key`,
+  `staged_rotation_secret_keeps_both_keys_and_never_claims_a_full_restore`,
+  `candidates_return_the_current_key_then_a_staged_next_key` (API),
+  `change_key_to_passphrase_forwards_exactly_once`,
+  `a_passphrase_sent_with_a_raw_rotation_is_refused_before_the_agent`,
+  `a_passphrase_rotation_without_a_passphrase_is_refused_before_the_agent`,
+  `change_key_rejects_an_unknown_keyformat_before_the_agent`,
+  `unlock_reconciles_a_crashed_rotation_and_promotes_the_staged_key`,
+  `rotation_refuses_an_unreconciled_staged_key`,
+  `a_failed_rotation_is_reconciled_by_lock_then_unlock_and_retried`,
+  `passphrase_lock_then_unlock_clears_a_stale_staged_key_and_unblocks_a_raw_rotation`,
+  `a_failed_stale_secret_delete_after_passphrase_rotation_is_a_502`, and the
+  `config_export_requires_an_admin_and_emits_the_versioned_shape` refusal
+  assertions. Unlock MUST classify the key format from the encryption root, not
+  the requested child, verified by
+  `unlocking_a_child_of_a_passphrase_root_uses_the_root_format`.
 - **FR-ENC-11** — The documentation MUST state the threat model: ZFS native
   encryption protects data at rest on stolen media and raw backups, not against
   a compromised node, agent, API, Secret/etcd reader, or an unlocked dataset;
@@ -2712,7 +2759,11 @@ follow-up.
   `schemaVersion: 1`, a UTC `generatedAt`, the `naslosVersion` and the
   `baseDomain`, plus the `shares`, `storageSchedules`, `buddySchedules`,
   `cloudDestinations`, `cloudSchedules`, `domains`, `ddnsEntries`, `apps` and
-  `datasetRegistry` sections. The response
+  `datasetRegistry` sections. It MUST also carry `fullRestore: false` and a
+  non-empty `backupGaps` naming the out-of-band material (encrypted dataset
+  keys, provider credentials, secret app values, Buddy identity/KEK) that the
+  export does not contain, so no reader can mistake it for a disaster-recovery
+  snapshot (FR-CFG-05, FR-ENC-10). The response
   MUST carry a `Content-Disposition` attachment filename and
   `Cache-Control: no-store`. *(config export tests:
   `export_shape_uses_an_allow_list_and_deterministic_arrays`,
@@ -2817,7 +2868,9 @@ follow-up.
   only way to rebuild a lost control plane; it contains no application
   records. The config export is an owner-gated, versioned JSON document of
   declarative application records and contains no PKI, kubeconfig or Secret
-  material, so it cannot recreate a node. Neither format supersedes the other.
+  material, so it cannot recreate a node and explicitly reports
+  `fullRestore: false` with the `backupGaps` an operator must back up
+  out-of-band. Neither format supersedes the other.
 - **FR-CFG-06** — Import is a declarative-record restore, not an app reinstall
   or a credential restore. Installing exported app records, restoring provider
   credentials, and automatically pushing the restored Samba/NFS configuration
@@ -3385,7 +3438,7 @@ the agent's command/keyfile tests (FR-ENC-05/08/09-consumers/10 remain
 | `key_material_is_never_a_dataset_option` (both crates) | FR-ENC-02/03 (a `key`/`passphrase` field is rejected and its value is not echoed) |
 | `generated_keys_are_32_bytes_and_redacted`, `secret_names_are_deterministic_and_dns_safe`, `key_secret_object_keeps_the_key_out_of_metadata`, `key_secret_parsing_refuses_mismatches_without_echoing_the_key` (`naslos_api::dataset_encryption`) | FR-ENC-03 (CSPRNG, Secret shape, deterministic names, no key in metadata/errors, redacted `Debug`) |
 | `keyfiles_are_private_and_removed`, `keyfiles_never_replace_a_directory`, `raw_keys_must_be_exactly_32_bytes` (`naslos_agent::zfs::encryption`) | FR-ENC-03/06 (0600 tmpfs file, removal, path safety, key length) |
-| `create_encrypted_dataset_never_puts_the_key_in_argv`, `create_rolls_back_a_dataset_that_did_not_verify`, `encrypted_create_requires_a_32_byte_key_and_never_runs_zfs`, `passphrase_creation_is_refused_before_any_zfs_call` (`rust/agent/tests/zfs_encryption.rs`) | FR-ENC-02/03/06 (key never in argv, exact-dataset verification/rollback, refusal before `zfs`) |
+| `create_encrypted_dataset_never_puts_the_key_in_argv`, `create_rolls_back_a_dataset_that_did_not_verify`, `encrypted_create_requires_a_32_byte_key_and_never_runs_zfs`, `a_short_passphrase_is_refused_before_any_zfs_call` (`rust/agent/tests/zfs_encryption.rs`) | FR-ENC-02/03/06 (key never in argv, exact-dataset verification/rollback, refusal before `zfs`) |
 | `unlock_loads_the_key_from_the_private_file_and_removes_it`, `unlock_is_idempotent`, `lock_is_refused_while_mounted`, `lock_refuses_a_mounted_child`, `lock_unloads_the_key_and_removes_the_keyfile`, `lock_is_idempotent` (`rust/agent/tests/zfs_encryption.rs`) | FR-ENC-04 (explicit unlock/lock, idempotence, mounted refusal, keyfile cleanup) |
 | `encryption_status_route_reports_the_raw_properties`, `unlock_response_never_echoes_the_key` (`rust/agent/tests/http_contract.rs`) | FR-ENC-03/04 (agent status contract and no key in a response) |
 | `a_raw_receive_unlock_key_is_validated_before_any_stream` (`rust/agent/tests/http_contract.rs`) | FR-ENC-07 (the receive key header requires `raw=true`, is exactly 32 hex bytes, and never mixes with `-F`) |

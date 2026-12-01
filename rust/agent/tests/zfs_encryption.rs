@@ -4,6 +4,7 @@
 mod common;
 
 use common::{FakeHost, FakeRunner};
+use naslos_agent::zfs::encryption::KeyMaterial;
 use naslos_agent::zfs::ZfsClient;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,9 +22,15 @@ fn raw_options() -> HashMap<String, String> {
     ])
 }
 
+const PASSPHRASE: &[u8] = b"correct horse battery staple";
+
 fn encrypted_status(keystatus: &str, mounted: &str) -> String {
+    encrypted_status_with_format(keystatus, mounted, "raw")
+}
+
+fn encrypted_status_with_format(keystatus: &str, mounted: &str, format: &str) -> String {
     format!(
-        "encryption\taes-256-gcm\nkeystatus\t{keystatus}\nencryptionroot\ttank/media\nmounted\t{mounted}\n"
+        "encryption\taes-256-gcm\nkeystatus\t{keystatus}\nencryptionroot\ttank/media\nkeyformat\t{format}\nmounted\t{mounted}\n"
     )
 }
 
@@ -39,7 +46,7 @@ async fn create_encrypted_dataset_never_puts_the_key_in_argv() {
     let argv = runner.argv();
     let c = client(&host, runner);
 
-    c.create_dataset_with_key("tank/media", &raw_options(), Some(KEY))
+    c.create_dataset_with_secret("tank/media", &raw_options(), Some(KeyMaterial::Raw(KEY)))
         .await
         .expect("create encrypted dataset");
 
@@ -54,7 +61,7 @@ async fn create_encrypted_dataset_never_puts_the_key_in_argv() {
         all[1]
     );
     assert!(all[1].ends_with("tank/media"), "{}", all[1]);
-    assert_eq!(all[2], "/usr/local/sbin/zfs get -H -o property,value encryption,keystatus,encryptionroot,mounted tank/media");
+    assert_eq!(all[2], "/usr/local/sbin/zfs get -H -o property,value encryption,keystatus,encryptionroot,keyformat,mounted tank/media");
 
     let key_text = String::from_utf8_lossy(KEY);
     for args in argv.lock().unwrap().iter() {
@@ -79,7 +86,7 @@ async fn encrypted_create_requires_a_32_byte_key_and_never_runs_zfs() {
         let calls = runner.calls();
         let c = client(&host, runner);
         let err = c
-            .create_dataset_with_key("tank/media", &raw_options(), Some(key))
+            .create_dataset_with_secret("tank/media", &raw_options(), Some(KeyMaterial::Raw(key)))
             .await
             .expect_err("short/long key");
         assert!(err.to_string().contains("32 bytes"), "{err}");
@@ -91,28 +98,134 @@ async fn encrypted_create_requires_a_32_byte_key_and_never_runs_zfs() {
     let calls = runner.calls();
     let c = client(&host, runner);
     let err = c
-        .create_dataset_with_key("tank/media", &raw_options(), None)
+        .create_dataset_with_secret("tank/media", &raw_options(), None)
         .await
         .expect_err("missing key");
-    assert!(err.to_string().contains("needs its raw key"), "{err}");
+    assert!(err.to_string().contains("needs its key material"), "{err}");
     assert!(calls.lock().unwrap().is_empty(), "a command ran");
 }
 
+fn passphrase_options() -> HashMap<String, String> {
+    HashMap::from([
+        ("encryption".to_string(), "aes-256-gcm".to_string()),
+        ("keyformat".to_string(), "passphrase".to_string()),
+    ])
+}
+
 #[tokio::test]
-async fn passphrase_creation_is_refused_before_any_zfs_call() {
+async fn passphrase_create_feeds_stdin_and_never_argv() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[
+        "ERR:cannot open 'tank/media': dataset does not exist\n",
+        "",
+        &encrypted_status_with_format("available", "yes", "passphrase"),
+    ]));
+    let calls = runner.calls();
+    let argv = runner.argv();
+    let stdin = runner.stdin();
+    let c = client(&host, runner);
+
+    c.create_dataset_with_secret(
+        "tank/media",
+        &passphrase_options(),
+        Some(KeyMaterial::Passphrase(PASSPHRASE)),
+    )
+    .await
+    .expect("create passphrase dataset");
+
+    let all = calls.lock().unwrap();
+    assert_eq!(all.len(), 3, "expected list, create, get; got {all:?}");
+    assert!(all[1].contains("-o keyformat=passphrase"), "{}", all[1]);
+    assert!(
+        all[1].contains("-o keylocation=prompt"),
+        "a passphrase create must prompt on stdin: {}",
+        all[1]
+    );
+    // A passphrase is never written to a keyfile.
+    assert!(
+        !host.root.join("run/naslos-keys/tank/media.key").exists(),
+        "a passphrase must not be written to a keyfile"
+    );
+    let pass = String::from_utf8_lossy(PASSPHRASE);
+    for args in argv.lock().unwrap().iter() {
+        for arg in args {
+            assert!(
+                !arg.contains(pass.as_ref()),
+                "the passphrase reached argv: {arg}"
+            );
+        }
+    }
+    let stdin_calls = stdin.lock().unwrap();
+    assert_eq!(stdin_calls.len(), 1, "exactly the create reads stdin");
+    let mut expected = PASSPHRASE.to_vec();
+    expected.push(b'\n');
+    assert_eq!(stdin_calls[0], expected);
+}
+
+#[tokio::test]
+async fn passphrase_unlock_feeds_stdin_and_never_argv() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[
+        &encrypted_status_with_format("unavailable", "no", "passphrase"),
+        "",
+        &encrypted_status_with_format("available", "yes", "passphrase"),
+    ]));
+    let calls = runner.calls();
+    let argv = runner.argv();
+    let stdin = runner.stdin();
+    let c = client(&host, runner);
+
+    let status = c
+        .unlock_dataset("tank/media", KeyMaterial::Passphrase(PASSPHRASE))
+        .await
+        .expect("unlock");
+    assert_eq!(status.keystatus, "available");
+
+    let all = calls.lock().unwrap();
+    assert_eq!(all[1], "/usr/local/sbin/zfs load-key -L prompt tank/media");
+    let pass = String::from_utf8_lossy(PASSPHRASE);
+    for args in argv.lock().unwrap().iter() {
+        for arg in args {
+            assert!(!arg.contains(pass.as_ref()), "the passphrase reached argv");
+        }
+    }
+    assert_eq!(stdin.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_raw_key_cannot_unlock_a_passphrase_dataset() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[&encrypted_status_with_format(
+        "unavailable",
+        "no",
+        "passphrase",
+    )]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+
+    let err = c
+        .unlock_dataset("tank/media", KeyMaterial::Raw(KEY))
+        .await
+        .expect_err("format mismatch");
+    assert!(err.to_string().contains("keyformat"), "{err}");
+    assert_eq!(calls.lock().unwrap().len(), 1, "no load-key must run");
+}
+
+#[tokio::test]
+async fn a_short_passphrase_is_refused_before_any_zfs_call() {
     let host = FakeHost::new();
     let runner = Arc::new(FakeRunner::new(&[]));
     let calls = runner.calls();
     let c = client(&host, runner);
-    let options = HashMap::from([
-        ("encryption".to_string(), "aes-256-gcm".to_string()),
-        ("keyformat".to_string(), "passphrase".to_string()),
-    ]);
     let err = c
-        .create_dataset_with_key("tank/media", &options, Some(KEY))
+        .create_dataset_with_secret(
+            "tank/media",
+            &passphrase_options(),
+            Some(KeyMaterial::Passphrase(b"short")),
+        )
         .await
-        .expect_err("passphrase");
-    assert!(err.to_string().contains("passphrase"), "{err}");
+        .expect_err("too short");
+    assert!(err.to_string().contains("at least"), "{err}");
     assert!(calls.lock().unwrap().is_empty(), "a command ran");
 }
 
@@ -130,7 +243,7 @@ async fn create_rolls_back_a_dataset_that_did_not_verify() {
     let c = client(&host, runner);
 
     let err = c
-        .create_dataset_with_key("tank/media", &raw_options(), Some(KEY))
+        .create_dataset_with_secret("tank/media", &raw_options(), Some(KeyMaterial::Raw(KEY)))
         .await
         .expect_err("verification must fail");
     assert!(err.to_string().contains("did not verify"), "{err}");
@@ -156,7 +269,10 @@ async fn unlock_loads_the_key_from_the_private_file_and_removes_it() {
     let argv = runner.argv();
     let c = client(&host, runner);
 
-    let status = c.unlock_dataset("tank/media", KEY).await.expect("unlock");
+    let status = c
+        .unlock_dataset("tank/media", KeyMaterial::Raw(KEY))
+        .await
+        .expect("unlock");
     assert_eq!(status.keystatus, "available");
 
     let all = calls.lock().unwrap();
@@ -182,7 +298,7 @@ async fn unlock_is_idempotent() {
     let c = client(&host, runner);
 
     let status = c
-        .unlock_dataset("tank/media", KEY)
+        .unlock_dataset("tank/media", KeyMaterial::Raw(KEY))
         .await
         .expect("already unlocked");
     assert_eq!(status.keystatus, "available");
@@ -257,4 +373,118 @@ async fn lock_is_idempotent() {
     let status = c.lock_dataset("tank/media").await.expect("already locked");
     assert_eq!(status.keystatus, "unavailable");
     assert_eq!(calls.lock().unwrap().len(), 1, "no unload-key must run");
+}
+
+#[tokio::test]
+async fn change_key_to_passphrase_feeds_stdin_and_never_argv() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[
+        &encrypted_status_with_format("available", "no", "raw"),
+        "",
+        &encrypted_status_with_format("available", "no", "passphrase"),
+    ]));
+    let calls = runner.calls();
+    let argv = runner.argv();
+    let stdin = runner.stdin();
+    let c = client(&host, runner);
+
+    let status = c
+        .change_key("tank/media", KeyMaterial::Passphrase(PASSPHRASE))
+        .await
+        .expect("rotate to passphrase");
+    assert_eq!(status.key_format, "passphrase");
+
+    let all = calls.lock().unwrap();
+    assert_eq!(
+        all[1],
+        "/usr/local/sbin/zfs change-key -o keyformat=passphrase -o keylocation=prompt tank/media"
+    );
+    let pass = String::from_utf8_lossy(PASSPHRASE);
+    for args in argv.lock().unwrap().iter() {
+        for arg in args {
+            assert!(!arg.contains(pass.as_ref()), "the passphrase reached argv");
+        }
+    }
+    let stdin_calls = stdin.lock().unwrap();
+    assert_eq!(
+        stdin_calls.len(),
+        1,
+        "change-key reads the passphrase on stdin"
+    );
+    let mut expected = PASSPHRASE.to_vec();
+    expected.push(b'\n');
+    assert_eq!(stdin_calls[0], expected);
+}
+
+#[tokio::test]
+async fn change_key_to_raw_uses_a_tmpfs_keyfile_and_removes_it() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[
+        &encrypted_status_with_format("available", "no", "passphrase"),
+        "",
+        &encrypted_status_with_format("available", "no", "raw"),
+    ]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+
+    let status = c
+        .change_key("tank/media", KeyMaterial::Raw(KEY))
+        .await
+        .expect("rotate to raw");
+    assert_eq!(status.key_format, "raw");
+
+    let all = calls.lock().unwrap();
+    assert!(all[1].contains("change-key"), "{}", all[1]);
+    assert!(all[1].contains("keyformat=raw"), "{}", all[1]);
+    assert!(
+        all[1].contains("keylocation=file:///run/naslos-keys/tank/media.key"),
+        "{}",
+        all[1]
+    );
+    assert!(
+        !host.root.join("run/naslos-keys/tank/media.key").exists(),
+        "the transient keyfile must be removed"
+    );
+}
+
+#[tokio::test]
+async fn change_key_refuses_a_locked_dataset() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[&encrypted_status_with_format(
+        "unavailable",
+        "no",
+        "raw",
+    )]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+
+    let err = c
+        .change_key("tank/media", KeyMaterial::Raw(KEY))
+        .await
+        .expect_err("locked");
+    assert!(err.to_string().contains("unlock it before"), "{err}");
+    assert_eq!(calls.lock().unwrap().len(), 1, "no change-key must run");
+}
+
+#[tokio::test]
+async fn change_key_refuses_a_child_that_inherits_the_root_key() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[&encrypted_status_with_format(
+        "available",
+        "no",
+        "raw",
+    )
+    .replace("encryptionroot\ttank/media", "encryptionroot\ttank")]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+
+    let err = c
+        .change_key("tank/media", KeyMaterial::Raw(KEY))
+        .await
+        .expect_err("inherited");
+    assert!(
+        err.to_string().contains("rotate the encryption root"),
+        "{err}"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1, "no change-key must run");
 }

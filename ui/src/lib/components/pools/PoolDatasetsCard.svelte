@@ -17,6 +17,7 @@
     encryption?: string;
     keystatus?: string;
     encryptionRoot?: string;
+    keyFormat?: string;
   }
 
   interface StorageSchedule {
@@ -35,6 +36,7 @@
     delete: string;
     unlock: string;
     lock: string;
+    rotate: string;
     schedule: string;
     quotas: string;
   }>();
@@ -84,7 +86,9 @@
                   variant="secondary"
                   size="sm"
                   on:click={() => dispatch('unlock', ds.name)}
-                  title="Load this dataset's key from its Secret"
+                  title={ds.keyFormat === 'passphrase'
+                    ? 'Enter the passphrase to load the key (required again after every reboot)'
+                    : "Load this dataset's key from its Secret"}
                 >
                   Unlock
                 </Button>
@@ -97,6 +101,18 @@
                 >
                   Lock
                 </Button>
+                {#if (!ds.encryptionRoot || ds.encryptionRoot === ds.name) && ds.keystatus === 'available'}
+                  <!-- Only an unlocked encryption root can rotate; a child that
+                       inherits an ancestor's key is refused by the API. -->
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    on:click={() => dispatch('rotate', ds.name)}
+                    title="Rotate the wrapping key (raw↔passphrase)"
+                  >
+                    Rotate key
+                  </Button>
+                {/if}
               {/if}
             {/if}
             <Button

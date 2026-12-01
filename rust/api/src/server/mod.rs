@@ -207,6 +207,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route("/api/datasets/keystatus", get(zfs::datasets_keystatus_get))
         .route("/api/datasets/unlock", post(zfs::datasets_unlock_post))
         .route("/api/datasets/lock", post(zfs::datasets_lock_post))
+        .route(
+            "/api/datasets/change-key",
+            post(zfs::datasets_change_key_post),
+        )
         // Per-user / per-group quotas (FR-QUO). The dataset travels in the
         // query/body (like `/api/datasets/keystatus?name=`): the owner router's
         // `/api/{*rest}` fallback shadows a second catch-all path.

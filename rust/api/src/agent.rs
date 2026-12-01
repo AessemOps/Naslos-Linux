@@ -128,6 +128,10 @@ pub struct Dataset {
     /// The dataset whose key this dataset uses.
     #[serde(default, rename = "encryptionRoot")]
     pub encryption_root: String,
+    /// `zfs get keyformat`: `raw` or `passphrase` (`-` when unencrypted). The
+    /// UI uses this to prompt for a passphrase instead of reading a Secret.
+    #[serde(default, rename = "keyFormat")]
+    pub key_format: String,
     /// ZFS's stable object GUID (destroy and key-deletion binding).
     #[serde(default)]
     pub guid: String,
@@ -147,6 +151,9 @@ pub struct EncryptionStatus {
     pub keystatus: String,
     #[serde(default, rename = "encryptionRoot")]
     pub encryption_root: String,
+    /// `zfs get keyformat`: `raw` or `passphrase`.
+    #[serde(default, rename = "keyFormat")]
+    pub key_format: String,
     #[serde(default)]
     pub mounted: bool,
 }
@@ -154,6 +161,11 @@ pub struct EncryptionStatus {
 impl EncryptionStatus {
     pub fn is_encrypted(&self) -> bool {
         !self.encryption.is_empty() && self.encryption != "off" && self.encryption != "-"
+    }
+
+    /// Whether the dataset key is wrapped by an operator passphrase.
+    pub fn is_passphrase(&self) -> bool {
+        self.key_format == "passphrase"
     }
 }
 
@@ -839,6 +851,28 @@ impl Client {
         .await
     }
 
+    /// Create a passphrase-keyed encrypted dataset. The passphrase travels
+    /// once in the authenticated JSON body; it is never persisted or put in a
+    /// URL/header, and the agent feeds it to `zfs create` on stdin.
+    pub async fn create_dataset_with_passphrase(
+        &self,
+        pool: &str,
+        name: &str,
+        options: &std::collections::HashMap<String, String>,
+        passphrase: &str,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/datasets/{}", escape_component(pool)),
+            )
+            .json(
+                &serde_json::json!({ "name": name, "options": options, "passphrase": passphrase }),
+            ),
+        )
+        .await
+    }
+
     pub async fn encryption_status(&self, dataset: &str) -> Result<EncryptionStatus, AgentError> {
         self.do_json(self.request(
             reqwest::Method::GET,
@@ -855,10 +889,56 @@ impl Client {
         .await
     }
 
+    /// Unlock a passphrase-keyed dataset. The passphrase travels once in the
+    /// authenticated body and is fed to `zfs load-key` on stdin.
+    pub async fn unlock_dataset_with_passphrase(
+        &self,
+        dataset: &str,
+        passphrase: &str,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.request(reqwest::Method::POST, "/api/v1/encryption/unlock")
+                .json(&serde_json::json!({ "dataset": dataset, "passphrase": passphrase })),
+        )
+        .await
+    }
+
     pub async fn lock_dataset(&self, dataset: &str) -> Result<(), AgentError> {
         self.do_empty(
             self.request(reqwest::Method::POST, "/api/v1/encryption/lock")
                 .json(&serde_json::json!({ "dataset": dataset })),
+        )
+        .await
+    }
+
+    /// Rotate an encryption root's key to a new raw key (sent in the body).
+    pub async fn change_dataset_key_raw(
+        &self,
+        dataset: &str,
+        key: &[u8],
+    ) -> Result<EncryptionStatus, AgentError> {
+        // A rotation is a host mutation that can outlast the normal request
+        // deadline; a late 180 s timeout must not look like a failed (and thus
+        // revertible) rotation, so use the no-total-deadline mutation client.
+        self.do_json(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/encryption/change-key")
+                .json(&serde_json::json!({ "dataset": dataset, "keyformat": "raw", "key": key })),
+        )
+        .await
+    }
+
+    /// Rotate an encryption root's key to a new passphrase, which the agent
+    /// feeds to `zfs change-key` on stdin and never stores.
+    pub async fn change_dataset_key_passphrase(
+        &self,
+        dataset: &str,
+        passphrase: &str,
+    ) -> Result<EncryptionStatus, AgentError> {
+        self.do_json(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/encryption/change-key")
+                .json(&serde_json::json!({
+                    "dataset": dataset, "keyformat": "passphrase", "passphrase": passphrase
+                })),
         )
         .await
     }
@@ -1312,6 +1392,17 @@ mod tests {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     axum::Json(serde_json::json!({ "total": 1 }))
                 }),
+            )
+            .route(
+                "/api/v1/encryption/change-key",
+                axum::routing::post(|| async {
+                    // Slower than the 100 ms total deadline in the test below.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    axum::Json(serde_json::json!({
+                        "name": "tank/media", "keystatus": "available",
+                        "keyFormat": "raw"
+                    }))
+                }),
             );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1474,6 +1565,29 @@ mod tests {
             "the 100 ms total deadline did not fire: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A key rotation is a host mutation: it must run on the mutation client
+    /// (no total deadline), so a slow `zfs change-key` is not cut off and then
+    /// mistaken for a revertible failure.
+    #[tokio::test]
+    async fn change_key_is_not_bounded_by_the_total_timeout() {
+        let base = spawn_stream_agent(0, 0, usize::MAX).await;
+        let client = Client::with_timeouts(
+            &base,
+            "token",
+            "",
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        // The endpoint sleeps 400 ms; a total-deadline request would fail.
+        let status = client
+            .change_dataset_key_raw("tank/media", &[1u8; 32])
+            .await
+            .expect("the rotation must outlive the total deadline");
+        assert_eq!(status.key_format, "raw");
     }
 }
 
