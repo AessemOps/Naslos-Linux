@@ -48,7 +48,7 @@ libc = "0.2"
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 # Exact pin: rmcp has a churny API surface and the MCP protocol surface it
 # exposes to clients moves with it (plan: naslos-mcp-server).
-rmcp = { version = "=3.11.0", default-features = false, features = [
+rmcp = { version = "=3.12.0", default-features = false, features = [
     "server",
     "transport-streamable-http-server",
 ] }
