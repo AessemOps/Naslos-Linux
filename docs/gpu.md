@@ -3,7 +3,7 @@
 **Status:** design spike, 2026-11-29. **No code exists.** There is no schematic
 change, no chart object, no API route, no UI surface and no test in this tree.
 This document is the design that a follow-up implementation plan builds on. It
-is written against Talos `v1.14.6` / Kubernetes `v1.37.0`, the versions the
+is written against Talos `v1.14.7` / Kubernetes `v1.37.0`, the versions the
 install pack pins (`docs/installer-contract.md` §1).
 
 Scope agreed with the owner:
@@ -119,18 +119,18 @@ by the Image Factory. Every row is `core` **except `siderolabs/zfs`, which is
 `<track>` is a branch, not a version ordering: `production` and `lts` are
 **parallel** long-lived branches (and `new-feature` exists only on some Talos
 lines). The three NVIDIA families also use different reference forms, so the
-full v1.14.6 pin is:
+full v1.14.7 pin is:
 
-| Extension family | Reference form | v1.14.6 (`production`) | v1.14.6 (`lts`) |
+| Extension family | Reference form | v1.14.7 (`production`) | v1.14.7 (`lts`) |
 | --- | --- | --- | --- |
-| `nvidia-open-gpu-kernel-modules-<track>` / `nonfree-kmod-nvidia-<track>` | `<driver>-<talos-release>` | `595.112.07-v1.14.6` | `580.196.07-v1.14.6` |
+| `nvidia-open-gpu-kernel-modules-<track>` / `nonfree-kmod-nvidia-<track>` | `<driver>-<talos-release>` | `595.112.07-v1.14.7` | `580.196.07-v1.14.7` |
 | `nvidia-container-toolkit-<track>` | `<driver>-v<toolkit-version>` | `595.112.07-v1.19.1` | `580.196.07-v1.19.1` |
 | `nvidia-fabricmanager-<track>` | `<driver>` | `595.112.07` | `580.196.07` |
 
-There is **no `new-feature` track on v1.14.6** — the `nvidia-*-new-feature`
+There is **no `new-feature` track on v1.14.7** — the `nvidia-*-new-feature`
 extensions exist on `main`/v1.15 only, so an example lifted from `main` would
-name an extension the v1.14.6 schematic cannot install. Source:
-`https://factory.talos.dev/version/v1.14.6/extensions/official` (the same
+name an extension the v1.14.7 schematic cannot install. Source:
+`https://factory.talos.dev/version/v1.14.7/extensions/official` (the same
 listing `talosctl image factory schematic render` resolves against). Note that
 `lts` here (580.x) is **older** than `production` (595.x); pick the branch the
 hardware needs, do not read it as "newest".
@@ -194,7 +194,7 @@ customization:
       # - siderolabs/mei                # discrete Arc (Battlemage) only, not the iGPU
       # --- AMD GPU ---
       # - siderolabs/amdgpu
-      # --- NVIDIA (v1.14.6 has production + lts, no new-feature) ---
+      # --- NVIDIA (v1.14.7 has production + lts, no new-feature) ---
       # - siderolabs/nvidia-open-gpu-kernel-modules-production
       # - siderolabs/nvidia-container-toolkit-production
 ```
@@ -444,7 +444,7 @@ Mirror the existing preflight pattern (`GET /api/virt/capabilities` →
 {
   "available": true,
   "sampledAt": "2026-11-29T00:00:00Z",
-  "extensions": { "i915": "20261019-v1.14.6", "intel-ucode": "20260812" },
+  "extensions": { "i915": "20261019-v1.14.7", "intel-ucode": "20261110" },
   "schematic": "4dd8…",
   "drivers": [{ "kernelModule": "i915", "loaded": true }],
   "devices": [
@@ -848,7 +848,7 @@ verbatim. **None is implemented and `docs/spec.md` is not edited here.**
    exists, but DRA on Talos needs writable CDI spec dirs and a driver deployment;
    device plugins are the conservative, documented path for this release.
 5. **NVIDIA track**: `production` (595.112.07) vs `lts` (580.196.07) on
-   v1.14.6 — parallel branches, with no `new-feature` track on this Talos line
+   v1.14.7 — parallel branches, with no `new-feature` track on this Talos line
    (§3.1). Must be pinned per release and recorded in `CREDITS.md`.
 6. **Do we need DCGM/GPU metrics?** If yes, the GPU Operator trade-off (§4.2)
    reopens; otherwise `nvidia-smi`/`intel_gpu_top` remain drill-only.
@@ -895,15 +895,15 @@ Talos (v1.14 docs, extensions, kernel):
 - Talos extension catalog and per-extension packages/digests:
   <https://github.com/siderolabs/extensions>
   - `drm/i915`, `drm/xe`, `drm/amdgpu`, `drm/…`, `drivers/mei`
-  - `nvidia-gpu/nvidia-modules/{production,lts}` (v1.14.6; `new-feature` is
+  - `nvidia-gpu/nvidia-modules/{production,lts}` (v1.14.7; `new-feature` is
     `main`-only)
   - `nvidia-gpu/nonfree/kmod-nvidia/{production,lts}`
   - `nvidia-gpu/nvidia-container-toolkit/{production,lts}`
   - `firmware/intel-ucode`, `firmware/amd-ucode`
-- Image Factory's resolved extension listing for Talos v1.14.6 (authoritative
+- Image Factory's resolved extension listing for Talos v1.14.7 (authoritative
   per-track NVIDIA pins, and proof that no `new-feature` track is published for
   this release):
-  <https://factory.talos.dev/version/v1.14.6/extensions/official>
+  <https://factory.talos.dev/version/v1.14.7/extensions/official>
 - Talos kernel build config (`CONFIG_DRM_I915=m`, `CONFIG_DRM_AMDGPU=m`,
   `CONFIG_DRM_XE=m`):
   <https://github.com/siderolabs/pkgs/blob/release-1.14/kernel/build/config-amd64>

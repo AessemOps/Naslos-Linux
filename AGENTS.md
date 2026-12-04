@@ -196,7 +196,7 @@ via `storageState`; a target that does not challenge is an error.
 
 ## Environment facts
 
-- Production node: bare-metal `talos-zgr-9yg` at `192.168.1.38` (Talos v1.14.5,
+- Production node: bare-metal `talos-zgr-9yg` at `192.168.1.38` (Talos v1.14.7,
   k8s v1.37.0); the old `192.168.1.117` VM is powered off. UI
   `https://naslos.local` (the only listener; no NodePort), images from public
   GHCR only (the old private registry `192.168.1.2:30095` is retired),

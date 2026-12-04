@@ -24,10 +24,10 @@
 api:
   image:
     repository: ghcr.io/aessemops/naslos-api
-    # v0.7.76 release image (NAT-only VM networking; per-namespace app status);
+    # v0.7.77 release image (NAT-only VM networking; per-namespace app status);
     # the digest is the pin that actually gets pulled (FR-INSTALL-13).
-    tag: "0.7.76"
-    digest: "sha256:1feb7a972c6b2a29ba9ba68470e2ac55ae5f0dc027a31acc12fecd4468b4a00f"
+    tag: "0.7.77"
+    digest: ""
   # The API manages the node via the Talos API; without this it crashes at
   # startup with "Failed to create Talos client: failed to determine
   # endpoints". Create the secret first:
@@ -45,35 +45,35 @@ api:
 agent:
   image:
     repository: ghcr.io/aessemops/naslos-agent
-    # v0.7.76 release image; the follow-up pin commit records the digest (FR-INSTALL-13).
-    tag: "0.7.76"
-    digest: "sha256:03d9d32bb1062a4f35ad6fd0f6163bdd6e8211cc3f8ddacd0dcd667e7eff3641"
+    # v0.7.77 release image; the follow-up pin commit records the digest (FR-INSTALL-13).
+    tag: "0.7.77"
+    digest: ""
 ui:
   image:
     repository: ghcr.io/aessemops/naslos-ui
-    # v0.7.76 release image; the digest is the pin (FR-INSTALL-13).
-    tag: "0.7.76"
-    digest: "sha256:5802281867aa306fcb557096a6509f0929ef4df839fd82bdc8678fdac00ab231"
+    # v0.7.77 release image; the digest is the pin (FR-INSTALL-13).
+    tag: "0.7.77"
+    digest: ""
 # Share services (SMB + NFS) for the single-node VM.
 shares:
   smb:
     image:
       repository: ghcr.io/aessemops/naslos-samba
-      tag: "0.7.76"
-      digest: "sha256:dd7999e6b9652a7d6df7fdbb399fb9bf16e3bedde9e57c03bffc26d8fc113da6"
+      tag: "0.7.77"
+      digest: ""
   nfs:
     image:
       repository: ghcr.io/aessemops/naslos-nfs
       # The NFS image needs CAP_SYS_RESOURCE for PR_SET_IO_FLUSHER (added in
       # nfs-daemonset.yaml); with that, Ganesha 6.5 starts with the same
       # rendered ganesha.conf as 4.x.
-      tag: "0.7.76"
-      digest: "sha256:3bd9849491c6001026018c4ee0f2011ccb0ca50662f2e892f979ffe860999fee"
+      tag: "0.7.77"
+      digest: ""
 terminal:
   image:
     repository: ghcr.io/aessemops/naslos-terminal
-    tag: "0.7.76"
-    digest: "sha256:45ad923d0665335694a307a84c5a991ce7d3906294d4392c34178719ea4cf4d2"
+    tag: "0.7.77"
+    digest: ""
 # Virtual machines (FR-VMT). The vmd image fixes the startup panic (an
 # explicit rustls crypto provider), so the supervisor is enabled and pinned
 # to the release image (NAS-022); the API env wiring and /api/virt/* go
@@ -82,16 +82,16 @@ virt:
   enabled: true
   image:
     repository: ghcr.io/aessemops/naslos-vmd
-    # v0.7.76 release image (NAT-only networking; keeps the supervisor fixes).
+    # v0.7.77 release image (NAT-only networking; keeps the supervisor fixes).
     # Built with the bookworm builder since 0.7.62: the earlier images linked
     # against Debian 13's glibc 2.41 and crash-looped on this Debian 12 runtime
     # with "GLIBC_2.38 not found".
-    tag: "0.7.76"
-    digest: "sha256:ad0506bf76657f0441e301fe2c0fc7cd9dbf3c59b748eec575e4a49f85e2a957"
+    tag: "0.7.77"
+    digest: ""
 openldap:
   # Debian 13 / slapd 2.6.10 with /var/run/slapd created in the image and
   # LDAPS-only listening (LDAP_TLS_ENFORCE; no plaintext ldap:///).
-  image: ghcr.io/aessemops/naslos-openldap:0.7.76
+  image: ghcr.io/aessemops/naslos-openldap:0.7.77
   # OpenLDAP host is the service name for internal cluster references.
   host: naslos-openldap
   # No bindPassword here. The chart reads the service password from the
@@ -268,9 +268,9 @@ ovhWebhook:
 # SA/RBAC/Job resources render. Keep these in step with the deployed release.
 release:
   profile: installer
-  naslosVersion: "0.7.76"
-  chartVersion: "0.7.76"
-  talosVersion: "v1.14.6"
+  naslosVersion: "0.7.77"
+  chartVersion: "0.7.77"
+  talosVersion: "v1.14.7"
   kubernetesVersion: "v1.37.0"
   schematicId: "4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c"
 

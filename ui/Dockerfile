@@ -25,6 +25,13 @@ RUN npm run build
 # image-filter, njs); this config only needs core nginx (proxy, map, try_files).
 FROM nginxinc/nginx-unprivileged:1.31.7-alpine-slim@sha256:a8cb0f33d51fa107c96fd2bd3a71aaf564ec131e9d2bdf8700944f0ed8b170d7
 
+# The pinned base digest predates security rebuilds of its Alpine packages
+# (busybox, openssl, musl); upgrade them in the image so the Trivy gate on the
+# published image does not fail on fixes already available in the 3.24 repo.
+USER root
+RUN apk upgrade --no-cache
+USER 101
+
 # Copy the built static assets to nginx's document root
 COPY --from=builder /build/dist /usr/share/nginx/html
 

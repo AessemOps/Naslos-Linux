@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-11-29.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2026-12-04.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -27,7 +27,7 @@ It also lists the GitHub Actions used by the CI/release workflows.
 | Component | Version / Pin | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
 | Talos Linux | v1.14+ | MPL-2.0 | https://github.com/siderolabs/talos |
-| Kubernetes | v1.33.x | Apache-2.0 | https://github.com/kubernetes/kubernetes |
+| Kubernetes | v1.37.x | Apache-2.0 | https://github.com/kubernetes/kubernetes |
 | Cilium | pinned manifest (`bootstrap/cilium/cilium.yaml`) | Apache-2.0 | https://github.com/cilium/cilium |
 | containerd | Talos-bundled | Apache-2.0 | https://github.com/containerd/containerd |
 | etcd | Talos-bundled | Apache-2.0 | https://github.com/etcd-io/etcd |
@@ -84,8 +84,8 @@ adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
 | tar | 0.4 | MIT OR Apache-2.0 | https://github.com/alexcrichton/tar-rs |
 | libc | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | reqwest | 0.12 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest |
-| rmcp | =3.11.0 (the Rust MCP SDK: Streamable HTTP server transport, `ServerHandler`) | MIT | https://github.com/modelcontextprotocol/rust-sdk |
-| jsonschema | 0.60 | MIT | https://github.com/Stranger6667/jsonschema |
+| rmcp | =3.12.0 (the Rust MCP SDK: Streamable HTTP server transport, `ServerHandler`) | MIT | https://github.com/modelcontextprotocol/rust-sdk |
+| jsonschema | 0.63 | MIT | https://github.com/Stranger6667/jsonschema |
 | rustls | 0.23 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
 | rustls-pemfile | 2 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/pemfile |
 | serde / serde_json | 1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
@@ -130,18 +130,18 @@ produce the shipped static assets):
 
 | Component | Version | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
-| @axe-core/playwright | 4.14.0 (dev-only; powers `ui/tests/a11y.spec.ts`, never shipped) | MPL-2.0 | https://github.com/dequelabs/axe-core-npm |
+| @axe-core/playwright | 4.14.1 (dev-only; powers `ui/tests/a11y.spec.ts`, never shipped) | MPL-2.0 | https://github.com/dequelabs/axe-core-npm |
 | @playwright/test | ^1.65.1 | Apache-2.0 | https://github.com/microsoft/playwright |
-| @sveltejs/kit | ^3.3.1 | MIT | https://github.com/sveltejs/kit |
+| @sveltejs/kit | ^3.4.1 | MIT | https://github.com/sveltejs/kit |
 | @sveltejs/adapter-static | ^4.0.1 | MIT | https://github.com/sveltejs/kit |
-| @sveltejs/vite-plugin-svelte | ^7.3.1 | MIT | https://github.com/sveltejs/vite-plugin-svelte |
+| @sveltejs/vite-plugin-svelte | ^7.3.2 | MIT | https://github.com/sveltejs/vite-plugin-svelte |
 | @tailwindcss/vite | ^4.3.5 | MIT | https://github.com/tailwindlabs/tailwindcss |
-| @types/node | ^26.6.6 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
-| svelte | ^5.58.0 | MIT | https://github.com/sveltejs/svelte |
+| @types/node | ^26.6.11 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
+| svelte | ^5.59.2 | MIT | https://github.com/sveltejs/svelte |
 | svelte-check | ^4.7.8 | MIT | https://github.com/sveltejs/language-tools |
 | tailwindcss | ^4.3.5 | MIT | https://github.com/tailwindlabs/tailwindcss |
 | typescript | ^6.0.0 | Apache-2.0 | https://github.com/microsoft/TypeScript |
-| vite | ^8.3.8 | MIT | https://github.com/vitejs/vite |
+| vite | ^8.4.0 | MIT | https://github.com/vitejs/vite |
 
 The full transitive tree is pinned in
 [`ui/package-lock.json`](ui/package-lock.json).
