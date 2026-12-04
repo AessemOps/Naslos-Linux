@@ -1072,6 +1072,13 @@ never by name: the agent runs only
   passwords. Existing directories need the new ACL applied out of band
   (fresh installs get it from the image); the account is created/updated by
   the bootstrap Job. *(drill: `openldap/image/test-authelia-acl.sh`)*
+- **FR-IDN-18** — An open UI session MUST NOT render an Authelia challenge as a
+  page error. When a same-origin `/api/*` request is challenged by forwardAuth
+  (an HTML `401`, a `Location` to `/authelia`, or a followed redirect that ends
+  on the portal), the UI MUST navigate to `/authelia/?rd=<current page>`. The
+  redirect MUST be suppressed while already on the portal and for a short
+  cooldown so it cannot loop, and genuine API `401`/`403` responses MUST remain
+  errors. *(tests: `ui/tests/session.spec.ts`)*
 
 ### 3.2.1 External directory (`FR-EXT`)
 
@@ -3319,6 +3326,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `network.spec.ts` — inventory and client validation | FR-NET-01/02 (hostname, resolver and link shape; invalid CIDR/gateway blocked in the browser with no POST) |
 | `network.spec.ts` — hub navigation | The Settings → Network card reaches `/settings/network` |
 | `mcp.spec.ts` — MCP settings | FR-MCP-01/02/03/07 (disabled-by-default view, token create/reveal-once/revoke flow, scope choice, recent-calls table; leaves the endpoint disabled and no tokens behind) |
+| `session.spec.ts` — expiry challenge (mocked) | FR-IDN-18 (an HTML 401 and a followed redirect to the portal both navigate to `/authelia/?rd=<current page>`; a genuine JSON 401 keeps the page and renders the API error) |
 
 Share serving, the account mirror and group access involve the node, so they
 are additionally verified against the live VM (not by Playwright):

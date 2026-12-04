@@ -648,7 +648,8 @@ The Playwright suite has two modes:
   `tests/cloud-backup.spec.ts` runs only in this mode; the live `chromium`
   project ignores it, and the mocked project skips when `PLAYWRIGHT_BASE_URL` is
   not a local URL or the preview is not running, so a bare `npx playwright test`
-  still runs the live suite.
+  still runs the live suite. `tests/session.spec.ts` (the Authelia expiry
+  redirect, FR-IDN-18) also runs only in the mocked project.
 
 ## Reference
 

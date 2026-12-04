@@ -171,6 +171,13 @@ in the page).
 - UI sign-out posts to `/authelia/api/logout`. A failed request keeps the page
   open, shows the error, and offers the portal as the fallback instead of
   redirecting as if the session had ended.
+- **Expiry while the SPA is open.** forwardAuth challenges the next `/api`
+  request. The client fetch guard (`ui/src/lib/sessionExpiry.ts`, installed from
+  `ui/src/hooks.client.ts`) replaces the page with
+  `/authelia/?rd=<current page>`, so the portal returns there after sign-in.
+  The redirect is skipped on `/authelia` and rate-limited (5 s) against a reload
+  loop; only an HTML 401 or a redirect that lands on the portal triggers it, so
+  a JSON/plain API 401 or a policy `403` still shows as an error (FR-IDN-18).
 - Password policy: ≥8 chars ≤72, upper + lower + number required.
 - Authelia's own password reset is disabled; resets happen in the Naslos UI → LDAP.
 - **Elevated session / identity verification.** Registering or removing a second
