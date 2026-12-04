@@ -1522,9 +1522,26 @@ mod tests {
         vm
     }
 
-    async fn wait_for_attempts(log: &Path, wanted: usize) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    async fn wait_for_attempts(sup: &Supervisor, log: &Path, wanted: usize) {
+        // The deadline is a CI safety net, not a latency assertion: a loaded
+        // runner can take seconds to schedule the detached reconcile.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while started_count(log) < wanted {
+            // A start that fails before QEMU spawns leaves no line in the fake
+            // QEMU's log, so a bare timeout hides the cause. Surface the
+            // supervisor's recorded error instead (only when nothing has
+            // started yet, so a deliberately crashing/restarting VM is not
+            // mistaken for a failed start).
+            if started_count(log) == 0 {
+                if let Some(vm) = sup
+                    .live()
+                    .await
+                    .into_iter()
+                    .find(|vm| vm.state == "stopped" && !vm.last_error.is_empty())
+                {
+                    panic!("QEMU never started for {}: {}", vm.name, vm.last_error);
+                }
+            }
             assert!(
                 Instant::now() < deadline,
                 "expected {wanted} QEMU starts, saw {}",
@@ -1558,7 +1575,7 @@ mod tests {
         let (a, b) = tokio::join!(sup.clone().apply(first), sup.clone().apply(second));
         assert!(a.is_ok(), "{a:?}");
         assert!(b.is_ok(), "{b:?}");
-        wait_for_attempts(&env.starts_log, 1).await;
+        wait_for_attempts(&sup, &env.starts_log, 1).await;
         // Give a second (buggy) start time to spawn.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
@@ -1654,7 +1671,7 @@ mod tests {
             vms: vec![vm],
         };
         sup.clone().apply(config).await.unwrap();
-        wait_for_attempts(&env.starts_log, 1).await;
+        wait_for_attempts(&sup, &env.starts_log, 1).await;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if sup.live().await.iter().any(|vm| vm.state == "running") {
@@ -1722,7 +1739,7 @@ mod tests {
             vms: vec![vm],
         };
         sup.clone().apply(config).await.unwrap();
-        wait_for_attempts(&env.starts_log, 1).await;
+        wait_for_attempts(&sup, &env.starts_log, 1).await;
 
         // swtpm was started first, with the pinned argv.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1854,7 +1871,7 @@ mod tests {
         // The first start fails and is parked as a ghost. Before the fix a
         // reaped entry looked alive to start()/stop_one and the VM stayed
         // down forever.
-        wait_for_attempts(&env.starts_log, 1).await;
+        wait_for_attempts(&sup, &env.starts_log, 1).await;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let live = sup.live().await;
@@ -1870,7 +1887,7 @@ mod tests {
         // One watchdog pass must notice the desired-running VM has no live
         // process and start it again (which crashes again, cleanly).
         sup.watchdog_tick().await;
-        wait_for_attempts(&env.starts_log, 2).await;
+        wait_for_attempts(&sup, &env.starts_log, 2).await;
         assert_eq!(started_count(&env.starts_log), 2);
         let live = sup.live().await;
         assert_eq!(live[0].state, "stopped");

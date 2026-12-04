@@ -26,7 +26,11 @@ LABEL description="Administrative shell for the Naslos web terminal"
 # `procps` and `tini` are deliberately absent: nothing in the image uses them
 # (the pod is kept alive by CMD and exec sessions attach to it), and Alpine's
 # busybox provides the basic process tools the shell needs.
-RUN apk add --no-cache \
+# The pinned alpine:3.24 digest predates security rebuilds of its base packages
+# (busybox, openssl, musl). Upgrade them in the image so the Trivy gate on the
+# published image does not fail on fixes that already shipped in the 3.24 repo.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
         bash \
         e2fsprogs \
         util-linux \

@@ -14,7 +14,7 @@ It records the platform evidence, the topology options, the safe rollout, the
 supervisor attach mechanism, the installer/UI surface, the security consequences
 and the drill that has to pass before FR-VMT-04 can leave `[OPEN]`.
 
-Production node facts used below (no identifiers): one bare-metal Talos v1.14.6
+Production node facts used below (no identifiers): one bare-metal Talos v1.14.7
 node, a single uplink NIC carrying the node's only management address, installed
 by DHCP with an auto hostname (see [`deployment.md`](deployment.md#day-2-network-changes-fr-net)
 and [`installer-contract.md`](installer-contract.md) §1.1). The installer contract
@@ -735,7 +735,7 @@ done on a Linux-only drill.
    guess.
 2. **Is `-netdev bridge` really vhost-less in the pinned QEMU?** §5.1 assumes it;
    confirm in the drill before promising throughput.
-3. **Does Talos v1.14.6 create `/dev/net/tun` on this hardware?** `talosctl ls /dev/net`
+3. **Does Talos v1.14.7 create `/dev/net/tun` on this hardware?** `talosctl ls /dev/net`
    on the node (read-only) answers it.
 4. **Should the pack member carry VLAN support in v1,** or is option B a
    "docs + manual patch" first release? A `VLANConfig` + bridge member is more

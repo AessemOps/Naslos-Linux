@@ -114,7 +114,7 @@ the **workstation→apiserver LAN path flaked** with intermittent
 in-cluster access stayed healthy and Talos services reported 337h uptime;
 retrying or using the browser path worked around it. Worth watching.
 
-## Production instance (2026-11-29)
+## Production instance (2026-12-04)
 
 - **Hardware:** the production NAS is the bare-metal node `talos-zgr-9yg` at
   `192.168.1.38` (Talos v1.14.6, Kubernetes v1.37.0, control-plane Ready). The
@@ -122,15 +122,14 @@ retrying or using the browser path worked around it. Worth watching.
   `bootstrap/vm/` points at `.38`; the `vm` names (`bootstrap/vm/*`,
   `values-vm.yaml`, `install-vm`, `deploy-vm.sh`) are historical paths for the
   single node, not a VM.
-- **Deployed release:** Helm `naslos` chart **`naslos-0.7.74`**, revision 85
-  (2026-11-29, `make install-vm VM_IP=<node-ip>` from `master` at the 0.7.74
-  digest pins, commit `a8c6b18`), every image digest-pinned by
-  `values-vm.yaml`. Verified: all 8 running images (api `f2f5db13…`, ui
-  `c9224f55…`, agent `3da6eefd…`, vmd `c6e07ab8…`, samba `19b887af…`, nfs
-  `8255e5c7…`, terminal `08db2626…`, openldap `049d5a49…`) equal the pins,
-  every `naslos`/`naslos-privileged` pod Running, `/api/health` ok, `getfacl`
-  2.3.2 in the agent and `swtpm` 0.7.1 in vmd. Revision 84 ran 0.7.73,
-  revision 83 ran 0.7.72 and revision 82 ran 0.7.71, all the same day.
+- **Deployed release:** Helm `naslos` chart **`naslos-0.7.76`**, revision 86
+  (2026-12-04, `make install-vm VM_IP=<node-ip>` from `master`), every image
+  digest-pinned by `values-vm.yaml` (api `1feb7a97…`, ui `58022818…`, agent
+  `03d9d32b…`, vmd `ad0506bf…`, samba `dd7999e6…`, nfs `3bd98494…`, terminal
+  `45ad923d…`, openldap `1f8b3495…`), every `naslos`/`naslos-privileged` pod
+  Running. The node itself is still Talos **v1.14.6**; the 0.7.77 release
+  pins **v1.14.7** and the operator applies that through the System page
+  upgrade after the deploy. Revision 85 ran 0.7.74.
 - **Live drills (2026-11-29):**
 
   | Drill | Result |
@@ -211,6 +210,15 @@ retrying or using the browser path worked around it. Worth watching.
   probe's invalid `insecureSkipTLSVerify`, and moved the Buddy store to
   `/var/mnt/ssd-storage/naslos-buddy`.
 - **Release notes since 0.3.7:**
+  - `0.7.77` (2026-12-04) — **Talos v1.14.7** install target (talosctl pin,
+    Image Factory installer/ISO and the web-upgrader target; the node is
+    upgraded from the UI in this release); the open Dependabot dependency
+    groups land (UI minor/patch incl. `svelte` 5.59 and `vite` 8.4, Rust
+    `rmcp` 3.12 and `jsonschema` 0.63, Debian/Node base-image refreshes); the
+    Authelia session-expiry redirect to the portal (#313); the alpine runtime
+    stages run `apk upgrade` so busybox/openssl/musl security rebuilds clear
+    the Trivy gate; a vmd test helper now reports the start error instead of a
+    bare timeout.
   - `0.7.74` (2026-11-29) — the ACL editor tolerates `getfacl` `#effective:`
     comments and reads with `-E` (agent and API parsers), so mask-narrowed
     files open and the access preview reports the masked permission (#308);
@@ -435,7 +443,7 @@ retrying or using the browser path worked around it. Worth watching.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Update check:** current deployed `0.7.74`, the latest release.
+- **Update check:** current deployed `0.7.76`; `0.7.77` is the latest release (and targets Talos v1.14.7).
 
 ### Open items
 
