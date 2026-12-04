@@ -5,7 +5,7 @@
 # build uses `npm ci` against exactly the audited dependency set (SEC-2026-G4)
 # instead of resolving caret ranges inside the image. The output is static, so
 # the glibc/musl distinction of the final nginx stage does not matter.
-FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS builder
+FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS builder
 
 WORKDIR /build
 
