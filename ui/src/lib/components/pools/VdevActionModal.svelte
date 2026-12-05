@@ -21,6 +21,11 @@
     signatures?: string[];
   }
 
+  interface Spare {
+    name: string;
+    state: string;
+  }
+
   export let poolName = '';
   export let kind: VdevActionKind = 'replace';
   /// The member being replaced/offlined/onlined/detached (as printed by
@@ -28,6 +33,10 @@
   export let device = '';
   /// The attach target vdev (a mirror name or a single-disk vdev).
   export let vdev = '';
+  /// The pool's own hot spares. An `AVAIL` spare is a valid replace target:
+  /// `zpool replace` consumes it into the vdev (B). It is marked `inPool` and
+  /// `zfs_member` by `/api/disks`, so it is offered here explicitly.
+  export let spares: Spare[] = [];
   export let onClose: () => void;
   export let onDone: () => void;
 
@@ -36,12 +45,16 @@
   let disksError = '';
   let selected = '';
   let inPlace = false;
+  let wipeConfirmed = false;
   let confirm = '';
   let saving = false;
   let error = '';
 
   $: needsDisk = kind === 'replace' || kind === 'attach';
   $: needsConfirm = kind === 'replace' || kind === 'attach' || kind === 'detach';
+  // Replace may consume a same-pool AVAIL spare; attach does not.
+  $: availableSpares =
+    kind === 'replace' ? spares.filter((s) => s.state.toUpperCase() === 'AVAIL') : [];
   $: title =
     kind === 'replace'
       ? 'Replace a failed disk'
@@ -69,8 +82,16 @@
     return sigs.includes('zfs') || sigs.includes('zfs_member');
   }
 
+  // A free disk is selectable when it is in no pool and holds no ZFS label. A
+  // disk with another filesystem signature is shown but needs the wipe
+  // confirmation, matching add-vdev (FR-STO-08).
   function usable(disk: Disk): boolean {
     return !disk.inPool && !isZfsMember(disk);
+  }
+
+  function needsWipe(device: string): boolean {
+    const disk = disks.find((d) => d.device === device);
+    return !!disk && (disk.signatures ?? []).length > 0;
   }
 
   async function loadDisks() {
@@ -90,24 +111,38 @@
   function select(device: string) {
     selected = selected === device ? '' : device;
     confirm = '';
+    wipeConfirmed = false;
   }
 
   async function submit() {
     saving = true;
     error = '';
     const url = `/api/volumes/zfs/${encodeURIComponent(poolName)}`;
+    const wipeList = wipeConfirmed ? [selected] : [];
     try {
       if (kind === 'replace') {
         await api(`${url}/replace`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ old: device, new: inPlace ? '' : selected, confirm })
+          body: JSON.stringify({
+            old: device,
+            new: inPlace ? '' : selected,
+            confirm,
+            force: wipeConfirmed,
+            wipeConfirmed: wipeList
+          })
         });
       } else if (kind === 'attach') {
         await api(`${url}/attach`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vdev, disk: selected, confirm })
+          body: JSON.stringify({
+            vdev,
+            disk: selected,
+            confirm,
+            force: wipeConfirmed,
+            wipeConfirmed: wipeList
+          })
         });
       } else if (kind === 'detach') {
         await api(`${url}/detach`, {
@@ -137,8 +172,10 @@
     }
   }
 
+  $: needsWipeConfirm = needsDisk && !inPlace && needsWipe(selected);
   $: canSubmit =
     (!needsDisk || inPlace || selected !== '') &&
+    (!needsWipeConfirm || wipeConfirmed) &&
     (!needsConfirm || confirm === poolName) &&
     (kind !== 'attach' || (vdev || device) !== '');
 
@@ -186,13 +223,45 @@
   {/if}
 
   {#if needsDisk && !inPlace}
+    {#if availableSpares.length > 0}
+      <div class="mb-3">
+        <p class="mb-2 text-xs font-medium text-gray-400">Use this pool's hot spare</p>
+        <div class="space-y-2">
+          {#each availableSpares as spare (spare.name)}
+            <label
+              class="flex cursor-pointer items-center gap-3 rounded-lg border p-3 transition-colors {selected ===
+              spare.name
+                ? 'border-naslos-primary bg-naslos-primary/10'
+                : 'border-naslos-border hover:bg-naslos-dark'}"
+            >
+              <input
+                type="radio"
+                name="vdev-replacement-disk"
+                class="h-4 w-4 rounded"
+                checked={selected === spare.name}
+                on:change={() => (selected = selected === spare.name ? '' : spare.name)}
+              />
+              <span class="min-w-0 flex-1 font-mono font-medium">{spare.name}</span>
+              <span class="badge badge-ok">hot spare</span>
+            </label>
+          {/each}
+        </div>
+        <p class="mt-1 text-xs text-gray-500">
+          Replacing with a spare consumes it into the vdev; it is no longer a spare.
+        </p>
+      </div>
+    {/if}
+
+    <p class="mb-2 text-xs font-medium text-gray-400">Use a free disk</p>
     <AsyncState
       loading={disksLoading}
       error={disksError}
       empty={disks.length === 0}
       loadingText="Loading free disks…"
-      emptyTitle="No free disks."
-      emptyDetail="Every whole disk is already in a pool or the node reports none."
+      emptyTitle={availableSpares.length > 0 ? 'No other free disks.' : 'No free disks.'}
+      emptyDetail={availableSpares.length > 0
+        ? 'The pool has a hot spare above; no other whole disk is free.'
+        : 'Every whole disk is already in a pool or the node reports none.'}
       emptyIcon="hard-drive"
       onRetry={loadDisks}
     >
@@ -217,11 +286,24 @@
                 {formatBytes(disk.size)} · {disk.type || 'disk'}
               </span>
             </span>
-            <span class="badge badge-ok">available</span>
+            {#if (disk.signatures || []).length > 0}
+              <span class="badge badge-warn">contains {(disk.signatures || []).join(', ')}</span>
+            {:else}
+              <span class="badge badge-ok">available</span>
+            {/if}
           </label>
         {/each}
       </div>
     </AsyncState>
+
+    {#if needsWipeConfirm}
+      <label class="mt-3 flex cursor-pointer items-center gap-3">
+        <input type="checkbox" bind:checked={wipeConfirmed} class="h-4 w-4 rounded" />
+        <span class="text-sm text-gray-300">
+          The selected disk contains data ({selected}); erase it and confirm the wipe
+        </span>
+      </label>
+    {/if}
   {/if}
 
   {#if needsConfirm}

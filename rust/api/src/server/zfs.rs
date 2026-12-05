@@ -1150,23 +1150,30 @@ pub async fn pool_special_post(
     }
 }
 
-/// Normalize a member the caller named into an absolute `/dev` path.
+/// Normalize a member the caller named into an absolute path.
 ///
 /// The health response prints a member by its label: a bare node (`sdf`) for a
-/// created pool, `/dev/disk/by-id/...` for an imported one. A bare name is
-/// only a single safe component (no `/`, no traversal); an absolute path must
-/// start with `/dev/` and must not contain a `..` or control character. The
-/// agent re-validates it against the real node, but refusing here gives a 400
-/// before any agent call (FR-STO-16).
+/// created pool, `/dev/disk/by-id/...` for an imported one, or a file path for
+/// a file-backed drill pool. A bare name is only a single safe component (no
+/// `/`, no traversal) and becomes `/dev/<name>`. An absolute path MUST start
+/// with `/dev/` or `/var/mnt/` (the datasets root the agent and terminal both
+/// see), and MUST NOT contain a `.`/`..` segment or control character. The
+/// agent then re-checks it against the real `zpool status` member, so a caller
+/// can never name an arbitrary path (FR-STO-16). Refusing here gives a 400
+/// before any agent call.
 fn normalize_member_path(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    if let Some(rest) = raw.strip_prefix("/dev/") {
-        let safe = rest
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+    if raw.starts_with("/dev/") || raw.starts_with("/var/mnt/") {
+        let rest = raw
+            .strip_prefix("/dev/")
+            .or_else(|| raw.strip_prefix("/var/mnt/"))?;
+        let safe = !rest.is_empty()
+            && rest
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
             && !raw.chars().any(char::is_control);
         return if safe { Some(raw.to_string()) } else { None };
     }
@@ -1308,6 +1315,10 @@ struct ReplaceBody {
     confirm: String,
     #[serde(default)]
     force: bool,
+    /// Disks the operator explicitly accepted erasing (FR-STO-08). Required
+    /// for a replacement disk that already carries a filesystem signature.
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
 }
 
 /// `POST /api/volumes/zfs/{pool}/replace` — replace a failed member (FR-STO-16).
@@ -1342,6 +1353,22 @@ pub async fn pool_replace_post(
     }
     if let Err(e) = require_pool(&state, &pool).await {
         return bad_request(&e);
+    }
+    // A replacement disk is written, so it must pass the SAME FR-STO-08 guard
+    // as add-vdev: a whole disk the node reported usable, in no active/exported
+    // pool, and no ZFS label. A disk with another filesystem needs the wipe
+    // confirmation. An in-place replace (empty `new`) writes no new disk.
+    if !new_disk.is_empty() {
+        if let Err(e) = validate_add_disks(
+            &state,
+            "single",
+            std::slice::from_ref(&new_disk),
+            &req.wipe_confirmed,
+        )
+        .await
+        {
+            return bad_request(&e);
+        }
     }
     if let Err(resp) = ensure_no_expansion(&state, &pool).await {
         return resp;
@@ -1479,6 +1506,9 @@ struct AttachBody {
     confirm: String,
     #[serde(default)]
     force: bool,
+    /// Disks the operator explicitly accepted erasing (FR-STO-08).
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
 }
 
 /// `POST /api/volumes/zfs/{pool}/attach` — attach a disk to a mirror vdev
@@ -1505,6 +1535,19 @@ pub async fn pool_attach_post(
         return bad_request("attaching a disk to a mirror requires confirm=<pool name>");
     }
     if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    // The attached disk is written, so it must pass the SAME FR-STO-08 guard as
+    // add-vdev: usable whole disk, no pool, no ZFS label, and a filesystem
+    // signature needs the wipe confirmation.
+    if let Err(e) = validate_add_disks(
+        &state,
+        "single",
+        std::slice::from_ref(&disk),
+        &req.wipe_confirmed,
+    )
+    .await
+    {
         return bad_request(&e);
     }
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
@@ -3118,6 +3161,11 @@ mod tests {
             normalize_member_path("/dev/disk/by-id/ata-WDC_XYZ").as_deref(),
             Some("/dev/disk/by-id/ata-WDC_XYZ")
         );
+        // A file-backed drill vdev under the datasets root is a valid member.
+        assert_eq!(
+            normalize_member_path("/var/mnt/drill/d1.img").as_deref(),
+            Some("/var/mnt/drill/d1.img")
+        );
         for bad in [
             "",
             "..",
@@ -3127,6 +3175,9 @@ mod tests {
             "/dev//sdc",
             "sdc/../sda",
             "/etc/passwd",
+            "/var/mnt/../etc/passwd",
+            "/var/mnt/",
+            "/var/tmp/drill.img",
         ] {
             assert_eq!(normalize_member_path(bad), None, "{bad}");
         }

@@ -67,13 +67,15 @@ test('the pool page offers replacement, offline/detach and shows resilver progre
             cksum: '0',
             devices: [
               { name: '/dev/naslos-faulted', state: 'FAULTED', read: '0', write: '0', cksum: '0' },
-              { name: '/dev/naslos-healthy', state: 'ONLINE', read: '0', write: '0', cksum: '0' }
+              { name: '/dev/naslos-healthy1', state: 'ONLINE', read: '0', write: '0', cksum: '0' },
+              { name: '/dev/naslos-healthy2', state: 'ONLINE', read: '0', write: '0', cksum: '0' }
             ]
           }
         ]
       }
     ],
     ioStats: {},
+    spares: [{ name: '/dev/naslos-spare', state: 'AVAIL' }],
     scanStatus: {
       function: 'resilver',
       state: 'in progress',
@@ -114,9 +116,13 @@ test('the pool page offers replacement, offline/detach and shows resilver progre
   await expect(page.getByRole('heading', { name: 'Resilver in progress' })).toBeVisible();
   await expect(page.getByText('35.20% done')).toBeVisible();
 
-  // The failed mirror leg offers Replace; the healthy leg offers Offline and
-  // the mirror offers Detach/Attach.
+  // A three-leg mirror: the failed leg offers Replace, and because two healthy
+  // legs remain, Offline on a healthy leg and Detach are valid. (A two-leg
+  // mirror with one FAULTED leg must NOT offer Offline on the survivor; the
+  // agent refuses that and the fixture no longer asserts it.)
   await expect(page.getByRole('button', { name: 'Replace disk' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Offline' }).first()).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Detach' }).first()).toBeVisible();
 
   await page.getByRole('button', { name: 'Replace disk' }).click();
   const dialog = page.locator('.fixed.inset-0');
@@ -133,9 +139,12 @@ test('the pool page offers replacement, offline/detach and shows resilver progre
   await expect(dialog).toBeHidden();
   expect(mutations).toHaveLength(0);
 
-  // Offline and Detach are available on the healthy mirror leg.
-  await expect(page.getByRole('button', { name: 'Offline' }).first()).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Detach' }).first()).toBeVisible();
+  // Reopening offers the pool's AVAIL hot spare as a replace target (B).
+  await page.getByRole('button', { name: 'Replace disk' }).click();
+  await expect(dialog.getByText('/dev/naslos-spare')).toBeVisible();
+  await expect(dialog.getByText('hot spare')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toBeHidden();
 });
 
 test('the pool page never tells the operator to run zpool replace by hand', async ({

@@ -28,13 +28,19 @@
   $: state = (node.state || '').toUpperCase();
   $: leaf = !node.devices || node.devices.length === 0;
   $: isMirrorGroup = /^mirror/i.test(node.name);
-  $: replaceable = leaf && kind !== 'spare' && ['FAULTED', 'UNAVAIL', 'REMOVED', 'DEGRADED', 'OFFLINE'].includes(state);
-  // A top-level stripe disk (parentVdev === null) cannot be offlined: that
-  // would fault its vdev. Only a member of a mirror/raidz group can.
+  // A failed leaf of any group (data, log, special) can be replaced. A
+  // mirrored log is replaced member-by-member, not removed wholesale (C).
+  $: replaceable =
+    leaf && kind !== 'spare' && ['FAULTED', 'UNAVAIL', 'REMOVED', 'DEGRADED', 'OFFLINE'].includes(state);
+  // Offline only a member that has a redundant sibling: a leg inside a
+  // mirror/raidz group (parentVdev !== null). A top-level stripe, plain log or
+  // single special disk has no sibling, so the agent refuses it; the button is
+  // not shown (the agent re-checks siblings server-side, D).
   $: canOffline = leaf && kind !== 'spare' && state === 'ONLINE' && parentVdev !== null;
   $: canOnline = leaf && kind !== 'spare' && state === 'OFFLINE';
   $: canAttach = kind === 'data' && (isMirrorGroup || (leaf && parentVdev === null));
-  $: canDetach = leaf && kind === 'data' && !!parentVdev && /^mirror/i.test(parentVdev) && mirrorSize >= 2;
+  $: canDetach =
+    leaf && kind === 'data' && !!parentVdev && /^mirror/i.test(parentVdev) && mirrorSize >= 2;
   $: indent = `${Math.min(depth, 6) * 1.25}rem`;
 
   function emit(action: string) {

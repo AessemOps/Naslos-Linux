@@ -319,14 +319,72 @@ pub fn disk_members(health: &PoolHealth) -> Vec<DiskMember> {
             kind: "spare".to_string(),
         });
     }
+    // Cache (L2ARC) and dedup vdevs are classified separately so they are
+    // never offered as a data replace/attach target (FR-STO-16). They are
+    // still listed so their members can be identified and refused explicitly.
+    for cache in &health.caches {
+        if cache
+            .devices
+            .as_deref()
+            .map(<[PoolDevice]>::is_empty)
+            .unwrap_or(true)
+        {
+            members.push(DiskMember {
+                name: cache.name.clone(),
+                state: cache.state.clone(),
+                vdev: "cache".to_string(),
+                kind: "cache".to_string(),
+            });
+        } else {
+            collect_members(cache, &cache.name, "cache", &mut members);
+        }
+    }
+    for dedup in &health.dedup {
+        if dedup
+            .devices
+            .as_deref()
+            .map(<[PoolDevice]>::is_empty)
+            .unwrap_or(true)
+        {
+            members.push(DiskMember {
+                name: dedup.name.clone(),
+                state: dedup.state.clone(),
+                vdev: "dedup".to_string(),
+                kind: "dedup".to_string(),
+            });
+        } else {
+            collect_members(dedup, &dedup.name, "dedup", &mut members);
+        }
+    }
     members
 }
 
 /// Whether `printed` and `caller` name the same device (`sdb`, `/dev/sdb`,
 /// `/dev/disk/by-id/...`), comparing the literal basename and, when both
 /// resolve, the real device node.
+///
+/// A file-backed vdev (a drill pool: `/var/mnt/drill/d1.img`, or a Talos
+/// `/var/...` path) is NOT a `/dev` node: two files that happen to share a
+/// basename (`.../a/d1.img` vs `.../b/d1.img`) are different vdevs, so a
+/// non-`/dev` path is compared by its full normalized path only.
 fn same_device(host_root: &std::path::Path, printed: &str, caller: &str) -> bool {
-    if printed == caller || disk_basename(printed) == disk_basename(caller) {
+    let printed = printed.trim();
+    let caller = caller.trim();
+    if printed == caller {
+        return true;
+    }
+    let file_path = |name: &str| name.contains('/') && !name.starts_with("/dev/");
+    if file_path(printed) || file_path(caller) {
+        // Compare canonicalized absolute paths; never fall back to a basename.
+        return match (
+            normalize_abs_path(host_root, printed),
+            normalize_abs_path(host_root, caller),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+    }
+    if disk_basename(printed) == disk_basename(caller) {
         return true;
     }
     match (
@@ -336,6 +394,21 @@ fn same_device(host_root: &std::path::Path, printed: &str, caller: &str) -> bool
         (Some(want), Some(got)) => want == got,
         _ => false,
     }
+}
+
+/// Resolve a path as the agent sees it. A `/dev` node or a bare node is
+/// resolved under the host root; a file path is resolved as given, falling
+/// back to the literal trimmed path when it does not exist yet (so a member
+/// that `zpool status` printed still matches the caller's identical string).
+fn normalize_abs_path(host_root: &std::path::Path, name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Ok(resolved) = super::devices::canonical_dev(host_root, name) {
+        return Some(resolved);
+    }
+    Some(name.to_string())
 }
 
 /// Resolve a caller's device name to the exact name `zpool status` printed.
@@ -419,10 +492,36 @@ pub fn resolve_attach_target(
     ))
 }
 
-/// Whether a member may be taken offline. A spare is removed, not offlined,
-/// and the only data disk of a stripe cannot be offlined without losing the
-/// pool.
-pub fn offline_blocker(member: &DiskMember) -> Option<String> {
+/// Whether a state is a usable ("healthy") member for redundancy counting.
+///
+/// `ONLINE` is healthy. `DEGRADED` is a usable member of a vdev but already
+/// reduced; for detaching we count only members that are not `OFFLINE`,
+/// `FAULTED`, `UNAVAIL` or `REMOVED` so that removing a leg never takes the
+/// mirror below two usable legs. A spare (`AVAIL`/`INUSE`) is not part of a
+/// vdev's redundancy.
+fn is_usable(state: &str) -> bool {
+    !matches!(
+        state.to_ascii_uppercase().as_str(),
+        "OFFLINE" | "FAULTED" | "UNAVAIL" | "REMOVED"
+    )
+}
+
+/// How many usable legs a mirror/raidz/stripe vdev has among its direct disk
+/// members. Used to refuse offlining the last healthy leg (D) and detaching
+/// down to a single leg (E).
+fn usable_siblings(health: &PoolHealth, member: &DiskMember) -> usize {
+    disk_members(health)
+        .into_iter()
+        .filter(|m| m.vdev == member.vdev && m.kind == member.kind)
+        .filter(|m| is_usable(&m.state))
+        .count()
+}
+
+/// Whether a member may be taken offline. A spare is removed, not offlined;
+/// the only disk of a stripe cannot be offlined; and the last usable leg of a
+/// mirror/raidz cannot be offlined (that would fault the vdev). Offlining any
+/// member of a single-disk `special`/`log` group is likewise refused.
+pub fn offline_blocker(health: &PoolHealth, member: &DiskMember) -> Option<String> {
     match member.kind.as_str() {
         "spare" => Some(format!(
             "{} is a hot spare; remove it instead of taking it offline",
@@ -432,8 +531,28 @@ pub fn offline_blocker(member: &DiskMember) -> Option<String> {
         "stripe" => Some(
             "it is the only disk of its vdev; taking it offline would fault the vdev".to_string(),
         ),
+        // A single-disk special/log/cache group has no sibling to keep serving.
+        "special" | "log" | "cache" if !has_usable_sibling(health, member) => Some(format!(
+            "{} is the only usable disk of its {kind} vdev; taking it offline would fault the group",
+            member.name,
+            kind = member.kind
+        )),
+        // Refuse to remove the last usable leg of a redundant vdev. Taking an
+        // already-faulted/offline leg offline changes nothing, so it is allowed.
+        "mirror" | "raidz" if is_usable(&member.state) && usable_siblings(health, member) <= 1 => {
+            Some(format!(
+                "{} is the last usable disk of its {} vdev; taking it offline would fault it",
+                member.name,
+                member.vdev
+            ))
+        }
         _ => None,
     }
+}
+
+/// Whether the member's group has at least one other usable disk.
+fn has_usable_sibling(health: &PoolHealth, member: &DiskMember) -> bool {
+    usable_siblings(health, member) > 1
 }
 
 impl ZfsClient {
@@ -1045,7 +1164,7 @@ impl ZfsClient {
         if member.state.eq_ignore_ascii_case("OFFLINE") {
             return Err(invalid!("disk {} is already offline", member.name));
         }
-        if let Some(reason) = offline_blocker(&member) {
+        if let Some(reason) = offline_blocker(&health, &member) {
             return Err(invalid!("cannot offline {}: {reason}", member.name));
         }
 
@@ -1209,6 +1328,15 @@ impl ZfsClient {
         if mirror_disks < 2 {
             return Err(invalid!(
                 "mirror {} has fewer than two disks; there is nothing to detach",
+                member.vdev
+            ));
+        }
+        // Detaching the last usable leg would leave the mirror with only
+        // faulted/offline legs; refuse before zpool fails opaquely (E).
+        if is_usable(&member.state) && usable_siblings(&health, &member) <= 1 {
+            return Err(invalid!(
+                "{} is the last usable disk of mirror {}; detaching it would leave the mirror without a healthy leg",
+                member.name,
                 member.vdev
             ));
         }
@@ -1436,8 +1564,9 @@ mod tests {
     #[test]
     fn offline_blocker_refuses_a_spare_and_the_only_stripe() {
         let h = mirror_health();
-        let spare = resolve_member(std::path::Path::new("/nonexistent-host"), &h, "sdf").unwrap();
-        assert!(offline_blocker(&spare).is_some());
+        let root = std::path::Path::new("/nonexistent-host");
+        let spare = resolve_member(root, &h, "sdf").unwrap();
+        assert!(offline_blocker(&h, &spare).is_some());
 
         let mut single = health(vec![device("tank", "ONLINE", &[])]);
         single.config[0].devices = Some(vec![PoolDevice {
@@ -1445,8 +1574,120 @@ mod tests {
             state: "ONLINE".to_string(),
             ..Default::default()
         }]);
-        let member =
-            resolve_member(std::path::Path::new("/nonexistent-host"), &single, "sdb").unwrap();
-        assert!(offline_blocker(&member).is_some());
+        let member = resolve_member(root, &single, "sdb").unwrap();
+        assert!(offline_blocker(&single, &member).is_some());
+    }
+
+    #[test]
+    fn disk_members_classify_cache_and_dedup_separately_from_data() {
+        let mut h = mirror_health();
+        h.caches = vec![PoolDevice {
+            name: "sdcache".to_string(),
+            state: "ONLINE".to_string(),
+            ..Default::default()
+        }];
+        h.dedup = vec![PoolDevice {
+            name: "sddedup".to_string(),
+            state: "ONLINE".to_string(),
+            ..Default::default()
+        }];
+        let members = disk_members(&h);
+        let cache = members
+            .iter()
+            .find(|m| m.name == "sdcache")
+            .expect("cache member present");
+        assert_eq!(cache.kind, "cache", "cache is not a data vdev");
+        let dedup = members
+            .iter()
+            .find(|m| m.name == "sddedup")
+            .expect("dedup member present");
+        assert_eq!(dedup.kind, "dedup", "dedup is not a data vdev");
+        // Neither is offered as a mirror attach target.
+        assert!(!mirror_attach_targets(&h).iter().any(|t| t == "sdcache"));
+        assert!(!mirror_attach_targets(&h).iter().any(|t| t == "sddedup"));
+    }
+
+    #[test]
+    fn offline_blocker_refuses_the_last_healthy_mirror_leg() {
+        let h = mirror_health();
+        let root = std::path::Path::new("/nonexistent-host");
+        // mirror_health: sdb ONLINE, sdc FAULTED. sdb is the last usable leg.
+        let healthy = resolve_member(root, &h, "sdb").unwrap();
+        assert!(
+            offline_blocker(&h, &healthy).is_some(),
+            "offlining the only ONLINE leg would fault the mirror"
+        );
+        // The already-faulted leg can be offlined (it is not usable anyway).
+        let faulted = resolve_member(root, &h, "sdc").unwrap();
+        assert!(
+            offline_blocker(&h, &faulted).is_none(),
+            "a faulted leg is not the last usable leg"
+        );
+    }
+
+    #[test]
+    fn resolve_member_matches_a_file_backed_vdev_path() {
+        // A drill pool created from files: `zpool status` prints the file path
+        // as the member name. The caller must be able to name it (offline,
+        // in-place replace) without it being mistaken for a /dev basename.
+        let mut h = mirror_health();
+        h.config[0].devices = Some(vec![PoolDevice {
+            name: "mirror-0".to_string(),
+            state: "DEGRADED".to_string(),
+            devices: Some(vec![
+                PoolDevice {
+                    name: "/var/mnt/drill/d1.img".to_string(),
+                    state: "ONLINE".to_string(),
+                    ..Default::default()
+                },
+                PoolDevice {
+                    name: "/var/mnt/drill/d2.img".to_string(),
+                    state: "FAULTED".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        }]);
+        h.spares = Vec::new();
+        let root = std::path::Path::new("/nonexistent-host");
+
+        let member = resolve_member(root, &h, "/var/mnt/drill/d2.img")
+            .expect("the file-path member must resolve");
+        assert_eq!(member.name, "/var/mnt/drill/d2.img");
+        assert_eq!(member.kind, "mirror");
+
+        // Same basename, different directory is a DIFFERENT vdev, not a match.
+        assert!(
+            resolve_member(root, &h, "/var/mnt/other/d2.img").is_none(),
+            "a same-basename file in another directory must not match"
+        );
+    }
+
+    #[test]
+    fn offline_blocker_refuses_the_only_disk_of_a_single_special_and_log() {
+        let mut h = mirror_health();
+        h.special = Some(PoolDevice {
+            name: "special".to_string(),
+            state: "ONLINE".to_string(),
+            devices: Some(vec![PoolDevice {
+                name: "sdx1".to_string(),
+                state: "ONLINE".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        h.logs = vec![PoolDevice {
+            name: "sdy1".to_string(),
+            state: "ONLINE".to_string(),
+            ..Default::default()
+        }];
+        let root = std::path::Path::new("/nonexistent-host");
+        for disk in ["sdx1", "sdy1"] {
+            let member = resolve_member(root, &h, disk).unwrap();
+            assert!(
+                offline_blocker(&h, &member).is_some(),
+                "the only disk of a single {disk} group must not go offline"
+            );
+        }
     }
 }

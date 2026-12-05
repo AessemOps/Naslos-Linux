@@ -642,6 +642,7 @@
         {poolName}
         busy={logBusy}
         onAdd={() => (topologyMode = 'log')}
+        onAction={openVdevAction}
         on:remove={(e) => removeLog(e.detail.name)}
       />
 
@@ -776,6 +777,7 @@
     kind={vdevAction}
     device={vdevActionDevice}
     vdev={vdevActionTarget}
+    {spares}
     onClose={() => (vdevAction = null)}
     onDone={() => {
       vdevAction = null;

@@ -917,9 +917,6 @@ pub fn parse_pool_health_with_groups(name: &str, out: &str) -> PoolHealth {
 /// (to disable "Add Special Vdev" and to offer spare removal).
 fn split_vdev_groups(health: &mut PoolHealth) {
     let mut kept = Vec::with_capacity(health.config.len());
-    // cache/logs/dedup members used to render as children of the pool row;
-    // keep that shape so the page's device list does not lose them.
-    let mut folded: Vec<PoolDevice> = Vec::new();
     for (index, dev) in health.config.drain(..).enumerate() {
         // `config[0]` is always the pool row (the `zpool status` contract), and
         // it keeps its name. Identify it by POSITION, not name: a pool may be
@@ -941,15 +938,25 @@ fn split_vdev_groups(health: &mut PoolHealth) {
             // pool page can show and remove it (FR-STO-15). Its members (a
             // plain disk or a mirror) do not render inside the data tree.
             health.logs.extend(dev.devices.unwrap_or_default());
+        } else if dev.name.eq_ignore_ascii_case("cache") {
+            // Cache (L2ARC) is not a data vdev: losing it loses no data, and it
+            // must never appear in the data tree or be offered as a replace or
+            // mirror target (FR-STO-16).
+            health.caches.extend(dev.devices.unwrap_or_default());
+        } else if dev.name.eq_ignore_ascii_case("dedup") {
+            // Dedup vdevs are likewise not data vdevs (FR-STO-16).
+            health.dedup.extend(dev.devices.unwrap_or_default());
         } else if is_vdev_group(&dev.name) {
-            folded.extend(dev.devices.unwrap_or_default());
+            // A leftover group name (none today beyond the ones above) is
+            // folded into the pool row so nothing silently disappears.
+            if let Some(pool_row) = kept.first_mut() {
+                pool_row
+                    .devices
+                    .get_or_insert_with(Vec::new)
+                    .extend(dev.devices.unwrap_or_default());
+            }
         } else {
             kept.push(dev);
-        }
-    }
-    if let Some(pool_row) = kept.first_mut() {
-        if !folded.is_empty() {
-            pool_row.devices.get_or_insert_with(Vec::new).extend(folded);
         }
     }
     health.config = kept;
@@ -1084,20 +1091,33 @@ pub fn parse_scan(out: &str) -> Option<PoolScan> {
         return None;
     }
     let joined = block.join(" ");
-    Some(parse_scan_block(&joined))
+    parse_scan_block(&joined)
 }
 
 /// Parse the joined text of one `scan:` block into a [`PoolScan`].
-fn parse_scan_block(text: &str) -> PoolScan {
+///
+/// Only a running or finished scrub/resilver is reported. `canceled`,
+/// `paused` and `none requested` describe no usable progress (and a canceled
+/// scrub did not complete), so they return `None` instead of a misleading
+/// "completed" state.
+fn parse_scan_block(text: &str) -> Option<PoolScan> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let function = words.first().copied().unwrap_or("").to_string();
     let in_progress = text.contains(" in progress");
+    let completed = text.contains(" repaired ") || text.contains(" finished ");
+    let canceled = text.contains(" canceled ") || text.contains(" paused ");
+    let none_requested = text.trim_start().starts_with("none requested");
+    if none_requested
+        || canceled
+        || !matches!(function.as_str(), "scrub" | "resilver")
+        || (!in_progress && !completed)
+    {
+        return None;
+    }
     let state = if in_progress {
         "in progress"
-    } else if function == "resilver" || function == "scrub" {
-        "completed"
     } else {
-        ""
+        "completed"
     };
     let percent = words
         .iter()
@@ -1120,7 +1140,7 @@ fn parse_scan_block(text: &str) -> PoolScan {
         })
         .unwrap_or_default();
 
-    PoolScan {
+    Some(PoolScan {
         function,
         state: state.to_string(),
         in_progress,
@@ -1128,7 +1148,7 @@ fn parse_scan_block(text: &str) -> PoolScan {
         rate,
         remaining,
         detail: text.to_string(),
-    }
+    })
 }
 
 /// Parse the `expand:` block of `zpool status` (OpenZFS RAIDZ expansion).
@@ -1454,5 +1474,19 @@ config:
     #[test]
     fn parse_scan_returns_none_without_a_block() {
         assert!(parse_scan("  pool: tank\n state: ONLINE\nconfig:\n\n").is_none());
+    }
+
+    #[test]
+    fn parse_scan_does_not_report_canceled_paused_or_none_as_completed() {
+        for out in [
+            // A canceled scrub never finished; it must not read as completed.
+            "  pool: tank\n state: ONLINE\n  scan: scrub canceled on Sun Jan  4 01:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n",
+            // Paused resilver carries no completion.
+            "  pool: tank\n state: DEGRADED\n  scan: resilver paused on Sun Jan  4 01:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank DEGRADED\n",
+            // No scrub has run yet.
+            "  pool: tank\n state: ONLINE\n  scan: none requested\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n",
+        ] {
+            assert!(parse_scan(out).is_none(), "{out}");
+        }
     }
 }

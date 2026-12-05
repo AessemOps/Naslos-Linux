@@ -260,6 +260,13 @@ pub struct PoolHealth {
     /// The pool's separate log (SLOG/ZIL) vdevs (FR-STO-15).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<PoolDevice>,
+    /// The pool's cache (L2ARC) vdevs, classified apart from the data tree so
+    /// they are never a replace/mirror target (FR-STO-16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches: Vec<PoolDevice>,
+    /// The pool's `dedup` vdevs, likewise not data vdevs (FR-STO-16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedup: Vec<PoolDevice>,
     /// Parsed `scan:` block for a running/finished scrub or resilver (FR-STO-16).
     #[serde(
         default,

@@ -213,7 +213,40 @@ fn state(base: &str) -> Arc<AppState> {
     let mut state = AppState::for_test(SECRET);
     state.trusted_cidrs = vec![Cidr::parse("0.0.0.0/0").unwrap()];
     state.agent = Some(Arc::new(agent));
+    state.talos = Some(Arc::new(
+        naslos_api::talos::TalosClient::for_test_discovery(disk_fixture(), signature_fixture()),
+    ));
     Arc::new(state)
+}
+
+/// The disks the node "reported": /dev/sdd and /dev/sde are free and usable,
+/// /dev/sdy is the system disk (must be refused), /dev/sdb is already a pool
+/// member (must be refused even with force). A test names a disk outside this
+/// set to prove the "not a disk this node can use" refusal.
+fn disk_fixture() -> Vec<naslos_api::talos::Disk> {
+    let mut out = Vec::new();
+    for (name, system) in [
+        ("/dev/sdd", false),
+        ("/dev/sde", false),
+        ("/dev/sdy", true),
+        ("/dev/sdb", false),
+    ] {
+        out.push(naslos_api::talos::Disk {
+            device_name: name.to_string(),
+            size: 1_000_000_000_000,
+            system_disk: system,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// A free disk with no signature, plus one carrying an ext4 filesystem that
+/// must need `wipeConfirmed`.
+fn signature_fixture() -> std::collections::HashMap<String, Vec<String>> {
+    let mut map = std::collections::HashMap::new();
+    map.insert("/dev/sde".to_string(), vec!["ext4".to_string()]);
+    map
 }
 
 async fn call(
@@ -768,4 +801,131 @@ async fn detach_requires_the_typed_pool_name() {
     let requests = h.requests.lock().unwrap().clone();
     assert!(requests[0].starts_with("detach tank"), "{requests:?}");
     assert!(requests[0].contains("/dev/sdc"), "{requests:?}");
+}
+
+// ---- FR-STO-08 disk-selection guard on replace/attach (A) ------------------
+
+#[tokio::test]
+async fn replace_refuses_a_disk_the_node_did_not_report() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdz", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("can use"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_refuses_the_system_disk() {
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdy", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_refuses_a_disk_already_in_a_pool() {
+    let h = spawn(Health::idle()).await;
+    // /dev/sdb is a member of the fake pool "tank".
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdb", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("already belongs"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_requires_wipe_confirmation_for_a_disk_with_a_signature() {
+    let h = spawn(Health::idle()).await;
+    // /dev/sde carries an ext4 signature.
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sde", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("confirm the wipe"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+
+    // With the explicit confirmation it proceeds.
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({
+            "old": "/dev/sdc", "new": "/dev/sde", "confirm": "tank",
+            "wipeConfirmed": ["/dev/sde"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(h.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn replace_in_place_needs_no_disk_guard() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(h.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn attach_applies_the_disk_selection_guard() {
+    let h = spawn(Health::idle()).await;
+    for disk in ["/dev/sdz", "/dev/sdy", "/dev/sdb"] {
+        let (status, _body) = call(
+            state(&h.base),
+            "POST",
+            "/api/volumes/zfs/tank/attach",
+            Some(json!({ "vdev": "mirror-0", "disk": disk, "confirm": "tank" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{disk}");
+    }
+    assert!(h.requests.lock().unwrap().is_empty());
+
+    // A signature needs the wipe confirmation.
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/attach",
+        Some(json!({ "vdev": "mirror-0", "disk": "/dev/sde", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
 }

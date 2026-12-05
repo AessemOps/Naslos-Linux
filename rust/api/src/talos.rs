@@ -31,6 +31,36 @@ pub struct TalosClient {
     // (the VM has no thermal zone); cache the answer so the 5 s collector does
     // not spawn a probe every tick.
     temperature_cache: Mutex<Option<(Instant, Option<f64>)>>,
+    /// Canned discovery results. When set, `get_discovered_volumes` and
+    /// `get_discovered_signatures` return these instead of spawning
+    /// `talosctl`, so the API disk-selection guard can be exercised without a
+    /// node. Built only by [`TalosClient::for_test_discovery`]; production
+    /// construction leaves it `None`.
+    test_discovery: Option<TestDiscovery>,
+}
+
+/// Canned discovery data for tests: the node's disks and each disk's
+/// filesystem signatures, keyed by device path.
+type TestDiscovery = (Vec<Disk>, std::collections::HashMap<String, Vec<String>>);
+
+impl TalosClient {
+    /// A client whose discovery calls return canned data. Used by the API
+    /// integration tests that must prove the FR-STO-08 disk guard runs before
+    /// an agent mutation. Not used in production.
+    #[doc(hidden)]
+    pub fn for_test_discovery(
+        disks: Vec<Disk>,
+        signatures: std::collections::HashMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            binary: "talosctl".to_string(),
+            endpoints: Vec::new(),
+            nodes: Vec::new(),
+            talosconfig: None,
+            temperature_cache: Mutex::new(None),
+            test_discovery: Some((disks, signatures)),
+        }
+    }
 }
 
 impl TalosClient {
@@ -62,6 +92,7 @@ impl TalosClient {
             nodes,
             talosconfig,
             temperature_cache: Mutex::new(None),
+            test_discovery: None,
         })
     }
 
@@ -809,6 +840,9 @@ impl TalosClient {
     /// Discover disks via `talosctl get disks` + `get systemdisk`. The system
     /// disk is marked so the API can exclude it.
     pub async fn get_discovered_volumes(&self) -> Result<Vec<Disk>, String> {
+        if let Some((disks, _)) = &self.test_discovery {
+            return Ok(disks.clone());
+        }
         let disks_out = self.run(&["get", "disks", "-o", "json"]).await?;
         let system_out = self.run(&["get", "systemdisk", "-o", "json"]).await?;
         let system_dev = first_json(&system_out)
@@ -876,6 +910,9 @@ impl TalosClient {
     pub async fn get_discovered_signatures(
         &self,
     ) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+        if let Some((_, signatures)) = &self.test_discovery {
+            return Ok(signatures.clone());
+        }
         let out = self
             .run(&["get", "discoveredvolumes", "-o", "json"])
             .await?;

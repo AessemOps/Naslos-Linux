@@ -138,28 +138,94 @@ block. The agent parses it into `scanStatus` on the pool health response:
 The pool page shows this as a progress card. The pool stays usable during a
 resilver; do not remove the new disk or reboot the node.
 
-### Drill on a file-backed pool (no free disk)
+### Drill: replacement through the product API
 
-The production node has no spare disk, so the replacement workflow can be
-exercised on a throwaway **file-backed** pool in a host shell (these are not
-whole disks, so the agent's `/dev` guards correctly refuse them through the
-API; this drill validates ZFS itself and the status parsing):
+Talos has no host shell, so the drill runs on the node itself without one:
+pool **create/destroy** are the only raw `zpool` steps, run inside the
+privileged **agent pod** (which chroots `/host`); every lifecycle step goes
+through the real **API** with `curl` from the **terminal pod** carrying the
+proxy headers. Use a throwaway file-backed pool under a host path the agent can
+see.
+
+> The agent's host root is mounted **Bidirectional** (chart gotcha: a
+> `HostToContainer` bind made chroot-created mounts invisible to the host). The
+> files live under the datasets root `/var/mnt`, which both the agent and the
+> terminal see, so `zpool status` prints a member path the API accepts.
 
 ```sh
-truncate -s 1G /tmp/drill1.img /tmp/drill2.img /tmp/drill3.img
-zpool create drill mirror /tmp/drill1.img /tmp/drill2.img
-zpool attach drill /tmp/drill1.img /tmp/drill3.img   # add a third leg
-zpool offline drill /tmp/drill1.img                  # simulate a failure
-zpool status drill                                   # scan: resilver ...
-zpool detach drill /tmp/drill1.img                   # remove the failed leg
-zpool status drill                                   # state ONLINE again
-zpool destroy drill
-rm -f /tmp/drill1.img /tmp/drill2.img /tmp/drill3.img
+# Names/placeholders only; substitute your own. Set these once on the workstation.
+NS=naslos
+WNS=naslos-privileged
+SECRET=$(kubectl -n "$NS" get secret naslos-proxy -o jsonpath='{.data.secret}' | base64 -d)
+BASE="http://naslos-api.${NS}.svc:8080"
+
+# 1. Create a file-backed mirror INSIDE the agent pod (only raw zpool step).
+AGENT=$(kubectl -n "$WNS" get pod -l app.kubernetes.io/name=naslos-agent -o name | head -1)
+kubectl -n "$WNS" exec "$AGENT" -- sh -c '
+  chroot /host sh -c "
+    mkdir -p /var/mnt/drill &&
+    truncate -s 1G /var/mnt/drill/d1.img /var/mnt/drill/d2.img &&
+    zpool create drill mirror /var/mnt/drill/d1.img /var/mnt/drill/d2.img
+  "'
+
+# 2. Every lifecycle step runs through the API, from the terminal pod.
+TERM=$(kubectl -n "$WNS" get pod -l app.kubernetes.io/name=naslos-terminal -o name | head -1)
+api() {  # api METHOD PATH [JSON]
+  kubectl -n "$WNS" exec "$TERM" -- sh -c "
+    curl -sk -X \"\$0\" \"$BASE\$1\" \
+      -H 'Content-Type: application/json' \
+      -H 'Remote-User: drill-admin' \
+      -H 'Remote-Groups: naslos_admins' \
+      -H 'X-Naslos-Proxy-Secret: $SECRET' \
+      \${2:+-d \"\$2\"}" "$@"
+}
+
+# Offline a leg -> the pool becomes DEGRADED (OFFLINE leg, no data loss).
+api POST /api/volumes/zfs/drill/offline '{"disk":"/var/mnt/drill/d2.img"}'
+api GET  /api/volumes/zfs/drill | grep -E '"state"'      # -> DEGRADED
+
+# Bring it back online.
+api POST /api/volumes/zfs/drill/online  '{"disk":"/var/mnt/drill/d2.img"}'
+api GET  /api/volumes/zfs/drill | grep -E '"state"'      # -> ONLINE
+
+# In-place replace (the slot already holds a disk): starts a resilver.
+api POST /api/volumes/zfs/drill/replace \
+  '{"old":"/var/mnt/drill/d2.img","new":"","confirm":"drill"}'
+# Poll health: watch scanStatus inProgress/percent, then ONLINE.
+api GET  /api/volumes/zfs/drill | grep -A7 '"scanStatus"'
+
+# 3. Tear down in the agent pod (only other raw zpool step).
+kubectl -n "$WNS" exec "$AGENT" -- sh -c '
+  chroot /host sh -c "
+    zpool destroy drill &&
+    rm -f /var/mnt/drill/d1.img /var/mnt/drill/d2.img && rmdir /var/mnt/drill
+  "'
 ```
 
-The same sequence through the API uses the pool-name confirmation for
-`replace`/`attach`/`detach`; the resilver percentage is visible on the pool
-page from the parsed `scanStatus`.
+The `scanStatus` block the API returns while the replace resilvers:
+
+```json
+{
+  "scanStatus": {
+    "function": "resilver",
+    "state": "in progress",
+    "inProgress": true,
+    "percent": "35.20",
+    "rate": "171M/s",
+    "remaining": "00:42:00"
+  }
+}
+```
+
+A canceled/paused/none-requested scan yields **no** `scanStatus` (never a
+misleading "completed").
+
+**Coverage note.** File-backed vdevs are not whole `/dev` disks, so the
+FR-STO-08 disk-selection guard correctly **refuses a *new*-disk replace and
+`attach`/`detach`** through the API. Those paths (replace-with-a-new-disk,
+attach, detach) are therefore covered by the **unit/integration tests** listed
+in FR-STO-16, not by this drill. The drill exercises the full API path for
+`offline`, `online` and **in-place** `replace` plus the parsed `scanStatus`.
 
 ## Import existing pools
 

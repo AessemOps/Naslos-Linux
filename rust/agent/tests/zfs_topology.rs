@@ -1224,3 +1224,46 @@ async fn detach_disk_refuses_a_raidz_member() {
         .iter()
         .any(|c| c.first().map(String::as_str) == Some("detach")));
 }
+
+#[tokio::test]
+async fn offline_refuses_the_last_healthy_mirror_leg() {
+    // mirror_status(false, false): sdb ONLINE, sdc ONLINE. Offlining sdb is
+    // fine (sdc keeps serving). Offlining the only remaining ONLINE leg would
+    // fault the mirror, so build a fixture where one leg is already OFFLINE.
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(false, true));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    // sdb is the only ONLINE leg; sdc is OFFLINE.
+    let err = c
+        .offline_disk("tank", "sdb", false)
+        .await
+        .expect_err("the last healthy leg must not go offline");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("offline")));
+}
+
+#[tokio::test]
+async fn detach_refuses_the_last_healthy_mirror_leg() {
+    // sdb ONLINE, sdc FAULTED: detaching sdb leaves no usable leg.
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(false, true));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    let err = c
+        .detach_disk("tank", "sdb")
+        .await
+        .expect_err("detaching the last usable leg must be a 400, not a 500");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("detach")));
+}
