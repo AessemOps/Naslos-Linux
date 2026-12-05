@@ -903,6 +903,59 @@ async fn replace_accepts_a_same_pool_avail_spare() {
 }
 
 #[tokio::test]
+async fn replace_forwards_a_dev_path_for_a_bare_node_spare() {
+    // `zpool status` prints the spare by the name its label stores: a pool
+    // created from bare nodes reports `sdf`, not `/dev/sdf`. The agent's
+    // replace path only accepts an absolute `/dev` path, so the API must
+    // canonicalize it rather than forward the bare node.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![("sdf", "AVAIL")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdf", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["new"], "/dev/sdf", "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("replace tank"), "{requests:?}");
+    assert!(requests[0].contains("/dev/sdf"), "{requests:?}");
+    assert!(!requests[0].contains(" sdf"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn replace_forwards_a_by_id_spare_path_unchanged() {
+    // An imported pool records a `/dev/disk/by-id/...` spare; the exact stored
+    // path is a valid `/dev` path and reaches the agent unmodified.
+    let by_id = "/dev/disk/by-id/ata-WDC_XYZ";
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![(by_id, "AVAIL")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": by_id, "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["new"], by_id, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].contains(by_id), "{requests:?}");
+}
+
+#[tokio::test]
 async fn replace_refuses_an_in_use_spare() {
     // An `INUSE` spare is already serving a failed disk and is not a target.
     let h = spawn(Health {

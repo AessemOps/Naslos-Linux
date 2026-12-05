@@ -1211,6 +1211,28 @@ fn matches_spare_name(caller: &str, printed: &str) -> bool {
     caller == printed || caller.rsplit('/').next() == printed.rsplit('/').next()
 }
 
+/// The canonical `/dev/...` path the agent can write for a matched spare.
+///
+/// `zpool status` prints a spare by whatever its label stores: a bare node
+/// (`sdf`) for a created pool or `/dev/...` (often `/dev/disk/by-id/...`) for an
+/// imported one. The agent's replace path only accepts an absolute `/dev` path,
+/// so a bare node is prefixed after confirming it is a safe single component.
+/// The name the agent reported is authoritative and tried first; the caller's
+/// path is only a normalized fallback, never forwarded verbatim.
+fn spare_replace_path(caller: &str, printed: &str) -> Option<String> {
+    let printed = printed.trim();
+    if printed.starts_with("/dev/") {
+        if let Some(path) = normalize_dev_path(printed) {
+            return Some(path);
+        }
+    } else if let Some(path) = normalize_member_path(printed) {
+        if path.starts_with("/dev/") {
+            return Some(path);
+        }
+    }
+    normalize_dev_path(caller.trim())
+}
+
 #[derive(Default, Deserialize)]
 struct LogBody {
     #[serde(default)]
@@ -1379,7 +1401,13 @@ pub async fn pool_replace_post(
                     spare.name, spare.state
                 ));
             }
-            new_disk = spare.name.clone();
+            // Forward a canonical `/dev/...` path: the agent writes an absolute
+            // device path, but `zpool status` may report the spare as a bare
+            // node. The caller's path is reused only after it normalizes.
+            let Some(path) = spare_replace_path(raw_new, &spare.name) else {
+                return bad_request(&format!("spare {} has no usable /dev path", spare.name));
+            };
+            new_disk = path;
             same_pool_spare = true;
         } else {
             let Some(disk) = normalize_dev_path(raw_new) else {
@@ -3225,6 +3253,45 @@ mod tests {
         for bad in ["sdc", "/dev/../etc/passwd", "/etc/passwd", ""] {
             assert_eq!(normalize_dev_path(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn spare_replace_path_forwards_a_canonical_dev_path() {
+        // `zpool status` printed the spare as a bare node (a pool created from
+        // bare nodes). The caller's `/dev/sdf` and the printed `sdf` both reach
+        // the agent as `/dev/sdf`, never a bare name.
+        assert_eq!(
+            spare_replace_path("/dev/sdf", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        assert_eq!(
+            spare_replace_path("sdf", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        // A by-id spare printed exactly as stored is forwarded unchanged.
+        assert_eq!(
+            spare_replace_path("/dev/disk/by-id/ata-WDC_XYZ", "/dev/disk/by-id/ata-WDC_XYZ")
+                .as_deref(),
+            Some("/dev/disk/by-id/ata-WDC_XYZ")
+        );
+        // A bare printed name is normalized even when the caller only gave the
+        // final component.
+        assert_eq!(
+            spare_replace_path("ata-WDC_XYZ", "/dev/disk/by-id/ata-WDC_XYZ").as_deref(),
+            Some("/dev/disk/by-id/ata-WDC_XYZ")
+        );
+        // A caller path that does not normalize is never forwarded; the printed
+        // name is the fallback.
+        assert_eq!(
+            spare_replace_path("/dev/../etc/passwd", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        // Neither side is a `/dev` path (a file-backed drill vdev) is refused.
+        assert_eq!(
+            spare_replace_path("/var/mnt/drill/d1.img", "/var/mnt/drill/d1.img"),
+            None
+        );
+        assert_eq!(spare_replace_path("../sda", "/dev/../sda"), None);
     }
 
     #[test]

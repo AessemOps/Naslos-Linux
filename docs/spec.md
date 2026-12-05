@@ -414,9 +414,13 @@ Requirement IDs are stable: never renumber, only deprecate.
     marks them `inPool`/`zfs_member`: the API MUST resolve a spare from the
     agent's OWN `zpool status` health (never trust the client), MUST accept only
     an `AVAIL` spare, and MUST skip the add-disk guard for it; any other
-    in-pool or labelled disk MUST still be refused. A RAIDZ expansion in flight
-    MUST refuse the replace; a scrub or another resilver MUST NOT (the replace
-    queues its own resilver).
+    in-pool or labelled disk MUST still be refused. The API MUST forward a
+    canonical `/dev/...` path for a matched spare (normalising a spare that
+    `zpool status` printed as a bare node, e.g. `sdf`), because the agent only
+    writes an absolute `/dev` path; the agent's reported name is authoritative
+    and the caller's path is reused only after it normalises. A RAIDZ expansion
+    in flight MUST refuse the replace; a scrub or another resilver MUST NOT (the
+    replace queues its own resilver).
   - **offline/online** (`zpool offline [-t]` / `zpool online [-e]`): the target
     MUST be a real member; a hot spare MUST NOT be taken offline; the only disk
     of a stripe MUST NOT be taken offline; the LAST USABLE leg of a
@@ -479,6 +483,9 @@ Requirement IDs are stable: never renumber, only deprecate.
   `replace_refuses_the_system_disk`,
   `replace_refuses_a_disk_already_in_a_pool`,
   `replace_accepts_a_same_pool_avail_spare`,
+  `replace_forwards_a_dev_path_for_a_bare_node_spare`,
+  `replace_forwards_a_by_id_spare_path_unchanged`,
+  `spare_replace_path_forwards_a_canonical_dev_path`,
   `replace_refuses_an_in_use_spare`,
   `replace_refuses_a_labelled_disk_that_is_not_this_pools_spare`,
   `replace_requires_wipe_confirmation_for_a_disk_with_a_signature`,
