@@ -635,7 +635,12 @@ capabilities dropped and needs no hostPath. `naslos-api` runs non-root too, but
 mounts hostPath volumes for the shares view and the fixed read-write pools mount
 (`buddy.poolsHostPath` → `/pools`) that Buddy receive writes into; it chowns the
 chosen dataset root through the agent rather than an init container. That hostPath
-is why its namespace must stay `privileged`. Any future
+is why its namespace must stay `privileged`. The pod carries
+`supplementalGroups: [10000]` so it can traverse `10001:10000` mode-2770 share
+datasets; the read-write pools mount inherits that group, so the API process can
+write every share dataset even though its code only writes under the selected
+receive dataset. That residual is documented in
+[buddy-backup.md](buddy-backup.md) (owner decision). Any future
 change that adds a privileged workload should add it to this table in the same
 change.
 

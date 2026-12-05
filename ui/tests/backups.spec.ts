@@ -114,8 +114,9 @@ test('receiver section reports free space or the setup pointer', async ({ page, 
   await expect(page.getByRole('heading', { name: 'This buddy receives' })).toBeVisible({ timeout: 10_000 });
 
   if (res.status() === 503) {
-    // Not configured: an info panel points at the docs, not an error.
-    await expect(page.getByText(/docs\/buddy-backup\.md/)).toBeVisible();
+    // Not configured: an info panel points at the Receive settings panel, not
+    // an error.
+    await expect(page.getByText(/Choose a mounted, unencrypted dataset/)).toBeVisible();
   } else {
     expect(res.ok(), await res.text()).toBeTruthy();
     const status = await res.json();
@@ -256,4 +257,17 @@ test('receive settings are API-owned and reflected on the page', async ({ page, 
   } else {
     await expect(toggle).not.toBeChecked();
   }
+});
+
+test('a failed receive-settings load disables Save', async ({ page }) => {
+  // A dataset-listing failure leaves the form at its defaults; enabling Save
+  // would let one click PUT receiveEnabled=false and disable a live receiver.
+  await page.route('**/api/datasets', (route) => route.abort());
+  await page.goto('/backups');
+  await expect(page.getByRole('heading', { name: 'Receive settings' })).toBeVisible({
+    timeout: 10_000
+  });
+  await expect(page.getByText(/Receive settings could not be loaded/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+  await expect(page.getByRole('checkbox', { name: /Enable Buddy receive/ })).toBeDisabled();
 });

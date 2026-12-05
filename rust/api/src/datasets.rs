@@ -357,6 +357,52 @@ pub fn overlaps_buddy(host: &str, buddy_paths: &[String]) -> bool {
     })
 }
 
+/// Whether two absolute paths are equal, one contains the other, or either is
+/// a strict parent. Used by the Buddy-store isolation guard.
+pub fn paths_overlap(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('/');
+    let b = b.trim_end_matches('/');
+    !a.is_empty()
+        && !b.is_empty()
+        && (a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/")))
+}
+
+/// The reason a candidate Buddy receive mount cannot be used, if any.
+///
+/// `host_path` is the dataset mountpoint the agent reported. It must not
+/// overlap a registered app dataset (the agent would chown the app's dataset
+/// root to the API user) or a share path (apps and SMB/NFS clients would see
+/// the ciphertext store). The caller turns this into a `409` naming the owner.
+pub fn buddy_store_conflict(
+    registered: &[ManagedDataset],
+    shares: &[(String, String)],
+    host_path: &str,
+) -> Option<String> {
+    let target = host_path.trim_end_matches('/');
+    for dataset in registered {
+        if paths_overlap(&dataset.host_path, target) {
+            let owner = match (dataset.shared, dataset.attached_to.is_empty()) {
+                (true, true) => "shared".to_string(),
+                (true, false) => format!("shared; attached to {}", dataset.attached_to.join(", ")),
+                (false, true) => "registered".to_string(),
+                (false, false) => format!("attached to {}", dataset.attached_to.join(", ")),
+            };
+            return Some(format!(
+                "the receive dataset at {target:?} overlaps registered dataset {:?} ({owner}); choose an unregistered, unshared dataset",
+                dataset.name
+            ));
+        }
+    }
+    for (name, path) in shares {
+        if paths_overlap(path, target) {
+            return Some(format!(
+                "the receive dataset at {target:?} is used by share {name:?} at {path:?}; choose a dataset that is not shared"
+            ));
+        }
+    }
+    None
+}
+
 pub fn normalize_host_path(raw: &str) -> Result<String, String> {
     if raw.split('/').any(|part| part == "." || part == "..") {
         return Err(format!(
@@ -430,6 +476,35 @@ mod tests {
         assert!(overlaps_buddy("/var/mnt/test/naslos-buddy/chunks", &buddy));
         assert!(!overlaps_buddy("/var/mnt/test/drill", &buddy));
         assert!(!overlaps_buddy("/var/mnt/other", &buddy));
+    }
+
+    #[test]
+    fn the_buddy_store_cannot_use_a_registered_or_shared_dataset() {
+        let mut media = ds("media", "/var/mnt/tank/media");
+        media.shared = true;
+        media.warning_acknowledged = true;
+        media.attached_to = vec!["sonarr".into(), "radarr".into()];
+        let conflict = buddy_store_conflict(&[media], &[], "/var/mnt/tank/media")
+            .expect("a registered dataset must be refused");
+        assert!(conflict.contains("media"), "{conflict}");
+        assert!(conflict.contains("sonarr"), "{conflict}");
+        // A parent or child of a registered record is the same exposure.
+        assert!(
+            buddy_store_conflict(&[ds("media", "/var/mnt/tank/media")], &[], "/var/mnt/tank")
+                .is_some()
+        );
+        assert!(buddy_store_conflict(
+            &[ds("media", "/var/mnt/tank/media")],
+            &[],
+            "/var/mnt/tank/media/chunks"
+        )
+        .is_some());
+
+        let shares = vec![("library".to_string(), "/var/mnt/tank/media".to_string())];
+        let conflict = buddy_store_conflict(&[], &shares, "/var/mnt/tank/media")
+            .expect("a share-backed dataset must be refused");
+        assert!(conflict.contains("library"), "{conflict}");
+        assert!(buddy_store_conflict(&[], &shares, "/var/mnt/tank/buddy").is_none());
     }
 
     #[test]

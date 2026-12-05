@@ -75,6 +75,7 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
         &state,
         request.buddy.receive_enabled,
         &request.buddy.receive_dataset,
+        None,
     )
     .await
     {

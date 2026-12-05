@@ -703,21 +703,26 @@ fn build_ddns(
     })))
 }
 
-/// Build the buddy receiver manager from the API-owned node settings.
+/// Build the Buddy receiver manager from the API-owned node settings.
 ///
-/// The chart always renders the receive plumbing, so the manager exists on
-/// every install; it serves peers only after `node-settings.json` enables
-/// receive (the startup reconciler revalidates the dataset). The old
-/// `BUDDY_RECEIVE_PATH` env fallback is deliberately gone (SEC-2026-C10): there
-/// is no path unless the operator chose a dataset.
+/// The chart always renders the receive plumbing, and the manager exists on
+/// every install; but it starts **with no receiver**. The saved settings are a
+/// hint, not proof: the dataset may be unmounted or the mount may not have
+/// propagated, and `Store::put_chunk_within` creates directories on push. A
+/// peer must therefore get `503` until the startup reconciler has validated the
+/// saved dataset through the agent (or a PUT has). Publishing a receiver here
+/// from the file would open that window. The old `BUDDY_RECEIVE_PATH` env
+/// fallback is deliberately gone (SEC-2026-C10): there is no path until the
+/// operator chose a dataset.
 fn build_buddy_receiver(
     settings: &crate::node_settings::Store,
 ) -> Arc<crate::server::buddy::BuddyManager> {
-    let receiver = settings
-        .buddy()
-        .active_path()
-        .map(|path| crate::server::buddy::receiver_from_env(Some(path)));
-    Arc::new(crate::server::buddy::BuddyManager::new(receiver))
+    if settings.buddy().receive_enabled {
+        tracing::info!(
+            "buddy receive is enabled in node settings; waiting for agent validation before serving peers"
+        );
+    }
+    Arc::new(crate::server::buddy::BuddyManager::new(None))
 }
 
 /// The primary domain, from `NASLOS_DOMAIN` (the chart) or `BASE_DOMAIN` (dev).
@@ -735,7 +740,30 @@ pub fn base_domain_from_env() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_channels, parse_go_duration};
+    use super::{build_buddy_receiver, parse_channels, parse_go_duration};
+
+    #[test]
+    fn startup_does_not_publish_a_saved_receiver_before_agent_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::node_settings::Store::with_roots(
+            dir.path().join("node-settings.json").to_str().unwrap(),
+            "/var/mnt",
+            "/pools",
+        );
+        store
+            .update_buddy(crate::node_settings::BuddySettings {
+                receive_enabled: true,
+                receive_dataset: "tank/naslos-buddy".into(),
+                receive_host_path: "/var/mnt/tank/naslos-buddy".into(),
+                receive_path: "/pools/tank/naslos-buddy".into(),
+            })
+            .unwrap();
+        let manager = build_buddy_receiver(&store);
+        assert!(
+            !manager.is_configured(),
+            "a saved receive must answer 503 until the reconciler validates it"
+        );
+    }
 
     #[test]
     fn official_channel_mapping_is_parsed() {

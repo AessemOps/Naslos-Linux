@@ -2187,15 +2187,29 @@ See `docs/buddy-backup.md`.
   `GET|PUT /api/system/settings` node-settings endpoint and validated through
   the agent: it MUST exist, be mounted in the node's mount namespace, be
   unencrypted (the receiver stores ciphertext and must not need a ZFS key), and
-  be a child dataset under the pools root. The agent MUST hand the dataset root
+  be a child dataset under the pools root. A dataset that overlaps a registered
+  app dataset (including a shared one, or one attached to an app) or a share
+  path MUST be refused with `409` naming the owner, before the agent chowns the
+  dataset root. The agent MUST hand the dataset root
   to the API user; the API MUST reach it only through a fixed read-write pools
   mount (a runtime hostPath cannot be added without a pod-spec change) and MUST
   enforce that the selected dataset's agent-reported mountpoint maps inside
-  that mount, rejecting `..`, absolute and out-of-root paths. A dataset change
+  that mount, rejecting `..`, absolute and out-of-root paths. The pod's fixed
+  pools mount is not narrowed by that check (it also carries the share group);
+  the accepted residual is recorded in docs/buddy-backup.md. A dataset change
   MUST take effect for subsequent requests without moving a chunk already in
   flight. *(tests: `node_settings::tests::rooted_mapping_rejects_traversal`,
+  `datasets::tests::the_buddy_store_cannot_use_a_registered_or_shared_dataset`,
   `zfs::buddy::tests::an_unencrypted_dataset_is_accepted`,
   `zfs::buddy::tests::an_encrypted_dataset_is_refused`)*
+- **FR-BUD-24** — A receiver MUST NOT serve peers from the saved setting
+  alone: startup MUST answer `503` until the saved dataset has been revalidated
+  through the agent, and the startup reconciler MUST re-read the setting on each
+  retry and stop if an admin changed or disabled it. A seed carries only the
+  legacy mountpoint; the dataset name MUST be resolved through the agent.
+  *(tests: `state::tests::startup_does_not_publish_a_saved_receiver_before_agent_validation`,
+  `node_settings::tests::a_stale_generation_cannot_re_enable_after_a_disable`,
+  `node_settings::tests::a_seed_keeps_the_mountpoint_for_agent_resolution`)*
 
 ### 3.9 Dynamic DNS & DNS providers (`FR-DNS`)
 
@@ -2914,16 +2928,25 @@ follow-up.
   document on the API state volume, written atomically (temp file + fsync +
   rename + parent-directory fsync) and migrated on load; an unreadable or
   newer-than-supported document MUST fail closed so it is never silently
-  overwritten. The document MUST be seeded once from chart-rendered legacy
-  values when it does not exist (so a node that enabled Buddy receive through
-  Helm keeps it), and those values MUST be ignored afterwards. `GET` and `PUT
-  /api/system/settings` MUST be admin-only and audited. `GET
+  overwritten. A valid document that is rewritten by a migration MUST be copied
+  aside first, and a version-less document that already has a `buddy` object is
+  v1 shape, not a legacy flat document. The document MUST be seeded once when
+  it does not exist (so a node that enabled Buddy receive through Helm keeps
+  it), and those values MUST be ignored afterwards. On a web upgrade the seed
+  MUST come from the current release's `helm get values` before `helm upgrade`
+  (not from the post-upgrade pack render, whose override rebuild drops
+  `buddy.*`); a fresh install seeds from chart-rendered `NASLOS_BUDDY_SEED_*`.
+  `GET` and `PUT /api/system/settings` MUST be admin-only and audited. `GET
   /api/system/config/export` MUST include a `nodeSettings` section with only
   the declarative `receiveEnabled`/`receiveDataset` fields (no server paths or
   secrets); import MUST accept the section so an export round-trips but MUST
   NOT apply it because enabling receive needs live agent validation. *(tests:
-  `node_settings::tests::a_legacy_document_is_migrated_and_rewritten`,
+  `node_settings::tests::a_legacy_document_is_migrated_backed_up_and_rewritten`,
+  `node_settings::tests::a_versionless_current_shape_is_kept_and_backed_up`,
+  `node_settings::tests::a_web_upgrade_seeds_a_helm_enabled_receive_before_the_new_values_apply`,
+  `upgrade::ops::tests::a_web_upgrade_seeds_receive_from_the_current_release_not_the_new_pack`,
   `node_settings::tests::update_is_atomic_and_leaves_no_temp_files`,
+  `node_settings::tests::concurrent_writers_keep_disk_and_memory_in_sync`,
   `node_settings::tests::a_newer_document_fails_closed_and_is_never_overwritten`,
   `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,
   `server::config_import::tests::an_exported_document_round_trips_through_import`)*

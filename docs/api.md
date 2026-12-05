@@ -521,8 +521,8 @@ migration snapshot, and datasets created after it are not removed.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1) |
-| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset. The agent validates it (exists, mounted, unencrypted) and the API writes only under that dataset; audited |
+| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Audited |
+| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset. The agent validates it (exists, mounted, unencrypted) and the API writes only under that dataset; a registered app dataset or a share path is refused with `409` naming the owner. Audited |
 | GET | `/api/buddy/status` | Owner view: free space, peers, stored backups (503 until a receive dataset is configured) |
 | GET, POST, DELETE | `/api/buddy/peers` | List / authorize / revoke peer keys (authenticated session required) |
 | GET, POST | `/api/buddy/identity` | This instance's public key / create it (`replace` to overwrite) |
@@ -1007,9 +1007,9 @@ rule, client configuration).
 | `BUDDY_NAME` | `naslos` | Name this instance reports to backup peers |
 | `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1). Buddy receive enablement/dataset live here and survive a web upgrade |
 | `NASLOS_BUDDY_POOL_HOST_ROOT` | `/var/mnt` | Host path of the ZFS pools root. A receive dataset must be a child of it |
-| `NASLOS_BUDDY_MOUNT_ROOT` | `/pools` | In-pod mount of that root (fixed read-write hostPath, `HostToContainer`); the API maps a validated dataset's mountpoint here and enforces the subpath |
-| `NASLOS_BUDDY_SEED_ENABLED` | `false` | Migration seed only: read on first start when `node-settings.json` does not exist, then ignored |
-| `NASLOS_BUDDY_SEED_RECEIVE_HOST_PATH` | unset | Migration seed only: the legacy `buddy.receiveHostPath`, used once to seed the settings file |
+| `NASLOS_BUDDY_MOUNT_ROOT` | `/pools` | In-pod mount of that root (fixed read-write hostPath, `HostToContainer`); the API maps a validated dataset's mountpoint here and enforces the subpath. The pod also carries group 10000, so this mount can write every share dataset (accepted residual; docs/buddy-backup.md) |
+| `NASLOS_BUDDY_SEED_ENABLED` | `false` | Migration seed only: read on first start when `node-settings.json` does not exist, then ignored. A web upgrade seeds from the current release instead |
+| `NASLOS_BUDDY_SEED_RECEIVE_HOST_PATH` | unset | Migration seed only: the legacy `buddy.receiveHostPath`, used once to seed the settings file. The dataset name is resolved through the agent, not path arithmetic |
 | `BUDDY_PEERS` | `/var/lib/naslos/buddy-peers.json` | Authorized-keys registry for backup peers |
 | `BUDDY_ENROLL_TOKEN` | — | One-time token that lets a peer authorize its own key (from the `naslos-buddy` Secret) |
 | `PROXY_SHARED_SECRET` | — | **Required.** Shared secret Traefik's `proxy-identity` middleware injects; the API refuses to start without it (from the `naslos-proxy` Secret, key `secret`). There is no opt-out |

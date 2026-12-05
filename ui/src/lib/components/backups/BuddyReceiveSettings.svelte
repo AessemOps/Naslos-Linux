@@ -26,11 +26,18 @@
   let error = '';
   let saved = '';
 
+  let settingsLoaded = false;
+  let datasetsLoaded = false;
   let enabled = false;
   let dataset = '';
   let currentPath = '';
   let poolRoot = '/var/mnt';
   let datasets: ZfsDataset[] = [];
+
+  // Save is only safe when both reads succeeded. A failed read leaves the
+  // fields at their defaults, and saving those would PUT `receiveEnabled:false`
+  // and silently disable a live receiver.
+  $: formReady = settingsLoaded && datasetsLoaded;
 
   $: eligible = datasets
     .filter(
@@ -49,24 +56,38 @@
   async function load() {
     loading = true;
     error = '';
-    try {
-      const [settings, list] = await Promise.all([
-        api<SettingsResponse>('/api/system/settings'),
-        api<ZfsDataset[]>('/api/datasets')
-      ]);
+    settingsLoaded = false;
+    datasetsLoaded = false;
+    // Load independently: a dataset-listing failure must not discard a
+    // successfully read setting (and vice versa), and either failure keeps the
+    // form disabled.
+    const [settingsResult, datasetsResult] = await Promise.allSettled([
+      api<SettingsResponse>('/api/system/settings'),
+      api<ZfsDataset[]>('/api/datasets')
+    ]);
+    if (settingsResult.status === 'fulfilled') {
+      const settings = settingsResult.value;
       enabled = settings.buddy.receiveEnabled;
       dataset = settings.buddy.receiveDataset;
       currentPath = settings.buddy.receivePath;
       poolRoot = settings.buddy.poolHostRoot || '/var/mnt';
-      datasets = Array.isArray(list) ? list : [];
-    } catch (e) {
-      error = message(e, 'Failed to load node settings');
-    } finally {
-      loading = false;
+      settingsLoaded = true;
+    } else {
+      error = message(settingsResult.reason, 'Failed to load node settings');
     }
+    if (datasetsResult.status === 'fulfilled') {
+      const list = datasetsResult.value;
+      datasets = Array.isArray(list) ? list : [];
+      datasetsLoaded = true;
+    } else {
+      const detail = message(datasetsResult.reason, 'Failed to load datasets');
+      error = error ? `${error} ${detail}` : detail;
+    }
+    loading = false;
   }
 
   async function save() {
+    if (!formReady) return;
     saving = true;
     error = '';
     saved = '';
@@ -96,8 +117,8 @@
   <h2 class="mb-2 text-lg font-bold">Receive settings</h2>
   <p class="mb-3 text-sm text-gray-400">
     Choose an existing, mounted, unencrypted dataset for backups pushed by other
-    Naslos nodes. The API validates it through the agent; nothing outside the
-    selected dataset can be written.
+    Naslos nodes. The API validates it through the agent and only ever writes
+    inside the selected dataset. A dataset used by an app or a share is refused.
   </p>
 
   {#if loading}
@@ -109,15 +130,21 @@
     {#if saved}
       <p class="mb-3 text-sm text-green-400" role="status">{saved}</p>
     {/if}
+    {#if !formReady}
+      <p class="mb-3 text-sm text-amber-400">
+        Receive settings could not be loaded, so saving is disabled. Reload the
+        page to try again.
+      </p>
+    {/if}
 
     <label class="mb-3 flex items-center gap-2 text-sm">
-      <input type="checkbox" bind:checked={enabled} />
+      <input type="checkbox" bind:checked={enabled} disabled={!formReady} />
       Enable Buddy receive on this instance
     </label>
 
     <label class="mb-3 block text-sm">
       <span class="mb-1 block text-gray-400">Receive dataset</span>
-      <select class="input w-full" bind:value={dataset} disabled={!enabled}>
+      <select class="input w-full" bind:value={dataset} disabled={!formReady || !enabled}>
         <option value="">Select a mounted dataset…</option>
         {#each eligible as option (option.name)}
           <option value={option.name}>{option.name}</option>
@@ -139,7 +166,11 @@
       </p>
     {/if}
 
-    <button class="btn" on:click={save} disabled={saving || (enabled && !dataset)}>
+    <button
+      class="btn"
+      on:click={save}
+      disabled={!formReady || saving || (enabled && !dataset)}
+    >
       {saving ? 'Saving…' : 'Save'}
     </button>
   {/if}

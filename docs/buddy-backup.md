@@ -428,6 +428,38 @@ values. The chart always renders the receiver plumbing; the API reads
 UI-enabled receiver survive a web upgrade: the installer override rebuild only
 keeps the eight installer keys, so anything stored in Helm is reset on upgrade.
 
+A **web upgrade seeds before the new release is applied**: the upgrader reads the
+current release with `helm get values` and writes `node-settings.json` only when
+it does not exist yet, then runs `helm upgrade --reset-values` from the new pack.
+It must not seed from the post-upgrade render: `overrides::rebuild` drops every
+`buddy.*` key and `values-installer.yaml` ships `buddy.enabled: false`, so a
+Helm-enabled receive would be lost exactly on the path D1 exists for. A fresh
+`make install-vm` instead seeds from the chart-rendered `NASLOS_BUDDY_SEED_*`
+values on the API's first start.
+
+The seed stores the legacy host **mountpoint**, not an inferred dataset name. A
+dataset can have a custom `zfs set mountpoint`, so the startup reconciler asks
+the agent for the dataset whose mountpoint matches (`dataset_for_mountpoint`)
+and validates that name. A seed whose mountpoint cannot be resolved stays
+disabled and the panel explains why.
+
+**Startup is fail-closed.** The API starts with no live receiver: every public
+peer route answers `503` until the startup reconciler has validated the saved
+dataset through the agent (or an admin `PUT` has). The saved file is only a
+hint that a dataset *was* valid; the dataset may be unmounted, mid-mount-
+propagation, or gone, and `Store::put_chunk_within` creates directories on push.
+Serving peers from the file before validation would let a push land on the
+parent dataset's placeholder directory. The reconciler re-reads the settings
+before every retry and stops if an admin changed or disabled them, so it can
+never re-enable a receiver an operator just turned off.
+
+**Choosing a dataset also checks isolation.** Before the agent chowns the root
+(which would otherwise break an app's `10001:10000` access), the API refuses a
+dataset that overlaps a registered app dataset (naming the record and its
+owner/attachments) or a share path, with `409`. A later registration cannot
+expose the receive store either: `POST /api/datasets/registry` includes the
+live receive mount in its overlap guard.
+
 **HostPath mechanism (chosen: fixed parent mount + code-enforced subpath).** A
 dataset selected at runtime cannot be added as a new `hostPath` volume without a
 pod-spec change, and mutating the Deployment from the API is a live patch
@@ -451,9 +483,24 @@ implementation (resume, prune, per-key quotas, atomic manifest publish); routing
 every 1 MiB chunk through the agent would add a new streaming RPC and a second
 data path to secure, for no isolation the ownership+subpath checks do not
 already provide. Why not patch the pod? It would be a live fix that a fresh
-install cannot reproduce. The trade-off (the API process can read the pools
-mount) is bounded by running as 65532, writing only ciphertext, and only into a
-dataset root the agent handed to that uid.
+install cannot reproduce.
+
+**Owner decision: the pools mount is wider than the code path.** The API pod
+runs with `supplementalGroups: [10000]` because share paths and dataset
+registries are owned `10001:10000` mode `2770`, and the API `stat`s them on the
+read-only `/var/mnt` mount (share validation, registry checks). That group is
+pod-level (`supplementalGroups` cannot be set per container, so a sidecar does
+not narrow it), and it applies to the read-write `/pools` mount too. The code
+only ever writes under the validated dataset, but the *mount* gives the API
+process write access to every share dataset (create/rename/delete). The
+in-template and design claims were corrected accordingly; this is an accepted
+residual, not an enforcement boundary. Closing it needs either dropping group
+10000 (the API then cannot traverse the mode-2770 share datasets) or moving the
+receive writer to a process/container that does not carry the share group — both
+are follow-up work, not part of D1. A compromised API is already a full
+platform compromise (it holds the proxy secret, kube credentials and the state
+volume); this mount widens the blast radius from share *reads* to share *writes*.
+
 
 # 1c. Make sure the dataset is mounted *in the host's mount namespace*, or the
 #     API's hostPath will bind the parent dataset's directory instead and your

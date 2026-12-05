@@ -14,15 +14,23 @@
 //! closed: reads keep working, writes are refused so a bad file is never
 //! silently overwritten.
 //!
-//! The first Buddy receive setting is seeded from the chart-rendered legacy
-//! values (`NASLOS_BUDDY_SEED_*`) only when the file does not exist yet, so a
-//! node that enabled receive through Helm keeps it after the upgrade. Once the
+//! The first Buddy receive setting is seeded only when the file does not exist
+//! yet, so a node that enabled receive through Helm keeps it after the upgrade.
+//! A web upgrade seeds from the *current* release's `helm get values` before the
+//! new pack's values are applied ([`seed_from_helm_if_missing`]); a fresh
+//! install seeds from the chart-rendered `NASLOS_BUDDY_SEED_*` values. Once the
 //! file exists the Helm values are ignored forever.
+//!
+//! The seed records the host mountpoint, not an inferred dataset name. The
+//! startup reconciler resolves the dataset name from the agent's mountpoint
+//! listing ([`dataset_for_mountpoint`]), so a dataset with a custom
+//! `zfs set mountpoint` is not turned into a non-existent name.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The only schema version this code writes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -47,8 +55,8 @@ pub struct NodeSettings {
 /// are server-resolved, not user input: `receiveHostPath` is the dataset's
 /// mountpoint as reported by the agent, and `receivePath` is the same mount
 /// mapped into the API container through the fixed pools mount. Storing both
-/// lets the API rebuild the receiver at startup without an agent call (the
-/// startup reconciler revalidates asynchronously).
+/// lets the startup reconciler revalidate the same dataset without the UI, but
+/// the live receiver is only published after that validation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BuddySettings {
@@ -60,17 +68,6 @@ pub struct BuddySettings {
     pub receive_host_path: String,
     #[serde(default)]
     pub receive_path: String,
-}
-
-impl BuddySettings {
-    /// The container path a configured receiver should use, if any.
-    pub fn active_path(&self) -> Option<&str> {
-        if self.receive_enabled && !self.receive_path.trim().is_empty() {
-            Some(self.receive_path.as_str())
-        } else {
-            None
-        }
-    }
 }
 
 /// The secret-free projection included in the config export (`FR-CFG-07`).
@@ -116,26 +113,21 @@ impl Seed {
         }
     }
 
-    /// Build the initial document. A seed that points outside the fixed pool
-    /// root is refused (receive disabled) rather than risking a write to an
-    /// unrelated path.
+    /// Build the initial document. The seed carries the legacy *mountpoint*, not
+    /// a guessed dataset name: the startup reconciler resolves the name through
+    /// the agent (`dataset_for_mountpoint`). A seed that points outside the
+    /// fixed pool root is refused (receive disabled) rather than risking a
+    /// write to an unrelated path.
     pub fn document(&self, host_root: &str, mount_root: &str) -> NodeSettings {
+        let host_path = self.receive_host_path.trim().to_string();
         let mut buddy = BuddySettings {
-            receive_enabled: self.enabled && !self.receive_host_path.trim().is_empty(),
-            receive_host_path: self.receive_host_path.trim().to_string(),
+            receive_enabled: self.enabled && !host_path.is_empty(),
+            receive_host_path: host_path,
             ..Default::default()
         };
         if !buddy.receive_host_path.is_empty() {
-            match relative_to_root(&buddy.receive_host_path, host_root) {
-                Some(relative) => {
-                    buddy.receive_dataset = relative;
-                    if let Some(path) = map_rooted(&buddy.receive_host_path, host_root, mount_root)
-                    {
-                        buddy.receive_path = path;
-                    } else {
-                        buddy.receive_enabled = false;
-                    }
-                }
+            match map_rooted(&buddy.receive_host_path, host_root, mount_root) {
+                Some(path) => buddy.receive_path = path,
                 None => {
                     tracing::warn!(
                         "the seeded Buddy receive path {} is outside the pools root {}; Buddy receive is disabled until the dataset is chosen again",
@@ -143,6 +135,7 @@ impl Seed {
                         host_root
                     );
                     buddy.receive_enabled = false;
+                    buddy.receive_path.clear();
                 }
             }
         }
@@ -153,6 +146,75 @@ impl Seed {
     }
 }
 
+/// Persist the one-time seed from a web upgrade.
+///
+/// The web upgrader runs before the new release is installed, so it has the
+/// *current* release's `helm get values` document. The new pack's
+/// `values-installer.yaml` ships `buddy.enabled: false`, and the override
+/// rebuild drops every `buddy.*` key, so seeding from the post-upgrade render
+/// would silently lose a Helm-enabled receiver. This writes `node-settings.json`
+/// only when it does not exist yet; after that the file is authoritative.
+pub fn seed_from_helm_if_missing(path: &str, values: &serde_json::Value) -> Result<bool, String> {
+    if path.is_empty() || Path::new(path).exists() {
+        return Ok(false);
+    }
+    let buddy = values.get("buddy");
+    let enabled = buddy
+        .and_then(|value| value.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let receive_host_path = buddy
+        .and_then(|value| value.get("receiveHostPath"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let host_root = buddy
+        .and_then(|value| value.get("poolsHostPath"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_POOL_HOST_ROOT);
+    let mount_root = buddy
+        .and_then(|value| value.get("poolsMountPath"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_MOUNT_ROOT);
+    let document = Seed {
+        enabled,
+        receive_host_path,
+    }
+    .document(
+        host_root.trim_end_matches('/'),
+        mount_root.trim_end_matches('/'),
+    );
+    let mut bytes =
+        serde_json::to_vec_pretty(&document).map_err(|e| format!("encoding node settings: {e}"))?;
+    bytes.push(b'\n');
+    crate::chartsrepo::write_atomic(path, &bytes, 0o600, 0o750)?;
+    tracing::info!("seeded node settings at {path} from the current release's Buddy values");
+    Ok(true)
+}
+
+/// Resolve the ZFS dataset name whose host mountpoint is `mountpoint`.
+///
+/// The seed and a hand-written document can only carry a mountpoint; the agent
+/// is the source of truth for the name. A dataset with a custom
+/// `zfs set mountpoint` therefore still resolves correctly.
+pub fn dataset_for_mountpoint(
+    datasets: &[crate::agent::Dataset],
+    mountpoint: &str,
+) -> Option<String> {
+    let target = mountpoint.trim_end_matches('/');
+    if target.is_empty() {
+        return None;
+    }
+    datasets
+        .iter()
+        .find(|dataset| {
+            !dataset.name.is_empty() && dataset.mountpoint.trim_end_matches('/') == target
+        })
+        .map(|dataset| dataset.name.clone())
+}
+
 /// A settings store backed by one versioned JSON file. An empty path is an
 /// in-memory store for tests and for installs without a state volume.
 pub struct Store {
@@ -160,9 +222,33 @@ pub struct Store {
     host_root: String,
     mount_root: String,
     inner: Mutex<NodeSettings>,
+    /// Incremented on every successful Buddy write. The startup reconciler
+    /// compares it so a retry cannot re-apply a snapshot an admin has replaced
+    /// (or re-enable receive after a disable).
+    generation: AtomicU64,
     loaded: AtomicBool,
     load_error: Mutex<Option<String>>,
 }
+
+/// Why [`Store::update_buddy_if`] refused a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateError {
+    /// The caller's snapshot is older than the current settings.
+    Stale,
+    /// The store could not persist the new value.
+    Failed(String),
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpdateError::Stale => write!(f, "node settings changed while the request was running"),
+            UpdateError::Failed(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
 
 impl Store {
     pub fn new(path: &str) -> Self {
@@ -178,6 +264,7 @@ impl Store {
                 version: SCHEMA_VERSION,
                 ..Default::default()
             }),
+            generation: AtomicU64::new(0),
             loaded: AtomicBool::new(path.is_empty()),
             load_error: Mutex::new(None),
         };
@@ -240,17 +327,45 @@ impl Store {
         self.inner.lock().unwrap().buddy.clone()
     }
 
+    /// The current write generation, for compare-and-set writers.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     /// Replace the Buddy section. The write is atomic and happens before the
     /// in-memory value is swapped, so a failed write never makes memory ahead
     /// of disk.
-    pub fn update_buddy(&self, mut buddy: BuddySettings) -> Result<(), String> {
-        self.require_loaded()?;
+    pub fn update_buddy(&self, buddy: BuddySettings) -> Result<(), String> {
+        self.update_buddy_if(None, buddy)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Replace the Buddy section only when no writer has changed it since
+    /// `expected_generation` (or unconditionally when it is `None`).
+    ///
+    /// One lock covers normalize, persist and publish, so concurrent writers
+    /// cannot leave disk and memory disagreeing. A stale generation is refused
+    /// before anything is written, which lets the startup reconciler stop rather
+    /// than re-enable a setting an admin just disabled.
+    pub fn update_buddy_if(
+        &self,
+        expected_generation: Option<u64>,
+        mut buddy: BuddySettings,
+    ) -> Result<(), UpdateError> {
+        self.require_loaded().map_err(UpdateError::Failed)?;
         normalize(&mut buddy, &self.host_root, &self.mount_root);
-        let mut candidate = self.inner.lock().unwrap().clone();
+        let mut current = self.inner.lock().unwrap();
+        if let Some(expected) = expected_generation {
+            if self.generation() != expected {
+                return Err(UpdateError::Stale);
+            }
+        }
+        let mut candidate = current.clone();
         candidate.version = SCHEMA_VERSION;
         candidate.buddy = buddy;
-        self.save_locked(&candidate)?;
-        *self.inner.lock().unwrap() = candidate;
+        self.save_locked(&candidate).map_err(UpdateError::Failed)?;
+        *current = candidate;
+        self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -299,9 +414,27 @@ impl Store {
         normalize(&mut settings.buddy, &self.host_root, &self.mount_root);
         settings.version = SCHEMA_VERSION;
         // A migrated document is written back so the next start is a straight
-        // read; a failed write keeps the migrated value in memory.
+        // read. The original bytes are copied aside first: a version-less
+        // document that already carried a `buddy` object is valid v1 shape, and
+        // must never be silently replaced without a backup.
         let migrated = data_matches(&data, &settings);
         if !migrated {
+            let backup = match backup_before_rewrite(&self.path, &data) {
+                Ok(path) => path,
+                Err(e) => {
+                    let message = format!(
+                        "node settings {} are valid but could not be backed up before migration: {e}; refusing to rewrite them",
+                        self.path
+                    );
+                    *self.load_error.lock().unwrap() = Some(message.clone());
+                    return Err(message);
+                }
+            };
+            tracing::info!(
+                "backed up {} to {} before migrating it",
+                self.path,
+                backup.display()
+            );
             if let Err(e) = self.save_locked(&settings) {
                 tracing::warn!("could not persist the migrated node settings: {e}");
             }
@@ -327,33 +460,32 @@ impl Store {
     }
 }
 
-/// Fill the server-resolved fields and refuse an unrooted path.
+/// Fill the server-resolved path and refuse an unrooted or unsourced value.
+///
+/// The dataset name is never inferred from the mountpoint here: the agent's
+/// listing is the source of truth, and a mountpoint can be custom. A seed that
+/// has only a host mountpoint therefore stays enabled with an empty
+/// `receiveDataset` until the startup reconciler resolves it.
 fn normalize(buddy: &mut BuddySettings, host_root: &str, mount_root: &str) {
     buddy.receive_dataset = buddy.receive_dataset.trim().to_string();
     buddy.receive_host_path = buddy.receive_host_path.trim().to_string();
     buddy.receive_path = buddy.receive_path.trim().to_string();
 
-    if buddy.receive_host_path.is_empty() && !buddy.receive_dataset.is_empty() {
-        buddy.receive_host_path = format!(
-            "{}/{}",
-            host_root.trim_end_matches('/'),
-            buddy.receive_dataset.trim_start_matches('/')
-        );
-    }
-    if buddy.receive_dataset.is_empty() && !buddy.receive_host_path.is_empty() {
-        if let Some(relative) = relative_to_root(&buddy.receive_host_path, host_root) {
-            buddy.receive_dataset = relative;
-        }
+    if buddy.receive_host_path.is_empty() {
+        // With no agent-reported mountpoint there is no proven write root.
+        buddy.receive_enabled = false;
+        buddy.receive_path.clear();
+        return;
     }
     if let Some(path) = map_rooted(&buddy.receive_host_path, host_root, mount_root) {
         buddy.receive_path = path;
-    } else if !buddy.receive_host_path.is_empty() {
+    } else {
         // The persisted path is not under the fixed root: keep the values for
         // display but never let the receiver write there.
         buddy.receive_enabled = false;
         buddy.receive_path.clear();
     }
-    if buddy.receive_dataset.is_empty() || buddy.receive_path.is_empty() {
+    if buddy.receive_path.is_empty() {
         buddy.receive_enabled = false;
     }
 }
@@ -403,7 +535,12 @@ fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
             "schema version {version} is newer than this API supports ({SCHEMA_VERSION})"
         ));
     }
+    // A missing `version` is a legacy document. If it already carries a `buddy`
+    // object it is v1 shape (for example a hand-repaired file), not the flat v0
+    // shape: keep it and let `load` back it up before rewriting it.
+    let has_buddy = value.get("buddy").is_some();
     let migrated = match version {
+        0 if has_buddy => value,
         0 => migrate_v0(value),
         1 => value,
         other => return Err(format!("unsupported schema version {other}")),
@@ -412,6 +549,31 @@ fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
         serde_json::from_value(migrated).map_err(|e| format!("invalid document: {e}"))?;
     settings.version = SCHEMA_VERSION;
     Ok(settings)
+}
+
+/// Copy a document aside before a migration rewrite. The suffix is deliberately
+/// distinct from `.corrupt-*`: the original is valid, just older.
+fn backup_before_rewrite(path: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    for attempt in 0..100u32 {
+        let suffix = if attempt == 0 {
+            format!(".pre-migrate-{stamp}")
+        } else {
+            format!(".pre-migrate-{stamp}-{attempt}")
+        };
+        let backup = PathBuf::from(format!("{path}{suffix}"));
+        if backup.exists() {
+            continue;
+        }
+        std::fs::write(&backup, data).map_err(|e| format!("saving {}: {e}", backup.display()))?;
+        let _ =
+            std::fs::set_permissions(&backup, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        return Ok(backup);
+    }
+    Err("could not find a free filename for the migration backup".to_string())
 }
 
 /// v0 was a flat pre-versioned document (`buddyEnabled`/`buddyReceiveHostPath`)
@@ -480,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_document_is_migrated_and_rewritten() {
+    fn a_legacy_document_is_migrated_backed_up_and_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node-settings.json");
         std::fs::write(
@@ -492,13 +654,43 @@ mod tests {
         assert!(store.loaded());
         let buddy = store.buddy();
         assert!(buddy.receive_enabled);
-        assert_eq!(buddy.receive_dataset, "tank/naslos-buddy");
+        assert_eq!(buddy.receive_dataset, "", "the legacy name is not guessed");
         assert_eq!(buddy.receive_host_path, "/var/mnt/tank/naslos-buddy");
         assert_eq!(buddy.receive_path, "/pools/tank/naslos-buddy");
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(rewritten["version"], SCHEMA_VERSION);
-        assert_eq!(rewritten["buddy"]["receiveDataset"], "tank/naslos-buddy");
+        assert_eq!(rewritten["buddy"]["receiveDataset"], "");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 1, "a migrated document must be copied aside");
+    }
+
+    #[test]
+    fn a_versionless_current_shape_is_kept_and_backed_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = br#"{"buddy": {"receiveEnabled": true, "receiveDataset": "tank/naslos-buddy", "receiveHostPath": "/var/mnt/tank/naslos-buddy", "receivePath": "/pools/tank/naslos-buddy"}}"#;
+        std::fs::write(&path, original).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        let buddy = store.buddy();
+        assert!(
+            buddy.receive_enabled,
+            "a version-less v1 shape must not be reset"
+        );
+        assert_eq!(buddy.receive_dataset, "tank/naslos-buddy");
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
     }
 
     #[test]
@@ -561,20 +753,34 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_keeps_a_helm_enabled_receive() {
+    fn a_seed_keeps_the_mountpoint_for_agent_resolution() {
         let dir = tempfile::tempdir().unwrap();
         let seeded = Seed {
             enabled: true,
             receive_host_path: "/var/mnt/ssd-storage/naslos-buddy".into(),
         }
         .document("/var/mnt", "/pools");
+        assert!(seeded.buddy.receive_enabled);
+        assert_eq!(seeded.buddy.receive_dataset, "");
+        assert_eq!(seeded.buddy.receive_path, "/pools/ssd-storage/naslos-buddy");
+
         let path = dir.path().join("node-settings.json");
         std::fs::write(&path, serde_json::to_vec(&seeded).unwrap()).unwrap();
         let store = open_store(&dir);
         let buddy = store.buddy();
         assert!(buddy.receive_enabled);
-        assert_eq!(buddy.receive_dataset, "ssd-storage/naslos-buddy");
-        assert_eq!(buddy.receive_path, "/pools/ssd-storage/naslos-buddy");
+        assert_eq!(buddy.receive_host_path, "/var/mnt/ssd-storage/naslos-buddy");
+
+        let datasets = vec![crate::agent::Dataset {
+            name: "ssd-storage/custom-name".into(),
+            mountpoint: "/var/mnt/ssd-storage/naslos-buddy".into(),
+            mounted: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            dataset_for_mountpoint(&datasets, &buddy.receive_host_path).as_deref(),
+            Some("ssd-storage/custom-name")
+        );
     }
 
     #[test]
@@ -586,6 +792,110 @@ mod tests {
         .document("/var/mnt", "/pools");
         assert!(!seeded.buddy.receive_enabled);
         assert!(seeded.buddy.receive_path.is_empty());
+    }
+
+    #[test]
+    fn a_web_upgrade_seeds_a_helm_enabled_receive_before_the_new_values_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        // The current release (before the upgrade) still has receive enabled.
+        let current = serde_json::json!({
+            "domain": "naslos.local",
+            "buddy": {
+                "enabled": true,
+                "receiveHostPath": "/var/mnt/ssd-storage/naslos-buddy",
+                "poolsHostPath": "/var/mnt",
+                "poolsMountPath": "/pools",
+            },
+        });
+        // The override rebuild deliberately drops buddy.*, so the new pack
+        // renders values-installer.yaml (Buddy off). Seeding must happen from
+        // the current release before the upgrade, not from that render.
+        let overrides = crate::upgrade::overrides::rebuild(&current).unwrap();
+        assert!(overrides.get("buddy").is_none());
+
+        assert!(seed_from_helm_if_missing(path.to_str().unwrap(), &current).unwrap());
+        let store = open_store(&dir);
+        let buddy = store.buddy();
+        assert!(
+            buddy.receive_enabled,
+            "a web upgrade lost a Helm-enabled Buddy receive"
+        );
+        assert_eq!(buddy.receive_host_path, "/var/mnt/ssd-storage/naslos-buddy");
+        assert_eq!(buddy.receive_path, "/pools/ssd-storage/naslos-buddy");
+        assert_eq!(buddy.receive_dataset, "", "the agent resolves the name");
+
+        // The file is authoritative afterwards: a second render (Buddy off)
+        // must not touch it.
+        let later = serde_json::json!({
+            "buddy": {"enabled": false, "receiveHostPath": ""},
+        });
+        assert!(!seed_from_helm_if_missing(path.to_str().unwrap(), &later).unwrap());
+        assert!(open_store(&dir).buddy().receive_enabled);
+    }
+
+    #[test]
+    fn a_stale_generation_cannot_re_enable_after_a_disable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        store
+            .update_buddy(BuddySettings {
+                receive_enabled: true,
+                receive_dataset: "tank/naslos-buddy".into(),
+                receive_host_path: "/var/mnt/tank/naslos-buddy".into(),
+                receive_path: "/pools/tank/naslos-buddy".into(),
+            })
+            .unwrap();
+        let snapshot = store.generation();
+        store
+            .update_buddy(BuddySettings {
+                receive_enabled: false,
+                receive_dataset: "tank/naslos-buddy".into(),
+                receive_host_path: "/var/mnt/tank/naslos-buddy".into(),
+                receive_path: "/pools/tank/naslos-buddy".into(),
+            })
+            .unwrap();
+        let stale = store.update_buddy_if(
+            Some(snapshot),
+            BuddySettings {
+                receive_enabled: true,
+                receive_dataset: "tank/naslos-buddy".into(),
+                receive_host_path: "/var/mnt/tank/naslos-buddy".into(),
+                receive_path: "/pools/tank/naslos-buddy".into(),
+            },
+        );
+        assert_eq!(stale, Err(UpdateError::Stale));
+        assert!(
+            !store.buddy().receive_enabled,
+            "a stale reconciler re-enabled a disabled receiver"
+        );
+    }
+
+    #[test]
+    fn concurrent_writers_keep_disk_and_memory_in_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let store = std::sync::Arc::new(open_store(&dir));
+        let mut handles = Vec::new();
+        for index in 0..8u32 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                store
+                    .update_buddy(BuddySettings {
+                        receive_enabled: index % 2 == 0,
+                        receive_dataset: format!("tank/dataset-{index}"),
+                        receive_host_path: format!("/var/mnt/tank/dataset-{index}"),
+                        receive_path: format!("/pools/tank/dataset-{index}"),
+                    })
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let from_disk: NodeSettings =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(from_disk.buddy, store.buddy());
     }
 
     #[test]

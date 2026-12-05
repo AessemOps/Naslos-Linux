@@ -168,13 +168,25 @@ pub fn disabled_response() -> Response {
     )
 }
 
+/// Serialise setting writers (PUT and each startup-reconcile attempt) so the
+/// persisted value, the dataset registry reservation and the live receiver are
+/// published in one order. A stale writer is refused by the store's generation
+/// check instead of overwriting an admin change.
+static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Validate and apply a receive setting through the agent, then swap the live
 /// receiver. Shared by `PUT /api/system/settings` and the startup reconciler.
+///
+/// `expected_generation` is `Some` for the startup reconciler: the write is
+/// refused when an admin changed or disabled the setting while the agent was
+/// unavailable. A `406`-like conflict is reported as `409`.
 pub async fn apply_receive_setting(
     state: &AppState,
     enabled: bool,
     dataset: &str,
+    expected_generation: Option<u64>,
 ) -> Result<crate::node_settings::BuddySettings, (StatusCode, String)> {
+    let _apply = APPLY_LOCK.lock().await;
     state
         .node_settings
         .require_loaded()
@@ -188,8 +200,8 @@ pub async fn apply_receive_setting(
         let mut buddy = settings.buddy();
         buddy.receive_enabled = false;
         settings
-            .update_buddy(buddy)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            .update_buddy_if(expected_generation, buddy)
+            .map_err(update_error)?;
         state.buddy.set(None);
         return Ok(settings.buddy());
     }
@@ -207,6 +219,44 @@ pub async fn apply_receive_setting(
             "the agent is unavailable; cannot validate the receive dataset".to_string(),
         ));
     };
+    // Refuse a registered app dataset and a share-backed dataset before the
+    // agent chowns the root. `prepare_buddy_store` chowns to the API user, so
+    // checking afterwards would already break the app's ownership.
+    let listed = agent.list_datasets().await.map_err(|e| {
+        let status = if e.status == 0 || e.status >= 500 {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, e.message)
+    })?;
+    if let Some(found) = listed.iter().find(|candidate| candidate.name == dataset) {
+        state
+            .datasets_registry
+            .require_loaded()
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        let shares = {
+            let manager = state.shares.lock().unwrap();
+            if !manager.loaded() {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the share registry did not load; refusing to reserve a receive dataset".into(),
+                ));
+            }
+            manager.list()
+        };
+        let share_paths: Vec<(String, String)> = shares
+            .iter()
+            .map(|share| (share.name.clone(), share.path.clone()))
+            .collect();
+        if let Some(conflict) = crate::datasets::buddy_store_conflict(
+            &state.datasets_registry.list(),
+            &share_paths,
+            &found.mountpoint,
+        ) {
+            return Err((StatusCode::CONFLICT, conflict));
+        }
+    }
     let prepared = agent.prepare_buddy_store(dataset).await.map_err(|e| {
         let status = if e.status == 0 || e.status >= 500 {
             StatusCode::SERVICE_UNAVAILABLE
@@ -273,9 +323,11 @@ pub async fn apply_receive_setting(
         receive_host_path: prepared.mountpoint,
         receive_path: path,
     };
+    // Persist before publishing. The apply lock keeps another writer from
+    // interleaving, and the generation check refuses a stale reconciler.
     settings
-        .update_buddy(buddy.clone())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .update_buddy_if(expected_generation, buddy.clone())
+        .map_err(update_error)?;
     state
         .datasets_registry
         .set_buddy_host_path(&buddy.receive_host_path);
@@ -285,26 +337,94 @@ pub async fn apply_receive_setting(
     Ok(buddy)
 }
 
+fn update_error(error: crate::node_settings::UpdateError) -> (StatusCode, String) {
+    match error {
+        crate::node_settings::UpdateError::Stale => (StatusCode::CONFLICT, error.to_string()),
+        crate::node_settings::UpdateError::Failed(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+    }
+}
+
 /// Keep a seeded (or previously configured) receive alive after a restart:
 /// revalidate through the agent and rebuild the receiver with the live
 /// mountpoint. A failure leaves receive off (503) but keeps the saved setting
 /// so the UI can show what is wrong.
+///
+/// A seed can carry only the host mountpoint; the dataset name is resolved
+/// through the agent on each attempt. The reconciler re-reads the settings
+/// before every retry and stops the moment an admin changes or disables them,
+/// so it can never re-enable a receiver an operator just turned off.
 pub async fn reconcile_startup(state: Arc<AppState>) {
-    let buddy = state.node_settings.buddy();
-    if !buddy.receive_enabled {
+    let initial = state.node_settings.buddy();
+    if !initial.receive_enabled {
         return;
     }
+    let generation = state.node_settings.generation();
     // The API pod can start before the agent DaemonSet is ready (or before a
     // dataset mount has propagated). Retry a transient unavailability for about
     // a minute; a validation failure (bad/locked dataset) is not retried.
     for attempt in 0..30 {
-        match apply_receive_setting(&state, true, &buddy.receive_dataset).await {
+        let current = state.node_settings.buddy();
+        if !current.receive_enabled {
+            tracing::info!("buddy receive was disabled while waiting for the agent");
+            return;
+        }
+        if state.node_settings.generation() != generation || current != initial {
+            tracing::info!("buddy receive settings changed while waiting for the agent; leaving the new state to its writer");
+            return;
+        }
+        let dataset = if !current.receive_dataset.is_empty() {
+            current.receive_dataset.clone()
+        } else if !current.receive_host_path.is_empty() {
+            match state.agent.as_ref() {
+                Some(agent) => match agent.list_datasets().await {
+                    Ok(datasets) => crate::node_settings::dataset_for_mountpoint(
+                        &datasets,
+                        &current.receive_host_path,
+                    )
+                    .unwrap_or_default(),
+                    Err(e) => {
+                        if attempt < 29 {
+                            tracing::warn!("buddy receive is waiting for the agent: {e}");
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        String::new()
+                    }
+                },
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        if dataset.is_empty() {
+            if attempt < 29 {
+                tracing::warn!(
+                    "buddy receive has no dataset at {} yet; waiting for the agent",
+                    current.receive_host_path
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+            tracing::warn!(
+                "buddy receive is configured at {} but the dataset could not be resolved",
+                current.receive_host_path
+            );
+            state.buddy.set(None);
+            return;
+        }
+        match apply_receive_setting(&state, true, &dataset, Some(generation)).await {
             Ok(applied) => {
                 tracing::info!(
                     "buddy receive reconciled at {} ({})",
                     applied.receive_path,
                     applied.receive_dataset
                 );
+                return;
+            }
+            Err((StatusCode::CONFLICT, e)) => {
+                tracing::info!("buddy receive settings changed while reconciling: {e}");
                 return;
             }
             Err((StatusCode::SERVICE_UNAVAILABLE, e)) if attempt < 29 => {

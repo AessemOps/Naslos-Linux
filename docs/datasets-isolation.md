@@ -280,7 +280,10 @@ copy. Rolling back is the reverse `zfs set mountpoint` plus the previous values.
   obviously unsafe `apps.datasets.hostPath` (`/`, `/var`, `/etc`, `/home`,
   `/root`) is rejected, and a `buddy.receiveHostPath` inside the exposed root
   requires `apps.datasets.allowBuddyStore=true` explicitly (the guard reads the
-  chart seed value; the API-owned store enforces the same isolation at run time).
+  chart seed value). The API-owned store enforces the same isolation at run
+  time in both directions: choosing a receive dataset refuses a registered app
+  dataset or a share path (`409`, naming the owner), and registering a dataset
+  refuses one that overlaps the live receive mount.
 - Helm cannot create Traefik/cert-manager/RBAC objects, and the app Jobs/UI
   require explicit install confirmation (including a separate privileged
   confirmation).

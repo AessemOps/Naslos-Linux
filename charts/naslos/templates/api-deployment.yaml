@@ -711,7 +711,11 @@ spec:
             # parent once (HostToContainer so datasets mounted later appear) and
             # the API enforces the exact dataset subpath in code after the agent
             # validates it. The read-only `datasets` mount above stays for share
-            # validation; this one is only reachable through the receive store.
+            # validation. This mount is NOT narrowed by the code path: the pod
+            # also carries supplementalGroups [10000] (needed to traverse
+            # 10001:10000 mode-2770 share datasets on the read-only mount), so a
+            # compromised API can write every share dataset. This is an accepted
+            # residual, recorded as an owner decision in docs/buddy-backup.md.
             - name: buddy-pools
               mountPath: {{ .Values.buddy.poolsMountPath | default "/pools" }}
               mountPropagation: HostToContainer

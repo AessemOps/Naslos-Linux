@@ -416,9 +416,21 @@ later) is reset to the pack's default. Such toggles MUST live in the API's
 versioned node-settings store on the state volume (`/var/lib/naslos/node-settings.json`,
 `GET|PUT /api/system/settings`) and the chart MUST always render the capability.
 A node-settings file survives the upgrade untouched; the API seeds it from the
-chart-rendered legacy values only when the file does not exist yet. The eight
-keys above are therefore the only Helm-owned state, and `KEYS`/`Overrides` MUST
-NOT grow to carry an API-owned setting.
+chart-rendered legacy values only when the file does not exist yet.
+
+**The upgrader MUST seed before it upgrades.** The web upgrader already reads the
+current release (`helm get values`). Before `helm upgrade`, if
+`/var/lib/naslos/node-settings.json` does not exist, it MUST write the seed from
+*that* document (`buddy.enabled` / `buddy.receiveHostPath`), not from the new
+pack's render. `overrides::rebuild` drops every `buddy.*` key and the installer
+profile ships Buddy off, so seeding from the post-upgrade render would lose a
+Helm-enabled receiver exactly on the path D1 exists for. (A fresh
+`make install-vm` seeds from `NASLOS_BUDDY_SEED_*` on the API's first start.) The
+seed records the legacy mountpoint; the startup reconciler resolves the dataset
+name through the agent, so a custom `zfs set mountpoint` is not misread.
+
+The eight keys above are therefore the only Helm-owned state, and
+`KEYS`/`Overrides` MUST NOT grow to carry an API-owned setting.
 
 ### 7.7 API surface
 
