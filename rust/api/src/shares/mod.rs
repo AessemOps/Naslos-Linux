@@ -332,7 +332,14 @@ impl Manager {
         if self.config_path.is_empty() {
             return Ok(());
         }
+        // `locked` is transient reconcile state (recomputed from the agent on
+        // every apply), so it must never be persisted: a restart would
+        // otherwise surface a stale locked share until the next apply. Clear
+        // it on the copy being written and leave in-memory state alone.
         let mut list: Vec<Share> = shares.values().cloned().collect();
+        for share in &mut list {
+            share.locked = false;
+        }
         list.sort_by(|a, b| a.name.cmp(&b.name));
         let mut data =
             serde_json::to_vec_pretty(&list).map_err(|e| format!("marshaling shares: {e}"))?;
@@ -1173,5 +1180,37 @@ mod tests {
 
         m.apply_locked_state(&[locked_dataset("tank/media", "/var/mnt/tank/media")]);
         assert_eq!(m.render_config_bundle().share_count, 0);
+    }
+
+    #[test]
+    fn the_transient_locked_flag_is_never_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("shares.json");
+        let mut m = Manager::new(store.to_str().unwrap(), "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "media".into(),
+            path: "/var/mnt/tank/media".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        m.apply_locked_state(&[locked_dataset("tank/media", "/var/mnt/tank/media")]);
+        // A later mutation rewrites the whole store while `media` is locked.
+        m.create(&CreateShareRequest {
+            name: "docs".into(),
+            path: "/var/mnt/tank/docs".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let text = std::fs::read_to_string(&store).unwrap();
+        assert!(
+            !text.contains("\"locked\": true"),
+            "the transient locked flag leaked into the store: {text}"
+        );
+        let reloaded = Manager::new(store.to_str().unwrap(), "/var/mnt");
+        let media = reloaded.get("media").expect("media share reloads");
+        assert!(!media.locked, "a restarted share must not start locked");
     }
 }
