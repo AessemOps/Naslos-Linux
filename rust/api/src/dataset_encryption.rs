@@ -218,11 +218,15 @@ pub fn dataset_mountpoint(dataset: &crate::agent::Dataset) -> Option<String> {
     Some(format!("/var/mnt/{pool}/{rest}"))
 }
 
+/// Whether a dataset uses ZFS native encryption. Encryption is a create-time
+/// property: it is `off`/`-` for a plain dataset and a cipher otherwise.
+pub fn dataset_is_encrypted(dataset: &crate::agent::Dataset) -> bool {
+    !dataset.encryption.is_empty() && dataset.encryption != "off" && dataset.encryption != "-"
+}
+
 /// Whether a dataset is encrypted and its key is not loaded (locked).
 pub fn dataset_is_locked(dataset: &crate::agent::Dataset) -> bool {
-    let encrypted =
-        !dataset.encryption.is_empty() && dataset.encryption != "off" && dataset.encryption != "-";
-    encrypted && dataset.keystatus == "unavailable"
+    dataset_is_encrypted(dataset) && dataset.keystatus == "unavailable"
 }
 
 /// The locked dataset that backs `path` (equal to its mountpoint or beneath

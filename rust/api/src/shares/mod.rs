@@ -178,10 +178,16 @@ pub struct Manager {
     /// Monotonic counter folded into each rendered revision, so two applies
     /// rendered in the same millisecond still order deterministically.
     apply_seq: u64,
-    /// The share definitions the node last acknowledged (locked flag cleared).
-    /// A later dataset-read failure may still push when the change is a pure
-    /// removal, because the running config already exported those shares.
-    last_applied: Option<Vec<Share>>,
+    /// The mountpoints of the encrypted datasets from the last successful
+    /// dataset read. Encryption is a create-time property, so this set cannot
+    /// go stale in the unsafe direction (a plain path never becomes encrypted);
+    /// it is the basis for the fail-closed withdrawal when a later read fails.
+    /// `None` means no successful read has ever happened (cold start), so every
+    /// share's lock state is unknown.
+    encrypted_mountpoints: Option<Vec<String>>,
+    /// Set when a locked flag changed but the node has not yet acknowledged a
+    /// push with the new config. The periodic tick retries until it clears.
+    needs_apply: bool,
 }
 
 /// Save a copy of an unparsable store before refusing to touch it.
@@ -235,7 +241,8 @@ impl Manager {
             loaded: false,
             load_error: None,
             apply_seq: 0,
-            last_applied: None,
+            encrypted_mountpoints: None,
+            needs_apply: false,
         };
         m.load();
         m
@@ -407,65 +414,119 @@ impl Manager {
     /// Returns the names that are now locked, sorted.
     pub fn apply_locked_state(&mut self, datasets: &[crate::agent::Dataset]) -> Vec<String> {
         let mut locked = Vec::new();
+        let mut changed = false;
         for share in self.shares.values_mut() {
             let is_locked =
                 crate::dataset_encryption::locked_dataset_for_path(&share.path, datasets).is_some();
+            if share.locked != is_locked {
+                changed = true;
+            }
             share.locked = is_locked;
             if is_locked {
                 locked.push(share.name.clone());
             }
         }
+        if changed {
+            self.needs_apply = true;
+        }
         locked.sort();
         locked
     }
 
-    /// Whether any share's `locked` flag would change under `datasets`, without
-    /// mutating the store. The periodic key-state reconcile uses this to
-    /// re-apply the shares config only on an actual change (FR-ENC-09), so a
-    /// tick with no lock-state movement does not push a new config.
+    /// Whether any share's `locked` flag would change under `datasets`, or a
+    /// previous change is still unacknowledged. The periodic key-state
+    /// reconcile uses this to re-apply the shares config on an actual change or
+    /// while a failed push is still pending (FR-ENC-09), so a tick with no
+    /// lock-state movement and no pending apply does not push a new config.
     pub fn locked_state_differs(&self, datasets: &[crate::agent::Dataset]) -> bool {
-        self.shares.values().any(|share| {
-            let is_locked =
-                crate::dataset_encryption::locked_dataset_for_path(&share.path, datasets).is_some();
-            share.locked != is_locked
-        })
+        self.needs_apply
+            || self.shares.values().any(|share| {
+                let is_locked =
+                    crate::dataset_encryption::locked_dataset_for_path(&share.path, datasets)
+                        .is_some();
+                share.locked != is_locked
+            })
     }
 
-    /// The share definitions with the transient `locked` flag cleared, in name
-    /// order. Two snapshots compare equal when no persisted field changed.
-    fn definitions_snapshot(&self) -> Vec<Share> {
-        let mut list: Vec<Share> = self.shares.values().cloned().collect();
-        for share in &mut list {
-            share.locked = false;
+    /// Record the encrypted dataset mountpoints from a successful read and mark
+    /// the locked flags dirty, so the next tick re-applies the config until the
+    /// node acknowledges it (FR-ENC-09). Encryption is a create-time property,
+    /// so this set is the durable basis for a fail-closed withdrawal when a
+    /// later read fails.
+    ///
+    /// The set is replaced on every read: the agent lists every dataset, so the
+    /// new list is complete and cannot under-report an encrypted path.
+    pub fn record_dataset_snapshot(&mut self, datasets: &[crate::agent::Dataset]) {
+        self.encrypted_mountpoints = Some(
+            datasets
+                .iter()
+                .filter(|d| crate::dataset_encryption::dataset_is_encrypted(d))
+                .filter_map(crate::dataset_encryption::dataset_mountpoint)
+                .collect(),
+        );
+    }
+
+    /// Fail closed when the encryption state cannot be read (FR-ENC-09).
+    ///
+    /// Marks as `locked` every share whose path is on or beneath a mountpoint
+    /// of a known-encrypted dataset from the last successful read, so the
+    /// renderers omit it from the pushed Samba/NFS config. Shares on a
+    /// known-plain path keep serving: an encrypted dataset is a create-time
+    /// property, so a path that was not under one at the last read cannot have
+    /// become encrypted since (a new encrypted dataset is a new path).
+    ///
+    /// When no successful read has ever happened (cold start), every share's
+    /// state is unknown, so every share is withdrawn.
+    ///
+    /// Returns the names that are now locked, sorted.
+    pub fn withdraw_on_unknown_lock_state(&mut self) -> Vec<String> {
+        let mut locked = Vec::new();
+        let mut changed = false;
+        match &self.encrypted_mountpoints {
+            None => {
+                for share in self.shares.values_mut() {
+                    if !share.locked {
+                        changed = true;
+                    }
+                    share.locked = true;
+                    locked.push(share.name.clone());
+                }
+            }
+            Some(encrypted) => {
+                let encrypted: Vec<String> = encrypted.clone();
+                for share in self.shares.values_mut() {
+                    let clean = clean_path(&share.path);
+                    let under_encrypted = encrypted
+                        .iter()
+                        .any(|mp| clean == *mp || clean.starts_with(&format!("{mp}/")));
+                    if under_encrypted {
+                        if !share.locked {
+                            changed = true;
+                        }
+                        share.locked = true;
+                        locked.push(share.name.clone());
+                    }
+                }
+            }
         }
-        list.sort_by(|a, b| a.name.cmp(&b.name));
-        list
+        if changed {
+            self.needs_apply = true;
+        }
+        locked.sort();
+        locked
     }
 
-    /// Remember the definitions the node acknowledged in the last successful
-    /// apply, so a later dataset-read failure can tell a pure removal from an
-    /// addition or edit.
-    pub fn record_applied(&mut self) {
-        self.last_applied = Some(self.definitions_snapshot());
-    }
-
-    /// Whether the current share set is the last applied set with shares only
-    /// removed: at least one removed, none added or edited. Such a change is
-    /// safe to push even when the lock state cannot be read, because the
-    /// running config already exported those shares and the push only drops the
-    /// removed ones; it cannot resurrect a share that is now locked
+    /// Whether the in-memory locked flags have not been acknowledged by a
+    /// successful push since they last changed. The periodic key-state tick
+    /// retries while this is set, so a failed apply is never silent
     /// (FR-ENC-09).
-    pub fn change_is_pure_removal(&self) -> bool {
-        let Some(last) = self.last_applied.as_ref() else {
-            return false;
-        };
-        let current = self.definitions_snapshot();
-        if current.len() >= last.len() {
-            return false;
-        }
-        current
-            .iter()
-            .all(|share| last.iter().any(|applied| applied == share))
+    pub fn needs_apply(&self) -> bool {
+        self.needs_apply
+    }
+
+    /// Clear the dirty flag after the node acknowledged the rendered config.
+    pub fn mark_applied(&mut self) {
+        self.needs_apply = false;
     }
 
     pub fn create(&mut self, req: &CreateShareRequest) -> Result<Share, String> {
@@ -1287,18 +1348,21 @@ mod tests {
         // From the persisted all-false state, a locked read is a change.
         assert!(m.locked_state_differs(&locked));
         m.apply_locked_state(&locked);
-        // Re-reading the same state is not a change, so the tick is a no-op.
+        // Until the push is acknowledged the tick keeps retrying; once it is,
+        // re-reading the same state is not a change.
+        assert!(m.needs_apply());
+        m.mark_applied();
         assert!(!m.locked_state_differs(&locked));
         // Unlocking moves the flag back.
         assert!(m.locked_state_differs(&unlocked));
     }
 
     #[test]
-    fn a_pure_removal_is_recognised_but_an_addition_or_edit_is_not() {
+    fn a_failed_read_withdraws_only_shares_under_a_known_encrypted_dataset() {
         let mut m = Manager::new("", "/var/mnt");
         for (name, path) in [
-            ("media", "/var/mnt/tank/media"),
-            ("docs", "/var/mnt/tank/docs"),
+            ("enc", "/var/mnt/tank/enc"),
+            ("plain", "/var/mnt/tank/plain"),
         ] {
             m.create(&CreateShareRequest {
                 name: name.into(),
@@ -1308,53 +1372,100 @@ mod tests {
             })
             .unwrap();
         }
-        m.record_applied();
 
-        // Removing a share is safe to push blind.
-        m.delete("docs").unwrap();
-        assert!(m.change_is_pure_removal());
+        // An earlier successful read saw both datasets, only `enc` encrypted
+        // and unlocked.
+        let snapshot = vec![
+            crate::agent::Dataset {
+                name: "tank/enc".into(),
+                mountpoint: "/var/mnt/tank/enc".into(),
+                encryption: "aes-256-gcm".into(),
+                keystatus: "available".into(),
+                encryption_root: "tank/enc".into(),
+                ..Default::default()
+            },
+            plain_dataset("tank/plain", "/var/mnt/tank/plain"),
+        ];
+        m.record_dataset_snapshot(&snapshot);
+        assert!(m.apply_locked_state(&snapshot).is_empty());
+        m.mark_applied();
+        assert!(!m.needs_apply());
 
-        // Editing an existing share is not a removal.
-        let mut edited = Manager::new("", "/var/mnt");
-        edited
-            .create(&CreateShareRequest {
-                name: "media".into(),
-                path: "/var/mnt/tank/media".into(),
+        // The encryption state is now unreadable. The share under the
+        // encrypted dataset is withdrawn; the plain share keeps serving.
+        let locked = m.withdraw_on_unknown_lock_state();
+        assert_eq!(locked, vec!["enc".to_string()]);
+        assert!(m.get("enc").unwrap().locked);
+        assert!(!m.get("plain").unwrap().locked);
+        assert!(m.needs_apply(), "the withdrawal must be pushed");
+
+        // Rendering reflects the withdrawal: only the plain share is served.
+        let bundle = m.render_config_bundle();
+        assert!(
+            bundle.samba_conf.contains("[plain]"),
+            "{}",
+            bundle.samba_conf
+        );
+        assert!(
+            !bundle.samba_conf.contains("[enc]"),
+            "{}",
+            bundle.samba_conf
+        );
+        assert_eq!(bundle.share_count, 1);
+    }
+
+    #[test]
+    fn a_cold_start_read_failure_withdraws_every_share() {
+        let mut m = Manager::new("", "/var/mnt");
+        for (name, path) in [
+            ("enc", "/var/mnt/tank/enc"),
+            ("plain", "/var/mnt/tank/plain"),
+        ] {
+            m.create(&CreateShareRequest {
+                name: name.into(),
+                path: path.into(),
                 protocol: Protocol::Smb,
                 ..Default::default()
             })
             .unwrap();
-        edited.record_applied();
-        edited
-            .update(
-                "media",
-                &UpdateShareRequest {
-                    description: Some("changed".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert!(!edited.change_is_pure_removal());
+        }
 
-        // Adding a share is not a removal.
-        let mut added = Manager::new("", "/var/mnt");
-        added
-            .create(&CreateShareRequest {
-                name: "media".into(),
-                path: "/var/mnt/tank/media".into(),
-                protocol: Protocol::Smb,
-                ..Default::default()
-            })
-            .unwrap();
-        added.record_applied();
-        added
-            .create(&CreateShareRequest {
-                name: "docs".into(),
-                path: "/var/mnt/tank/docs".into(),
-                protocol: Protocol::Smb,
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(!added.change_is_pure_removal());
+        // No successful read has ever happened, so every state is unknown.
+        let locked = m.withdraw_on_unknown_lock_state();
+        assert_eq!(locked, vec!["enc".to_string(), "plain".to_string()]);
+        assert_eq!(m.render_config_bundle().share_count, 0);
+    }
+
+    #[test]
+    fn a_failed_push_keeps_the_apply_pending_until_acknowledged() {
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "media".into(),
+            path: "/var/mnt/tank/media".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        let locked = [locked_dataset("tank/media", "/var/mnt/tank/media")];
+
+        assert!(m.locked_state_differs(&locked));
+        m.apply_locked_state(&locked);
+        // The flag moved but the node has not acknowledged it yet.
+        assert!(m.needs_apply());
+        assert!(
+            m.locked_state_differs(&locked),
+            "a pending apply must keep the tick retrying even when the flags match"
+        );
+
+        m.mark_applied();
+        assert!(!m.needs_apply());
+        assert!(!m.locked_state_differs(&locked));
+
+        let unlocked = [crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset("tank/media", "/var/mnt/tank/media")
+        }];
+        // Unlocking moves the flag back.
+        assert!(m.locked_state_differs(&unlocked));
     }
 }

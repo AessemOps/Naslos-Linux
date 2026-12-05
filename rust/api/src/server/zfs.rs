@@ -635,16 +635,33 @@ async fn key_state_tick_once(state: &AppState) -> Result<(), String> {
     };
 
     let mut errs = Vec::new();
-    if let Some(datasets) = snapshot.as_deref() {
-        // Re-apply shares only if a share's locked flag moved. When the read
-        // failed the snapshot is `None`; the apply path fails closed on its own.
-        let changed = state.shares.lock().unwrap().locked_state_differs(datasets);
-        if changed {
-            match crate::server::shares::apply_shares_config_with_snapshot(state, Some(datasets))
+    match snapshot.as_deref() {
+        Some(datasets) => {
+            // Re-apply shares only if a share's locked flag moved or a previous
+            // push failed (the dirty flag stays set until the node
+            // acknowledges it, FR-ENC-09).
+            let changed = state.shares.lock().unwrap().locked_state_differs(datasets);
+            if changed {
+                match crate::server::shares::apply_shares_config_with_snapshot(
+                    state,
+                    Some(datasets),
+                )
                 .await
+                {
+                    Ok(_) => tracing::info!("re-applied shares after a lock-state change"),
+                    Err(e) => errs.push(format!("shares: {e}")),
+                }
+            }
+        }
+        None => {
+            // The read failed: re-apply fail closed (withdraw shares under a
+            // known-encrypted dataset, keep known-plain ones; cold start
+            // withdraws everything). The apply re-reads the datasets itself, so
+            // it either verifies the state or pushes the reduced config.
+            if let Err(e) =
+                crate::server::shares::apply_shares_config_with_snapshot(state, None).await
             {
-                Ok(_) => tracing::info!("re-applied shares after a lock-state change"),
-                Err(e) => errs.push(format!("shares: {e}")),
+                errs.push(format!("shares: {e}"));
             }
         }
     }

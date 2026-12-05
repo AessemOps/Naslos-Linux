@@ -94,28 +94,46 @@ async fn fake_agent_with_broken_datasets() -> String {
 
 /// A fake agent whose dataset listing can be flipped between working and
 /// failing at runtime, while its config apply always succeeds and is counted.
+/// The pushed Samba config and share count are captured for assertions.
 struct ToggleAgent {
     base: String,
     datasets_ok: Arc<std::sync::atomic::AtomicBool>,
     apply_calls: Arc<AtomicUsize>,
+    last_samba: Arc<std::sync::Mutex<String>>,
+    last_share_count: Arc<std::sync::Mutex<i64>>,
 }
 
 async fn toggle_agent() -> ToggleAgent {
+    toggle_agent_with(serde_json::json!([
+        { "name": "tank", "mountpoint": "/var/mnt/tank", "encryption": "off", "keystatus": "none" }
+    ]))
+    .await
+}
+
+async fn toggle_agent_with(datasets: Value) -> ToggleAgent {
     let datasets_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let datasets = Arc::new(std::sync::Mutex::new(
+        datasets.as_array().cloned().unwrap_or_default(),
+    ));
     let apply_calls = Arc::new(AtomicUsize::new(0));
+    let last_samba = Arc::new(std::sync::Mutex::new(String::new()));
+    let last_share_count = Arc::new(std::sync::Mutex::new(-1i64));
+
     let datasets_flag = datasets_ok.clone();
+    let datasets_list = datasets.clone();
     let apply_counter = apply_calls.clone();
+    let samba_sink = last_samba.clone();
+    let count_sink = last_share_count.clone();
     let app = Router::new()
         .route(
             "/api/v1/datasets",
             get(move || {
                 let ok = datasets_flag.clone();
+                let list = datasets_list.clone();
                 async move {
                     if ok.load(Ordering::SeqCst) {
-                        Json(serde_json::json!([
-                            { "name": "tank", "mountpoint": "/var/mnt/tank" }
-                        ]))
-                        .into_response()
+                        let list = list.lock().unwrap().clone();
+                        Json(Value::Array(list)).into_response()
                     } else {
                         (StatusCode::INTERNAL_SERVER_ERROR, "datasets down").into_response()
                     }
@@ -124,10 +142,23 @@ async fn toggle_agent() -> ToggleAgent {
         )
         .route(
             "/api/v1/shares/config",
-            put(move || {
+            put(move |body: axum::Json<Value>| {
                 let calls = apply_counter.clone();
+                let samba_sink = samba_sink.clone();
+                let count_sink = count_sink.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
+                    *samba_sink.lock().unwrap() = body
+                        .0
+                        .get("sambaConf")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    *count_sink.lock().unwrap() = body
+                        .0
+                        .get("shareCount")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1);
                     Json(serde_json::json!({
                         "applied": true,
                         "revision": "r1",
@@ -149,6 +180,8 @@ async fn toggle_agent() -> ToggleAgent {
         base: format!("http://{addr}"),
         datasets_ok,
         apply_calls,
+        last_samba,
+        last_share_count,
     }
 }
 
@@ -268,11 +301,12 @@ async fn mutations_and_applies_return_503_when_the_share_store_is_corrupt() {
 }
 
 #[tokio::test]
-async fn a_first_apply_refuses_when_the_dataset_read_fails() {
+async fn a_first_apply_withdraws_every_share_when_the_dataset_read_fails() {
     // The share store already contains a share (as after a restart), but this
     // process has never computed its lock state. The datasets endpoint fails
-    // while the config apply would succeed, so applying blindly would export
-    // a share that may sit on a locked dataset from an empty mountpoint.
+    // while the config apply succeeds, so applying blindly would export a share
+    // that may sit on a locked dataset from an empty mountpoint. The apply must
+    // fail closed by pushing a config that omits the share.
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("shares.json");
     std::fs::write(
@@ -296,15 +330,15 @@ async fn a_first_apply_refuses_when_the_dataset_read_fails() {
     ));
     let state = Arc::new(state);
 
-    let (status, body) = call(state, "POST", "/api/shares/apply", None).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("refusing to push"),
-        "{body}"
-    );
+    // The fail-closed config is pushed, so the apply succeeds; the withdrawn
+    // share is not served.
+    let (status, body) = call(state.clone(), "POST", "/api/shares/apply", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(state, "GET", "/api/shares", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let shares = body.as_array().unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0]["locked"], Value::Bool(true), "{body}");
 }
 
 fn share_store_with(names: &[&str]) -> (tempfile::TempDir, String) {
@@ -326,58 +360,20 @@ fn share_store_with(names: &[&str]) -> (tempfile::TempDir, String) {
 }
 
 #[tokio::test]
-async fn a_later_dataset_read_failure_does_not_repush_stale_unlocked_flags() {
-    // A successful read saw the dataset unlocked and the config applied. The
-    // dataset is then locked and, while the datasets endpoint is down, the share
-    // is edited. The stale flags say "unlocked", so re-pushing them would
-    // export the share over the empty mountpoint. The apply must be refused and
-    // the running config left alone. An edit that does not change the path
-    // skips the create-time dataset check, so it reaches the apply read.
-    let (_dir, store) = share_store_with(&["media"]);
-    let agent = toggle_agent().await;
-    let mut state = AppState::for_test(SECRET);
-    state.shares = std::sync::Mutex::new(naslos_api::shares::Manager::new(&store, "/var/mnt"));
-    state.samba_users = std::sync::Mutex::new(naslos_api::shares::SambaUserStore::new(""));
-    state.agent = Some(Arc::new(
-        naslos_api::agent::Client::new(&agent.base, "token", "").unwrap(),
-    ));
-    let state = Arc::new(state);
-
-    let (status, body) = call(state.clone(), "POST", "/api/shares/apply", None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(agent.apply_calls.load(Ordering::SeqCst), 1);
-
-    // Dataset read now fails; an edit must not push a new config.
-    agent.datasets_ok.store(false, Ordering::SeqCst);
-    let (status, body) = call(
-        state,
-        "PUT",
-        "/api/shares/media",
-        Some(serde_json::json!({ "description": "changed" })),
-    )
+async fn a_later_dataset_read_failure_withdraws_shares_under_encrypted_datasets() {
+    // An earlier read saw `tank/enc` encrypted-but-unlocked and `tank/plain`
+    // unencrypted, and the config applied. The datasets endpoint then goes
+    // down while the node keeps the last applied config. Leaving that config in
+    // place is not safe: if `tank/enc` has since been locked, its share would
+    // still be exported over the empty mountpoint. So the apply must push a
+    // reduced config that omits the share under the encrypted dataset and
+    // keeps the plain one, and it must succeed rather than refuse.
+    let (_dir, store) = share_store_with(&["enc", "plain"]);
+    let agent = toggle_agent_with(serde_json::json!([
+        { "name": "tank/enc", "mountpoint": "/var/mnt/tank/enc", "encryption": "aes-256-gcm", "keystatus": "available", "encryptionRoot": "tank/enc" },
+        { "name": "tank/plain", "mountpoint": "/var/mnt/tank/plain", "encryption": "off", "keystatus": "none" }
+    ]))
     .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("refusing to push"),
-        "{body}"
-    );
-    assert_eq!(
-        agent.apply_calls.load(Ordering::SeqCst),
-        1,
-        "a failed read must not push a new config"
-    );
-}
-
-#[tokio::test]
-async fn a_later_dataset_read_failure_still_pushes_a_pure_removal() {
-    // Removing a share while the datasets endpoint is down is safe: the running
-    // config already exported the removed share, so pushing only drops it and
-    // cannot resurrect a now-locked dataset.
-    let (_dir, store) = share_store_with(&["media", "docs"]);
-    let agent = toggle_agent().await;
     let mut state = AppState::for_test(SECRET);
     state.shares = std::sync::Mutex::new(naslos_api::shares::Manager::new(&store, "/var/mnt"));
     state.samba_users = std::sync::Mutex::new(naslos_api::shares::SambaUserStore::new(""));
@@ -389,13 +385,55 @@ async fn a_later_dataset_read_failure_still_pushes_a_pure_removal() {
     let (status, body) = call(state.clone(), "POST", "/api/shares/apply", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(agent.apply_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        agent.last_samba.lock().unwrap().contains("[enc]"),
+        "the healthy read serves the encrypted-but-unlocked share"
+    );
 
+    // The dataset read now fails; the push must withdraw the encrypted-dataset
+    // share and keep the plain share serving.
     agent.datasets_ok.store(false, Ordering::SeqCst);
-    let (status, body) = call(state, "DELETE", "/api/shares/docs", None).await;
+    let (status, body) = call(state, "POST", "/api/shares/apply", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         agent.apply_calls.load(Ordering::SeqCst),
         2,
-        "a pure removal is safe to push despite the failed read"
+        "a failed read must push a fail-closed config, not refuse"
     );
+    let samba = agent.last_samba.lock().unwrap().clone();
+    assert!(
+        !samba.contains("[enc]"),
+        "the share under the encrypted dataset must be withdrawn: {samba}"
+    );
+    assert!(
+        samba.contains("[plain]"),
+        "a known-plain share keeps serving: {samba}"
+    );
+    assert_eq!(*agent.last_share_count.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_cold_start_read_failure_withdraws_every_share() {
+    // No successful read has ever happened, so every share's lock state is
+    // unknown; the push omits them all rather than serving an unverified path.
+    let (_dir, store) = share_store_with(&["media"]);
+    let agent = toggle_agent().await;
+    agent.datasets_ok.store(false, Ordering::SeqCst);
+    let mut state = AppState::for_test(SECRET);
+    state.shares = std::sync::Mutex::new(naslos_api::shares::Manager::new(&store, "/var/mnt"));
+    state.samba_users = std::sync::Mutex::new(naslos_api::shares::SambaUserStore::new(""));
+    state.agent = Some(Arc::new(
+        naslos_api::agent::Client::new(&agent.base, "token", "").unwrap(),
+    ));
+    let state = Arc::new(state);
+
+    let (status, body) = call(state, "POST", "/api/shares/apply", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(agent.apply_calls.load(Ordering::SeqCst), 1);
+    let samba = agent.last_samba.lock().unwrap().clone();
+    assert!(
+        !samba.contains("[media]"),
+        "a cold-start unknown state must withdraw every share: {samba}"
+    );
+    assert_eq!(*agent.last_share_count.lock().unwrap(), 0);
 }

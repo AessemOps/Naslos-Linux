@@ -338,6 +338,14 @@ async fn require_dataset_path(state: &AppState, path: &str) -> Result<(), String
     let datasets = client.list_datasets().await.map_err(|e| {
         format!("cannot verify that {path} is on a ZFS dataset (agent unavailable): {e}")
     })?;
+    // Remember the encrypted-dataset set this read observed, so a later apply
+    // that cannot re-read the state still knows which paths to withdraw
+    // (FR-ENC-09).
+    state
+        .shares
+        .lock()
+        .unwrap()
+        .record_dataset_snapshot(&datasets);
     if let Some(locked) = crate::dataset_encryption::locked_dataset_for_path(path, &datasets) {
         return Err(format!(
             "{path} is on encrypted dataset {} which is locked. Unlock it (Encryption → Unlock) before creating or moving a share onto it; serving the path now would expose an empty mountpoint",
@@ -431,21 +439,28 @@ async fn apply_shares_config_locked(
     // config, so it never serves an empty mountpoint; unlocking the dataset and
     // re-applying brings it back automatically.
     //
-    // A failed dataset read fails closed: the flags from an older read are only
-    // safe in the lock-to-unlock direction. If the last read saw a dataset
-    // unlocked and it has been locked since, re-pushing those flags would
-    // re-export the share over the unmounted, empty path. So refuse the push
-    // and leave the running config (correct at the last good read) in place.
-    // The sole exception is a change that only REMOVES shares: the running
-    // config already exported them, so pushing just drops the removed ones and
-    // cannot resurrect a share that is now locked.
+    // A failed dataset read must still fail closed. Leaving the running config
+    // in place is NOT safe: the node keeps the last applied config, which
+    // exported the shares as of the last good read. If that read saw a dataset
+    // unlocked and it has been locked since, the share would still be exported
+    // over the now-unmounted, empty path. So on a read failure we withdraw
+    // every share whose path is under a known-encrypted dataset (from the last
+    // successful read; encryption is a create-time property, so that set can
+    // only be stale towards *more* encryption, never less) and push that
+    // reduced config. Shares on known-plain paths keep serving. With no
+    // successful read ever (cold start) every share's state is unknown, so
+    // every share is withdrawn.
     let client = state
         .agent
         .clone()
         .ok_or_else(|| "agent client not configured".to_string())?;
-    let read_failed;
     match datasets {
         Some(datasets) => {
+            state
+                .shares
+                .lock()
+                .unwrap()
+                .record_dataset_snapshot(datasets);
             let locked = state.shares.lock().unwrap().apply_locked_state(datasets);
             if !locked.is_empty() {
                 tracing::warn!(
@@ -453,10 +468,14 @@ async fn apply_shares_config_locked(
                     locked.join(", ")
                 );
             }
-            read_failed = None;
         }
         None => match client.list_datasets().await {
             Ok(datasets) => {
+                state
+                    .shares
+                    .lock()
+                    .unwrap()
+                    .record_dataset_snapshot(&datasets);
                 let locked = state.shares.lock().unwrap().apply_locked_state(&datasets);
                 if !locked.is_empty() {
                     tracing::warn!(
@@ -464,21 +483,19 @@ async fn apply_shares_config_locked(
                         locked.join(", ")
                     );
                 }
-                read_failed = None;
             }
-            Err(e) => read_failed = Some(e),
+            Err(e) => {
+                let locked = state
+                    .shares
+                    .lock()
+                    .unwrap()
+                    .withdraw_on_unknown_lock_state();
+                tracing::warn!(
+                    "could not read dataset encryption state while applying shares; withdrawing {} share(s) whose lock state cannot be verified: {e}",
+                    locked.len()
+                );
+            }
         },
-    }
-    if let Some(e) = read_failed {
-        let pure_removal = state.shares.lock().unwrap().change_is_pure_removal();
-        if !pure_removal {
-            return Err(format!(
-                "cannot verify dataset encryption state while applying shares; refusing to push a config that may serve a now-locked dataset (the running config is left in place): {e}"
-            ));
-        }
-        tracing::warn!(
-            "could not read dataset encryption state while applying shares; only removals are pushed, keeping the running config otherwise: {e}"
-        );
     }
 
     let bundle = state.shares.lock().unwrap().render_config_bundle();
@@ -509,9 +526,9 @@ async fn apply_shares_config_locked(
     };
     match client.apply_shares_config(&req).await {
         Ok(status) => {
-            // Remember what the node now serves, so a later dataset-read
-            // failure can recognise a pure removal (FR-ENC-09).
-            state.shares.lock().unwrap().record_applied();
+            // The node acknowledged the rendered config, so the locked flags
+            // (and any fail-closed withdrawal) now match what it serves.
+            state.shares.lock().unwrap().mark_applied();
             Ok(status)
         }
         Err(e) => {
