@@ -863,9 +863,7 @@ async fn refresh_scrub_results(state: &AppState) {
         };
         match scrub_finished(&health.scan) {
             Some(Ok(_)) => state.storage_schedules.record_result(&entry.id, "ok", ""),
-            Some(Err(detail)) => state
-                .storage_schedules
-                .record_result(&entry.id, "failed", &detail),
+            Some(Err(detail)) => state.fail_storage_schedule(&entry, &detail).await,
             None => {}
         }
     }
@@ -993,9 +991,7 @@ async fn run_snapshot_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
                 .storage_schedules
                 .record_failure_keep_next(&entry.id, &e.to_string());
         } else {
-            state
-                .storage_schedules
-                .record_result(&entry.id, "failed", &e.to_string());
+            state.fail_storage_schedule(entry, &e.to_string()).await;
         }
         return;
     }
@@ -1017,9 +1013,7 @@ async fn run_snapshot_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
             )),
         }
         tracing::warn!("storage scheduler: {}", message);
-        state
-            .storage_schedules
-            .record_result(&entry.id, "failed", &message);
+        state.fail_storage_schedule(entry, &message).await;
         return;
     }
 
@@ -1102,11 +1096,9 @@ async fn run_scrub_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
                     .storage_schedules
                     .record_failure_keep_next(&entry.id, &format!("reading pool status: {e}"));
             } else {
-                state.storage_schedules.record_result(
-                    &entry.id,
-                    "failed",
-                    &format!("reading pool status: {e}"),
-                );
+                state
+                    .fail_storage_schedule(entry, &format!("reading pool status: {e}"))
+                    .await;
             }
             return;
         }
@@ -1134,9 +1126,7 @@ async fn run_scrub_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
         Err(e) if retryable_agent_error(&e) => state
             .storage_schedules
             .record_failure_keep_next(&entry.id, &e.to_string()),
-        Err(e) => state
-            .storage_schedules
-            .record_result(&entry.id, "failed", &e.to_string()),
+        Err(e) => state.fail_storage_schedule(entry, &e.to_string()).await,
     }
 }
 

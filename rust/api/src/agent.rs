@@ -139,6 +139,17 @@ pub struct Dataset {
     /// mixed ACL tree is visible (FR-ACL-08).
     #[serde(default)]
     pub acltype: String,
+    /// Exact dataset `quota` in bytes when one is set. `None` means no quota
+    /// (FR-ALT-12). Absent from older agents, which never quota-alert.
+    #[serde(default, rename = "quotaBytes", skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+    /// Exact dataset `refquota` in bytes when one is set (FR-ALT-12).
+    #[serde(
+        default,
+        rename = "refquotaBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refquota_bytes: Option<u64>,
 }
 
 /// A validated Buddy receive dataset (`POST /api/v1/buddy/store`):

@@ -5,10 +5,13 @@
 //! ntfy every minute, and a pool that recovers can notify again on the next
 //! failure.
 
-use crate::agent::{DiskHealthReport, SmartInfo};
+use crate::agent::{Dataset, DiskHealthReport, Pool, SmartInfo};
+use crate::alert_policy::{
+    capacity_step, quota_step, scrub_error_detail, CapacityLevel, FiredState, Policy,
+};
 use crate::notifications::{
-    Notification, EVENT_DISK_FAILURE, EVENT_ZFS_HEALTH, SEVERITY_CRITICAL, SEVERITY_ERROR,
-    SEVERITY_WARNING,
+    Notification, EVENT_CAPACITY, EVENT_DISK_FAILURE, EVENT_QUOTA, EVENT_SCRUB_ERROR,
+    EVENT_ZFS_HEALTH, SEVERITY_CRITICAL, SEVERITY_ERROR, SEVERITY_WARNING,
 };
 use crate::state::AppState;
 use std::collections::HashSet;
@@ -141,6 +144,170 @@ fn pool_event(health: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// One capacity/quota/scrub alert produced by a policy evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyAlert {
+    pub key: String,
+    pub event: &'static str,
+    pub severity: &'static str,
+    pub title: String,
+    pub message: String,
+}
+
+/// A pool's used percentage from its human-readable `size`/`alloc` strings.
+/// `None` when either value is unparseable or the pool reports no size.
+pub fn pool_usage_percent(pool: &Pool) -> Option<f64> {
+    let size = crate::metrics::parse_zfs_size(&pool.size)?;
+    if size == 0 {
+        return None;
+    }
+    let alloc = crate::metrics::parse_zfs_size(&pool.alloc)?;
+    Some(alloc as f64 / size as f64 * 100.0)
+}
+
+/// Evaluate every pool's usage, returning the alerts to emit and the fired
+/// state to persist. Pure: the transition rules are unit-tested.
+pub fn capacity_evaluation(
+    pools: &[Pool],
+    policy: &Policy,
+    fired: &FiredState,
+) -> (Vec<PolicyAlert>, FiredState) {
+    let mut next = fired.clone();
+    let mut alerts = Vec::new();
+    if !policy.enabled {
+        return (alerts, next);
+    }
+    let live: HashSet<&str> = pools.iter().map(|p| p.name.as_str()).collect();
+    // Drop latches for pools that no longer exist.
+    next.capacity
+        .retain(|key, _| key.strip_prefix("pool:").map(|p| live.contains(p)).unwrap_or(false));
+    for pool in pools {
+        let Some(usage) = pool_usage_percent(pool) else {
+            continue;
+        };
+        let key = format!("pool:{}", pool.name);
+        let latched = next.capacity.get(&key).copied().unwrap_or(0);
+        let step = capacity_step(
+            usage,
+            policy.pool_thresholds(),
+            latched,
+            policy.rearm_margin_percent,
+        );
+        if step.latched == CapacityLevel::None {
+            next.capacity.remove(&key);
+        } else {
+            next.capacity.insert(key.clone(), step.latched.as_u8());
+        }
+        if let Some(level) = step.alert {
+            let threshold = policy.pool_thresholds()[level.as_u8() as usize - 1];
+            alerts.push(PolicyAlert {
+                key,
+                event: EVENT_CAPACITY,
+                severity: level.severity(),
+                title: format!("ZFS pool {} is {:.0}% full", pool.name, usage),
+                message: format!(
+                    "Pool {} has reached the {}% capacity threshold ({:.1}% used). Free space or add capacity; it will alert again only after dropping below {}%.",
+                    pool.name,
+                    threshold,
+                    usage,
+                    threshold.saturating_sub(policy.rearm_margin_percent)
+                ),
+            });
+        }
+    }
+    (alerts, next)
+}
+
+/// The effective quota for a dataset: `quota` if set, else `refquota`.
+fn dataset_quota(dataset: &Dataset) -> Option<u64> {
+    dataset.quota_bytes.or(dataset.refquota_bytes)
+}
+
+/// Evaluate dataset near-full quotas, returning alerts and the fired state.
+pub fn quota_evaluation(
+    datasets: &[Dataset],
+    policy: &Policy,
+    fired: &FiredState,
+) -> (Vec<PolicyAlert>, FiredState) {
+    let mut next = fired.clone();
+    let mut alerts = Vec::new();
+    if !policy.enabled {
+        return (alerts, next);
+    }
+    let live: HashSet<&str> = datasets.iter().map(|d| d.name.as_str()).collect();
+    next.quota
+        .retain(|key, _| key.strip_prefix("dataset:").map(|d| live.contains(d)).unwrap_or(false));
+    for dataset in datasets {
+        let key = format!("dataset:{}", dataset.name);
+        // A zero/absent used-bytes from an older agent cannot be evaluated.
+        let used = dataset.used_bytes.max(0) as u64;
+        match dataset_quota(dataset) {
+            Some(quota) => {
+                let was_fired = next.quota.get(&key).copied().unwrap_or(false);
+                let step = quota_step(
+                    used,
+                    quota,
+                    policy.quota_percent,
+                    policy.rearm_margin_percent,
+                    was_fired,
+                );
+                if step.fired {
+                    next.quota.insert(key.clone(), true);
+                } else {
+                    next.quota.remove(&key);
+                }
+                if step.alert {
+                    let percent = used as f64 / quota as f64 * 100.0;
+                    alerts.push(PolicyAlert {
+                        key,
+                        event: EVENT_QUOTA,
+                        severity: SEVERITY_WARNING,
+                        title: format!("Dataset {} quota is {:.0}% full", dataset.name, percent),
+                        message: format!(
+                            "Dataset {} has used {:.1}% of its {}-byte quota. Delete data or raise the quota; it will alert again only after dropping below {}%.",
+                            dataset.name,
+                            percent,
+                            quota,
+                            policy.quota_percent.saturating_sub(policy.rearm_margin_percent)
+                        ),
+                    });
+                }
+            }
+            None => {
+                next.quota.remove(&key);
+            }
+        }
+    }
+    (alerts, next)
+}
+
+/// The result of evaluating one pool's scrub scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrubStep {
+    /// A new scrub-error detail to alert, when it differs from the last one.
+    pub alert: Option<String>,
+    /// The detail to store (a clean/finished scrub stores `None`).
+    pub stored: Option<String>,
+}
+
+/// Decide whether a pool's scrub scan is a new error report. A finished scrub
+/// with errors alerts once per distinct detail; a clean scrub clears the latch.
+pub fn scrub_step(scan: &str, previous: Option<&str>) -> ScrubStep {
+    match scrub_error_detail(scan) {
+        Some(detail) => {
+            let alert = (previous != Some(detail.as_str())).then(|| detail.clone());
+            ScrubStep {
+                alert,
+                stored: Some(detail),
+            }
+        }
+        None => ScrubStep {
+            alert: None,
+            stored: None,
+        },
+    }
+}
+
 pub async fn run(state: Arc<AppState>) {
     let interval = std::env::var("HEALTH_INTERVAL_SECONDS")
         .ok()
@@ -207,6 +374,9 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
                     unhealthy.remove(&key);
                 }
             }
+            evaluate_capacity(state, &pools).await;
+            evaluate_scrubs(state, &pools).await;
+            evaluate_quotas(state).await;
         }
     }
 
@@ -276,6 +446,107 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
             )
             .await;
         }
+    }
+}
+
+/// Send one policy alert through every configured channel.
+async fn send_policy(state: &AppState, alert: &PolicyAlert) {
+    send(
+        state,
+        alert.event,
+        &alert.title,
+        &alert.message,
+        alert.severity,
+    )
+    .await;
+}
+
+/// Evaluate capacity thresholds and persist the fired state.
+async fn evaluate_capacity(state: &AppState, pools: &[Pool]) {
+    let policy = state.alert_policy.policy();
+    let (alerts, next) = capacity_evaluation(pools, &policy, &state.alert_policy.fired());
+    // Persist the latches before sending, so a crash between the two does not
+    // re-alert on the next tick.
+    let current = state.alert_policy.fired();
+    for (key, level) in &next.capacity {
+        if current.capacity.get(key) != Some(level) {
+            let _ = state
+                .alert_policy
+                .set_capacity(key, CapacityLevel::from_u8(*level));
+        }
+    }
+    for key in current.capacity.keys() {
+        if !next.capacity.contains_key(key) {
+            let _ = state.alert_policy.clear_capacity(key);
+        }
+    }
+    for alert in alerts {
+        send_policy(state, &alert).await;
+    }
+}
+
+/// Evaluate pool scrub results and persist the last reported error detail.
+async fn evaluate_scrubs(state: &AppState, pools: &[Pool]) {
+    let Some(agent) = &state.agent else {
+        return;
+    };
+    if !state.alert_policy.policy().enabled {
+        return;
+    }
+    for pool in pools {
+        let Ok(health) = agent.pool_health(&pool.name).await else {
+            continue;
+        };
+        let key = format!("pool:{}", pool.name);
+        let previous = state.alert_policy.fired().scrub.get(&key).cloned();
+        let step = scrub_step(&health.scan, previous.as_deref());
+        if step.stored.as_deref() != previous.as_deref() {
+            let _ = state
+                .alert_policy
+                .set_scrub(&key, step.stored.as_deref());
+        }
+        if let Some(detail) = step.alert {
+            send(
+                state,
+                EVENT_SCRUB_ERROR,
+                &format!("ZFS pool {} scrub found errors", pool.name),
+                &format!(
+                    "The scrub of pool {} reported errors: {}. Check `zpool status -v {}` and replace or repair the affected disks.",
+                    pool.name, detail, pool.name
+                ),
+                SEVERITY_ERROR,
+            )
+            .await;
+        }
+    }
+}
+
+/// Evaluate dataset near-full quotas and persist the fired state.
+async fn evaluate_quotas(state: &AppState) {
+    let Some(agent) = &state.agent else {
+        return;
+    };
+    let policy = state.alert_policy.policy();
+    if !policy.enabled {
+        return;
+    }
+    let Ok(datasets) = agent.list_datasets().await else {
+        return;
+    };
+    let (alerts, next) = quota_evaluation(&datasets, &policy, &state.alert_policy.fired());
+    let current = state.alert_policy.fired();
+    for key in next.quota.keys() {
+        if !current.quota.get(key).copied().unwrap_or(false) {
+            let _ = state.alert_policy.set_quota(key, true);
+        }
+    }
+    for key in current.quota.keys() {
+        if !next.quota.contains_key(key) {
+            let _ = state.alert_policy.set_quota(key, false);
+        }
+    }
+    for alert in alerts {
+        send_policy(state, &alert).await;
     }
 }
 

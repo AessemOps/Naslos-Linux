@@ -348,7 +348,7 @@ impl ZfsClient {
                     "-H",
                     "-p",
                     "-o",
-                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype",
+                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype,quota,refquota",
                     "-t",
                     "filesystem",
                     "-r",
@@ -398,6 +398,8 @@ impl ZfsClient {
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
+                quota_bytes: parse_optional_bytes(fields.get(12).copied()),
+                refquota_bytes: parse_optional_bytes(fields.get(13).copied()),
             });
         }
         Ok(datasets)
@@ -459,6 +461,10 @@ impl ZfsClient {
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
+                // `datasets()` prints human sizes (no `-p`), so an exact quota
+                // is not read here; FR-ALT-12 uses `all_datasets()`.
+                quota_bytes: None,
+                refquota_bytes: None,
             });
         }
         Ok(datasets)
@@ -1062,6 +1068,17 @@ pub(crate) fn normalise_encryption_root(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// Parse an exact-byte `zfs list -p` property value. `none`, `-`, an empty
+/// field and an unparseable number all mean "no value" (`None`), so a missing
+/// quota never becomes a zero-byte alert.
+pub(crate) fn parse_optional_bytes(value: Option<&str>) -> Option<u64> {
+    let value = value?.trim();
+    if value.is_empty() || value == "-" || value == "none" || value == "0" {
+        return None;
+    }
+    value.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
 /// The stale-mount "dataset is busy" signature that a forced unmount can clear.

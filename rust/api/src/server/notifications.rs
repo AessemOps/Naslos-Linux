@@ -426,3 +426,59 @@ pub async fn syslog_test_post(State(state): State<Arc<AppState>>) -> Response {
         Err(e) => json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e })),
     }
 }
+
+/// `GET /api/notifications/policy` — capacity/quota thresholds (FR-ALT-10/11).
+pub async fn policy_get(State(state): State<Arc<AppState>>) -> Response {
+    json(
+        StatusCode::OK,
+        crate::alert_policy::public_view(&state.alert_policy.policy()),
+    )
+}
+
+#[derive(Default, serde::Deserialize)]
+struct PolicyBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default, rename = "poolWarningPercent")]
+    pool_warning_percent: Option<u8>,
+    #[serde(default, rename = "poolCriticalPercent")]
+    pool_critical_percent: Option<u8>,
+    #[serde(default, rename = "poolEmergencyPercent")]
+    pool_emergency_percent: Option<u8>,
+    #[serde(default, rename = "quotaPercent")]
+    quota_percent: Option<u8>,
+    #[serde(default, rename = "rearmMarginPercent")]
+    rearm_margin_percent: Option<u8>,
+}
+
+/// `PUT /api/notifications/policy`
+pub async fn policy_put(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let req: PolicyBody = match super::zfs::read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let existing = state.alert_policy.policy();
+    let policy = crate::alert_policy::Policy {
+        enabled: req.enabled.unwrap_or(existing.enabled),
+        pool_warning_percent: req
+            .pool_warning_percent
+            .unwrap_or(existing.pool_warning_percent),
+        pool_critical_percent: req
+            .pool_critical_percent
+            .unwrap_or(existing.pool_critical_percent),
+        pool_emergency_percent: req
+            .pool_emergency_percent
+            .unwrap_or(existing.pool_emergency_percent),
+        quota_percent: req.quota_percent.unwrap_or(existing.quota_percent),
+        rearm_margin_percent: req
+            .rearm_margin_percent
+            .unwrap_or(existing.rearm_margin_percent),
+    };
+    match state.alert_policy.update_policy(policy) {
+        Ok(()) => json(
+            StatusCode::OK,
+            serde_json::json!({ "status": "alert policy updated" }),
+        ),
+        Err(e) => json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+    }
+}

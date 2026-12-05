@@ -378,6 +378,12 @@ fn owner_routes() -> Router<Arc<AppState>> {
             "/api/notifications/syslog/test",
             post(notifications::syslog_test_post),
         )
+        // Capacity/quota alert policy thresholds (FR-ALT-10/11). A policy, not a
+        // channel: it applies to every configured alert channel.
+        .route(
+            "/api/notifications/policy",
+            get(notifications::policy_get).put(notifications::policy_put),
+        )
         // Host network settings (FR-NET). Literal change routes before the
         // `{id}` wildcard, and all of them before the `/api/{*rest}` fallback.
         .route("/api/network", get(network::network_get))
