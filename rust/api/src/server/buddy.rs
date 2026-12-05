@@ -174,6 +174,23 @@ pub fn disabled_response() -> Response {
 /// check instead of overwriting an admin change.
 static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Release a receive-dataset reservation when an apply fails. The registry
+/// clears it on a successful `set_buddy_host_path`, so a committed guard is a
+/// no-op.
+struct BuddyReservation<'a> {
+    registry: &'a crate::datasets::Registry,
+    host_path: String,
+    committed: bool,
+}
+
+impl Drop for BuddyReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.registry.release_buddy(&self.host_path);
+        }
+    }
+}
+
 /// Validate and apply a receive setting through the agent, then swap the live
 /// receiver. Shared by `PUT /api/system/settings` and the startup reconciler.
 ///
@@ -221,7 +238,10 @@ pub async fn apply_receive_setting(
     };
     // Refuse a registered app dataset and a share-backed dataset before the
     // agent chowns the root. `prepare_buddy_store` chowns to the API user, so
-    // checking afterwards would already break the app's ownership.
+    // checking afterwards would already break the app's ownership. The
+    // registered-dataset check and the claim are one step under the registry's
+    // reservation lock, so a concurrent `POST /api/datasets/registry` cannot
+    // land on this mountpoint while the agent round-trip is in flight.
     let listed = agent.list_datasets().await.map_err(|e| {
         let status = if e.status == 0 || e.status >= 500 {
             StatusCode::SERVICE_UNAVAILABLE
@@ -230,6 +250,7 @@ pub async fn apply_receive_setting(
         };
         (status, e.message)
     })?;
+    let mut reservation = None;
     if let Some(found) = listed.iter().find(|candidate| candidate.name == dataset) {
         state
             .datasets_registry
@@ -249,13 +270,20 @@ pub async fn apply_receive_setting(
             .iter()
             .map(|share| (share.name.clone(), share.path.clone()))
             .collect();
-        if let Some(conflict) = crate::datasets::buddy_store_conflict(
-            &state.datasets_registry.list(),
-            &share_paths,
-            &found.mountpoint,
-        ) {
+        if let Some(conflict) =
+            crate::datasets::buddy_store_conflict(&[], &share_paths, &found.mountpoint)
+        {
             return Err((StatusCode::CONFLICT, conflict));
         }
+        state
+            .datasets_registry
+            .reserve_buddy(&found.mountpoint)
+            .map_err(|conflict| (StatusCode::CONFLICT, conflict))?;
+        reservation = Some(BuddyReservation {
+            registry: &state.datasets_registry,
+            host_path: found.mountpoint.clone(),
+            committed: false,
+        });
     }
     let prepared = agent.prepare_buddy_store(dataset).await.map_err(|e| {
         let status = if e.status == 0 || e.status >= 500 {
@@ -331,6 +359,9 @@ pub async fn apply_receive_setting(
     state
         .datasets_registry
         .set_buddy_host_path(&buddy.receive_host_path);
+    if let Some(reservation) = reservation.as_mut() {
+        reservation.committed = true;
+    }
     state
         .buddy
         .set(Some(receiver_from_env(Some(&buddy.receive_path))));

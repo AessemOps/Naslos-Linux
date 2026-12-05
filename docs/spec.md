@@ -2190,7 +2190,11 @@ See `docs/buddy-backup.md`.
   be a child dataset under the pools root. A dataset that overlaps a registered
   app dataset (including a shared one, or one attached to an app) or a share
   path MUST be refused with `409` naming the owner, before the agent chowns the
-  dataset root. The agent MUST hand the dataset root
+  dataset root. The candidate mountpoint MUST be reserved in the dataset
+  registry (under the same lock its registration path uses) before the agent
+  chowns it, so a concurrent `POST /api/datasets/registry` cannot register a
+  dataset that overlaps a receive change in flight; the reservation is released
+  on failure. The agent MUST hand the dataset root
   to the API user; the API MUST reach it only through a fixed read-write pools
   mount (a runtime hostPath cannot be added without a pod-spec change) and MUST
   enforce that the selected dataset's agent-reported mountpoint maps inside
@@ -2200,6 +2204,8 @@ See `docs/buddy-backup.md`.
   MUST take effect for subsequent requests without moving a chunk already in
   flight. *(tests: `node_settings::tests::rooted_mapping_rejects_traversal`,
   `datasets::tests::the_buddy_store_cannot_use_a_registered_or_shared_dataset`,
+  `datasets::tests::a_receive_reservation_blocks_a_concurrent_registration_until_commit`,
+  `datasets::tests::a_receive_claim_refuses_an_already_registered_dataset`,
   `zfs::buddy::tests::an_unencrypted_dataset_is_accepted`,
   `zfs::buddy::tests::an_encrypted_dataset_is_refused`)*
 - **FR-BUD-24** — A receiver MUST NOT serve peers from the saved setting

@@ -522,7 +522,7 @@ migration snapshot, and datasets created after it are not removed.
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Audited |
-| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset. The agent validates it (exists, mounted, unencrypted) and the API writes only under that dataset; a registered app dataset or a share path is refused with `409` naming the owner. Audited |
+| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset. The agent validates it (exists, mounted, unencrypted) and the API writes only under that dataset; a registered app dataset or a share path is refused with `409` naming the owner. The candidate mountpoint is reserved in the dataset registry before the agent chowns it, so a concurrent registration cannot land on it (released on failure). Audited |
 | GET | `/api/buddy/status` | Owner view: free space, peers, stored backups (503 until a receive dataset is configured) |
 | GET, POST, DELETE | `/api/buddy/peers` | List / authorize / revoke peer keys (authenticated session required) |
 | GET, POST | `/api/buddy/identity` | This instance's public key / create it (`replace` to overwrite) |

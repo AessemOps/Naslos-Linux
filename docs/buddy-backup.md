@@ -456,9 +456,13 @@ never re-enable a receiver an operator just turned off.
 **Choosing a dataset also checks isolation.** Before the agent chowns the root
 (which would otherwise break an app's `10001:10000` access), the API refuses a
 dataset that overlaps a registered app dataset (naming the record and its
-owner/attachments) or a share path, with `409`. A later registration cannot
-expose the receive store either: `POST /api/datasets/registry` includes the
-live receive mount in its overlap guard.
+owner/attachments) or a share path, with `409`. The check and a claim on the
+candidate mountpoint happen under the dataset registry's lock, before the agent
+chowns it; the registry's own add path refuses a dataset that overlaps that
+claim. A concurrent `POST /api/datasets/registry` therefore cannot land on a
+receive dataset while the agent round-trip is in flight, and a failed apply
+releases the claim. Once committed, the live receive mount stays in the
+registration overlap guard.
 
 **HostPath mechanism (chosen: fixed parent mount + code-enforced subpath).** A
 dataset selected at runtime cannot be added as a new `hostPath` volume without a
