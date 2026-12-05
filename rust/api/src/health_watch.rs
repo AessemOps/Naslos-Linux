@@ -221,29 +221,18 @@ pub fn capacity_evaluation(
     (alerts, next)
 }
 
-/// The dataset's own referenced bytes, excluding snapshots and children. Older
-/// agents omit `referencedBytes`; on such a payload the snapshot-inclusive
-/// `used` is the only value available, so it is used as a conservative
-/// fallback for the refquota comparison.
-fn dataset_referenced(dataset: &Dataset) -> u64 {
-    if dataset.referenced_bytes > 0 {
-        dataset.referenced_bytes as u64
-    } else {
-        dataset.used_bytes.max(0) as u64
-    }
-}
-
 /// The effective quota for a dataset and the bytes it is measured against:
-/// `quota` compares against `used` (which includes snapshots and children),
-/// while `refquota` compares against the dataset's own `referenced` bytes
-/// (FR-ALT-11). A `quota` wins when both are set, matching ZFS enforcement.
+/// `quota` compares against the snapshot-inclusive `used`, while `refquota`
+/// compares against the dataset's own `referenced` bytes (excluding snapshots
+/// and children), which the agent now always exposes (FR-ALT-11). A `quota`
+/// wins when both are set, matching ZFS enforcement.
 fn dataset_quota(dataset: &Dataset) -> Option<(u64, u64)> {
     if let Some(quota) = dataset.quota_bytes {
         return Some((dataset.used_bytes.max(0) as u64, quota));
     }
     dataset
         .refquota_bytes
-        .map(|refquota| (dataset_referenced(dataset), refquota))
+        .map(|refquota| (dataset.referenced_bytes.max(0) as u64, refquota))
 }
 
 /// Evaluate dataset near-full quotas, returning alerts and the fired state.
@@ -710,6 +699,7 @@ mod tests {
     fn quota_uses_refquota_when_quota_is_absent() {
         let policy = Policy::default();
         let mut ds = dataset("tank/media", 950, None);
+        ds.referenced_bytes = 950;
         ds.refquota_bytes = Some(1000);
         let (alerts, _) = quota_evaluation(&[ds], &policy, &FiredState::default());
         assert_eq!(alerts.len(), 1);
@@ -718,11 +708,12 @@ mod tests {
 
     #[test]
     fn refquota_compares_referenced_bytes_not_snapshot_inclusive_used() {
-        // 1 TiB refquota, 10 GiB of live data, 85 GiB of snapshots: `used` is
-        // ~95 GiB of 1 TiB (<10 %), so the refquota branch must use
-        // `referenced_bytes`, not the snapshot-inclusive `used`.
+        // 1 TiB refquota, 10 GiB of live data, ~940 GiB of snapshots: the
+        // snapshot-inclusive `used` is ~95 % of the refquota and would falsely
+        // alert, so the refquota branch must measure the dataset's own
+        // `referenced_bytes` instead.
         let policy = Policy::default();
-        let mut ds = dataset("tank/media", 89 * (1 << 30), None);
+        let mut ds = dataset("tank/media", 950 * (1 << 30), None);
         ds.referenced_bytes = 10 * (1 << 30);
         ds.refquota_bytes = Some(1 << 40);
         let (alerts, _) = quota_evaluation(&[ds.clone()], &policy, &FiredState::default());
@@ -734,7 +725,6 @@ mod tests {
         // Live data itself near the refquota does alert.
         let mut full = ds;
         full.referenced_bytes = 950 * (1 << 30);
-        full.used_bytes = 950 * (1 << 30);
         let (alerts, _) = quota_evaluation(&[full], &policy, &FiredState::default());
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].event, EVENT_QUOTA);

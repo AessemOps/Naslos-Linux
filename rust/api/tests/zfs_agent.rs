@@ -762,11 +762,13 @@ async fn scrub_schedule_does_not_alert_job_failure_for_data_errors() {
         Some(dirty),
         "scrub_error must still fire exactly once"
     );
-    // And the schedule's classification never flags a job failure.
-    assert!(
-        !naslos_api::server::storage_schedules::scrub_completion(dirty)
+    // And the schedule's classification records only the failed result, never
+    // a job failure: one dirty scrub produces exactly one alert (`scrub_error`).
+    assert_eq!(
+        naslos_api::server::storage_schedules::scrub_completion(dirty)
             .expect("finished")
-            .job_failure
+            .result,
+        "failed"
     );
 }
 
