@@ -511,6 +511,24 @@ fn agent(state: &AppState) -> Result<Arc<crate::agent::Client>, Response> {
     })
 }
 
+/// Re-evaluate locked-dataset consumers after a key-state change (FR-ENC-09).
+///
+/// A successful unlock must bring paused shares/apps back, and a lock must
+/// withdraw them promptly, without waiting for the next restart or share edit.
+/// Best-effort: a failure is logged, not surfaced, because the key operation
+/// itself already succeeded and the periodic/startup reconcile will retry.
+async fn reconcile_encrypted_consumers(state: &AppState) {
+    match crate::server::shares::apply_shares_config(state).await {
+        Ok(_) => tracing::info!("re-applied shares after an encryption state change"),
+        Err(e) => tracing::warn!("re-applying shares after an encryption state change: {e}"),
+    }
+    if let Some(manager) = state.app_manager.clone() {
+        if let Err(e) = manager.reconcile_routes().await {
+            tracing::warn!("reconciling app routes after an encryption state change: {e}");
+        }
+    }
+}
+
 /// Map an agent client error to HTTP: agent-side failures carry their upstream
 /// status (notably 503 degraded); transport failures (status 0) become 502.
 pub fn write_agent_error(err: &AgentError) -> Response {
@@ -1912,6 +1930,8 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
         logsafe::field(&root),
         after.keystatus
     );
+    // Unlocking brings paused shares/apps back (FR-ENC-09).
+    reconcile_encrypted_consumers(&state).await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -1962,6 +1982,8 @@ pub async fn datasets_lock_post(State(state): State<Arc<AppState>>, body: Body) 
         logsafe::field(&root),
         after.keystatus
     );
+    // A lock must withdraw paused shares/apps promptly (FR-ENC-09).
+    reconcile_encrypted_consumers(&state).await;
     json(
         StatusCode::OK,
         serde_json::json!({

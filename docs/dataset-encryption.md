@@ -310,14 +310,16 @@ therefore treats a locked root as unserviceable:
   mutation) the manager recomputes each share's transient `locked` flag and the
   Samba/Ganesha renderers skip locked shares, so neither server serves an empty
   mountpoint. The flag is not persisted, so a later apply after the unlock
-  restores the share automatically; it is surfaced as `locked` on `GET
-  /api/shares`.
+  restores the share automatically. `POST /api/datasets/unlock` and
+  `/api/datasets/lock` re-apply the share config immediately after a successful
+  key change, so the restore/withdrawal does not wait for a restart or a share
+  edit; it is surfaced as `locked` on `GET /api/shares`.
 - **Apps**: attaching a registry dataset (install/upgrade) fails closed when its
   host path is on/beneath a locked dataset. On the startup reconcile each app's
   attached datasets are re-evaluated; a locked app gets `locked`/
   `lockedDatasets` in its API view and its Traefik route is withdrawn, so it is
-  not reachable half-served. Unlocking the dataset and reconciling re-applies
-  the route.
+  not reachable half-served. Unlocking the dataset re-runs the app reconcile
+  immediately (and on the next restart), re-applying the route.
 - **Dashboard**: `GET /api/dashboard` carries `zfs.lockedDatasets`, and the
   dashboard renders an "N datasets locked — Unlock" banner linking to the
   owning pool's page, where the existing Unlock button lives.
