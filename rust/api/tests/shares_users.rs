@@ -242,8 +242,18 @@ async fn notification_settings_shape() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    for event in ["zfs_health", "disk_failure", "capacity", "quota", "scrub_error", "job_failure"] {
-        assert!(events.contains(&event), "default routing is missing {event}: {events:?}");
+    for event in [
+        "zfs_health",
+        "disk_failure",
+        "capacity",
+        "quota",
+        "scrub_error",
+        "job_failure",
+    ] {
+        assert!(
+            events.contains(&event),
+            "default routing is missing {event}: {events:?}"
+        );
     }
 }
 

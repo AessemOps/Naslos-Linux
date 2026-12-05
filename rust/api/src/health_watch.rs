@@ -580,9 +580,7 @@ mod tests {
     };
     use crate::agent::{Dataset, DiskHealth, DiskHealthReport, Pool, SmartInfo, ZfsDiskHealth};
     use crate::alert_policy::{CapacityLevel, FiredState, Policy};
-    use crate::notifications::{
-        EVENT_CAPACITY, EVENT_DISK_FAILURE, EVENT_QUOTA, EVENT_ZFS_HEALTH,
-    };
+    use crate::notifications::{EVENT_CAPACITY, EVENT_DISK_FAILURE, EVENT_QUOTA, EVENT_ZFS_HEALTH};
 
     fn pool(name: &str, size: &str, alloc: &str) -> Pool {
         Pool {
