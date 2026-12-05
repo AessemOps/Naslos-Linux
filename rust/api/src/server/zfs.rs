@@ -567,18 +567,86 @@ pub async fn reconcile_encrypted_consumers(state: Arc<AppState>) {
 
 /// Retry the consumer reconcile in the background with backoff, so the handler
 /// can return and release the dataset guard before any long work.
-fn spawn_consumer_retry(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        let outcome = retry_bounded(3, std::time::Duration::from_secs(2), || {
-            let state = state.clone();
-            async move { apply_encrypted_consumers_once(&state).await }
-        })
-        .await;
-        if let Err(e) = outcome {
+///
+/// Single-flight (FR-ENC-09): at most one retry chain runs at a time. A trigger
+/// that arrives while a chain is running only sets the dirty flag, so the
+/// running chain repeats once more instead of spawning a second chain. This
+/// stops a slow agent from multiplying the full reconcile once per tick.
+static CONSUMER_RETRY_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CONSUMER_RETRY_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Claim the single-flight retry slot. Returns `true` when the caller owns the
+/// slot and must spawn the coordinator; `false` when a coordinator already
+/// runs (it has been marked dirty to run once more).
+fn try_start_consumer_retry(
+    running: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+) -> bool {
+    dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+    running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
+/// The single-flight coordinator: run `attempt` once, then exit, unless a
+/// trigger set the dirty flag while it ran; in that case run once more. The
+/// release/re-check after clearing `running` closes the race where a trigger
+/// arrives exactly as the coordinator exits.
+async fn run_consumer_retry_single_flight<F, Fut>(
+    running: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+    mut attempt: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    use std::sync::atomic::Ordering;
+    loop {
+        dirty.store(false, Ordering::SeqCst);
+        if let Err(e) = attempt().await {
             tracing::warn!(
                 "could not re-apply locked-dataset consumers after an encryption state change; the periodic key-state reconcile will retry: {e}"
             );
         }
+        // Release the slot, then re-check: a trigger that arrived after our
+        // last store must be picked up by exactly one coordinator.
+        running.store(false, Ordering::SeqCst);
+        if !dirty.swap(false, Ordering::SeqCst) {
+            break;
+        }
+        if running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // Another spawner owns the slot and will run the retry.
+            break;
+        }
+    }
+}
+
+fn spawn_consumer_retry(state: Arc<AppState>) {
+    if !try_start_consumer_retry(&CONSUMER_RETRY_RUNNING, &CONSUMER_RETRY_DIRTY) {
+        return;
+    }
+    tokio::spawn(async move {
+        run_consumer_retry_single_flight(&CONSUMER_RETRY_RUNNING, &CONSUMER_RETRY_DIRTY, || {
+            let state = state.clone();
+            async move {
+                retry_bounded(3, std::time::Duration::from_secs(2), || {
+                    let state = state.clone();
+                    async move { apply_encrypted_consumers_once(&state).await }
+                })
+                .await
+            }
+        })
+        .await;
     });
 }
 
@@ -3043,6 +3111,78 @@ mod tests {
             "a failed push must be retried by the next tick"
         );
         assert!(!state.shares.lock().unwrap().needs_apply());
+    }
+
+    #[tokio::test]
+    async fn concurrent_retry_triggers_start_at_most_one_chain() {
+        // N concurrent triggers must claim the slot exactly once; the rest only
+        // mark it dirty (FR-ENC-09).
+        let running = std::sync::atomic::AtomicBool::new(false);
+        let dirty = std::sync::atomic::AtomicBool::new(false);
+        let mut claimed = 0usize;
+        for _ in 0..16 {
+            if try_start_consumer_retry(&running, &dirty) {
+                claimed += 1;
+            }
+        }
+        assert_eq!(claimed, 1, "exactly one trigger owns the retry slot");
+        assert!(running.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(dirty.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_retry_running_while_triggered_coalesces_into_one_more_run() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let running = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        // The first run blocks until the triggers have all arrived, so they land
+        // while the chain is in flight.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        assert!(try_start_consumer_retry(&running, &dirty));
+
+        let counter = attempts.clone();
+        let entered_run = entered.clone();
+        let release_run = release.clone();
+        let running_run = running.clone();
+        let dirty_run = dirty.clone();
+        let coordinator = tokio::spawn(async move {
+            run_consumer_retry_single_flight(&running_run, &dirty_run, move || {
+                let counter = counter.clone();
+                let entered_run = entered_run.clone();
+                let release_run = release_run.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        entered_run.notify_one();
+                        release_run.notified().await;
+                    }
+                    Ok::<(), String>(())
+                }
+            })
+            .await;
+        });
+
+        // Wait for the first run, then fire many triggers while it is in flight.
+        entered.notified().await;
+        let mut claimed_while_running = 0usize;
+        for _ in 0..16 {
+            if try_start_consumer_retry(&running, &dirty) {
+                claimed_while_running += 1;
+            }
+        }
+        assert_eq!(
+            claimed_while_running, 0,
+            "a trigger during a running chain must not spawn another"
+        );
+
+        release.notify_one();
+        coordinator.await.unwrap();
+        // The initial run plus exactly one coalesced run; never one per trigger.
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!running.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
