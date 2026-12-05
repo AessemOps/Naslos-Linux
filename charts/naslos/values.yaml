@@ -7,6 +7,15 @@
 # no values change); set it to the release namespace to keep everything together.
 workloadNamespace: naslos-privileged
 
+# Shared with the vendored subcharts. Helm merges `global` into every child
+# chart, and the Authelia subchart renders `pod.initContainers` with its own
+# values context, so `global` is the only carrier a parent-authored init
+# container can read. Keep this equal to openldap.serviceName below (nothing
+# overrides that value today); the wait-for-LDAP container builds the in-cluster
+# FQDN from it and the release namespace.
+global:
+  naslosOpenldapHost: naslos-openldap
+
 # ZFS dataset encryption (FR-ENC). Each encrypted dataset's 32-byte raw key is
 # stored in a Secret in this dedicated namespace; the API has CRUD on Secrets
 # there and no Secret access in the release namespace. It must differ from the
@@ -815,6 +824,51 @@ authelia:
           capabilities:
             drop: ["ALL"]
             add: ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+      # Gotcha #16: Authelia's startup check treats an unreachable LDAP backend
+      # as fatal (`dial tcp …:636: no route to host` → exit 1), so on a cold
+      # start or right after an upgrade that restarts OpenLDAP, naslos-authelia-0
+      # crash-loops for one backoff cycle until slapd answers. Wait for the
+      # ldaps:// endpoint before starting Authelia. Like the API's guard this is
+      # best-effort and bounded: if LDAP is genuinely down we start anyway, so a
+      # broken directory never blocks the portal from coming up (Authelia then
+      # crash-loops as before, and its logs point at the LDAP pod).
+      #
+      # The subchart renders initContainers with its own values context, so the
+      # host comes from `global.naslosOpenldapHost` and the namespace from
+      # `.Release.Namespace` (both available in tpl). Reuses the chart's Alpine
+      # image (already pulled for the ownership init container above): BusyBox
+      # `nc -z` is a plain TCP connect, which is all this probe needs, and it
+      # runs as nobody with no capabilities and a read-only root.
+      - name: wait-for-ldap
+        image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+        imagePullPolicy: IfNotPresent
+        command:
+          - sh
+          - -c
+          - |
+            host="{{ .Values.global.naslosOpenldapHost }}.{{ .Release.Namespace }}.svc.cluster.local"
+            i=0
+            while [ $i -lt 30 ]; do
+              if nc -z -w 2 "$host" 636; then
+                echo "OpenLDAP is reachable."
+                exit 0
+              fi
+              i=$((i+1))
+              echo "Waiting for OpenLDAP... ($i)"
+              sleep 2
+            done
+            echo "OpenLDAP not reachable yet - starting anyway (Authelia will retry)." >&2
+            exit 0
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          runAsGroup: 65534
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+          seccompProfile:
+            type: RuntimeDefault
     # The SSO fragments (session cookies + access-control rules) rendered from
     # the runtime SSO domain list by templates/authelia-sso.yaml and rewritten by
     # the API when a domain is promoted/demoted. Mounted read-only; the config's

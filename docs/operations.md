@@ -298,10 +298,16 @@ The admin password is only required while the `admin` step is still pending.
   `helm rollback`; an older release without that flag must be upgraded to a
   build that has it. The Helm history description carries the full conflict
   list (`helm -n naslos history naslos --max 2`).
-- **Authelia not ready after an upgrade**: it fatals when `ldaps://` is not
-  listening yet and restarts with container backoff while OpenLDAP initialises.
-  The upgrader now allows ten minutes for that rollout before rolling back; a
-  repeated timeout points at the LDAP pod logs, not Helm.
+- **Authelia not ready after an upgrade**: its startup check fatals when
+  `ldaps://` is not listening yet, which used to restart it with container
+  backoff for one cycle while OpenLDAP initialised. The chart now renders a
+  best-effort `wait-for-ldap` init container (UID 65534, no capabilities,
+  read-only root) that probes `<openldap-service>:636` for up to ~60 s before
+  Authelia starts; it exits 0 on timeout so a genuinely-down directory never
+  blocks the portal. If Authelia still restarts after that window, check the
+  LDAP pod logs and the `naslos-openldap` Secret's `authelia-password` (a
+  `LDAP Result Code 49` is a bind mismatch), not Helm. The upgrader allows ten
+  minutes for the rollout before rolling back.
 - **Talos A/B rollback**: Talos boots the previous slot automatically. Confirm
   with `talosctl -n <node> get version`; the operation reports `failed` with
   "rolled back". Fix the cause (image/schematic) before retrying.

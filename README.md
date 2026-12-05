@@ -48,12 +48,13 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   a mirrored special (metadata) vdev with a `special_small_blocks` dataset
   option, and add or remove a separate log (SLOG/ZIL) vdev. A cache (L2ARC)
   disk is supported at pool creation.
-- **Encryption at rest.** Raw-key ZFS native encryption is created with the
-  dataset: the API generates the 32-byte key into a Secret in `naslos-keys`,
-  and an administrator explicitly unlocks after boot (no auto-unlock).
-  Replication of an encrypted dataset is raw-only (`zfs send -w`), creates the
-  replica, and unlocks it with the copied source key. Passphrase keys, raw
-  Buddy sends, and in-place conversion are `[OPEN]` (see
+- **Encryption at rest.** ZFS native encryption is created with the dataset,
+  either raw-key (the API generates the 32-byte key into a Secret in
+  `naslos-keys`) or passphrase-keyed (supplied once, never stored, re-entered
+  after every boot); an administrator explicitly unlocks after boot (no
+  auto-unlock). Replication of an encrypted dataset is raw-only
+  (`zfs send -w`), creates the replica, and unlocks it with the copied source
+  key. Raw Buddy sends and in-place conversion are `[OPEN]` (see
   [docs/dataset-encryption.md](docs/dataset-encryption.md)).
 - **Block volumes (zvol).** Create, list, resize, and delete zvols through a
   validated API and agent surface: growth-only resize, in-use refusals, no
