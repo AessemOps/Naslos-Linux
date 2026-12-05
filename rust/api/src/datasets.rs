@@ -137,6 +137,12 @@ impl Registry {
         self.buddy_reservation.lock().unwrap().clone()
     }
 
+    /// The committed Buddy receive mount used by the overlap guard.
+    pub fn receive_buddy_path(&self) -> Option<String> {
+        let path = self.buddy_path();
+        (!path.is_empty()).then_some(path)
+    }
+
     pub fn load_error(&self) -> Option<String> {
         self.load_error.clone()
     }

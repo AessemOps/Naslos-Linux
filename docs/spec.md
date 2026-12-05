@@ -2206,6 +2206,7 @@ See `docs/buddy-backup.md`.
   `datasets::tests::the_buddy_store_cannot_use_a_registered_or_shared_dataset`,
   `datasets::tests::a_receive_reservation_blocks_a_concurrent_registration_until_commit`,
   `datasets::tests::a_receive_claim_refuses_an_already_registered_dataset`,
+  `server::buddy::tests::a_receive_apply_reserves_the_mountpoint_before_the_agent_chowns_it`,
   `zfs::buddy::tests::an_unencrypted_dataset_is_accepted`,
   `zfs::buddy::tests::an_encrypted_dataset_is_refused`)*
 - **FR-BUD-24** — A receiver MUST NOT serve peers from the saved setting

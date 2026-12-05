@@ -1568,6 +1568,93 @@ mod tests {
         assert!(!state.buddy.is_configured());
     }
 
+    #[tokio::test]
+    async fn a_receive_apply_reserves_the_mountpoint_before_the_agent_chowns_it() {
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_root = dir.path().join("host");
+        let mount_root = dir.path().join("pools");
+        let host_dataset = host_root.join("tank/buddy");
+        let mounted = mount_root.join("tank/buddy");
+        std::fs::create_dir_all(&host_dataset).unwrap();
+        std::fs::create_dir_all(&mounted).unwrap();
+
+        let registry = Arc::new(crate::datasets::Registry::new("", ""));
+        // What the registry had claimed at the moment the agent was asked to
+        // chown the root: an empty value means the reservation came too late.
+        let observed = Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_handler = observed.clone();
+        let registry_handler = registry.clone();
+        let dataset = host_dataset.display().to_string();
+        let dataset_for_store = dataset.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/datasets",
+                get(move || {
+                    let dataset = dataset.clone();
+                    async move {
+                        axum::Json(serde_json::json!([{
+                            "name": "tank/buddy",
+                            "mountpoint": dataset,
+                            "mounted": true,
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/buddy/store",
+                axum::routing::post(move |body: axum::body::Body| {
+                    let dataset = dataset_for_store.clone();
+                    let observed = observed_handler.clone();
+                    let registry = registry_handler.clone();
+                    async move {
+                        let _ = axum::body::to_bytes(body, usize::MAX).await;
+                        *observed.lock().unwrap() = registry.buddy_reservation();
+                        axum::Json(serde_json::json!({
+                            "dataset": "tank/buddy",
+                            "mountpoint": dataset,
+                            "relative": "tank/buddy",
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut state = AppState::for_test("secret");
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&format!("http://{addr}"), "", "").unwrap(),
+        ));
+        state.datasets_registry = registry;
+        state.node_settings = Arc::new(crate::node_settings::Store::with_roots(
+            &dir.path().join("node-settings.json").display().to_string(),
+            &host_root.display().to_string(),
+            &mount_root.display().to_string(),
+        ));
+        state.shares = std::sync::Mutex::new(crate::shares::Manager::new("", "/var/mnt"));
+
+        let applied = super::apply_receive_setting(&state, true, "tank/buddy", None)
+            .await
+            .expect("the agent validated the dataset");
+        assert_eq!(applied.receive_dataset, "tank/buddy");
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some(host_dataset.to_str().unwrap()),
+            "the mountpoint must be claimed before prepare_buddy_store runs"
+        );
+        // The claim is committed, not released: the registry now guards the
+        // live receive path instead of the in-flight reservation.
+        assert!(state.datasets_registry.buddy_reservation().is_none());
+        assert_eq!(
+            state.datasets_registry.receive_buddy_path().as_deref(),
+            Some(host_dataset.to_str().unwrap())
+        );
+    }
+
     #[test]
     fn chain_summaries_use_camel_case_keys_and_manifest_values() {
         let summaries = chain_summaries(&[manifest("one"), manifest("two")]);
