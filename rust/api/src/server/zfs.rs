@@ -511,25 +511,75 @@ fn agent(state: &AppState) -> Result<Arc<crate::agent::Client>, Response> {
     })
 }
 
+/// How long the lock/unlock handlers wait for the consumer reconcile before
+/// handing the rest to a background retry. The key change has already
+/// succeeded; a slow reconcile must not hold the response (or the dataset
+/// guard) open.
+const INLINE_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The result of the bounded inline reconcile attempt.
+#[derive(Debug)]
+enum InlineReconcile {
+    Applied,
+    /// The attempt failed or exceeded its timeout; the payload is the reason.
+    NeedsRetry(String),
+}
+
+/// Run one reconcile attempt, bounded by `timeout`.
+async fn bounded_inline_attempt<F, Fut>(timeout: std::time::Duration, attempt: F) -> InlineReconcile
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    match tokio::time::timeout(timeout, attempt()).await {
+        Ok(Ok(())) => InlineReconcile::Applied,
+        Ok(Err(e)) => InlineReconcile::NeedsRetry(e),
+        Err(_) => {
+            InlineReconcile::NeedsRetry(format!("the reconcile did not finish within {timeout:?}"))
+        }
+    }
+}
+
 /// Re-evaluate locked-dataset consumers after a key-state change (FR-ENC-09).
 ///
 /// A successful unlock must bring paused shares/apps back, and a lock must
 /// withdraw them promptly, without waiting for the next restart or share edit.
-/// The consumers are re-applied with a bounded retry/backoff, because the key
-/// operation already succeeded and a transient agent blip must not leave a
-/// newly locked dataset exported. Any remaining failure is logged; the periodic
-/// key-state reconcile in `main` retries every interval, so the gap is bounded
-/// even if every immediate attempt fails.
-pub async fn reconcile_encrypted_consumers(state: &AppState) {
-    let outcome = retry_bounded(3, std::time::Duration::from_secs(2), || async {
-        apply_encrypted_consumers_once(state).await
+/// One attempt runs inline under [`INLINE_RECONCILE_TIMEOUT`] so the handler
+/// responds quickly and releases its dataset guard; if it fails or times out,
+/// the remaining retries run in the background with backoff. The periodic
+/// key-state reconcile in `main` is the final guarantee, so no path depends on
+/// the handler waiting for a slow agent.
+pub async fn reconcile_encrypted_consumers(state: Arc<AppState>) {
+    match bounded_inline_attempt(INLINE_RECONCILE_TIMEOUT, || {
+        apply_encrypted_consumers_once(&state)
     })
-    .await;
-    if let Err(e) = outcome {
-        tracing::warn!(
-            "could not re-apply locked-dataset consumers after an encryption state change; the periodic key-state reconcile will retry: {e}"
-        );
+    .await
+    {
+        InlineReconcile::Applied => {}
+        InlineReconcile::NeedsRetry(reason) => {
+            tracing::warn!(
+                "inline locked-dataset reconcile did not complete ({reason}); retrying in the background"
+            );
+            spawn_consumer_retry(state);
+        }
     }
+}
+
+/// Retry the consumer reconcile in the background with backoff, so the handler
+/// can return and release the dataset guard before any long work.
+fn spawn_consumer_retry(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let outcome = retry_bounded(3, std::time::Duration::from_secs(2), || {
+            let state = state.clone();
+            async move { apply_encrypted_consumers_once(&state).await }
+        })
+        .await;
+        if let Err(e) = outcome {
+            tracing::warn!(
+                "could not re-apply locked-dataset consumers after an encryption state change; the periodic key-state reconcile will retry: {e}"
+            );
+        }
+    });
 }
 
 /// Apply shares and app routes once, reporting every failure.
@@ -600,7 +650,7 @@ pub async fn run_key_state_reconciler(state: Arc<AppState>) {
     tracing::info!("Key-state reconciler started (interval {interval:?})");
     loop {
         ticker.tick().await;
-        reconcile_encrypted_consumers(&state).await;
+        reconcile_encrypted_consumers(state.clone()).await;
     }
 }
 
@@ -2005,8 +2055,11 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
         logsafe::field(&root),
         after.keystatus
     );
-    // Unlocking brings paused shares/apps back (FR-ENC-09).
-    reconcile_encrypted_consumers(&state).await;
+    // Unlocking brings paused shares/apps back (FR-ENC-09). Drop the per-root
+    // guard first: the reconcile can talk to the agent for a while and holding
+    // the guard would queue `change-key`/destroy behind it.
+    drop(_unlock_guard);
+    reconcile_encrypted_consumers(state.clone()).await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -2058,7 +2111,7 @@ pub async fn datasets_lock_post(State(state): State<Arc<AppState>>, body: Body) 
         after.keystatus
     );
     // A lock must withdraw paused shares/apps promptly (FR-ENC-09).
-    reconcile_encrypted_consumers(&state).await;
+    reconcile_encrypted_consumers(state.clone()).await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -2847,6 +2900,40 @@ mod tests {
         .await;
         assert_eq!(result.unwrap_err(), "fail 2");
         assert_eq!(*attempts.lock().unwrap(), 2, "it must stop at the bound");
+    }
+
+    #[tokio::test]
+    async fn bounded_inline_attempt_returns_applied_on_success() {
+        let outcome =
+            bounded_inline_attempt(std::time::Duration::from_millis(50), || async { Ok(()) }).await;
+        assert!(matches!(outcome, InlineReconcile::Applied));
+    }
+
+    #[tokio::test]
+    async fn bounded_inline_attempt_hands_off_on_failure() {
+        let outcome = bounded_inline_attempt(std::time::Duration::from_millis(50), || async {
+            Err("agent down".to_string())
+        })
+        .await;
+        match outcome {
+            InlineReconcile::NeedsRetry(reason) => assert!(reason.contains("agent down")),
+            InlineReconcile::Applied => panic!("a failure must ask for a retry"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_inline_attempt_hands_off_when_it_times_out() {
+        let outcome = bounded_inline_attempt(std::time::Duration::from_millis(20), || async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(())
+        })
+        .await;
+        match outcome {
+            InlineReconcile::NeedsRetry(reason) => {
+                assert!(reason.contains("did not finish"), "{reason}")
+            }
+            InlineReconcile::Applied => panic!("a timeout must ask for a retry"),
+        }
     }
 
     #[tokio::test]
