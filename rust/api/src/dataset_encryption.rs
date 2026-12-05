@@ -229,8 +229,10 @@ pub fn dataset_is_locked(dataset: &crate::agent::Dataset) -> bool {
 /// it). Matching is component-boundary aware, so `/var/mnt/tank/a` is not
 /// considered beneath `/var/mnt/tank/ab`.
 ///
-/// Returns the deepest such dataset, since a nested encryption root's
-/// mountpoint is the most specific one.
+/// The deepest covering dataset is selected first, then its lock state is
+/// evaluated. A nested encryption root is independent of its parent's key, so
+/// an unlocked child under a locked ancestor is readable and must not be
+/// refused; a locked child still wins over its parent.
 pub fn locked_dataset_for_path<'a>(
     path: &str,
     datasets: &'a [crate::agent::Dataset],
@@ -241,13 +243,13 @@ pub fn locked_dataset_for_path<'a>(
     }
     datasets
         .iter()
-        .filter(|dataset| dataset_is_locked(dataset))
         .filter_map(|dataset| dataset_mountpoint(dataset).map(|mp| (dataset, mp)))
         .filter(|(_, mountpoint)| {
             path == *mountpoint || path.starts_with(&format!("{mountpoint}/"))
         })
         .max_by_key(|(_, mountpoint)| mountpoint.len())
         .map(|(dataset, _)| dataset)
+        .filter(|dataset| dataset_is_locked(dataset))
 }
 
 /// One locked encrypted dataset, as reported to the dashboard and the
@@ -841,9 +843,8 @@ mod tests {
                 "aes-256-gcm",
                 "unavailable",
             ),
-            // An unlocked child of a locked parent is still unreadable? No: an
-            // unlocked child can be read, so it must NOT be treated as locked,
-            // but a locked nested root must be the specific match.
+            // A nested encryption root has an independent key. When it is
+            // locked the deeper root is the specific match.
             dataset(
                 "tank/outer/inner",
                 "/var/mnt/tank/outer/inner",
@@ -856,6 +857,34 @@ mod tests {
                 .map(|d| d.name.as_str()),
             Some("tank/outer/inner"),
         );
+        assert_eq!(
+            locked_dataset_for_path("/var/mnt/tank/outer/other", &datasets)
+                .map(|d| d.name.as_str()),
+            Some("tank/outer"),
+        );
+    }
+
+    #[test]
+    fn an_unlocked_nested_root_is_not_shadowed_by_its_locked_parent() {
+        // The nested root's key is independent: with its key loaded it is
+        // readable even though the enclosing dataset is locked, so a path
+        // beneath it must NOT be refused.
+        let datasets = vec![
+            dataset(
+                "tank/outer",
+                "/var/mnt/tank/outer",
+                "aes-256-gcm",
+                "unavailable",
+            ),
+            dataset(
+                "tank/outer/inner",
+                "/var/mnt/tank/outer/inner",
+                "aes-256-gcm",
+                "available",
+            ),
+        ];
+        assert!(locked_dataset_for_path("/var/mnt/tank/outer/inner/dir", &datasets).is_none());
+        // A sibling that is only under the locked parent is still refused.
         assert_eq!(
             locked_dataset_for_path("/var/mnt/tank/outer/other", &datasets)
                 .map(|d| d.name.as_str()),
