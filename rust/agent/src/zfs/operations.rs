@@ -1102,16 +1102,19 @@ pub fn parse_scan(out: &str) -> Option<PoolScan> {
 /// "completed" state.
 fn parse_scan_block(text: &str) -> Option<PoolScan> {
     let words: Vec<&str> = text.split_whitespace().collect();
-    let function = words.first().copied().unwrap_or("").to_string();
+    let first = words.first().copied().unwrap_or("");
+    // A finished resilver (from a replace/attach) prints `resilvered …`, while
+    // an in-progress one prints `resilver in progress …`; normalize both to
+    // `resilver` so the completed case is reported, not dropped.
+    let (function, finished_word) = match first {
+        "resilvered" => ("resilver".to_string(), true),
+        "scrub" | "resilver" => (first.to_string(), false),
+        _ => return None,
+    };
     let in_progress = text.contains(" in progress");
-    let completed = text.contains(" repaired ") || text.contains(" finished ");
+    let completed = finished_word || text.contains(" repaired ") || text.contains(" finished ");
     let canceled = text.contains(" canceled ") || text.contains(" paused ");
-    let none_requested = text.trim_start().starts_with("none requested");
-    if none_requested
-        || canceled
-        || !matches!(function.as_str(), "scrub" | "resilver")
-        || (!in_progress && !completed)
-    {
+    if canceled || (!in_progress && !completed) {
         return None;
     }
     let state = if in_progress {
@@ -1469,6 +1472,17 @@ config:
         assert!(!scan.in_progress);
         assert!(scan.percent.is_empty());
         assert!(scan.rate.is_empty());
+    }
+
+    #[test]
+    fn parse_scan_reads_a_finished_resilver() {
+        // A finished replace/attach resilver prints `resilvered …` (past tense),
+        // not `resilver … finished`; it must read as a completed resilver.
+        let out = "  pool: tank\n state: ONLINE\n  scan: resilvered 1.20T in 00:42:00 with 0 errors on Sun Jan  4 02:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n";
+        let scan = parse_scan(out).expect("scan block");
+        assert_eq!(scan.function, "resilver");
+        assert_eq!(scan.state, "completed");
+        assert!(!scan.in_progress);
     }
 
     #[test]

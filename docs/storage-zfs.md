@@ -138,8 +138,11 @@ block. The agent parses it into `scanStatus` on the pool health response:
 }
 ```
 
-The pool page shows this as a progress card. The pool stays usable during a
-resilver; do not remove the new disk or reboot the node.
+A finished replace/attach resilver prints `scan: resilvered …`, which the
+agent reports as `function: "resilver"` and `state: "completed"`; a canceled or
+paused scan, and `none requested`, yield no `scanStatus`. The pool page shows
+this as a progress card. The pool stays usable during a resilver; do not remove
+the new disk or reboot the node.
 
 ### Drill: replacement through the product API
 

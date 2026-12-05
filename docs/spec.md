@@ -441,13 +441,15 @@ Requirement IDs are stable: never renumber, only deprecate.
   including its indented continuation line, into the scan's function
   (`scrub`/`resilver`), in-progress flag, percentage, rate and remaining time;
   a `canceled`, `paused` or `none requested` scan MUST NOT be reported as a
-  completed scrub (it yields no scan status). The UI MUST show the
+  completed scrub (it yields no scan status), and a finished resilver
+  (`resilvered …`) MUST be reported as a completed `resilver`. The UI MUST show the
   scrub/resilver progress on the pool page. The UI MUST offer **Replace disk**
   on a FAULTED/UNAVAIL/DEGRADED/REMOVED/OFFLINE leaf vdev (data, log or
   special) plus offline/online/attach/detach where valid, and MUST require the
   pool name typed before replace, attach and detach. *(tests:
   `zfs::operations::tests::parse_scan_reads_a_resilver_in_progress_with_its_continuation`,
   `zfs::operations::tests::parse_scan_reads_a_finished_scrub`,
+  `zfs::operations::tests::parse_scan_reads_a_finished_resilver`,
   `zfs::operations::tests::parse_scan_does_not_report_canceled_paused_or_none_as_completed`,
   `zfs::topology::tests::disk_members_distinguish_mirror_legs_stripes_and_spares`,
   `zfs::topology::tests::mirror_attach_targets_exclude_raidz_and_resolve_a_mirror_member`,
