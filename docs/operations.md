@@ -349,9 +349,16 @@ kubectl -n naslos-privileged exec deploy/naslos-terminal -- \
     -d '{"password":"<new-password>"}'
 ```
 
-`<uid>` is the administrator's username. A `{"error": ...}` response means the
-request did not come from an allowed pod, the proxy secret is stale, or the uid
-does not exist. On success, sign in at `https://<domain>/authelia` with the new
+`<uid>` is the administrator's username. Diagnose a refusal by the response
+shape, because the layers answer differently:
+
+| Response | Meaning |
+| --- | --- |
+| Plain-text `401 Unauthorized` | The proxy gate refused the request: a stale/missing `X-Naslos-Proxy-Secret`, or the request came from a pod outside `TRAEFIK_CIDR`. This is not a uid problem. |
+| `403` with the body `"Forbidden"` (a JSON string, not an object) | You authenticated but lack the `naslos_admins` group (`Remote-Groups`). |
+| JSON object `{"error": ...}` | The handler ran: a uid that does not exist, a body-validation error, or LDAP being unavailable. |
+
+On success, sign in at `https://<domain>/authelia` with the new
 password; SMB converges within `shares.confCheckInterval`.
 
 ### 3. Remove a lost second factor
