@@ -377,6 +377,20 @@ fn update_error(error: crate::node_settings::UpdateError) -> (StatusCode, String
     }
 }
 
+/// Clear a receiver that the startup reconciler could not validate, but only
+/// when no writer changed the setting since the snapshot it started from.
+///
+/// The check and the clear both run under [`APPLY_LOCK`], so a concurrent
+/// `PUT /api/system/settings` either completes first (bumping the generation,
+/// which suppresses the clear) or waits until the stale receiver is gone.
+async fn clear_receiver_if_current(state: &AppState, generation: u64) {
+    let _apply = APPLY_LOCK.lock().await;
+    if state.node_settings.generation() == generation && state.node_settings.buddy().receive_enabled
+    {
+        state.buddy.set(None);
+    }
+}
+
 /// Keep a seeded (or previously configured) receive alive after a restart:
 /// revalidate through the agent and rebuild the receiver with the live
 /// mountpoint. A failure leaves receive off (503) but keeps the saved setting
@@ -442,7 +456,7 @@ pub async fn reconcile_startup(state: Arc<AppState>) {
                 "buddy receive is configured at {} but the dataset could not be resolved",
                 current.receive_host_path
             );
-            state.buddy.set(None);
+            clear_receiver_if_current(&state, generation).await;
             return;
         }
         match apply_receive_setting(&state, true, &dataset, Some(generation)).await {
@@ -464,7 +478,7 @@ pub async fn reconcile_startup(state: Arc<AppState>) {
             }
             Err((_, e)) => {
                 tracing::warn!("buddy receive is configured but unavailable: {e}");
-                state.buddy.set(None);
+                clear_receiver_if_current(&state, generation).await;
                 return;
             }
         }
@@ -1441,8 +1455,12 @@ impl axum::extract::FromRef<Arc<AppState>> for BuddyState {
 
 #[cfg(test)]
 mod tests {
-    use super::{chain_summaries, enrollment_quota, instance_audience, Receiver};
+    use super::{
+        chain_summaries, clear_receiver_if_current, enrollment_quota, instance_audience, Receiver,
+    };
     use crate::buddy::envelope::{Manifest, ManifestChunk, ENVELOPE_VERSION};
+    use crate::node_settings::BuddySettings;
+    use crate::state::AppState;
     use std::sync::Arc;
 
     fn receiver_named(name: &str) -> Receiver {
@@ -1503,6 +1521,51 @@ mod tests {
         assert_eq!(enrollment_quota(50, 100), 50);
         assert_eq!(enrollment_quota(10_000, 100), 100);
         assert_eq!(enrollment_quota(i64::MAX, 0), 1i64 << 40);
+    }
+
+    fn receive_settings(dataset: &str, host_path: &str) -> BuddySettings {
+        BuddySettings {
+            receive_enabled: true,
+            receive_dataset: dataset.into(),
+            receive_host_path: host_path.into(),
+            receive_path: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reconciler_clear_does_not_wipe_a_newly_published_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_test("secret");
+        state.node_settings = Arc::new(crate::node_settings::Store::with_roots(
+            &dir.path().join("node-settings.json").display().to_string(),
+            "/var/mnt",
+            "/pools",
+        ));
+        state
+            .node_settings
+            .update_buddy(receive_settings("tank/buddy", "/var/mnt/tank/buddy"))
+            .unwrap();
+        let stale = state.node_settings.generation();
+
+        // An admin PUT (or another writer) replaces the setting and publishes a
+        // receiver while the reconciler is resolving the old one.
+        state
+            .node_settings
+            .update_buddy(receive_settings("tank/other", "/var/mnt/tank/other"))
+            .unwrap();
+        state.buddy.set(Some(Arc::new(receiver_named("naslos"))));
+
+        clear_receiver_if_current(&state, stale).await;
+        assert!(
+            state.buddy.is_configured(),
+            "a stale reconciler must not clear a receiver the admin just published"
+        );
+
+        // The current generation still clears a receiver the reconciler could
+        // not validate.
+        let current = state.node_settings.generation();
+        clear_receiver_if_current(&state, current).await;
+        assert!(!state.buddy.is_configured());
     }
 
     #[test]

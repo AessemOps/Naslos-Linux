@@ -451,7 +451,10 @@ propagation, or gone, and `Store::put_chunk_within` creates directories on push.
 Serving peers from the file before validation would let a push land on the
 parent dataset's placeholder directory. The reconciler re-reads the settings
 before every retry and stops if an admin changed or disabled them, so it can
-never re-enable a receiver an operator just turned off.
+never re-enable a receiver an operator just turned off. The same applies when it
+gives up: it clears the live receiver only if the setting's generation is still
+the one it started from (checked under the apply lock), so it cannot wipe a
+receiver an admin published while the last agent call was in flight.
 
 **Choosing a dataset also checks isolation.** Before the agent chowns the root
 (which would otherwise break an app's `10001:10000` access), the API refuses a

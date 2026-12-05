@@ -2212,10 +2212,14 @@ See `docs/buddy-backup.md`.
   alone: startup MUST answer `503` until the saved dataset has been revalidated
   through the agent, and the startup reconciler MUST re-read the setting on each
   retry and stop if an admin changed or disabled it. A seed carries only the
-  legacy mountpoint; the dataset name MUST be resolved through the agent.
+  legacy mountpoint; the dataset name MUST be resolved through the agent. When
+  the reconciler cannot validate a dataset it MUST clear the live receiver only
+  if the setting's generation is unchanged (checked under the apply lock), so it
+  cannot wipe a receiver an admin just published.
   *(tests: `state::tests::startup_does_not_publish_a_saved_receiver_before_agent_validation`,
   `node_settings::tests::a_stale_generation_cannot_re_enable_after_a_disable`,
-  `node_settings::tests::a_seed_keeps_the_mountpoint_for_agent_resolution`)*
+  `node_settings::tests::a_seed_keeps_the_mountpoint_for_agent_resolution`,
+  `server::buddy::tests::a_reconciler_clear_does_not_wipe_a_newly_published_receiver`)*
 
 ### 3.9 Dynamic DNS & DNS providers (`FR-DNS`)
 
