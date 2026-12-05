@@ -58,5 +58,8 @@ test('dashboard omits the banner when no dataset is locked', async ({ page }) =>
 
   await page.goto('/');
   await expect(page.getByText('Loading dashboard...')).toBeHidden({ timeout: 10_000 });
+  // The negative assertion below only means something once the dashboard has
+  // actually rendered; on a blank or error page the banner is trivially hidden.
+  await expect(page.getByText('CPU Usage')).toBeVisible();
   await expect(page.getByTestId('locked-datasets-banner')).toBeHidden();
 });

@@ -433,12 +433,33 @@ async fn collect_once(state: &AppState, talos: &naslos_api::talos::TalosClient) 
             );
         }
         // Locked encrypted datasets drive the dashboard "N datasets locked"
-        // banner (FR-ENC-09); an agent error keeps the last known list.
-        if let Ok(datasets) = agent.list_datasets().await {
-            tm.zfs.locked_datasets = naslos_api::dataset_encryption::locked_datasets(&datasets);
-        }
+        // banner (FR-ENC-09). `tm` is rebuilt from scratch each collection, so
+        // an agent error must explicitly carry the previous list over:
+        // otherwise the banner silently vanishes on a transient read failure
+        // even though the datasets are still locked.
+        let previous = state.metrics.get().zfs.locked_datasets;
+        tm.zfs.locked_datasets = carry_locked_datasets(agent.list_datasets().await, previous);
     }
     state.metrics.update(tm);
+}
+
+/// The dashboard's locked-dataset list for this collection: the freshly read
+/// set on success, or the last known list when the read failed (FR-ENC-09).
+/// A transient agent error must not make the banner vanish while datasets are
+/// still locked.
+fn carry_locked_datasets(
+    read: Result<Vec<naslos_api::agent::Dataset>, naslos_api::agent::AgentError>,
+    previous: Vec<naslos_api::dataset_encryption::LockedDataset>,
+) -> Vec<naslos_api::dataset_encryption::LockedDataset> {
+    match read {
+        Ok(datasets) => naslos_api::dataset_encryption::locked_datasets(&datasets),
+        Err(e) => {
+            tracing::warn!(
+                "could not refresh locked-dataset state; keeping the last known list: {e}"
+            );
+            previous
+        }
+    }
 }
 
 /// Parse `--listen`. `:8080` means every interface (the in-cluster Service
@@ -464,5 +485,48 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::carry_locked_datasets;
+    use naslos_api::agent::AgentError;
+    use naslos_api::dataset_encryption::LockedDataset;
+
+    fn locked(name: &str) -> LockedDataset {
+        LockedDataset {
+            name: name.into(),
+            mountpoint: format!("/var/mnt/{name}"),
+            encryption_root: name.into(),
+        }
+    }
+
+    #[test]
+    fn a_successful_read_recomputes_the_locked_list() {
+        let dataset = naslos_api::agent::Dataset {
+            name: "tank/media".into(),
+            mountpoint: "/var/mnt/tank/media".into(),
+            encryption: "aes-256-gcm".into(),
+            keystatus: "unavailable".into(),
+            encryption_root: "tank/media".into(),
+            ..Default::default()
+        };
+        let list = carry_locked_datasets(Ok(vec![dataset]), vec![locked("stale")]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "tank/media");
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_last_known_locked_list() {
+        let previous = vec![locked("tank/media")];
+        let list = carry_locked_datasets(
+            Err(AgentError {
+                status: 0,
+                message: "connection refused".into(),
+            }),
+            previous.clone(),
+        );
+        assert_eq!(list, previous, "the banner must not vanish on a blip");
     }
 }
