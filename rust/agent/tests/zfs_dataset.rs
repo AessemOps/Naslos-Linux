@@ -461,6 +461,10 @@ async fn all_datasets_preserves_the_quota_columns() {
     assert_eq!(datasets.len(), 1);
     assert_eq!(datasets[0].quota_bytes, Some(2_147_483_648));
     assert_eq!(datasets[0].refquota_bytes, Some(1_073_741_824));
+    // The exact `refer` column backs the refquota comparison (FR-ALT-11), so it
+    // must be exposed as `referencedBytes`, not only the human `refer` string.
+    assert_eq!(datasets[0].referenced_bytes, 1_073_741_824);
+    assert_eq!(datasets[0].used_bytes, 1_073_741_824);
     assert!(
         calls.lock().unwrap()[0].contains("quota,refquota"),
         "the quota columns must be requested: {:?}",

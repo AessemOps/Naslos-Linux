@@ -2052,36 +2052,61 @@ additive: ntfy keeps its existing behavior (FR-NTF-01/02) and settings.
 - **FR-ALT-10** — Pool capacity MUST be alerted through every enabled channel
   when a pool's usage reaches a configurable warning, critical and emergency
   threshold (defaults 80 %, 90 %, 95 %). The thresholds MUST be editable through
-  the API and UI, MUST be strictly ascending, and MUST be validated on save. A
-  pool crossing one or more thresholds MUST alert once, at the highest level
-  reached; it MUST re-arm only after usage drops below the latched threshold
-  minus a configurable margin (default 5 %). The fired level MUST be persisted
-  so a restart does not re-alert, and a pool that is deleted MUST be dropped
-  from the persisted state. *(tests: `capacity_crossing_alerts_once_and_rearms_with_margin`,
+  the API and UI, MUST be strictly ascending, and MUST be validated on save. The
+  re-arm margin MUST be below both the lowest threshold and `quotaPercent` (and
+  below 100), so a latched alert can always re-arm. A pool crossing one or more
+  thresholds MUST alert once, at the highest level reached; it MUST re-arm only
+  after usage drops below the latched threshold minus a configurable margin
+  (default 5 %). The fired level MUST be persisted so a restart does not
+  re-alert, and a pool that is deleted MUST be dropped from the persisted state.
+  The API MUST return `400` for a `Policy::validate()` failure and `500` for a
+  store/IO save failure (validation runs first), and a required threshold sent
+  as an explicit `null` MUST be refused rather than silently keeping the old
+  value. If the policy file cannot be written, the latch MUST still be kept in
+  memory for the running process (and the failure logged) so an unwritable
+  state volume does not re-alert every poll. *(tests: `capacity_crossing_alerts_once_and_rearms_with_margin`,
   `alert_policy::tests::capacity_alerts_once_at_the_highest_crossed_threshold`,
   `alert_policy::tests::capacity_hysteresis_rearms_only_below_the_margin`,
+  `alert_policy::tests::thresholds_are_validated`,
   `alert_policy::tests::the_store_round_trips_policy_and_fired_state`,
+  `alert_policy::tests::a_failed_save_still_updates_the_in_memory_latch`,
   `contract::alert_policy_round_trips_and_rejects_bad_thresholds`)*
 - **FR-ALT-11** — A dataset whose `quota` (or `refquota` when no `quota` is set)
   is at or above a configurable near-full percentage (default 90 %) MUST alert
   through every enabled channel, once per crossing with the same hysteresis
   margin as FR-ALT-10, and the fired state MUST persist across a restart. A
-  dataset without a quota MUST NOT alert, and a removed dataset MUST be dropped
-  from the persisted state. The agent's dataset listing MUST expose the exact
-  quota and refquota so this is evaluated from real values. *(tests:
-  `quota_near_full_alerts_once`, `quota_uses_refquota_when_quota_is_absent`,
+  `quota` is compared against the snapshot-inclusive `used`; a `refquota` is
+  compared against the dataset's own `referenced` bytes (excluding snapshots and
+  children), so a snapshot-heavy dataset with a `refquota` is not misreported
+  as full. A dataset without a quota MUST NOT alert, and a removed dataset MUST
+  be dropped from the persisted state. The agent's dataset listing MUST expose
+  the exact quota, refquota, used and referenced bytes so this is evaluated from
+  real values, and the API's dataset type MUST decode the agent's camelCase
+  wire names. *(tests: `quota_near_full_alerts_once`,
+  `quota_uses_refquota_when_quota_is_absent`,
+  `refquota_compares_referenced_bytes_not_snapshot_inclusive_used`,
   `alert_policy::tests::quota_near_full_alerts_once_and_rearms`,
+  `agent::tests::a_real_agent_dataset_payload_decodes`,
   `zfs_dataset::all_datasets_preserves_the_quota_columns`)*
 - **FR-ALT-12** — A finished scrub that reports one or more errors MUST raise a
   scrub-error alert through every enabled channel, once per distinct error
   report; a clean scrub MUST clear the latched detail, and a scrub still in
-  progress or a pool that never scrubbed MUST NOT alert. The latched detail MUST
-  persist across a restart. *(tests: `scrub_errors_alert_once_per_detail`,
-  `alert_policy::tests::scrub_errors_are_detected_from_the_scan_line`)*
+  progress, a cancelled or paused scrub, or a pool that never scrubbed MUST NOT
+  alert. Only a completed `scrub repaired`/`scrub finished` outcome with a
+  nonzero error count is error-bearing. The latched detail MUST persist across a
+  restart. A scheduler-started scrub that finishes with data errors MUST raise
+  `scrub_error` only, not also `job_failure`. *(tests:
+  `scrub_errors_alert_once_per_detail`,
+  `alert_policy::tests::scrub_errors_are_detected_from_the_scan_line`,
+  `alert_policy::tests::cancelled_and_paused_scrubs_are_not_errors`,
+  `zfs_agent::scrub_schedule_does_not_alert_job_failure_for_data_errors`)*
 - **FR-ALT-13** — Every background job failure that has no more specific event
   MUST emit a `job_failure` alert through every enabled channel: local
-  replication, scheduled snapshot and scheduled scrub. Buddy and cloud backup
-  runs already emit `backup_failure` and MUST keep it. A retryable
+  replication, scheduled snapshot and scheduled scrub (a scrub that could not
+  start or hit a command error). A scheduled scrub that completes with data
+  errors MUST NOT emit `job_failure` (the health watcher's `scrub_error` owns
+  it, so one dirty scrub does not alert twice). Buddy and cloud backup runs
+  already emit `backup_failure` and MUST keep it. A retryable
   agent-unreachable retry (owned by the health watcher's agent-unreachable
   alert) MUST NOT emit a per-tick job failure; only a terminal failure alerts.
   App install/upgrade/uninstall failures MUST emit `job_failure` when a

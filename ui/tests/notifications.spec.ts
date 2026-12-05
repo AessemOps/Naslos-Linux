@@ -189,7 +189,18 @@ test.describe('notification failure handling', () => {
     await expect(page.getByRole('button', { name: 'Save Webhook' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Save SMTP' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Save Syslog' })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Retry' })).toHaveCount(4);
+    // Each card owns one Retry; the capacity policy card adds a fifth.
+    for (const title of [
+      'Capacity & Quota Alerts',
+      'ntfy Push',
+      'Webhook Channel',
+      'SMTP Email Channel',
+      'Syslog Channel'
+    ]) {
+      const card = page.locator('.card').filter({ hasText: title });
+      await expect(card.getByRole('button', { name: 'Retry' })).toHaveCount(1);
+    }
+    await expect(page.getByRole('button', { name: 'Retry' })).toHaveCount(5);
     expect(puts).toHaveLength(0);
   });
 

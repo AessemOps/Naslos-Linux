@@ -376,6 +376,7 @@ impl ZfsClient {
                 name: fields[0].to_string(),
                 used: human_bytes(used_bytes),
                 used_bytes,
+                referenced_bytes: refer_bytes,
                 avail: human_bytes(avail_bytes),
                 refer: human_bytes(refer_bytes),
                 mountpoint: fields[4].to_string(),
@@ -442,6 +443,10 @@ impl ZfsClient {
                 refer: fields[3].to_string(),
                 mountpoint: fields[4].to_string(),
                 used_bytes: 0,
+                // `datasets()` prints human sizes (no `-p`), so the exact
+                // referenced bytes are not read here either (FR-ALT-11 uses
+                // `all_datasets()`).
+                referenced_bytes: 0,
                 mounted: fields.len() > 5 && fields[5] == "yes",
                 encryption: fields.get(6).copied().unwrap_or_default().to_string(),
                 keystatus: normalise_keystatus(fields.get(7).copied().unwrap_or_default()),

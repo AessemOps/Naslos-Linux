@@ -40,6 +40,12 @@ pub struct Dataset {
     /// nothing (AV-8).
     #[serde(rename = "usedBytes")]
     pub used_bytes: i64,
+    /// Exact `refer` bytes (`zfs list -p`): the dataset's own referenced
+    /// space, excluding snapshots and children. A `refquota` applies to this
+    /// value rather than the snapshot-inclusive `used`, so quota alerting
+    /// compares against it (FR-ALT-11).
+    #[serde(default, rename = "referencedBytes")]
+    pub referenced_bytes: i64,
     /// Whether the dataset is mounted in *this* process's mount namespace.
     pub mounted: bool,
     /// `zfs get encryption`: `off` for an unencrypted dataset, else the cipher.

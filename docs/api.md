@@ -551,7 +551,7 @@ migration snapshot, and datasets created after it are not removed.
 | GET/PUT/DELETE | `/api/notifications/syslog` | Syslog channel settings / update / reset (`400` for a bad protocol, facility or non-routable target) |
 | POST | `/api/notifications/syslog/test` | Send a test RFC 5424 message (`400` disabled, `502` delivery failure) |
 | GET | `/api/notifications/policy` | Capacity/quota alert policy: `enabled`, `poolWarningPercent`, `poolCriticalPercent`, `poolEmergencyPercent`, `quotaPercent`, `rearmMarginPercent` (FR-ALT-10/11) |
-| PUT | `/api/notifications/policy` | Update the alert policy. Thresholds MUST be strictly ascending and within 1–100, the margin below 100; a bad value is `400` and is not persisted. Omitted fields keep their stored value |
+| PUT | `/api/notifications/policy` | Update the alert policy. Thresholds MUST be strictly ascending and within 1–100, and `rearmMarginPercent` MUST be below both `poolWarningPercent` and `quotaPercent`; a bad value or an explicit `null` for a required number is `400` and is not persisted. A store/IO failure after validation is `500`. Omitted fields keep their stored value |
 | GET | `/api/metrics` | Full `SystemMetrics` object |
 | GET | `/api/dashboard` | Dashboard-formatted subset (home screen) |
 

@@ -60,6 +60,12 @@
       messageType = 'error';
       return;
     }
+    const invalid = validate();
+    if (invalid) {
+      message = invalid;
+      messageType = 'error';
+      return;
+    }
     saving = true;
     message = '';
     try {
@@ -77,6 +83,45 @@
     } finally {
       saving = false;
     }
+  }
+
+  // A cleared numeric input binds as null/undefined; sending that would be
+  // silently dropped by the server. Refuse to save instead.
+  function numeric(value: unknown): boolean {
+    return typeof value === 'number' && Number.isInteger(value);
+  }
+
+  function validate(): string {
+    const fields: Array<[string, unknown, number, number]> = [
+      ['Pool warning %', policy.poolWarningPercent, 1, 100],
+      ['Pool critical %', policy.poolCriticalPercent, 1, 100],
+      ['Pool emergency %', policy.poolEmergencyPercent, 1, 100],
+      ['Dataset quota %', policy.quotaPercent, 1, 100],
+      ['Re-arm margin %', policy.rearmMarginPercent, 0, 99]
+    ];
+    for (const [label, value, min, max] of fields) {
+      if (!numeric(value)) {
+        return `${label} is required.`;
+      }
+      if ((value as number) < min || (value as number) > max) {
+        return `${label} must be between ${min} and ${max}.`;
+      }
+    }
+    if (
+      !(
+        policy.poolWarningPercent < policy.poolCriticalPercent &&
+        policy.poolCriticalPercent < policy.poolEmergencyPercent
+      )
+    ) {
+      return 'Pool thresholds must be strictly ascending (warning < critical < emergency).';
+    }
+    if (policy.rearmMarginPercent >= policy.poolWarningPercent) {
+      return 'Re-arm margin must be below the pool warning threshold.';
+    }
+    if (policy.rearmMarginPercent >= policy.quotaPercent) {
+      return 'Re-arm margin must be below the dataset quota threshold.';
+    }
+    return '';
   }
 
   onMount(() => {
@@ -115,6 +160,7 @@
           <input
             id="policy-warning"
             type="number"
+            required
             min="1"
             max="100"
             bind:value={policy.poolWarningPercent}
@@ -130,6 +176,7 @@
           <input
             id="policy-critical"
             type="number"
+            required
             min="1"
             max="100"
             bind:value={policy.poolCriticalPercent}
@@ -141,6 +188,7 @@
           <input
             id="policy-emergency"
             type="number"
+            required
             min="1"
             max="100"
             bind:value={policy.poolEmergencyPercent}
@@ -152,6 +200,7 @@
           <input
             id="policy-quota"
             type="number"
+            required
             min="1"
             max="100"
             bind:value={policy.quotaPercent}
@@ -163,6 +212,7 @@
           <input
             id="policy-margin"
             type="number"
+            required
             min="0"
             max="99"
             bind:value={policy.rearmMarginPercent}

@@ -24,7 +24,7 @@ another.
 | `authToken` | — | **Write-only.** Omitted on save keeps the stored token; `""` clears it; any other value replaces it |
 | `email` | — | **Write-only.** `X-Email` header (server-side email sending) |
 | `allowInsecureHttp` | `false` | Explicit acknowledgement for a bearer token over plaintext `http`; audited as `notifications` / `insecure_http_acknowledged` |
-| `enabledEvents` | `[zfs_health, disk_failure]` | Which event types fire |
+| `enabledEvents` | `[zfs_health, disk_failure, capacity, quota, scrub_error, job_failure]` | Which event types fire |
 | `minSeverity` | `warning` | Only send at/above this severity |
 
 `GET /api/notifications` returns only `category: "ntfy"`, the presence flags
@@ -72,12 +72,29 @@ the Notifications page or with `GET`/`PUT /api/notifications/policy`.
 | `quotaPercent` | `90` | Near-full threshold for a dataset quota or refquota |
 | `rearmMarginPercent` | `5` | How far usage must fall below a latched threshold before it re-alerts |
 
-Thresholds MUST be strictly ascending and within 1–100; the margin MUST be below
-100. A pool that jumps several thresholds alerts once at the highest level
+Thresholds MUST be strictly ascending and within 1–100; the margin MUST be
+below both `poolWarningPercent` and `quotaPercent` (and 100), so a latched
+alert can always re-arm at 0 %. `PUT /api/notifications/policy` validates
+first: a bad threshold, the margin rule, or an explicit `null` for a required
+number is `400` and is not persisted; only a store/IO failure after validation
+is `500`. A pool that jumps several thresholds alerts once at the highest level
 reached (lower levels are latched, so they do not fire on the way back down).
 A pool re-arms only once usage falls below `threshold − margin`. The agent's
-dataset listing now carries the exact `quotaBytes`/`refquotaBytes`, so a quota
-alert is evaluated from real values; a dataset without a quota never alerts.
+dataset listing now carries the exact `quotaBytes`/`refquotaBytes` and the
+dataset's own `referencedBytes`: a `quota` is compared against snapshot-
+inclusive `used`, a `refquota` against `referenced` (which excludes snapshots
+and children), so a snapshot-heavy dataset with a `refquota` is not misreported
+as full. A dataset without a quota never alerts.
+
+A scheduler-started scrub that finishes with data errors is reported once by
+`scrub_error` (FR-ALT-12); the schedule records the failed result without also
+emitting `job_failure`, because `job_failure` (FR-ALT-13) is reserved for
+failures with no more specific event (a scrub that could not start or a
+command error). A cancelled or paused scrub never raises `scrub_error`; only a
+completed `scrub repaired`/`scrub finished` with a nonzero error count does.
+If the policy file cannot be written, the latch is still kept in memory for the
+running process and the write failure is logged, so an unwritable state volume
+does not re-alert the same condition every 60 s.
 
 The watcher interval is `HEALTH_INTERVAL_SECONDS` (default 60). A pool, disk or
 threshold transition is reported once, not on every poll. Per-disk conditions
@@ -152,7 +169,7 @@ token), set by the chart value `api.webhookFile`.
 | `hasAuthToken` | `false` | **Read-only.** Whether a bearer token is stored; the token itself is never returned |
 | `allowInsecureHttp` | `false` | Explicit acknowledgement for a bearer token over plaintext `http`; audited as `notifications` / `insecure_http_acknowledged` |
 | `authToken` | — | **Write-only.** Omitted on save keeps the stored token; `""` clears it; any other value replaces it |
-| `enabledEvents` | `[zfs_health, disk_failure]` | Which event types this channel receives |
+| `enabledEvents` | `[zfs_health, disk_failure, capacity, quota, scrub_error, job_failure]` | Which event types this channel receives |
 | `minSeverity` | `warning` | Only send at/above this severity |
 
 The event names are the same ones the ntfy channel uses (see above), plus the
@@ -237,7 +254,7 @@ by the chart value `api.smtpFile`.
 | `password` | — | **Write-only.** Omitted on save keeps the stored password; `""` clears it; any other value replaces it |
 | `from` | — | Envelope/header sender; a bare mailbox (`naslos@example.com`). Required when enabled |
 | `to` | `[]` | Recipients; bare mailboxes. At most 20. Required when enabled |
-| `enabledEvents` | `[zfs_health, disk_failure]` | Which event types this channel receives |
+| `enabledEvents` | `[zfs_health, disk_failure, capacity, quota, scrub_error, job_failure]` | Which event types this channel receives |
 | `minSeverity` | `warning` | Only send at/above this severity |
 
 The event names are the same ones ntfy and the webhook use, plus the manual
@@ -323,7 +340,7 @@ value `api.syslogFile`.
 | `host` | — | Collector hostname or IP. Required when enabled |
 | `port` | `514` | Collector port. An omitted/`0` port defaults to 514 for `udp`/`tcp` and 6514 for `tls` |
 | `facility` | `local0` | Facility name (`kern`, `user`, `mail`, `daemon`, `auth`, `syslog`, `lpr`, `news`, `uucp`, `cron`, `authpriv`, `ftp`, `ntp`, `audit`, `console`, `clock`, `local0`–`local7`) or a number 0–23 |
-| `enabledEvents` | `[zfs_health, disk_failure]` | Which event types this channel receives |
+| `enabledEvents` | `[zfs_health, disk_failure, capacity, quota, scrub_error, job_failure]` | Which event types this channel receives |
 | `minSeverity` | `warning` | Only send at/above this severity |
 
 ### Payload

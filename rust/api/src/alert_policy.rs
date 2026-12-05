@@ -124,7 +124,8 @@ impl Policy {
     }
 
     /// Validate a save. Thresholds must be strictly ascending and each within
-    /// 1..=100, the margin below 100, and the quota threshold within 1..=100.
+    /// 1..=100, and the margin MUST be below both the lowest pool threshold and
+    /// `quotaPercent`, so a latched alert can always re-arm at 0 %.
     pub fn validate(&self) -> Result<(), String> {
         let [warning, critical, emergency] = self.pool_thresholds();
         for (name, value) in [
@@ -145,6 +146,20 @@ impl Policy {
         }
         if self.rearm_margin_percent >= 100 {
             return Err("rearmMarginPercent must be below 100".to_string());
+        }
+        // A margin at or above the lowest threshold/quota makes the re-arm floor
+        // zero or negative, so a latched alert could never fall below it and
+        // would never re-fire. Require room below both.
+        if self.rearm_margin_percent >= warning {
+            return Err(format!(
+                "rearmMarginPercent must be below poolWarningPercent ({warning})"
+            ));
+        }
+        if self.rearm_margin_percent >= self.quota_percent {
+            return Err(format!(
+                "rearmMarginPercent must be below quotaPercent ({})",
+                self.quota_percent
+            ));
         }
         Ok(())
     }
@@ -282,13 +297,19 @@ impl Store {
         })
     }
 
+    /// Apply a fired-state change. The in-memory latch is swapped **before**
+    /// the flush, and a failed flush does not roll it back: if
+    /// `ALERT_POLICY_CONFIG` is unwritable (full or read-only state volume) the
+    /// change is lost on restart but the running process still remembers it,
+    /// so the 60 s health tick does not re-alert the same condition every
+    /// minute. The error is returned so the caller can log it.
     fn mutate<F: FnOnce(&mut Document)>(&self, change: F) -> Result<(), String> {
         let mut guard = self.doc.lock().unwrap();
         let mut candidate = guard.clone();
         change(&mut candidate);
-        self.save(&candidate)?;
+        let saved = self.save(&candidate);
         *guard = candidate;
-        Ok(())
+        saved
     }
 }
 
@@ -336,9 +357,11 @@ pub fn capacity_step(
         };
     }
     if current < latched_level {
-        // Re-arm only once usage is below the latched threshold's margin.
+        // Re-arm only once usage is below the latched threshold's margin. The
+        // floor is kept at least 1 % so an invalid hand-edited margin still
+        // re-arms at 0 % usage instead of latching forever.
         let index = latched_level.as_u8() as usize - 1;
-        let floor = thresholds[index] as f64 - margin as f64;
+        let floor = (thresholds[index].saturating_sub(margin)).max(1) as f64;
         if usage_percent < floor {
             return CapacityStep {
                 alert: None,
@@ -391,7 +414,10 @@ pub fn quota_step(used: u64, quota: u64, threshold: u8, margin: u8, fired: bool)
             fired: true,
         };
     }
-    if fired && percent < (threshold as f64 - margin as f64) {
+    // Keep the re-arm floor at least 1 % so an invalid hand-edited margin still
+    // re-arms at 0 % usage instead of latching forever.
+    let floor = threshold.saturating_sub(margin).max(1) as f64;
+    if fired && percent < floor {
         return QuotaStep {
             alert: false,
             fired: false,
@@ -409,7 +435,10 @@ pub fn quota_step(used: u64, quota: u64, threshold: u8, margin: u8, fired: bool)
 /// `zpool status` prints a completed scrub as `scrub repaired 0B in … with 0
 /// errors on …`; an error count other than zero (or a scan that reports
 /// errors without the `with N errors` phrase) is an error report. A scrub
-/// that is still running, or a pool that only ever resilvered, yields `None`.
+/// that is still running, a cancelled (`scrub canceled on …`) or paused
+/// (`scrub paused …`) scrub, or a pool that only ever resilvered yields
+/// `None`: only a completed `scrub repaired`/`scrub finished` outcome is
+/// error-bearing, so an interrupted scrub never claims the disks are bad.
 pub fn scrub_error_detail(scan: &str) -> Option<String> {
     let scan = scan.trim();
     if scan.is_empty() {
@@ -417,6 +446,14 @@ pub fn scrub_error_detail(scan: &str) -> Option<String> {
     }
     let lower = scan.to_ascii_lowercase();
     if lower.contains("scrub in progress") || lower.contains("resilver in progress") {
+        return None;
+    }
+    // A cancelled or paused scrub did not report an outcome; treating its
+    // scan line as an error report would falsely claim the disks are bad.
+    if lower.starts_with("scrub canceled")
+        || lower.starts_with("scrub cancelled")
+        || lower.starts_with("scrub paused")
+    {
         return None;
     }
     if !(lower.starts_with("scrub ")
@@ -468,6 +505,37 @@ mod tests {
     }
 
     #[test]
+    fn the_rearm_margin_must_be_below_the_lowest_threshold_and_quota() {
+        // 1/2/3 with a margin of 5 is a valid ladder but the margin would make
+        // the re-arm floor negative, so it must be refused.
+        let p = Policy {
+            pool_warning_percent: 1,
+            pool_critical_percent: 2,
+            pool_emergency_percent: 3,
+            quota_percent: 90,
+            rearm_margin_percent: 5,
+            ..Default::default()
+        };
+        assert!(p.validate().is_err(), "margin above warning must fail");
+
+        // The same margin is fine when below both the warning threshold and the
+        // quota threshold.
+        let p = Policy {
+            rearm_margin_percent: 4,
+            ..Default::default()
+        };
+        assert!(p.validate().is_ok());
+
+        // A margin below the pool warning but at/above the quota is refused.
+        let p = Policy {
+            quota_percent: 5,
+            rearm_margin_percent: 5,
+            ..Default::default()
+        };
+        assert!(p.validate().is_err(), "margin at quota must fail");
+    }
+
+    #[test]
     fn capacity_alerts_once_at_the_highest_crossed_threshold() {
         let limits = [80, 90, 95];
         // Below every threshold: nothing.
@@ -511,6 +579,22 @@ mod tests {
         let step = capacity_step(70.0, limits, 2, 5);
         assert_eq!(step.alert, None);
         assert_eq!(step.latched, CapacityLevel::None);
+    }
+
+    #[test]
+    fn cancelled_and_paused_scrubs_are_not_errors() {
+        // A cancelled scrub has no error count and is not "in progress"; it
+        // must not be reported as a scrub error.
+        assert!(scrub_error_detail("scrub canceled on Sun Jan  4 01:00:00 2026").is_none());
+        assert!(scrub_error_detail("scrub cancelled on Sun Jan  4 01:00:00 2026").is_none());
+        assert!(
+            scrub_error_detail("scrub paused at 12.5% done on Sun Jan  4 01:00:00 2026").is_none()
+        );
+        // A finished scrub with real errors still reports.
+        assert!(scrub_error_detail(
+            "scrub repaired 4K in 00:10:00 with 3 errors on Mon Jan  5 02:00:00 2026"
+        )
+        .is_some());
     }
 
     #[test]
@@ -621,6 +705,41 @@ mod tests {
             })
             .is_err());
         assert_eq!(store.policy(), before);
+    }
+
+    #[test]
+    fn a_failed_save_still_updates_the_in_memory_latch() {
+        // A path inside a directory that cannot be created makes the save fail.
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let path = blocked.join("alert-policy.json");
+        let store = Store::new(path.to_str().unwrap());
+
+        // The write fails, but the latch must still hold so the health tick does
+        // not re-alert the same condition every minute.
+        assert!(store
+            .set_capacity("pool:tank", CapacityLevel::Critical)
+            .is_err());
+        assert_eq!(
+            store.fired().capacity.get("pool:tank").copied(),
+            Some(2),
+            "the in-memory latch must survive an unwritable state volume"
+        );
+        assert!(store.set_quota("dataset:tank/media", true).is_err());
+        assert_eq!(
+            store.fired().quota.get("dataset:tank/media").copied(),
+            Some(true)
+        );
+        assert!(store.set_scrub("pool:tank", Some("3 errors")).is_err());
+        assert_eq!(
+            store.fired().scrub.get("pool:tank").map(String::as_str),
+            Some("3 errors")
+        );
+        // The reload from an unwritable path yields an empty state, proving the
+        // latch lives only in memory (and the caller logged the failed save).
+        let reloaded = Store::new(path.to_str().unwrap());
+        assert!(!reloaded.fired().capacity.contains_key("pool:tank"));
     }
 
     #[test]

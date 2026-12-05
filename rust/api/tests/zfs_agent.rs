@@ -722,6 +722,55 @@ async fn scrub_schedule_resolves_a_finished_scrub_from_the_scan_field() {
 }
 
 #[tokio::test]
+async fn scrub_schedule_does_not_alert_job_failure_for_data_errors() {
+    // A scheduled scrub that finishes with data errors is reported once by the
+    // health watcher's `scrub_error` (FR-ALT-12). The schedule must record the
+    // failed outcome for the pool page but must not also emit `job_failure`
+    // (FR-ALT-13), so one dirty scrub produces one alert.
+    let dirty = "scrub repaired 4K in 00:10:00 with 3 errors on Mon Jan  5 02:00:00 2026";
+    let base = spawn_mock(MockAgent {
+        default: (
+            200,
+            json!({
+                "name": "tank",
+                "state": "ONLINE",
+                "scan": dirty,
+                "errors": "3 errors",
+                "config": [],
+                "ioStats": {}
+            }),
+        ),
+        pools: None,
+    })
+    .await;
+    let state = state_with_agent(&base);
+    let now = chrono::Utc::now();
+    let mut entry = scrub_schedule("scrubdirty", now + chrono::Duration::hours(1));
+    entry.last_result = "started".to_string();
+    state.storage_schedules.put(entry).unwrap();
+
+    run_due_schedules(&state, now).await;
+
+    let saved = state.storage_schedules.get("scrubdirty").unwrap();
+    assert_eq!(saved.last_result, "failed", "the pool page still shows it");
+    assert_eq!(saved.last_error, dirty);
+    // The health watcher owns the single alert for this same scan line.
+    assert_eq!(
+        naslos_api::health_watch::scrub_step(dirty, None)
+            .alert
+            .as_deref(),
+        Some(dirty),
+        "scrub_error must still fire exactly once"
+    );
+    // And the schedule's classification never flags a job failure.
+    assert!(
+        !naslos_api::server::storage_schedules::scrub_completion(dirty)
+            .expect("finished")
+            .job_failure
+    );
+}
+
+#[tokio::test]
 async fn scrub_schedule_does_not_restart_a_running_scrub() {
     let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = posts.clone();

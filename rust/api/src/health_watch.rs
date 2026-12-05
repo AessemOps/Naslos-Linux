@@ -221,9 +221,29 @@ pub fn capacity_evaluation(
     (alerts, next)
 }
 
-/// The effective quota for a dataset: `quota` if set, else `refquota`.
-fn dataset_quota(dataset: &Dataset) -> Option<u64> {
-    dataset.quota_bytes.or(dataset.refquota_bytes)
+/// The dataset's own referenced bytes, excluding snapshots and children. Older
+/// agents omit `referencedBytes`; on such a payload the snapshot-inclusive
+/// `used` is the only value available, so it is used as a conservative
+/// fallback for the refquota comparison.
+fn dataset_referenced(dataset: &Dataset) -> u64 {
+    if dataset.referenced_bytes > 0 {
+        dataset.referenced_bytes as u64
+    } else {
+        dataset.used_bytes.max(0) as u64
+    }
+}
+
+/// The effective quota for a dataset and the bytes it is measured against:
+/// `quota` compares against `used` (which includes snapshots and children),
+/// while `refquota` compares against the dataset's own `referenced` bytes
+/// (FR-ALT-11). A `quota` wins when both are set, matching ZFS enforcement.
+fn dataset_quota(dataset: &Dataset) -> Option<(u64, u64)> {
+    if let Some(quota) = dataset.quota_bytes {
+        return Some((dataset.used_bytes.max(0) as u64, quota));
+    }
+    dataset
+        .refquota_bytes
+        .map(|refquota| (dataset_referenced(dataset), refquota))
 }
 
 /// Evaluate dataset near-full quotas, returning alerts and the fired state.
@@ -245,10 +265,8 @@ pub fn quota_evaluation(
     });
     for dataset in datasets {
         let key = format!("dataset:{}", dataset.name);
-        // A zero/absent used-bytes from an older agent cannot be evaluated.
-        let used = dataset.used_bytes.max(0) as u64;
         match dataset_quota(dataset) {
-            Some(quota) => {
+            Some((used, quota)) => {
                 let was_fired = next.quota.get(&key).copied().unwrap_or(false);
                 let step = quota_step(
                     used,
@@ -472,18 +490,24 @@ async fn evaluate_capacity(state: &AppState, pools: &[Pool]) {
     let policy = state.alert_policy.policy();
     let (alerts, next) = capacity_evaluation(pools, &policy, &state.alert_policy.fired());
     // Persist the latches before sending, so a crash between the two does not
-    // re-alert on the next tick.
+    // re-alert on the next tick. A failed write is logged, not discarded: the
+    // in-memory latch still holds, so the next tick does not re-alert.
     let current = state.alert_policy.fired();
     for (key, level) in &next.capacity {
         if current.capacity.get(key) != Some(level) {
-            let _ = state
+            if let Err(e) = state
                 .alert_policy
-                .set_capacity(key, CapacityLevel::from_u8(*level));
+                .set_capacity(key, CapacityLevel::from_u8(*level))
+            {
+                tracing::warn!("could not persist the capacity latch for {key}: {e}");
+            }
         }
     }
     for key in current.capacity.keys() {
         if !next.capacity.contains_key(key) {
-            let _ = state.alert_policy.clear_capacity(key);
+            if let Err(e) = state.alert_policy.clear_capacity(key) {
+                tracing::warn!("could not clear the capacity latch for {key}: {e}");
+            }
         }
     }
     for alert in alerts {
@@ -507,7 +531,9 @@ async fn evaluate_scrubs(state: &AppState, pools: &[Pool]) {
         let previous = state.alert_policy.fired().scrub.get(&key).cloned();
         let step = scrub_step(&health.scan, previous.as_deref());
         if step.stored.as_deref() != previous.as_deref() {
-            let _ = state.alert_policy.set_scrub(&key, step.stored.as_deref());
+            if let Err(e) = state.alert_policy.set_scrub(&key, step.stored.as_deref()) {
+                tracing::warn!("could not persist the scrub latch for {key}: {e}");
+            }
         }
         if let Some(detail) = step.alert {
             send(
@@ -541,12 +567,16 @@ async fn evaluate_quotas(state: &AppState) {
     let current = state.alert_policy.fired();
     for key in next.quota.keys() {
         if !current.quota.get(key).copied().unwrap_or(false) {
-            let _ = state.alert_policy.set_quota(key, true);
+            if let Err(e) = state.alert_policy.set_quota(key, true) {
+                tracing::warn!("could not persist the quota latch for {key}: {e}");
+            }
         }
     }
     for key in current.quota.keys() {
         if !next.quota.contains_key(key) {
-            let _ = state.alert_policy.set_quota(key, false);
+            if let Err(e) = state.alert_policy.set_quota(key, false) {
+                tracing::warn!("could not clear the quota latch for {key}: {e}");
+            }
         }
     }
     for alert in alerts {
@@ -682,6 +712,30 @@ mod tests {
         let mut ds = dataset("tank/media", 950, None);
         ds.refquota_bytes = Some(1000);
         let (alerts, _) = quota_evaluation(&[ds], &policy, &FiredState::default());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].event, EVENT_QUOTA);
+    }
+
+    #[test]
+    fn refquota_compares_referenced_bytes_not_snapshot_inclusive_used() {
+        // 1 TiB refquota, 10 GiB of live data, 85 GiB of snapshots: `used` is
+        // ~95 GiB of 1 TiB (<10 %), so the refquota branch must use
+        // `referenced_bytes`, not the snapshot-inclusive `used`.
+        let policy = Policy::default();
+        let mut ds = dataset("tank/media", 89 * (1 << 30), None);
+        ds.referenced_bytes = 10 * (1 << 30);
+        ds.refquota_bytes = Some(1 << 40);
+        let (alerts, _) = quota_evaluation(&[ds.clone()], &policy, &FiredState::default());
+        assert!(
+            alerts.is_empty(),
+            "snapshot space must not count for a refquota"
+        );
+
+        // Live data itself near the refquota does alert.
+        let mut full = ds;
+        full.referenced_bytes = 950 * (1 << 30);
+        full.used_bytes = 950 * (1 << 30);
+        let (alerts, _) = quota_evaluation(&[full], &policy, &FiredState::default());
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].event, EVENT_QUOTA);
     }
