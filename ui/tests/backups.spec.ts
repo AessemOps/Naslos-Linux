@@ -234,3 +234,26 @@ test('restore from the page requires typing the destination dataset', async ({ p
   await card.getByRole('button', { name: 'Restore' }).click();
   await expect(page.getByText(/Type the destination dataset name to confirm/)).toBeVisible();
 });
+
+test('receive settings are API-owned and reflected on the page', async ({ page, request }) => {
+  // D1: receive enablement lives in the API's node settings, not Helm. Reading
+  // it must not mutate the live node, so this test only cross-checks the panel
+  // against GET /api/system/settings.
+  const res = await request.get('/api/system/settings');
+  expect(res.ok(), await res.text()).toBeTruthy();
+  const settings = await res.json();
+  expect(settings.schemaVersion).toBeGreaterThanOrEqual(1);
+  expect(settings.buddy).toHaveProperty('receiveEnabled');
+  expect(settings.buddy).toHaveProperty('receiveDataset');
+
+  await page.goto('/backups');
+  await expect(page.getByRole('heading', { name: 'Receive settings' })).toBeVisible({
+    timeout: 10_000
+  });
+  const toggle = page.getByRole('checkbox', { name: /Enable Buddy receive/ });
+  if (settings.buddy.receiveEnabled) {
+    await expect(toggle).toBeChecked();
+  } else {
+    await expect(toggle).not.toBeChecked();
+  }
+});

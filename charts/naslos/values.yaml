@@ -38,6 +38,8 @@ api:
     digest: ""
     pullPolicy: IfNotPresent
   replicas: 1
+  # API-owned node settings (D1): versioned JSON on the state volume.
+  nodeSettingsFile: /var/lib/naslos/node-settings.json
   service:
     type: ClusterIP
     port: 8080
@@ -1285,23 +1287,29 @@ cloud:
 # incremental ZFS backups to this one. Everything arrives already encrypted with
 # a key only the sender holds, so this instance stores bytes it cannot read.
 buddy:
-  # Serve /api/buddy/v1/* on this instance. Peers reach it the same way the UI
-  # does: through the ingress, via /api/buddy/v1/ (Authelia bypasses that prefix;
-  # peers authenticate with their own keys). Enabling it needs receiveHostPath,
-  # so leave this off until the dataset exists.
+  # Receiver plumbing is ALWAYS rendered; whether Buddy receive is on and which
+  # dataset it uses is API-owned state (GET/PUT /api/system/settings), stored in
+  # node-settings.json on the state volume. A web upgrade rebuilds only the
+  # eight installer keys and never touches that file (D1).
+  #
+  # `enabled` and `receiveHostPath` are MIGRATION SEED ONLY: the API reads them
+  # on its first start (when node-settings.json does not exist) and then ignores
+  # them forever. Leave them for a fresh install; set them only to migrate a
+  # node that used to enable receive through Helm. `enabled` also still gates the
+  # sender-side KEK Secret (receiving does not need a key).
   enabled: false
+  receiveHostPath: ""
   # Name this instance reports to peers ("naslos-a", "backup-nas"). Display
   # only: signed requests are bound to a per-instance random audience, so two
   # receivers may share a name. Set a distinct one for readable peer lists.
   name: naslos
-  # Host path of the dataset that stores received chunks. Create it first:
-  #   zfs create naslos-pool/naslos-buddy
-  # On the VM layout that is /var/mnt/naslos-pool/naslos-buddy. It is mounted
-  # read-write into the API because that is the one thing a receiver may write,
-  # and only ciphertext can ever land there.
-  receiveHostPath: ""
-  # Where the chunks are mounted inside the API pod.
-  receivePath: /var/lib/naslos/buddy
+  # Fixed host path mounted read-write into the API so a dataset chosen at
+  # runtime can be reached without a pod-spec change. The API validates the
+  # dataset's mountpoint through the agent and enforces the subpath in code;
+  # it never writes outside the selected dataset. `poolsMountPath` is the mount
+  # point inside the pod (keep the two in sync with NASLOS_BUDDY_* env).
+  poolsHostPath: /var/mnt
+  poolsMountPath: /pools
   # The authorized-keys registry, kept with the other Naslos state files.
   peersFile: /var/lib/naslos/buddy-peers.json
   # Scheduled backups (docs/buddy-backup.md): where the schedule entries live and

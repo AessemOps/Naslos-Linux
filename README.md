@@ -76,6 +76,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   scheduled fan-out to several destinations, and an optional LAN/private
   endpoint allowlist. The bucket never holds plaintext or a dataset key (see
   [docs/cloud-backup.md](docs/cloud-backup.md)).
+- **Buddy backup.** Push encrypted, zero-knowledge backups to another Naslos
+  node. The receive dataset is chosen in the UI and validated through the
+  agent; receive settings are API-owned and survive a web upgrade (see
+  [docs/buddy-backup.md](docs/buddy-backup.md)).
 - **Disk health.** Per-disk SMART (read-only, standby-safe) plus ZFS vdev state
   and error counters, with temperature and wear threshold alerts.
 - **Per-user and per-group quotas.** Limit how much a directory user or group

@@ -409,11 +409,23 @@ networkPolicy.nfsClientCIDR
 `rust/api/src/upgrade/overrides.rs` is unit-tested against a merged-values
 fixture; keep this list and `helm.Overrides` identical.
 
+**Keys outside this list are API-owned, not installer-owned.** A web upgrade
+renders `values.yaml` + `values-installer.yaml` from the new pack, so any
+runtime toggle stored in Helm (Buddy receive today; UPS, DR and system settings
+later) is reset to the pack's default. Such toggles MUST live in the API's
+versioned node-settings store on the state volume (`/var/lib/naslos/node-settings.json`,
+`GET|PUT /api/system/settings`) and the chart MUST always render the capability.
+A node-settings file survives the upgrade untouched; the API seeds it from the
+chart-rendered legacy values only when the file does not exist yet. The eight
+keys above are therefore the only Helm-owned state, and `KEYS`/`Overrides` MUST
+NOT grow to carry an API-owned setting.
+
 ### 7.7 API surface
 
 | Route | Methods | Notes |
 | --- | --- | --- |
 | `/api/system/version` | GET | running Naslos/chart/Talos/Kubernetes, release pins, profile, `upgradable` |
+| `/api/system/settings` | GET, PUT | API-owned node settings (D1); admin-only, audited; survives a web upgrade |
 | `/api/system/updates` | GET | cached check, candidate, stepping decision, notes URL |
 | `/api/system/updates/check` | POST | run a check now (admin) |
 | `/api/system/operations` | POST | `{op, version?}` → `202 {operationId}`; `409` lock/job conflict; `412` precondition |

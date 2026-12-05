@@ -378,7 +378,7 @@ check_build_integrity() {
   [ -f "$root/.gitleaks-history.toml" ] || ok=0
   grep -q -- '--config .gitleaks-history.toml' "$root/.github/workflows/ci.yml" || ok=0
   grep -q 'privilegedConfirmed' "$root/rust/api/src/server/apps.rs" || ok=0
-  grep -q 'BUDDY_RECEIVE_PATH' "$root/rust/api/src/state.rs" || ok=0
+  grep -q 'node_settings' "$root/rust/api/src/state.rs" || ok=0
   grep -q 'health_watch::run' "$root/rust/api/src/main.rs" || ok=0
   grep -q 'refresh_all().await' "$root/rust/api/src/main.rs" || ok=0
   grep -q 'overlaps_buddy' "$root/rust/api/src/server/dataset_registry.rs" || ok=0

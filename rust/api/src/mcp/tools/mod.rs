@@ -1529,7 +1529,9 @@ mod tests {
         receiver.enroll_token = String::new();
 
         let mut state = AppState::for_test("test-secret");
-        state.buddy = Some(Arc::new(receiver));
+        state.buddy = std::sync::Arc::new(crate::server::buddy::BuddyManager::new(Some(Arc::new(
+            receiver,
+        ))));
         // Let buddy_send/buddy_restore get past their agent check; the
         // identity file below is still absent, so they stop before any I/O.
         state.agent = Some(Arc::new(

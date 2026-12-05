@@ -42,7 +42,7 @@ fn is_false(v: &bool) -> bool {
 /// A dataset registry backed by one JSON file.
 pub struct Registry {
     path: String,
-    buddy_host_path: String,
+    buddy_host_path: Mutex<String>,
     inner: Mutex<BTreeMap<String, ManagedDataset>>,
     /// Whether the persisted registry was read and validated successfully. A
     /// missing file is a valid empty registry (fresh install); an unreadable
@@ -57,7 +57,7 @@ impl Registry {
     pub fn new(path: &str, buddy_host_path: &str) -> Self {
         let mut registry = Self {
             path: path.to_string(),
-            buddy_host_path: buddy_host_path.to_string(),
+            buddy_host_path: Mutex::new(buddy_host_path.to_string()),
             inner: Mutex::new(BTreeMap::new()),
             // An empty path is an in-memory test registry, not a failed load.
             loaded: path.is_empty(),
@@ -74,6 +74,16 @@ impl Registry {
     /// Whether the persisted registry was read successfully.
     pub fn loaded(&self) -> bool {
         self.loaded
+    }
+
+    /// Update the Buddy receive host path used by the overlap guard. The API
+    /// calls this when the receive dataset changes.
+    pub fn set_buddy_host_path(&self, path: &str) {
+        *self.buddy_host_path.lock().unwrap() = path.to_string();
+    }
+
+    fn buddy_path(&self) -> String {
+        self.buddy_host_path.lock().unwrap().clone()
     }
 
     pub fn load_error(&self) -> Option<String> {
@@ -131,8 +141,9 @@ impl Registry {
         // destroy. Build a candidate map and publish it only when every record
         // passes.
         let mut candidate = BTreeMap::new();
+        let buddy_path = self.buddy_path();
         for ds in list {
-            if let Err(e) = validate(&ds, &self.buddy_host_path) {
+            if let Err(e) = validate(&ds, &buddy_path) {
                 let message = format!(
                     "dataset registry {} contains an invalid record ({:?}): {e}; repair it or replace it with a valid registry before changing datasets",
                     self.path, ds.name
@@ -161,7 +172,7 @@ impl Registry {
         let mut ds = ds.clone();
         ds.attached_to.clear();
         ds.host_path = normalize_host_path(&ds.host_path)?;
-        validate(&ds, &self.buddy_host_path)?;
+        validate(&ds, &self.buddy_path())?;
         Ok(ds)
     }
 

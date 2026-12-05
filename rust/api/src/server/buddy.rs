@@ -76,9 +76,250 @@ impl Receiver {
     }
 }
 
-/// Build the signing audience for this receiver instance. The receiver has no
-/// mandatory keypair of its own, so use a per-process random id rather than the
-/// non-unique display name (R-017). The name is kept as a readable prefix.
+/// A root that never exists, so the emergency receiver used in the tiny window
+/// between a settings change and an in-flight request cannot write anywhere.
+const DISABLED_STORE_ROOT: &str = "/naslos-buddy-disabled";
+
+/// The live receiver, replaceable at runtime when the API-owned node settings
+/// change. `None` means Buddy receive is not configured; the public peer routes
+/// answer 503 until it is.
+#[derive(Default)]
+pub struct BuddyManager {
+    inner: std::sync::RwLock<Option<Arc<Receiver>>>,
+}
+
+impl BuddyManager {
+    pub fn new(receiver: Option<Arc<Receiver>>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(receiver),
+        }
+    }
+
+    pub fn current(&self) -> Option<Arc<Receiver>> {
+        self.inner.read().unwrap().clone()
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.inner.read().unwrap().is_some()
+    }
+
+    /// Replace the receiver. In-flight requests keep their `Arc` to the old
+    /// one, so a settings change never splits a chunk between two stores.
+    pub fn set(&self, receiver: Option<Arc<Receiver>>) {
+        *self.inner.write().unwrap() = receiver;
+    }
+}
+
+/// Build a receiver from the environment and, when configured, a store root.
+///
+/// The receiver object exists even when Buddy receive is off so the chart can
+/// always render the plumbing; the manager decides whether peers are served.
+pub fn receiver_from_env(root: Option<&str>) -> Arc<Receiver> {
+    use crate::buddy::{auth::Authenticator, peers::PeerStore};
+    let peers_path = std::env::var("BUDDY_PEERS")
+        .unwrap_or_else(|_| "/var/lib/naslos/buddy-peers.json".to_string());
+    let peers = Arc::new(PeerStore::new(&peers_path));
+    if let Err(e) = peers.load() {
+        tracing::warn!("could not load buddy peers: {e}");
+    }
+    let store = Arc::new(Store::new(root.unwrap_or(DISABLED_STORE_ROOT)));
+    let auth = Arc::new(Authenticator::new(peers.clone()));
+    if let Some(root) = root.filter(|root| !root.trim().is_empty()) {
+        auth.persist_nonces(root);
+    }
+    let name = std::env::var("BUDDY_NAME").unwrap_or_else(|_| "naslos".to_string());
+    let mut receiver = Receiver::new(store, peers, auth, &name);
+    receiver.enroll_token = std::env::var("BUDDY_ENROLL_TOKEN").unwrap_or_default();
+    receiver.enroll_open = std::env::var("BUDDY_ENROLL_OPEN")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    receiver.default_quota_bytes = std::env::var("BUDDY_DEFAULT_QUOTA_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    Arc::new(receiver)
+}
+
+/// The emergency receiver for a request that passed the configured middleware
+/// and then raced a disable. It points at a nonexistent path, so it answers
+/// errors instead of writing to a real directory.
+fn emergency_receiver() -> Arc<Receiver> {
+    receiver_from_env(None)
+}
+
+/// Route middleware for the public peer routes: 503 until a receive dataset is
+/// configured (matches the historical disabled shape).
+pub async fn require_configured(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.buddy.is_configured() {
+        return disabled_response();
+    }
+    next.run(request).await
+}
+
+/// `503` for every peer route while receive is not configured.
+pub fn disabled_response() -> Response {
+    crate::json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({ "error": "Buddy Backup is disabled on this instance" }),
+    )
+}
+
+/// Validate and apply a receive setting through the agent, then swap the live
+/// receiver. Shared by `PUT /api/system/settings` and the startup reconciler.
+pub async fn apply_receive_setting(
+    state: &AppState,
+    enabled: bool,
+    dataset: &str,
+) -> Result<crate::node_settings::BuddySettings, (StatusCode, String)> {
+    state
+        .node_settings
+        .require_loaded()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let settings = &state.node_settings;
+
+    if !enabled {
+        // Keep the chosen dataset so re-enabling does not lose it, but never
+        // serve peers while disabled. The dataset stays reserved against the
+        // app-registry overlap guard.
+        let mut buddy = settings.buddy();
+        buddy.receive_enabled = false;
+        settings
+            .update_buddy(buddy)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        state.buddy.set(None);
+        return Ok(settings.buddy());
+    }
+
+    let dataset = dataset.trim();
+    if dataset.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "receiveDataset is required when receive is enabled".to_string(),
+        ));
+    }
+    let Some(agent) = state.agent.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the agent is unavailable; cannot validate the receive dataset".to_string(),
+        ));
+    };
+    let prepared = agent.prepare_buddy_store(dataset).await.map_err(|e| {
+        let status = if e.status == 0 || e.status >= 500 {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, e.message)
+    })?;
+    let Some(path) = crate::node_settings::map_rooted(
+        &prepared.mountpoint,
+        settings.host_root(),
+        settings.mount_root(),
+    ) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "dataset {} is mounted at {} which is outside the pools root {}",
+                prepared.dataset,
+                prepared.mountpoint,
+                settings.host_root()
+            ),
+        ));
+    };
+    // The agent validated and chowned the dataset root. The fixed pools mount
+    // must actually expose it: if the parent mount or the dataset path is not
+    // visible, refuse instead of writing into the container's overlay (the
+    // mount-propagation trap) so a bad mount is reported, not hidden.
+    if !std::path::Path::new(settings.mount_root()).is_dir() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "the pools mount {} is not present; cannot reach the receive dataset",
+                settings.mount_root()
+            ),
+        ));
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "the receive dataset {} is not visible at {path} yet; it may be mid-mount",
+                prepared.dataset
+            ),
+        ));
+    }
+    // Fail at save time rather than on the first peer push when the API cannot
+    // actually write into the (already chowned) dataset root.
+    let probe = std::path::Path::new(&path).join(".naslos-write-probe");
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(e) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("cannot write into the receive store at {path}: {e}"),
+            ));
+        }
+    }
+
+    let buddy = crate::node_settings::BuddySettings {
+        receive_enabled: true,
+        receive_dataset: prepared.dataset,
+        receive_host_path: prepared.mountpoint,
+        receive_path: path,
+    };
+    settings
+        .update_buddy(buddy.clone())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state
+        .datasets_registry
+        .set_buddy_host_path(&buddy.receive_host_path);
+    state
+        .buddy
+        .set(Some(receiver_from_env(Some(&buddy.receive_path))));
+    Ok(buddy)
+}
+
+/// Keep a seeded (or previously configured) receive alive after a restart:
+/// revalidate through the agent and rebuild the receiver with the live
+/// mountpoint. A failure leaves receive off (503) but keeps the saved setting
+/// so the UI can show what is wrong.
+pub async fn reconcile_startup(state: Arc<AppState>) {
+    let buddy = state.node_settings.buddy();
+    if !buddy.receive_enabled {
+        return;
+    }
+    // The API pod can start before the agent DaemonSet is ready (or before a
+    // dataset mount has propagated). Retry a transient unavailability for about
+    // a minute; a validation failure (bad/locked dataset) is not retried.
+    for attempt in 0..30 {
+        match apply_receive_setting(&state, true, &buddy.receive_dataset).await {
+            Ok(applied) => {
+                tracing::info!(
+                    "buddy receive reconciled at {} ({})",
+                    applied.receive_path,
+                    applied.receive_dataset
+                );
+                return;
+            }
+            Err((StatusCode::SERVICE_UNAVAILABLE, e)) if attempt < 29 => {
+                tracing::warn!("buddy receive is waiting for the agent: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err((_, e)) => {
+                tracing::warn!("buddy receive is configured but unavailable: {e}");
+                state.buddy.set(None);
+                return;
+            }
+        }
+    }
+}
+
 fn instance_audience(name: &str) -> String {
     let name = match name.trim() {
         "" => "receiver",
@@ -1037,10 +1278,11 @@ impl std::ops::Deref for BuddyState {
 impl axum::extract::FromRef<Arc<AppState>> for BuddyState {
     fn from_ref(state: &Arc<AppState>) -> Self {
         BuddyState {
-            receiver: state
-                .buddy
-                .clone()
-                .expect("buddy routes are only mounted when the receiver is configured"),
+            // The route middleware has already answered 503 when no receiver is
+            // configured. This fallback only covers the tiny window where a
+            // settings change disables receive after the middleware ran; it
+            // points at a nonexistent path so it can never write.
+            receiver: state.buddy.current().unwrap_or_else(emergency_receiver),
             app: Some(state.clone()),
         }
     }

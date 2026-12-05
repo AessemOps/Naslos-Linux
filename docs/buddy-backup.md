@@ -40,7 +40,8 @@ A receiver is trusted with *availability*, never with *confidentiality* or
 Two receiver flavours speak the identical protocol:
 
 1. **A Naslos instance** — the receive API is mounted at `/api/buddy/v1/` and the
-   chunks land in a ZFS dataset you nominate (chart value `buddy.receiveHostPath`).
+   chunks land in a ZFS dataset you choose in the UI (API-owned node settings,
+   `PUT /api/system/settings`; not a Helm value).
 2. **The standalone container** — `naslos-buddy-receiver`, two volumes (`/data` for
    chunks, `/config` for authorized keys), no ZFS, no Kubernetes, no database.
    Built from `rust/api/Dockerfile.receiver` (Rust).
@@ -408,15 +409,51 @@ signed backup (PF-H3 / SEC-2026-C3).
 zpool list                                   # e.g. pool "test"
 zfs create test/naslos-buddy                 # -> /var/mnt/test/naslos-buddy
 
-# 1b. The dataset ownership is fixed automatically: the API deployment runs a
-#     short init container (root, reusing the OpenLDAP image because the API image
-#     is distroless) that chowns the dataset root to 65532:65532. It only touches
-#     the root - the per-key trees inside are created by the API itself - and it
-#     skips the work when the ownership is already right.
-#     If it cannot (a read-only mount, for instance) the pod fails with the same
-#     message you would otherwise get on the first push, so this is the manual
-#     fallback:
+# 1b. The dataset ownership is fixed automatically: when you enable receive in
+#     the UI (or PUT /api/system/settings), the API asks the agent to validate
+#     the dataset and chown its root to 65532:65532 (the API user). The API then
+#     proves it can write into the dataset before saving the setting, so a
+#     permission problem surfaces at save time instead of the first push.
+#     If the agent cannot chown (a read-only mount, for instance), the save is
+#     refused with that message; the manual fallback is:
 # chown 65532:65532 /var/mnt/test/naslos-buddy
+
+
+## Receiver dataset: API-owned setting and the fixed pools mount
+
+**Decision (D1):** the receive toggle and dataset are API-owned state, not Helm
+values. The chart always renders the receiver plumbing; the API reads
+`node-settings.json`, seeds it once from the legacy `buddy.enabled` /
+`buddy.receiveHostPath` values, and then ignores Helm. This is what makes a
+UI-enabled receiver survive a web upgrade: the installer override rebuild only
+keeps the eight installer keys, so anything stored in Helm is reset on upgrade.
+
+**HostPath mechanism (chosen: fixed parent mount + code-enforced subpath).** A
+dataset selected at runtime cannot be added as a new `hostPath` volume without a
+pod-spec change, and mutating the Deployment from the API is a live patch
+(gotcha #15). Instead the chart mounts the ZFS pools root once, read-write, at
+`buddy.poolsHostPath` → `buddy.poolsMountPath` (`/var/mnt` → `/pools`) with
+`mountPropagation: HostToContainer`, so datasets mounted after the pod starts
+are visible. The read-only `/var/mnt` share-validation mount is kept separate.
+
+The API never accepts a client-supplied host path:
+
+1. `PUT /api/system/settings` sends only a dataset name to the agent.
+2. The agent requires the dataset to exist, be mounted in the node's mount
+   namespace, be unencrypted, and be a child of `/var/mnt`; it chowns the
+   dataset root to the API user (65532) and returns the host mountpoint.
+3. The API maps that mountpoint under `/pools` (`tank/naslos-buddy` →
+   `/pools/tank/naslos-buddy`) and rejects `..`, absolute components or any
+   path outside the root (`rust/api/src/node_settings.rs`).
+
+Why not stream through the agent? The receiver store is a mature filesystem
+implementation (resume, prune, per-key quotas, atomic manifest publish); routing
+every 1 MiB chunk through the agent would add a new streaming RPC and a second
+data path to secure, for no isolation the ownership+subpath checks do not
+already provide. Why not patch the pod? It would be a live fix that a fresh
+install cannot reproduce. The trade-off (the API process can read the pools
+mount) is bounded by running as 65532, writing only ciphertext, and only into a
+dataset root the agent handed to that uid.
 
 # 1c. Make sure the dataset is mounted *in the host's mount namespace*, or the
 #     API's hostPath will bind the parent dataset's directory instead and your
@@ -435,14 +472,14 @@ zfs create test/naslos-buddy                 # -> /var/mnt/test/naslos-buddy
 #     not mounted on the host yet: fix that before enabling Buddy Backup, then
 #     restart the API deployment so its bind mount picks the dataset up.
 
-# 2. Enable the receive side. buddy.receiveHostPath is required when enabled: the
-#    chart refuses to render without it rather than quietly filling the config
-#    volume with backups.
-helm upgrade --install naslos charts/naslos -n naslos \
-  -f charts/naslos/values.yaml -f charts/naslos/values-vm.yaml \
-  --set buddy.enabled=true \
-  --set buddy.receiveHostPath=/var/mnt/test/naslos-buddy \
-  --set buddy.name=naslos-b
+# 2. Enable the receive side in the UI (System -> Backups -> Receive settings) or
+#    with the settings API. The chart always renders the receiver plumbing; the
+#    API owns "enabled" and the dataset, so a web upgrade cannot reset it (D1).
+#    The API validates the dataset through the agent (exists, mounted,
+#    unencrypted) and answers 503 until it is configured.
+curl -sk https://naslos.local/api/system/settings \
+  -H 'Content-Type: application/json' \
+  --data '{"buddy":{"receiveEnabled":true,"receiveDataset":"test/naslos-buddy"}}'
 
 Receiver mutations — enroll, chunk upload, manifest publish and prune — are
 written to the audit log with the peer's key fingerprint as the actor. While the
@@ -766,12 +803,13 @@ error instead of writing damaged data. The Rust buddy suite in
   fails the enrollment fails, and a peer name cannot be re-keyed without an
   explicit revoke, so a leaked token cannot substitute a key after a restart. A
   peer's self-declared quota is capped by `BUDDY_DEFAULT_QUOTA_BYTES`.
-- **The receiver exists only when configured.** `BUDDY_RECEIVE_PATH` unset means
-  no receiver and no backing directory (the chart sets it only with
-  `buddy.enabled=true`); there is no fallback to the state/config volume.
-  The peer routes are mounted only when a receiver exists: a disabled instance
-  answers `/api/buddy/v1/*` with `503 Service Unavailable` (it used to panic
-  the API process on the first request; AUD-2611-T6-1).
+- **The receiver exists only when configured.** Buddy receive is API-owned
+  (D1): the setting lives in `node-settings.json` on the state volume, not in
+  Helm. There is no fallback to the state/config volume for chunks. The peer
+  routes are always mounted but answer `/api/buddy/v1/*` with `503 Service
+  Unavailable` until a dataset is configured (it used to panic the API process
+  on the first request; AUD-2611-T6-1). Enabling/disabling takes effect without
+  a restart and survives a web upgrade.
 - **tar payloads lose symlinks, devices and xattrs** in v1, and only regular files
   and directories are archived. For filesystems that need all of it, send a ZFS
   stream (`--kind zfs-send`), which preserves everything by construction.
@@ -786,7 +824,7 @@ error instead of writing damaged data. The Rust buddy suite in
 | `unknown key SHA256:…` | The sending key is not authorized on the receiver. `buddyctl enroll … --token …`, or authorize the public key from `buddyctl identity`. |
 | `this request was already used (nonce replay)` | Two identical signed requests: a proxy retrying a request is the usual cause. Signatures are single-use by design. |
 | 413 on a chunk, or `client_max_body_size` in a proxy log | A proxy in front limits the body. The UI's nginx needs the `/api/buddy/` location (it is in `ui/nginx.conf`). |
-| `mkdir /var/lib/naslos/buddy/SHA256_…: permission denied` | The receive dataset is not writable by the API's user. The API runs as uid 65532 and the `fix-receive-dataset-ownership` init container normally handles this; if it could not, `chown 65532:65532 /var/mnt/<pool>/naslos-buddy` on the node (hostPath volumes ignore `fsGroup`). |
+| `mkdir …/SHA256_…: permission denied` or a save that reports it cannot write into the receive store | The receive dataset is not writable by the API's user. The API runs as uid 65532 and the agent chowns the dataset root when you enable receive; if that failed (a read-only mount, for instance) the save is refused with the reason, and the fallback is `chown 65532:65532 /var/mnt/<pool>/naslos-buddy` on the node then save again (hostPath volumes ignore `fsGroup`). |
 | Backups work but the dataset's `USED` stays ~0 while the pool's grows | The dataset is not mounted in the host namespace, so the API bind-mounted the parent dataset's directory. On Talos a `zfs create` from inside a pod mounts only in that pod's namespace (`mountPropagation: HostToContainer` is one-way), and writes through the mountpoint land on the **parent** dataset instead. Detect it with `df -h` from a fresh pod on the mount path: it must name `<pool>/naslos-buddy`, not the pool. Workarounds: reboot the node (the ZFS extension runs `zfs mount -a` at boot), or populate the dataset with `zfs receive` instead of writing through its mountpoint. |
 | `the send stream ended early (N of at least M bytes)` | The node's `zfs send` died mid-stream, so nothing was published. Retry the same send: it continues the same chain and the buddy skips the chunks it already has. Note the dry-run estimate is close but not exact (measured: +232 B on a 44 KB full send, +9.7 KB on a 53 MB full send, −120 KB on a 57 MB incremental), so the allowance is 0.5 % with a 16 KiB floor; a send truncated further is refused before publish (SEC-2026-C4). |
 | `quota exceeded: … bytes are already stored for this key` | The receiver's quota for this key is full. Prune, or raise `QuotaBytes` on the peer entry. |

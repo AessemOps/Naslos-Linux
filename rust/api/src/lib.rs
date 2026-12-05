@@ -33,6 +33,7 @@ pub mod logsafe;
 pub mod mcp;
 pub mod metrics;
 pub mod network;
+pub mod node_settings;
 pub mod notifications;
 pub mod pack;
 pub mod proc;

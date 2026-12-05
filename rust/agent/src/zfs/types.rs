@@ -66,6 +66,18 @@ pub struct Dataset {
     pub acltype: String,
 }
 
+/// A prepared Buddy Backup receive dataset (`POST /api/v1/buddy/store`).
+///
+/// The API maps `relative` (the dataset mountpoint relative to `/var/mnt`)
+/// onto its fixed read-write pools mount; `mountpoint` is the host path the
+/// agent validated and chowned to the API user.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuddyStore {
+    pub dataset: String,
+    pub mountpoint: String,
+    pub relative: String,
+}
+
 /// The encryption state of one dataset (`GET /api/v1/encryption/status/…`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EncryptionStatus {

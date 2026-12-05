@@ -629,12 +629,13 @@ workloads (agent, samba, nfs, terminal) live in **`naslos-privileged`**, while
 | `naslos-nfs` (DaemonSet) | `hostNetwork`, same capability set, hostPaths share-config/datasets | NFS must bind 2049 and hand out the datasets' real UIDs |
 | `naslos-terminal` (Deployment) | `privileged`, hostPaths `/`, `/var/mnt`, `/dev` | the operator's root shell inside `chroot /host`; gated by the API's owner auth (proxy secret + admin) and it never listens on a port itself |
 | `naslos-traefik` | `hostPort` 80/443 | it is the LAN entry point, so it binds the node's ports directly |
-| API `fix-receive-dataset-ownership` init | `runAsUser: 0` | one-shot `chown` of the Buddy receive dataset to the API's uid (65532); the API container itself runs non-root |
 
 Everything else — `naslos-ui` and `naslos-authelia` — runs non-root with
-capabilities dropped and needs no hostPath. `naslos-api` runs
-non-root too, but mounts hostPath volumes for the shares view and the buddy
-receive dataset, which is why its namespace must stay `privileged`. Any future
+capabilities dropped and needs no hostPath. `naslos-api` runs non-root too, but
+mounts hostPath volumes for the shares view and the fixed read-write pools mount
+(`buddy.poolsHostPath` → `/pools`) that Buddy receive writes into; it chowns the
+chosen dataset root through the agent rather than an init container. That hostPath
+is why its namespace must stay `privileged`. Any future
 change that adds a privileged workload should add it to this table in the same
 change.
 

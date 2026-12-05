@@ -280,6 +280,9 @@ release:
 # shares PVC instead of here (lost when that PVC was recreated). The old
 # /var/mnt/test path was removed from the pool; keep the store on the SSD
 # dataset and create it before deploying (owner 10001:10000, mode 2770).
+# First-start migration seed only; the API owns Buddy receive afterwards.
+# A node upgraded to the API-owned store keeps this receive enabled even when a
+# later web upgrade renders the installer profile (which seeds it off).
 buddy:
   enabled: true
   receiveHostPath: /var/mnt/ssd-storage/naslos-buddy

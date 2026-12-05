@@ -553,6 +553,39 @@ pub async fn pool_log_delete(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct BuddyStoreRequest {
+    #[serde(default)]
+    dataset: String,
+}
+
+/// `POST /api/v1/buddy/store`: validate a receive dataset and hand its root to
+/// the API user. The API maps the returned relative path onto its fixed
+/// read-write pools mount; no client-supplied host path is ever accepted.
+pub async fn buddy_store_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let req: BuddyStoreRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if req.dataset.trim().is_empty() {
+        return write_error(StatusCode::BAD_REQUEST, "dataset is required");
+    }
+    match zfs.prepare_buddy_store(&req.dataset).await {
+        Ok(store) => {
+            tracing::info!(
+                "prepared Buddy receive dataset {} ({})",
+                store.dataset,
+                store.mountpoint
+            );
+            json_response(StatusCode::OK, &store)
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
 // ---- Datasets ------------------------------------------------------------
 pub async fn datasets_all_get(State(state): State<Arc<AppState>>) -> Response {
     let Some(zfs) = state.zfs.as_ref() else {

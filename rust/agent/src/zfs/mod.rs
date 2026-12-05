@@ -3,6 +3,7 @@
 //! All operations execute via `chroot /host` to manage pools on the Talos host.
 
 pub mod backup;
+pub mod buddy;
 pub mod dataset;
 pub mod devices;
 pub mod encryption;
@@ -22,9 +23,9 @@ pub use runner::{
 };
 pub use smart::{DiskHealth, DiskHealthReport, SmartClient, SmartInfo};
 pub use types::{
-    Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand,
-    PoolHealth, PoolIOStats, SendStreamOptions, SnapshotInfo, SnapshotSchedule, ZfsDiskHealth,
-    Zvol,
+    BuddyStore, Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice,
+    PoolExpand, PoolHealth, PoolIOStats, SendStreamOptions, SnapshotInfo, SnapshotSchedule,
+    ZfsDiskHealth, Zvol,
 };
 pub use validation::{ZfsError, ZfsResult};
 

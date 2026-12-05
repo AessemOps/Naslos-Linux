@@ -98,8 +98,11 @@ pub struct AppState {
     pub network: Arc<crate::network::Manager>,
     /// The operator-registered datasets an app may mount (D3/F1).
     pub datasets_registry: Arc<crate::datasets::Registry>,
-    /// The buddy receiver (S6e). Absent when buddy is disabled.
-    pub buddy: Option<Arc<crate::server::buddy::Receiver>>,
+    /// API-owned node settings (D1): toggles that survive a web upgrade.
+    pub node_settings: Arc<crate::node_settings::Store>,
+    /// The buddy receiver manager (S6e). Present on every install; `None` in
+    /// the manager means receive is not configured and peers get 503.
+    pub buddy: Arc<crate::server::buddy::BuddyManager>,
     /// The async instance-side buddy send jobs (S6i).
     pub buddy_jobs: Arc<crate::server::buddy_send::BuddyJobManager>,
     /// The scheduled-backup store (S6j).
@@ -172,10 +175,14 @@ impl AppState {
             .collect();
 
         let (charts, catalog) = build_chart_repos();
+        // Node settings load (and seed from legacy Helm values) before the
+        // dataset registry, so the Buddy-store overlap guard sees the real
+        // receive path.
+        let node_settings = Arc::new(crate::node_settings::Store::from_env());
         let datasets_registry = Arc::new(crate::datasets::Registry::new(
             &std::env::var("DATASETS_CONFIG")
                 .unwrap_or_else(|_| "/var/lib/naslos/datasets.json".to_string()),
-            &std::env::var("BUDDY_RECEIVE_HOST_PATH").unwrap_or_default(),
+            &node_settings.receive_host_path(),
         ));
         let providers = Arc::new(crate::providers::Registry::load(
             &std::env::var("DDNS_PROVIDERS_DIR").unwrap_or_default(),
@@ -265,7 +272,8 @@ impl AppState {
             syslog: Arc::new(crate::syslog::Manager::from_env()),
             network,
             datasets_registry,
-            buddy: build_buddy_receiver(),
+            node_settings: node_settings.clone(),
+            buddy: build_buddy_receiver(&node_settings),
             buddy_jobs: Arc::new(crate::server::buddy_send::BuddyJobManager::new()),
             buddy_schedules: {
                 let store = Arc::new(crate::server::buddy_schedules::ScheduleStore::from_env());
@@ -328,7 +336,8 @@ impl AppState {
             syslog: Arc::new(crate::syslog::Manager::new("")),
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
-            buddy: None,
+            node_settings: Arc::new(crate::node_settings::Store::new("")),
+            buddy: Arc::new(crate::server::buddy::BuddyManager::new(None)),
             buddy_jobs: Arc::new(crate::server::buddy_send::BuddyJobManager::new()),
             buddy_schedules: Arc::new(crate::server::buddy_schedules::ScheduleStore::new("")),
             storage_schedules: Arc::new(
@@ -694,37 +703,21 @@ fn build_ddns(
     })))
 }
 
-/// Build the buddy receiver (S6e) from the environment.
-fn build_buddy_receiver() -> Option<Arc<crate::server::buddy::Receiver>> {
-    use crate::buddy::{auth::Authenticator, peers::PeerStore, store::Store};
-    // The chart sets BUDDY_RECEIVE_PATH only when buddy.enabled. Without it the
-    // receiver used to fall back to a directory on the shared state/config PVC
-    // (64 MiB in the installer profile) and accept peer chunks there
-    // (SEC-2026-C10). No path means no receiver.
-    let receive_path = std::env::var("BUDDY_RECEIVE_PATH").ok()?;
-    if receive_path.trim().is_empty() {
-        return None;
-    }
-    let peers_path = std::env::var("BUDDY_PEERS")
-        .unwrap_or_else(|_| "/var/lib/naslos/buddy-peers.json".to_string());
-    let peers = Arc::new(PeerStore::new(&peers_path));
-    if let Err(e) = peers.load() {
-        tracing::warn!("could not load buddy peers: {e}");
-    }
-    let store = Arc::new(Store::new(&receive_path));
-    let auth = Arc::new(Authenticator::new(peers.clone()));
-    auth.persist_nonces(&receive_path);
-    let name = std::env::var("BUDDY_NAME").unwrap_or_else(|_| "naslos".to_string());
-    let mut receiver = crate::server::buddy::Receiver::new(store, peers, auth, &name);
-    receiver.enroll_token = std::env::var("BUDDY_ENROLL_TOKEN").unwrap_or_default();
-    receiver.enroll_open = std::env::var("BUDDY_ENROLL_OPEN")
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    receiver.default_quota_bytes = std::env::var("BUDDY_DEFAULT_QUOTA_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    Some(Arc::new(receiver))
+/// Build the buddy receiver manager from the API-owned node settings.
+///
+/// The chart always renders the receive plumbing, so the manager exists on
+/// every install; it serves peers only after `node-settings.json` enables
+/// receive (the startup reconciler revalidates the dataset). The old
+/// `BUDDY_RECEIVE_PATH` env fallback is deliberately gone (SEC-2026-C10): there
+/// is no path unless the operator chose a dataset.
+fn build_buddy_receiver(
+    settings: &crate::node_settings::Store,
+) -> Arc<crate::server::buddy::BuddyManager> {
+    let receiver = settings
+        .buddy()
+        .active_path()
+        .map(|path| crate::server::buddy::receiver_from_env(Some(path)));
+    Arc::new(crate::server::buddy::BuddyManager::new(receiver))
 }
 
 /// The primary domain, from `NASLOS_DOMAIN` (the chart) or `BASE_DOMAIN` (dev).

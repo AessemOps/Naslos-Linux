@@ -2172,6 +2172,30 @@ See `docs/buddy-backup.md`.
 - **FR-BUD-21** — The signed manifest's `createdAt` MUST be canonicalized to
   millisecond precision before signing and verification, so a Rust and a Go
   implementation produce identical signed bytes for the same timestamp.
+- **FR-BUD-22** — Buddy receive MUST be API-owned state, not a Helm toggle
+  (D1). The chart MUST always render the receive plumbing (peer routes, KEK
+  gating for the sender identity, enrollment token, fixed pools mount) and the
+  API MUST decide at runtime whether receive is enabled and which dataset it
+  uses. Until a receive dataset is configured the public `/api/buddy/v1/*`
+  routes MUST answer `503` (the historical disabled shape), and enabling or
+  disabling receive MUST NOT require a pod-spec change or a restart. A web
+  upgrade MUST NOT reset receive: the setting lives in the versioned node
+  settings file on the state volume, which the installer override rebuild never
+  writes. *(tests: `node_settings::tests::an_installer_upgrade_does_not_reset_a_ui_enabled_receive`,
+  `upgrade::overrides::tests::rebuild_never_carries_api_owned_node_settings`)*
+- **FR-BUD-23** — The receive dataset MUST be chosen through the admin-only
+  `GET|PUT /api/system/settings` node-settings endpoint and validated through
+  the agent: it MUST exist, be mounted in the node's mount namespace, be
+  unencrypted (the receiver stores ciphertext and must not need a ZFS key), and
+  be a child dataset under the pools root. The agent MUST hand the dataset root
+  to the API user; the API MUST reach it only through a fixed read-write pools
+  mount (a runtime hostPath cannot be added without a pod-spec change) and MUST
+  enforce that the selected dataset's agent-reported mountpoint maps inside
+  that mount, rejecting `..`, absolute and out-of-root paths. A dataset change
+  MUST take effect for subsequent requests without moving a chunk already in
+  flight. *(tests: `node_settings::tests::rooted_mapping_rejects_traversal`,
+  `zfs::buddy::tests::an_unencrypted_dataset_is_accepted`,
+  `zfs::buddy::tests::an_encrypted_dataset_is_refused`)*
 
 ### 3.9 Dynamic DNS & DNS providers (`FR-DNS`)
 
@@ -2886,6 +2910,23 @@ follow-up.
   reported skipped. Imported domains DO reconcile, however: the record is
   saved, then its Issuer/Certificate is rendered, the SSO handler invariants
   and Authelia sync run, and app DNS records are reconciled (FR-CFG-04).
+- **FR-CFG-07** — API-owned node settings (D1) MUST be a versioned JSON
+  document on the API state volume, written atomically (temp file + fsync +
+  rename + parent-directory fsync) and migrated on load; an unreadable or
+  newer-than-supported document MUST fail closed so it is never silently
+  overwritten. The document MUST be seeded once from chart-rendered legacy
+  values when it does not exist (so a node that enabled Buddy receive through
+  Helm keeps it), and those values MUST be ignored afterwards. `GET` and `PUT
+  /api/system/settings` MUST be admin-only and audited. `GET
+  /api/system/config/export` MUST include a `nodeSettings` section with only
+  the declarative `receiveEnabled`/`receiveDataset` fields (no server paths or
+  secrets); import MUST accept the section so an export round-trips but MUST
+  NOT apply it because enabling receive needs live agent validation. *(tests:
+  `node_settings::tests::a_legacy_document_is_migrated_and_rewritten`,
+  `node_settings::tests::update_is_atomic_and_leaves_no_temp_files`,
+  `node_settings::tests::a_newer_document_fails_closed_and_is_never_overwritten`,
+  `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,
+  `server::config_import::tests::an_exported_document_round_trips_through_import`)*
 ### 3.16 RBAC roles (`FR-RBAC`)
 
 Naslos adds three privileged roles on top of the authenticated baseline:
@@ -3140,6 +3181,7 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
 | `/api/ddns/{id}` | GET, PUT, DELETE | Entry detail / update / delete (deletes its credential Secret) |
 | `/api/ddns/{id}/run` | POST | Force one reconcile even when the IP is unchanged |
 | `/api/system/version` | GET | Running Naslos/chart/Talos/Kubernetes, release pins, profile, `upgradable` (§3.11) |
+| `/api/system/settings` | GET, PUT | API-owned node settings (D1): Buddy receive enable/dataset; admin-only, audited, survives a web upgrade (FR-BUD-22/23, FR-CFG-07) |
 | `/api/system/config/export` | GET | Versioned, secret-free declarative config download (`Content-Disposition`; FR-CFG) |
 | `/api/system/config/import` | POST | Strict import of the export envelope for shares, schedules, domains, DDNS entries and dataset registry records (`?apply=true&confirm=apply` commits; FR-CFG-04) |
 | `/api/system/updates` | GET | Cached update check, candidate, stepping decision |
@@ -3265,7 +3307,7 @@ operator and read-only users receive `403` on owner routes.
 - **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03).
 - **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
-- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }] }`. Every section is an array, never `null`. No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
+- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).
 - **DM-11 CloudDestination / DestinationInput / Chain**: `Destination = { "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle": bool, "allowInsecureHttp": bool, "enabled": bool, "credentialsManaged": bool, "hasAccessKey": bool, "hasSecretKey": bool, "hasSessionToken": bool, "conditionalCreate": bool, "createdAt", "lastTestAt"?, "lastError"? }`; `DestinationInput` is the editable fields plus write-only `accessKeyId?`, `secretAccessKey?`, `sessionToken?`, `credentialsSecret?` (blank keeps; there is no clear-token flag in WP-1). `Chain = { "chain", "lineage", "kind": "full"|"incremental", "fromSnapshot", "toSnapshot", "fromGuid", "toGuid", "sequence", "createdAt", "chunks", "plainBytes", "raw": bool }` — `chain` is the link id used by restore/verify, `lineage` the full's id; `raw` means a dataset key is required to restore (FR-REP-11/12).
 - **DM-12 CloudJob / CloudSchedule**: `CloudJob = { "id", "kind": "send"|"restore"|"verify", "destination", "source", "dataset"?, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "error"?, "progress": { "chunk", "totalChunks"?, "plainBytes", "uploaded", "skipped", "link"?, "links"? }, "result"?: { "chain", "snapshot", "kind", "plainBytes", "pruned"?, "chunks"?, "missingIndices"?: { [chain]: number[] }, "badIndices"?: { [chain]: number[] } } }`; `CloudSchedule = { "id", "dataset", "destinations": [id], "cadence": "hourly"|"daily"|"weekly", "runAt"?, "keepLineages", "enabled", "lastRun"?, "lastResult"?, "lastError"?, "nextRun"?, "destinationResults"?: { [id]: "ok"|"failed: <category>" } }`. One running job per `(destination, source)`; restore also holds its target dataset (FR-REP-11/13).

@@ -141,6 +141,15 @@ async fn main() {
         });
     }
 
+    // Buddy receive is API-owned (D1): revalidate the saved dataset through the
+    // agent and rebuild the receiver with the live mountpoint after a restart.
+    {
+        let buddy_state = state.clone();
+        tokio::spawn(
+            async move { naslos_api::server::buddy::reconcile_startup(buddy_state).await },
+        );
+    }
+
     // Scheduled buddy backups: catch-up + interval.
     {
         let scheduler_state = state.clone();

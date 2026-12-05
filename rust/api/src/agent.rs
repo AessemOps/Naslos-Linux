@@ -141,6 +141,15 @@ pub struct Dataset {
     pub acltype: String,
 }
 
+/// A validated Buddy receive dataset (`POST /api/v1/buddy/store`):
+/// `mountpoint` is the host path; `relative` is that path under `/var/mnt`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuddyStore {
+    pub dataset: String,
+    pub mountpoint: String,
+    pub relative: String,
+}
+
 /// The agent's encryption state for one dataset.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EncryptionStatus {
@@ -814,6 +823,17 @@ impl Client {
             .do_json(self.request(reqwest::Method::GET, "/api/v1/datasets"))
             .await?;
         Ok(datasets)
+    }
+
+    /// Validate a Buddy receive dataset and make its root writable by the API
+    /// user. Returns the host mountpoint and its path relative to `/var/mnt`;
+    /// the API maps that onto its fixed read-write pools mount.
+    pub async fn prepare_buddy_store(&self, dataset: &str) -> Result<BuddyStore, AgentError> {
+        self.do_json(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/buddy/store")
+                .json(&serde_json::json!({ "dataset": dataset })),
+        )
+        .await
     }
 
     pub async fn create_dataset(
