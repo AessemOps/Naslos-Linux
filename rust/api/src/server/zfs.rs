@@ -515,17 +515,92 @@ fn agent(state: &AppState) -> Result<Arc<crate::agent::Client>, Response> {
 ///
 /// A successful unlock must bring paused shares/apps back, and a lock must
 /// withdraw them promptly, without waiting for the next restart or share edit.
-/// Best-effort: a failure is logged, not surfaced, because the key operation
-/// itself already succeeded and the periodic/startup reconcile will retry.
-async fn reconcile_encrypted_consumers(state: &AppState) {
+/// The consumers are re-applied with a bounded retry/backoff, because the key
+/// operation already succeeded and a transient agent blip must not leave a
+/// newly locked dataset exported. Any remaining failure is logged; the periodic
+/// key-state reconcile in `main` retries every interval, so the gap is bounded
+/// even if every immediate attempt fails.
+pub async fn reconcile_encrypted_consumers(state: &AppState) {
+    let outcome = retry_bounded(3, std::time::Duration::from_secs(2), || async {
+        apply_encrypted_consumers_once(state).await
+    })
+    .await;
+    if let Err(e) = outcome {
+        tracing::warn!(
+            "could not re-apply locked-dataset consumers after an encryption state change; the periodic key-state reconcile will retry: {e}"
+        );
+    }
+}
+
+/// Apply shares and app routes once, reporting every failure.
+async fn apply_encrypted_consumers_once(state: &AppState) -> Result<(), String> {
+    let mut errs = Vec::new();
     match crate::server::shares::apply_shares_config(state).await {
         Ok(_) => tracing::info!("re-applied shares after an encryption state change"),
-        Err(e) => tracing::warn!("re-applying shares after an encryption state change: {e}"),
+        Err(e) => errs.push(format!("shares: {e}")),
     }
     if let Some(manager) = state.app_manager.clone() {
         if let Err(e) = manager.reconcile_routes().await {
-            tracing::warn!("reconciling app routes after an encryption state change: {e}");
+            errs.push(format!("app routes: {e}"));
         }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+/// Run `attempt` up to `attempts` times, sleeping `base * attempt` between
+/// failures. Returns the last error when every attempt fails.
+async fn retry_bounded<F, Fut>(
+    attempts: u32,
+    base: std::time::Duration,
+    mut attempt: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut last = String::new();
+    for n in 1..=attempts {
+        match attempt().await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e;
+                if n < attempts {
+                    tracing::warn!("locked-dataset reconcile attempt {n}: {last}");
+                    tokio::time::sleep(base * n).await;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Periodically re-evaluate locked-dataset consumers (FR-ENC-09).
+///
+/// This is the retry guarantee behind [`reconcile_encrypted_consumers`]: even
+/// if a lock/unlock's best-effort call fails (or the process was busy), shares
+/// on a now-locked dataset and app routes on one are withdrawn within one
+/// interval instead of waiting for a restart or an unrelated share edit. The
+/// interval defaults to 60 s and is configurable with
+/// `ENCRYPTION_RECONCILE_SECONDS`.
+pub async fn run_key_state_reconciler(state: Arc<AppState>) {
+    let interval = std::env::var("ENCRYPTION_RECONCILE_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_secs(60));
+    let mut ticker = tokio::time::interval(interval);
+    // A slow reconcile must not queue several runs back to back.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    tracing::info!("Key-state reconciler started (interval {interval:?})");
+    loop {
+        ticker.tick().await;
+        reconcile_encrypted_consumers(&state).await;
     }
 }
 
@@ -2735,6 +2810,44 @@ fn bad_request(msg: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retry_bounded_retries_until_success() {
+        let attempts = Arc::new(Mutex::new(0u32));
+        let seen = attempts.clone();
+        let result = retry_bounded(3, std::time::Duration::from_millis(1), || {
+            let seen = seen.clone();
+            async move {
+                let mut n = seen.lock().unwrap();
+                *n += 1;
+                if *n < 3 {
+                    Err(format!("fail {n}"))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*attempts.lock().unwrap(), 3, "it must retry until success");
+    }
+
+    #[tokio::test]
+    async fn retry_bounded_gives_up_and_returns_the_last_error() {
+        let attempts = Arc::new(Mutex::new(0u32));
+        let seen = attempts.clone();
+        let result = retry_bounded(2, std::time::Duration::from_millis(1), || {
+            let seen = seen.clone();
+            async move {
+                let mut n = seen.lock().unwrap();
+                *n += 1;
+                Err(format!("fail {n}"))
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), "fail 2");
+        assert_eq!(*attempts.lock().unwrap(), 2, "it must stop at the bound");
+    }
 
     #[tokio::test]
     async fn a_running_cloud_send_blocks_destroying_its_source() {

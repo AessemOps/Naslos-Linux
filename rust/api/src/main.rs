@@ -72,6 +72,17 @@ async fn main() {
         tokio::spawn(async move { naslos_api::health_watch::run(watcher_state).await });
     }
 
+    // Re-evaluate locked-dataset consumers (FR-ENC-09) on a fixed interval.
+    // This is the guaranteed retry behind a lock/unlock's best-effort apply:
+    // a failed call there cannot leave a locked dataset exported or an app
+    // routed over an empty mountpoint past the next tick.
+    {
+        let reconcile_state = state.clone();
+        tokio::spawn(async move {
+            naslos_api::server::zfs::run_key_state_reconciler(reconcile_state).await
+        });
+    }
+
     // Dynamic-DNS reconcile loop (port of ddns.Manager.Start).
     if let Some(ddns) = state.ddns.clone() {
         tokio::spawn(async move { ddns.run_loop().await });
