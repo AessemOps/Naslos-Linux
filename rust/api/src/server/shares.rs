@@ -420,12 +420,14 @@ async fn apply_shares_config_locked(
     // config, so it never serves an empty mountpoint; unlocking the dataset and
     // re-applying brings it back automatically.
     //
-    // A failed dataset read fails closed: if this process has never computed
-    // the lock state (a first apply after a restart), the persisted flags are
-    // all `false` and rendering them would export shares on a locked dataset
-    // from the empty parent mountpoint. Refuse instead. Once a successful read
-    // has happened the previous flags stay in force, so an agent blip never
-    // un-skips a share that was locked.
+    // A failed dataset read fails closed: the flags from an older read are only
+    // safe in the lock-to-unlock direction. If the last read saw a dataset
+    // unlocked and it has been locked since, re-pushing those flags would
+    // re-export the share over the unmounted, empty path. So refuse the push
+    // and leave the running config (correct at the last good read) in place.
+    // The sole exception is a change that only REMOVES shares: the running
+    // config already exported them, so pushing just drops the removed ones and
+    // cannot resurrect a share that is now locked.
     let client = state
         .agent
         .clone()
@@ -441,14 +443,14 @@ async fn apply_shares_config_locked(
             }
         }
         Err(e) => {
-            let known = state.shares.lock().unwrap().locked_state_known();
-            if !known {
+            let pure_removal = state.shares.lock().unwrap().change_is_pure_removal();
+            if !pure_removal {
                 return Err(format!(
-                    "cannot verify dataset encryption state while applying shares; refusing to serve shares that may be on a locked dataset: {e}"
+                    "cannot verify dataset encryption state while applying shares; refusing to push a config that may serve a now-locked dataset (the running config is left in place): {e}"
                 ));
             }
             tracing::warn!(
-                "could not read dataset encryption state while applying shares; keeping the previous locked state: {e}"
+                "could not read dataset encryption state while applying shares; only removals are pushed, keeping the running config otherwise: {e}"
             );
         }
     }
@@ -480,7 +482,12 @@ async fn apply_shares_config_locked(
         share_count: bundle.share_count,
     };
     match client.apply_shares_config(&req).await {
-        Ok(status) => Ok(status),
+        Ok(status) => {
+            // Remember what the node now serves, so a later dataset-read
+            // failure can recognise a pure removal (FR-ENC-09).
+            state.shares.lock().unwrap().record_applied();
+            Ok(status)
+        }
         Err(e) => {
             tracing::warn!(
                 "failed to apply shares config (revision {}): {e}",

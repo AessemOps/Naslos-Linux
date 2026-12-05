@@ -35,7 +35,7 @@ impl Protocol {
 }
 
 /// A single share definition (field-for-field with the Go `Share`).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Share {
     pub name: String,
     pub path: String,
@@ -178,11 +178,10 @@ pub struct Manager {
     /// Monotonic counter folded into each rendered revision, so two applies
     /// rendered in the same millisecond still order deterministically.
     apply_seq: u64,
-    /// Whether `locked` has been computed from a successful agent dataset read
-    /// in this process. Until then the persisted flags (all false) do not
-    /// reflect reality, so a failed read must refuse the push rather than
-    /// export shares on a locked dataset (FR-ENC-09).
-    locked_state_known: bool,
+    /// The share definitions the node last acknowledged (locked flag cleared).
+    /// A later dataset-read failure may still push when the change is a pure
+    /// removal, because the running config already exported those shares.
+    last_applied: Option<Vec<Share>>,
 }
 
 /// Save a copy of an unparsable store before refusing to touch it.
@@ -236,7 +235,7 @@ impl Manager {
             loaded: false,
             load_error: None,
             apply_seq: 0,
-            locked_state_known: false,
+            last_applied: None,
         };
         m.load();
         m
@@ -416,17 +415,45 @@ impl Manager {
                 locked.push(share.name.clone());
             }
         }
-        self.locked_state_known = true;
         locked.sort();
         locked
     }
 
-    /// Whether the share lock flags reflect a successful agent dataset read in
-    /// this process. A first apply that has never read the state must refuse
-    /// (FR-ENC-09): the persisted flags are all `false`, so rendering them
-    /// would export shares on a locked dataset from an empty mountpoint.
-    pub fn locked_state_known(&self) -> bool {
-        self.locked_state_known
+    /// The share definitions with the transient `locked` flag cleared, in name
+    /// order. Two snapshots compare equal when no persisted field changed.
+    fn definitions_snapshot(&self) -> Vec<Share> {
+        let mut list: Vec<Share> = self.shares.values().cloned().collect();
+        for share in &mut list {
+            share.locked = false;
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    /// Remember the definitions the node acknowledged in the last successful
+    /// apply, so a later dataset-read failure can tell a pure removal from an
+    /// addition or edit.
+    pub fn record_applied(&mut self) {
+        self.last_applied = Some(self.definitions_snapshot());
+    }
+
+    /// Whether the current share set is the last applied set with shares only
+    /// removed: at least one removed, none added or edited. Such a change is
+    /// safe to push even when the lock state cannot be read, because the
+    /// running config already exported those shares and the push only drops the
+    /// removed ones; it cannot resurrect a share that is now locked
+    /// (FR-ENC-09).
+    pub fn change_is_pure_removal(&self) -> bool {
+        let Some(last) = self.last_applied.as_ref() else {
+            return false;
+        };
+        let current = self.definitions_snapshot();
+        if current.len() >= last.len() {
+            return false;
+        }
+        current
+            .iter()
+            .all(|share| last.iter().any(|applied| applied == share))
     }
 
     pub fn create(&mut self, req: &CreateShareRequest) -> Result<Share, String> {
@@ -1227,5 +1254,70 @@ mod tests {
         let reloaded = Manager::new(store.to_str().unwrap(), "/var/mnt");
         let media = reloaded.get("media").expect("media share reloads");
         assert!(!media.locked, "a restarted share must not start locked");
+    }
+
+    #[test]
+    fn a_pure_removal_is_recognised_but_an_addition_or_edit_is_not() {
+        let mut m = Manager::new("", "/var/mnt");
+        for (name, path) in [
+            ("media", "/var/mnt/tank/media"),
+            ("docs", "/var/mnt/tank/docs"),
+        ] {
+            m.create(&CreateShareRequest {
+                name: name.into(),
+                path: path.into(),
+                protocol: Protocol::Smb,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        m.record_applied();
+
+        // Removing a share is safe to push blind.
+        m.delete("docs").unwrap();
+        assert!(m.change_is_pure_removal());
+
+        // Editing an existing share is not a removal.
+        let mut edited = Manager::new("", "/var/mnt");
+        edited
+            .create(&CreateShareRequest {
+                name: "media".into(),
+                path: "/var/mnt/tank/media".into(),
+                protocol: Protocol::Smb,
+                ..Default::default()
+            })
+            .unwrap();
+        edited.record_applied();
+        edited
+            .update(
+                "media",
+                &UpdateShareRequest {
+                    description: Some("changed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!edited.change_is_pure_removal());
+
+        // Adding a share is not a removal.
+        let mut added = Manager::new("", "/var/mnt");
+        added
+            .create(&CreateShareRequest {
+                name: "media".into(),
+                path: "/var/mnt/tank/media".into(),
+                protocol: Protocol::Smb,
+                ..Default::default()
+            })
+            .unwrap();
+        added.record_applied();
+        added
+            .create(&CreateShareRequest {
+                name: "docs".into(),
+                path: "/var/mnt/tank/docs".into(),
+                protocol: Protocol::Smb,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!added.change_is_pure_removal());
     }
 }

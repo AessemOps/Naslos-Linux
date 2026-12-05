@@ -92,6 +92,66 @@ async fn fake_agent_with_broken_datasets() -> String {
     format!("http://{addr}")
 }
 
+/// A fake agent whose dataset listing can be flipped between working and
+/// failing at runtime, while its config apply always succeeds and is counted.
+struct ToggleAgent {
+    base: String,
+    datasets_ok: Arc<std::sync::atomic::AtomicBool>,
+    apply_calls: Arc<AtomicUsize>,
+}
+
+async fn toggle_agent() -> ToggleAgent {
+    let datasets_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let apply_calls = Arc::new(AtomicUsize::new(0));
+    let datasets_flag = datasets_ok.clone();
+    let apply_counter = apply_calls.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/datasets",
+            get(move || {
+                let ok = datasets_flag.clone();
+                async move {
+                    if ok.load(Ordering::SeqCst) {
+                        Json(serde_json::json!([
+                            { "name": "tank", "mountpoint": "/var/mnt/tank" }
+                        ]))
+                        .into_response()
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "datasets down").into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/shares/config",
+            put(move || {
+                let calls = apply_counter.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "applied": true,
+                        "revision": "r1",
+                        "sambaConfPath": "/var/lib/naslos/smb.conf",
+                        "ganeshaConfPath": "/var/lib/naslos/ganesha.conf",
+                        "smbShareCount": 1,
+                        "nfsExportCount": 0
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    ToggleAgent {
+        base: format!("http://{addr}"),
+        datasets_ok,
+        apply_calls,
+    }
+}
+
 fn state_with_agent(base: &str) -> Arc<AppState> {
     let mut state = AppState::for_test(SECRET);
     state.agent = Some(Arc::new(
@@ -242,7 +302,100 @@ async fn a_first_apply_refuses_when_the_dataset_read_fails() {
         body["error"]
             .as_str()
             .unwrap_or("")
-            .contains("refusing to serve shares"),
+            .contains("refusing to push"),
         "{body}"
+    );
+}
+
+fn share_store_with(names: &[&str]) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("shares.json");
+    let shares: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            serde_json::json!({
+                "name": name,
+                "path": format!("/var/mnt/tank/{name}"),
+                "protocol": "smb",
+                "enabled": true
+            })
+        })
+        .collect();
+    std::fs::write(&store, serde_json::to_vec(&shares).unwrap()).unwrap();
+    (dir, store.to_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn a_later_dataset_read_failure_does_not_repush_stale_unlocked_flags() {
+    // A successful read saw the dataset unlocked and the config applied. The
+    // dataset is then locked and, while the datasets endpoint is down, the share
+    // is edited. The stale flags say "unlocked", so re-pushing them would
+    // export the share over the empty mountpoint. The apply must be refused and
+    // the running config left alone. An edit that does not change the path
+    // skips the create-time dataset check, so it reaches the apply read.
+    let (_dir, store) = share_store_with(&["media"]);
+    let agent = toggle_agent().await;
+    let mut state = AppState::for_test(SECRET);
+    state.shares = std::sync::Mutex::new(naslos_api::shares::Manager::new(&store, "/var/mnt"));
+    state.samba_users = std::sync::Mutex::new(naslos_api::shares::SambaUserStore::new(""));
+    state.agent = Some(Arc::new(
+        naslos_api::agent::Client::new(&agent.base, "token", "").unwrap(),
+    ));
+    let state = Arc::new(state);
+
+    let (status, body) = call(state.clone(), "POST", "/api/shares/apply", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(agent.apply_calls.load(Ordering::SeqCst), 1);
+
+    // Dataset read now fails; an edit must not push a new config.
+    agent.datasets_ok.store(false, Ordering::SeqCst);
+    let (status, body) = call(
+        state,
+        "PUT",
+        "/api/shares/media",
+        Some(serde_json::json!({ "description": "changed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("refusing to push"),
+        "{body}"
+    );
+    assert_eq!(
+        agent.apply_calls.load(Ordering::SeqCst),
+        1,
+        "a failed read must not push a new config"
+    );
+}
+
+#[tokio::test]
+async fn a_later_dataset_read_failure_still_pushes_a_pure_removal() {
+    // Removing a share while the datasets endpoint is down is safe: the running
+    // config already exported the removed share, so pushing only drops it and
+    // cannot resurrect a now-locked dataset.
+    let (_dir, store) = share_store_with(&["media", "docs"]);
+    let agent = toggle_agent().await;
+    let mut state = AppState::for_test(SECRET);
+    state.shares = std::sync::Mutex::new(naslos_api::shares::Manager::new(&store, "/var/mnt"));
+    state.samba_users = std::sync::Mutex::new(naslos_api::shares::SambaUserStore::new(""));
+    state.agent = Some(Arc::new(
+        naslos_api::agent::Client::new(&agent.base, "token", "").unwrap(),
+    ));
+    let state = Arc::new(state);
+
+    let (status, body) = call(state.clone(), "POST", "/api/shares/apply", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(agent.apply_calls.load(Ordering::SeqCst), 1);
+
+    agent.datasets_ok.store(false, Ordering::SeqCst);
+    let (status, body) = call(state, "DELETE", "/api/shares/docs", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        agent.apply_calls.load(Ordering::SeqCst),
+        2,
+        "a pure removal is safe to push despite the failed read"
     );
 }
