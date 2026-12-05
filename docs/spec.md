@@ -422,7 +422,7 @@ Requirement IDs are stable: never renumber, only deprecate.
     of a stripe MUST NOT be taken offline; the LAST USABLE leg of a
     mirror/raidz (counting only non-`OFFLINE`/`FAULTED`/`UNAVAIL`/`REMOVED`
     siblings) MUST NOT be taken offline; and the only usable disk of a
-    single-disk `special`/`log` group MUST NOT be taken offline.
+    single-disk `special`/`log`/`dedup` group MUST NOT be taken offline.
   - **attach/detach (mirrors)**: `zpool attach [-f] <pool> <vdev> <disk>` takes
     a top-level mirror or single-disk vdev resolved from `zpool status` (never
     a caller-supplied arbitrary target), and `zpool detach <pool> <device>`
@@ -454,6 +454,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs::topology::tests::offline_blocker_refuses_a_spare_and_the_only_stripe`,
   `zfs::topology::tests::offline_blocker_refuses_the_last_healthy_mirror_leg`,
   `zfs::topology::tests::offline_blocker_refuses_the_only_disk_of_a_single_special_and_log`,
+  `zfs::topology::tests::offline_blocker_refuses_a_single_dedup_vdev`,
+  `zfs::topology::tests::offline_blocker_refuses_the_last_usable_leg_of_a_mirrored_dedup_vdev`,
   `zfs::topology::tests::resolve_member_matches_a_file_backed_vdev_path`,
   `pool_health_config_omits_group_rows`,
   `zfs_agent::replace_disk_builds_the_replace_argv_argv_only`,

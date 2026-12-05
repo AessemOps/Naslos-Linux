@@ -531,12 +531,16 @@ pub fn offline_blocker(health: &PoolHealth, member: &DiskMember) -> Option<Strin
         "stripe" => Some(
             "it is the only disk of its vdev; taking it offline would fault the vdev".to_string(),
         ),
-        // A single-disk special/log/cache group has no sibling to keep serving.
-        "special" | "log" | "cache" if !has_usable_sibling(health, member) => Some(format!(
-            "{} is the only usable disk of its {kind} vdev; taking it offline would fault the group",
-            member.name,
-            kind = member.kind
-        )),
+        // A single-disk special/log/cache/dedup group has no sibling to keep
+        // serving. A dedup vdev holds the dedup table the pool needs to read
+        // its data, so offlining its only member can fault the pool.
+        "special" | "log" | "cache" | "dedup" if !has_usable_sibling(health, member) => Some(
+            format!(
+                "{} is the only usable disk of its {kind} vdev; taking it offline would fault the group",
+                member.name,
+                kind = member.kind
+            ),
+        ),
         // Refuse to remove the last usable leg of a redundant vdev. Taking an
         // already-faulted/offline leg offline changes nothing, so it is allowed.
         "mirror" | "raidz" if is_usable(&member.state) && usable_siblings(health, member) <= 1 => {
@@ -1689,5 +1693,56 @@ mod tests {
                 "the only disk of a single {disk} group must not go offline"
             );
         }
+    }
+
+    #[test]
+    fn offline_blocker_refuses_a_single_dedup_vdev() {
+        // A dedup vdev holds the dedup table the pool needs to read its data,
+        // so the only member must not be offlined (guarded exactly like
+        // `special`).
+        let mut h = mirror_health();
+        h.dedup = vec![PoolDevice {
+            name: "sdz1".to_string(),
+            state: "ONLINE".to_string(),
+            ..Default::default()
+        }];
+        let root = std::path::Path::new("/nonexistent-host");
+        let only = resolve_member(root, &h, "sdz1").unwrap();
+        assert_eq!(only.kind, "dedup");
+        assert!(
+            offline_blocker(&h, &only).is_some(),
+            "offlining the only disk of a dedup vdev would fault the pool"
+        );
+    }
+
+    #[test]
+    fn offline_blocker_refuses_the_last_usable_leg_of_a_mirrored_dedup_vdev() {
+        // A two-leg dedup mirror may lose one leg, but its last usable leg
+        // must be refused (the sibling rule applied to dedup).
+        let mut h = mirror_health();
+        h.dedup = vec![PoolDevice {
+            name: "mirror-dedup".to_string(),
+            state: "DEGRADED".to_string(),
+            devices: Some(vec![
+                PoolDevice {
+                    name: "sdz1".to_string(),
+                    state: "ONLINE".to_string(),
+                    ..Default::default()
+                },
+                PoolDevice {
+                    name: "sdz2".to_string(),
+                    state: "FAULTED".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        }];
+        let root = std::path::Path::new("/nonexistent-host");
+        let healthy = resolve_member(root, &h, "sdz1").unwrap();
+        assert_eq!(healthy.kind, "dedup");
+        assert!(
+            offline_blocker(&h, &healthy).is_some(),
+            "the last usable leg of a dedup mirror must not go offline"
+        );
     }
 }
