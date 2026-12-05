@@ -176,7 +176,7 @@ async fn account_password_is_baseline_and_needs_identity() {
             .header("Remote-Groups", "naslos_users")
             .header("Content-Type", "application/json")
             .body(Body::from(
-                r#"{"currentPassword":"old","newPassword":"new"}"#,
+                r#"{"currentPassword":"old","newPassword":"NewPassw0rd"}"#,
             ))
             .unwrap(),
         [127, 0, 0, 1],
