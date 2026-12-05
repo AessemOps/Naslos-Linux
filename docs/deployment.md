@@ -655,8 +655,8 @@ loop).** In order, least destructive first:
    `naslos-openldap` Secret's `service-password` disagree. Fix by aligning the
    Secret (never by committing a literal).
 3. **Reset the second factor.** The password and both factors are recoverable
-   from the installer recovery ZIP or a `talosconfig` without touching the
-   database: see [operations.md](operations.md#account-recovery-administrator-lockout)
+   from the installer recovery ZIP or a `talosconfig` without manual SQL edits:
+   see [operations.md](operations.md#account-recovery-administrator-lockout)
    for the exact commands (`authelia storage user totp delete`,
    `authelia storage user webauthn delete`, and the audited admin password
    reset). Only if that path is unavailable, scale Authelia down
