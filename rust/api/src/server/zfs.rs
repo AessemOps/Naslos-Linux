@@ -2943,6 +2943,108 @@ fn bad_request(msg: &str) -> Response {
 mod tests {
     use super::*;
 
+    /// A fake agent whose dataset listing reports one locked encrypted dataset
+    /// and whose config apply fails `fail_first` times before succeeding. The
+    /// apply count proves a retry actually re-pushed.
+    async fn failing_apply_agent(fail_first: usize) -> (String, Arc<Mutex<usize>>) {
+        use axum::response::IntoResponse;
+        use axum::routing::{get, put};
+        use tokio::net::TcpListener;
+        let calls = Arc::new(Mutex::new(0usize));
+        let counter = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/datasets",
+                get(|| async {
+                    axum::Json(serde_json::json!([
+                        {
+                            "name": "tank/enc",
+                            "mountpoint": "/var/mnt/tank/enc",
+                            "encryption": "aes-256-gcm",
+                            "keystatus": "unavailable",
+                            "encryptionRoot": "tank/enc"
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v1/shares/config",
+                put(move || {
+                    let counter = counter.clone();
+                    async move {
+                        let n = {
+                            let mut n = counter.lock().unwrap();
+                            *n += 1;
+                            *n
+                        };
+                        if n <= fail_first {
+                            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "push failed")
+                                .into_response()
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "applied": true, "revision": "r1",
+                                "sambaConfPath": "/var/lib/naslos/smb.conf",
+                                "ganeshaConfPath": "/var/lib/naslos/ganesha.conf",
+                                "smbShareCount": 0, "nfsExportCount": 0
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), calls)
+    }
+
+    #[tokio::test]
+    async fn a_failed_shares_push_is_retried_by_the_next_tick() {
+        // A locked dataset changes a share's locked flag. The first push fails;
+        // without the dirty flag the next tick would see matching flags and
+        // never retry, leaving the share exported. The dirty flag keeps it
+        // pending until a push succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("shares.json");
+        std::fs::write(
+            &store,
+            serde_json::to_vec(&serde_json::json!([
+                { "name": "enc", "path": "/var/mnt/tank/enc", "protocol": "smb", "enabled": true }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (base, calls) = failing_apply_agent(1).await;
+
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.shares = Mutex::new(crate::shares::Manager::new(
+            store.to_str().unwrap(),
+            "/var/mnt",
+        ));
+        state.samba_users = Mutex::new(crate::shares::SambaUserStore::new(""));
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&base, "token", "").unwrap(),
+        ));
+        let state = Arc::new(state);
+
+        // The first tick marks the share locked, sets the dirty flag, and its
+        // push fails.
+        let first = key_state_tick_once(&state).await;
+        assert!(first.is_err(), "the first push fails");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(state.shares.lock().unwrap().needs_apply());
+
+        // The next tick must retry the push rather than skip it.
+        let second = key_state_tick_once(&state).await;
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "a failed push must be retried by the next tick"
+        );
+        assert!(!state.shares.lock().unwrap().needs_apply());
+    }
+
     #[tokio::test]
     async fn retry_bounded_retries_until_success() {
         let attempts = Arc::new(Mutex::new(0u32));
