@@ -51,7 +51,7 @@ order for the full picture, or jump to the topic you need.
 | [notifications.md](notifications.md) | ntfy + webhook + SMTP + syslog alert channels: routing, severities, defaults, target policy | New |
 | [deployment.md](deployment.md) | Prerequisites, Make targets, Helm values walkthrough | New |
 | [installer-contract.md](installer-contract.md) | Install pack format and stable interfaces for the desktop installer (FR-INSTALL) | New |
-| [operations.md](operations.md) | Day-2: LDAP backup/restore, troubleshooting | New |
+| [operations.md](operations.md) | Day-2: LDAP backup/restore, troubleshooting, administrator-lockout recovery | New |
 | [development.md](development.md) | Repo layout, how to build, extend the catalog and shares | New |
 | [ui-design-system.md](ui-design-system.md) | UI tokens, responsive shell, shared components, forms/tables, a11y checklist | New |
 | [AUDIT-2026-11-23.md](AUDIT-2026-11-23.md) | **Current full code review** (v0.7.1): findings per subsystem, verified blockers, ordered remediation plan | Current |

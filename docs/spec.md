@@ -3119,9 +3119,10 @@ only from the trusted `Remote-User` header, never from the request body, so a
   `PUT`, so the existing audit middleware records every attempt and its
   outcome. **[IMPLEMENTED]** *(tests:
   `user_routes_are_baseline_and_owner_routes_are_admin`,
+  `account_password_is_baseline_and_needs_identity`,
   `password_verification_rejects_input_before_any_dial`,
-  `three_failures_ban_and_a_success_clears`; route contract sweep
-  `every_route_answers_401_without_the_proxy_secret`)*
+  `the_body_cannot_name_a_target_uid`,
+  `three_failures_ban_and_a_success_clears`)*
 - **FR-IDN-20** — Password-change brute force MUST be regulated per uid in the
   style of Authelia: 3 failed current-password checks inside 2 minutes ban
   further attempts for 5 minutes, answering `429` with `Retry-After`; a

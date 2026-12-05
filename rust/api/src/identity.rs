@@ -225,6 +225,16 @@ enum Op {
     },
 }
 
+/// Why a caller-password check failed (FR-IDN-19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The bind was rejected: the password is wrong.
+    Invalid,
+    /// The check could not run (LDAP unreachable, invalid uid). This must never
+    /// count as a wrong password against the regulation window.
+    Unavailable(String),
+}
+
 /// LDAP client for identity operations.
 pub struct Client {
     conn: Mutex<Option<Ldap>>,
@@ -418,27 +428,28 @@ impl Client {
     /// Verify a user's current password by binding as that user (FR-IDN-19).
     ///
     /// The bind uses a dedicated connection so a wrong password can never
-    /// affect the service-account connection. Any bind rejection is reported as
-    /// `invalid credentials`; connection failures keep their transport wording
-    /// so the caller can answer `503` instead of blaming the password.
-    pub async fn verify_password(&self, uid: &str, password: &str) -> Result<(), String> {
+    /// affect the service-account connection. A protocol-level bind rejection
+    /// is [`VerifyError::Invalid`]; a transport failure is
+    /// [`VerifyError::Unavailable`] so the caller answers `503` instead of
+    /// counting a wrong password.
+    pub async fn verify_password(&self, uid: &str, password: &str) -> Result<(), VerifyError> {
         let uid = normalize_uid(uid);
-        validate_identity_name("username", &uid)?;
+        validate_identity_name("username", &uid).map_err(VerifyError::Unavailable)?;
         if password.is_empty() {
-            return Err("invalid credentials".to_string());
+            return Err(VerifyError::Invalid);
         }
         let dn = self.person_dn(&uid);
-        let mut ldap = self.dial().await?;
+        let mut ldap = self.dial().await.map_err(VerifyError::Unavailable)?;
         let bind = ldap
             .simple_bind(&dn, password)
             .await
-            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, dn))?;
+            .map_err(|e| VerifyError::Unavailable(format!("binding as {dn}: {e}")))?;
         let valid = bind.success().is_ok();
         let _ = ldap.unbind().await;
         if valid {
             Ok(())
         } else {
-            Err("invalid credentials".to_string())
+            Err(VerifyError::Invalid)
         }
     }
 
@@ -765,16 +776,24 @@ mod tests {
         };
         let client = Client::new(&cfg).expect("a plaintext loopback client");
         // An invalid uid is refused by validation, never dialled.
-        assert!(client.verify_password("", "password").await.is_err());
-        assert!(client
-            .verify_password("../etc/passwd", "password")
-            .await
-            .is_err());
+        assert!(matches!(
+            client.verify_password("", "password").await,
+            Err(VerifyError::Unavailable(_))
+        ));
+        assert!(matches!(
+            client.verify_password("../etc/passwd", "password").await,
+            Err(VerifyError::Unavailable(_))
+        ));
         // An empty password is never a valid bind and must not dial either.
         assert_eq!(
-            client.verify_password("alice", "").await.unwrap_err(),
-            "invalid credentials"
+            client.verify_password("alice", "").await,
+            Err(VerifyError::Invalid)
         );
+        // An unreachable server is "unavailable", not a wrong password.
+        assert!(matches!(
+            client.verify_password("alice", "password").await,
+            Err(VerifyError::Unavailable(_))
+        ));
     }
 
     #[test]

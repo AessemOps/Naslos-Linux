@@ -139,13 +139,14 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
 
     match client.verify_password(&uid, &body.current_password).await {
         Ok(()) => {}
-        Err(e) if crate::identity::is_connection_error(&e) => {
+        Err(crate::identity::VerifyError::Unavailable(e)) => {
+            tracing::warn!("password verification for {uid} could not run: {e}");
             return json(
                 StatusCode::SERVICE_UNAVAILABLE,
                 serde_json::json!({ "error": "Identity/LDAP is unavailable" }),
             );
         }
-        Err(_) => {
+        Err(crate::identity::VerifyError::Invalid) => {
             state.account_guard.record_failure(&uid);
             return json(
                 StatusCode::BAD_REQUEST,

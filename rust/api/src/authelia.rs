@@ -73,10 +73,11 @@ pub fn notifier_fragment(smtp: &crate::smtp::Settings) -> String {
 /// A JSON string literal is a valid YAML double-quoted scalar, including for a
 /// password with metacharacters. `{{` is escaped with a template action because
 /// Authelia renders every config file (including this fragment) through its Go
-/// template filter before parsing it as YAML.
+/// template filter before parsing it as YAML. The action uses a backtick raw
+/// string so the escape itself adds no `"` to the YAML scalar.
 fn quote(value: &str) -> String {
     let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
-    quoted.replace("{{", "{{ \"{{\" }}")
+    quoted.replace("{{", "{{ `{{` }}")
 }
 
 /// Push the API-rendered notifier block into the Authelia pod. Called at API
@@ -427,8 +428,12 @@ mod notifier_tests {
         settings.password = "pre{{post".into();
         let fragment = notifier_fragment(&settings);
         assert!(
-            fragment.contains("pre{{ \"{{\" }}post"),
+            fragment.contains("pre{{ `{{` }}post"),
             "the Go template filter must not interpret a password: {fragment}"
         );
+        // The rendered value keeps the literal markers and nothing else.
+        let rendered = fragment.replace("{{ `{{` }}", "{{");
+        let value = parsed(&rendered);
+        assert_eq!(value["notifier"]["smtp"]["password"], "pre{{post");
     }
 }
