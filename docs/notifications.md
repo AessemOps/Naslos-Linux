@@ -42,9 +42,42 @@ offers exactly these, and the API only emits these.
 | --- | --- |
 | `zfs_health` | A pool's health leaves `ONLINE`, a disk's SMART temperature crosses `DISK_HEALTH_TEMPERATURE_C` (default 55 °C), its wear reaches `DISK_HEALTH_WEAR_PERCENT` (default 80 %), or a vdev is `DEGRADED`; per-disk conditions send one recovery notice when they clear. Polled every 60 s |
 | `disk_failure` | SMART reports `FAILED`, or a ZFS vdev is `FAULTED`/`OFFLINE`/`UNAVAIL`/`REMOVED`; one recovery notice when it clears. Polled every 60 s. See [operations.md](operations.md#disk-health) |
+| `capacity` | A pool crossed a capacity threshold (FR-ALT-10). Severity is `warning` at the warning threshold, `error` at critical, `critical` at emergency. Alerts once per crossing |
+| `quota` | A dataset quota (or refquota) reached the near-full percentage (FR-ALT-11). Alerts once per crossing |
+| `scrub_error` | A finished scrub reported one or more errors (FR-ALT-12). Alerts once per distinct error report |
 | `backup_success` | Buddy or cloud backup run completed (cloud sends carry the `cloud` tag) |
 | `backup_failure` | Buddy or cloud backup run failed (cloud sends carry the `cloud` tag) |
+| `job_failure` | A local replication, scheduled snapshot/scrub or app install/upgrade/uninstall job failed (FR-ALT-13). Buddy and cloud failures use `backup_failure` instead |
 | `audit` | The append-only audit log entered the degraded state; mutating API requests are refused until an operator repairs it. Also sent directly to ntfy as critical |
+
+The new default `enabledEvents` also includes `capacity`, `quota`, `scrub_error`
+and `job_failure`; an existing settings file keeps its saved list until the
+operator edits it.
+
+## Capacity and quota alerts
+
+Pool-usage, dataset-quota and scrub-error alerts are policy-driven, not a
+channel setting: the thresholds apply to every enabled channel. They live in
+`ALERT_POLICY_CONFIG` (default `/var/lib/naslos/alert-policy.json`, mode
+`0600`), which holds both the policy and the persisted fired state, so a
+restart does not re-alert a pool that is still over a threshold. Edit them on
+the Notifications page or with `GET`/`PUT /api/notifications/policy`.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Master switch for capacity, quota and scrub-error alerts |
+| `poolWarningPercent` | `80` | Warning threshold for a pool's used percentage |
+| `poolCriticalPercent` | `90` | Critical threshold |
+| `poolEmergencyPercent` | `95` | Emergency threshold |
+| `quotaPercent` | `90` | Near-full threshold for a dataset quota or refquota |
+| `rearmMarginPercent` | `5` | How far usage must fall below a latched threshold before it re-alerts |
+
+Thresholds MUST be strictly ascending and within 1–100; the margin MUST be below
+100. A pool that jumps several thresholds alerts once at the highest level
+reached (lower levels are latched, so they do not fire on the way back down).
+A pool re-arms only once usage falls below `threshold − margin`. The agent's
+dataset listing now carries the exact `quotaBytes`/`refquotaBytes`, so a quota
+alert is evaluated from real values; a dataset without a quota never alerts.
 
 The watcher interval is `HEALTH_INTERVAL_SECONDS` (default 60). A pool, disk or
 threshold transition is reported once, not on every poll. Per-disk conditions

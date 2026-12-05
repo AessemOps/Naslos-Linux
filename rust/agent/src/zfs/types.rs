@@ -67,7 +67,11 @@ pub struct Dataset {
     /// Exact dataset `quota` in bytes, when one is set (`zfs list -p`).
     /// `None` means no quota; used to raise a near-full quota alert
     /// (FR-ALT-12). Always `None` for a listing that does not read it.
-    #[serde(default, rename = "quotaBytes", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "quotaBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub quota_bytes: Option<u64>,
     /// Exact dataset `refquota` in bytes, when one is set (`zfs list -p`).
     /// `None` means no refquota (FR-ALT-12).

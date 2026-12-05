@@ -16,7 +16,11 @@ use crate::apps::{ChartPin, InstallRequest, View};
 /// closure so the job manager does not depend on `AppState`; the server wires
 /// one that emits the `job_failure` event (FR-ALT-13).
 pub type FailureNotifier = Arc<
-    dyn Fn(String, String, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    dyn Fn(
+            String,
+            String,
+            String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send
         + Sync,
 >;

@@ -42,6 +42,16 @@ const smtpSettings = {
   minSeverity: 'warning'
 };
 
+const alertPolicy = {
+  category: 'alerts',
+  enabled: true,
+  poolWarningPercent: 80,
+  poolCriticalPercent: 90,
+  poolEmergencyPercent: 95,
+  quotaPercent: 90,
+  rearmMarginPercent: 5
+};
+
 const syslogSettings = {
   enabled: false,
   protocol: 'udp',
@@ -65,6 +75,7 @@ async function mockNotifications(page: any) {
     if (path === '/api/notifications/webhook') return route.fulfill({ json: webhookSettings });
     if (path === '/api/notifications/smtp') return route.fulfill({ json: smtpSettings });
     if (path === '/api/notifications/syslog') return route.fulfill({ json: syslogSettings });
+    if (path === '/api/notifications/policy') return route.fulfill({ json: alertPolicy });
     return route.fulfill({ json: { status: 'ok' } });
   });
   await page.goto('/notifications');
@@ -198,6 +209,7 @@ test.describe('notification failure handling', () => {
       if (path === '/api/notifications') return route.fulfill({ json: ntfySettings });
       if (path === '/api/notifications/webhook') return route.fulfill({ json: webhookSettings });
       if (path === '/api/notifications/smtp') return route.fulfill({ json: smtpSettings });
+      if (path === '/api/notifications/policy') return route.fulfill({ json: alertPolicy });
       return route.fulfill({ json: syslogSettings });
     });
 
@@ -205,5 +217,49 @@ test.describe('notification failure handling', () => {
     await expect(page.getByText('Loading settings...')).toBeHidden({ timeout: 10_000 });
     await page.getByRole('button', { name: 'Save Settings' }).click();
     await expect(page.getByRole('alert')).toContainText(/allowInsecureHttp is required/);
+  });
+});
+
+test.describe('capacity alert policy', () => {
+  test('thresholds load and save through the policy endpoint', async ({ page }) => {
+    const puts = await mockNotifications(page);
+    const card = page.locator('.card').filter({ hasText: 'Capacity & Quota Alerts' });
+
+    await expect(page.locator('#policy-warning')).toHaveValue('80');
+    await expect(page.locator('#policy-critical')).toHaveValue('90');
+    await expect(page.locator('#policy-emergency')).toHaveValue('95');
+    await expect(page.locator('#policy-quota')).toHaveValue('90');
+    await expect(page.locator('#policy-margin')).toHaveValue('5');
+
+    await page.locator('#policy-warning').fill('75');
+    await page.locator('#policy-margin').fill('4');
+    await card.getByRole('button', { name: 'Save Policy' }).click();
+    await expect.poll(() => puts.length).toBe(1);
+    expect(puts[0].path).toBe('/api/notifications/policy');
+    expect(puts[0].body.poolWarningPercent).toBe(75);
+    expect(puts[0].body.rearmMarginPercent).toBe(4);
+    await expect(card.getByRole('button', { name: 'Save Policy' })).toBeEnabled();
+  });
+
+  test('a rejected policy shows the server validation message', async ({ page }) => {
+    await page.route(/\/api\/notifications(\/.*)?$/, async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (route.request().method() === 'PUT') {
+        return route.fulfill({
+          status: 400,
+          json: { error: 'pool thresholds must be strictly ascending (warning < critical < emergency)' }
+        });
+      }
+      if (path === '/api/notifications/policy') return route.fulfill({ json: alertPolicy });
+      if (path === '/api/notifications') return route.fulfill({ json: ntfySettings });
+      if (path === '/api/notifications/webhook') return route.fulfill({ json: webhookSettings });
+      if (path === '/api/notifications/smtp') return route.fulfill({ json: smtpSettings });
+      return route.fulfill({ json: syslogSettings });
+    });
+    await page.goto('/notifications');
+    await expect(page.getByText('Loading alert policy...')).toBeHidden({ timeout: 10_000 });
+    await page.locator('#policy-critical').fill('70');
+    await page.getByRole('button', { name: 'Save Policy' }).click();
+    await expect(page.getByRole('alert').first()).toContainText(/strictly ascending/);
   });
 });

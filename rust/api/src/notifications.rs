@@ -60,7 +60,14 @@ impl Default for Settings {
             topic: "naslos-alerts".to_string(),
             auth_token: String::new(),
             email: String::new(),
-            enabled_events: vec![EVENT_ZFS_HEALTH.to_string(), EVENT_DISK_FAILURE.to_string()],
+            enabled_events: vec![
+                EVENT_ZFS_HEALTH.to_string(),
+                EVENT_DISK_FAILURE.to_string(),
+                EVENT_CAPACITY.to_string(),
+                EVENT_QUOTA.to_string(),
+                EVENT_SCRUB_ERROR.to_string(),
+                EVENT_JOB_FAILURE.to_string(),
+            ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
         }

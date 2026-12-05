@@ -2603,3 +2603,67 @@ async fn config_import_refuses_newer_schemas_unknown_fields_and_credentials() {
     assert!(response["details"].to_string().contains("adminPassword"));
     assert!(!raw.contains("must-not-pass"), "{raw}");
 }
+
+#[tokio::test]
+async fn alert_policy_round_trips_and_rejects_bad_thresholds() {
+    let st = state();
+    let get_policy = |path: &str| get(path, true, Some("admin"), Some("naslos_admins"));
+
+    // The defaults are the documented 80/90/95 ladder.
+    let (status, body, _r) = send_state(st.clone(), get_policy("/api/notifications/policy")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["category"], "alerts");
+    assert_eq!(body["poolWarningPercent"], 80);
+    assert_eq!(body["poolCriticalPercent"], 90);
+    assert_eq!(body["poolEmergencyPercent"], 95);
+    assert_eq!(body["quotaPercent"], 90);
+
+    // A valid save is accepted and reflected.
+    let mut req = Request::builder()
+        .method("PUT")
+        .uri("/api/notifications/policy")
+        .header("X-Naslos-Proxy-Secret", SECRET)
+        .header("Remote-User", "admin")
+        .header("Remote-Groups", "naslos_admins")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "poolWarningPercent": 70,
+                "poolCriticalPercent": 85,
+                "poolEmergencyPercent": 92,
+                "quotaPercent": 88,
+                "rearmMarginPercent": 4
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let (status, body, _r) = send_state(st.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body, _r) = send_state(st.clone(), get_policy("/api/notifications/policy")).await;
+    assert_eq!(body["poolWarningPercent"], 70);
+    assert_eq!(body["quotaPercent"], 88);
+
+    // Non-ascending thresholds are a client error and do not persist.
+    let mut req = Request::builder()
+        .method("PUT")
+        .uri("/api/notifications/policy")
+        .header("X-Naslos-Proxy-Secret", SECRET)
+        .header("Remote-User", "admin")
+        .header("Remote-Groups", "naslos_admins")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "poolWarningPercent": 95, "poolEmergencyPercent": 90 }).to_string(),
+        ))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let (status, body, _r) = send_state(st.clone(), req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (_, body, _r) = send_state(st, get_policy("/api/notifications/policy")).await;
+    assert_eq!(
+        body["poolWarningPercent"], 70,
+        "the bad save must not persist"
+    );
+}

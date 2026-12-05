@@ -321,7 +321,12 @@ pub struct CapacityStep {
 /// - A usage that falls below the latched level's threshold minus the margin
 ///   re-arms down to the level its usage now supports.
 /// - Anything inside the margin band keeps the latch, so it does not re-fire.
-pub fn capacity_step(usage_percent: f64, thresholds: [u8; 3], latched: u8, margin: u8) -> CapacityStep {
+pub fn capacity_step(
+    usage_percent: f64,
+    thresholds: [u8; 3],
+    latched: u8,
+    margin: u8,
+) -> CapacityStep {
     let current = reached_level(usage_percent, &thresholds);
     let latched_level = CapacityLevel::from_u8(latched);
     if current > latched_level {
@@ -414,7 +419,9 @@ pub fn scrub_error_detail(scan: &str) -> Option<String> {
     if lower.contains("scrub in progress") || lower.contains("resilver in progress") {
         return None;
     }
-    if !(lower.starts_with("scrub ") || lower.contains("scrub repaired") || lower.contains("scrub finished"))
+    if !(lower.starts_with("scrub ")
+        || lower.contains("scrub repaired")
+        || lower.contains("scrub finished"))
     {
         return None;
     }
@@ -541,15 +548,21 @@ mod tests {
 
     #[test]
     fn scrub_errors_are_detected_from_the_scan_line() {
-        assert!(scrub_error_detail("scrub repaired 0B in 00:00:05 with 0 errors on Sun Jan  4 01:00:00 2026").is_none());
-        assert!(
-            scrub_error_detail("scrub repaired 128K in 01:02:03 with 0 errors on Mon Jan  5 02:00:00 2026")
-                .is_none()
-        );
+        assert!(scrub_error_detail(
+            "scrub repaired 0B in 00:00:05 with 0 errors on Sun Jan  4 01:00:00 2026"
+        )
+        .is_none());
+        assert!(scrub_error_detail(
+            "scrub repaired 128K in 01:02:03 with 0 errors on Mon Jan  5 02:00:00 2026"
+        )
+        .is_none());
         // Still running.
         assert!(scrub_error_detail("scrub in progress since Sun Jan  4 01:00:00 2026").is_none());
         // Never scrubbed.
-        assert!(scrub_error_detail("resilvered 1.2T in 02:00:00 with 0 errors on Sun Jan  4 01:00:00 2026").is_none());
+        assert!(scrub_error_detail(
+            "resilvered 1.2T in 02:00:00 with 0 errors on Sun Jan  4 01:00:00 2026"
+        )
+        .is_none());
         // Repaired bytes with real errors.
         let detail = scrub_error_detail(
             "scrub repaired 4K in 00:10:00 with 3 errors on Mon Jan  5 02:00:00 2026",
@@ -573,7 +586,9 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        store.set_capacity("pool:tank", CapacityLevel::Critical).unwrap();
+        store
+            .set_capacity("pool:tank", CapacityLevel::Critical)
+            .unwrap();
         store.set_quota("dataset:tank/media", true).unwrap();
         store.set_scrub("pool:tank", Some("3 errors")).unwrap();
 
@@ -583,7 +598,10 @@ mod tests {
         let fired = reloaded.fired();
         assert_eq!(fired.capacity.get("pool:tank"), Some(&2));
         assert_eq!(fired.quota.get("dataset:tank/media"), Some(&true));
-        assert_eq!(fired.scrub.get("pool:tank").map(String::as_str), Some("3 errors"));
+        assert_eq!(
+            fired.scrub.get("pool:tank").map(String::as_str),
+            Some("3 errors")
+        );
 
         reloaded.set_quota("dataset:tank/media", false).unwrap();
         reloaded.set_scrub("pool:tank", None).unwrap();

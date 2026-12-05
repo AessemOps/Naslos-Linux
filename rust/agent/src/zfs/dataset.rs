@@ -1098,6 +1098,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_bytes_parse_none_and_exact_values() {
+        assert_eq!(parse_optional_bytes(Some("1073741824")), Some(1 << 30));
+        assert_eq!(parse_optional_bytes(Some("0")), None);
+        assert_eq!(parse_optional_bytes(Some("-")), None);
+        assert_eq!(parse_optional_bytes(Some("none")), None);
+        assert_eq!(parse_optional_bytes(Some("")), None);
+        assert_eq!(parse_optional_bytes(Some("abc")), None);
+        assert_eq!(parse_optional_bytes(None), None);
+    }
+
+    #[test]
     fn special_small_blocks_must_be_a_power_of_two() {
         for ok in ["0", "none", "512", "4K", "32K", "1M"] {
             validate_special_small_blocks(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));

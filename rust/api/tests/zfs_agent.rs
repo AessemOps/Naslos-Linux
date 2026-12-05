@@ -170,6 +170,7 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
         webhook: std::sync::Arc::new(naslos_api::webhook::Manager::new("")),
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
+        alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
@@ -361,6 +362,7 @@ async fn no_agent_configured_is_502() {
         webhook: std::sync::Arc::new(naslos_api::webhook::Manager::new("")),
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
+        alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
@@ -1159,6 +1161,7 @@ async fn zvols_without_an_agent_are_502() {
         webhook: std::sync::Arc::new(naslos_api::webhook::Manager::new("")),
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
+        alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),

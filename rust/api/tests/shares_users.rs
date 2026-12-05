@@ -234,7 +234,17 @@ async fn notification_settings_shape() {
     assert_eq!(body["hasAuthToken"], false);
     assert!(body.get("serverUrl").is_none());
     assert!(body.get("topic").is_none());
-    assert!(body["enabledEvents"].as_array().unwrap().len() == 2);
+    // The default routing includes the health events and the capacity/job
+    // events this package added (FR-ALT-10..13).
+    let events: Vec<&str> = body["enabledEvents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for event in ["zfs_health", "disk_failure", "capacity", "quota", "scrub_error", "job_failure"] {
+        assert!(events.contains(&event), "default routing is missing {event}: {events:?}");
+    }
 }
 
 // ---- S6f: buddy (owner) ------------------------------------------------

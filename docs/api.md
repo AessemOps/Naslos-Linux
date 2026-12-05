@@ -550,6 +550,8 @@ migration snapshot, and datasets created after it are not removed.
 | POST | `/api/notifications/smtp/test` | Send a test email (`400` disabled, `502` delivery failure; errors carry no host or credentials) |
 | GET/PUT/DELETE | `/api/notifications/syslog` | Syslog channel settings / update / reset (`400` for a bad protocol, facility or non-routable target) |
 | POST | `/api/notifications/syslog/test` | Send a test RFC 5424 message (`400` disabled, `502` delivery failure) |
+| GET | `/api/notifications/policy` | Capacity/quota alert policy: `enabled`, `poolWarningPercent`, `poolCriticalPercent`, `poolEmergencyPercent`, `quotaPercent`, `rearmMarginPercent` (FR-ALT-10/11) |
+| PUT | `/api/notifications/policy` | Update the alert policy. Thresholds MUST be strictly ascending and within 1–100, the margin below 100; a bad value is `400` and is not persisted. Omitted fields keep their stored value |
 | GET | `/api/metrics` | Full `SystemMetrics` object |
 | GET | `/api/dashboard` | Dashboard-formatted subset (home screen) |
 
@@ -1045,6 +1047,7 @@ rule, client configuration).
 | `ALERT_WEBHOOK_CONFIG` | `/var/lib/naslos/webhook.json` | Generic webhook alert channel settings (`FR-ALT`, mode `0600`; may hold a bearer token) |
 | `ALERT_SMTP_CONFIG` | `/var/lib/naslos/smtp.json` | SMTP/email alert channel settings (`FR-ALT-07`, mode `0600`; may hold the write-only password) |
 | `ALERT_SYSLOG_CONFIG` | `/var/lib/naslos/syslog.json` | Syslog forwarding settings (`FR-ALT-09`; no credentials) |
+| `ALERT_POLICY_CONFIG` | `/var/lib/naslos/alert-policy.json` | Capacity/quota alert policy and its persisted fired state (`FR-ALT-10/11/12`; mode `0600`) |
 | `STORAGE_SCHEDULES` | `/var/lib/naslos/storage-schedules.json` | Snapshot and scrub schedules plus their last/next-run state (`FR-STO-10/11`) |
 | `DDNS_PROVIDERS_DIR` | — | Override directory for provider `*.yaml` files |
 | `DDNS_IP_SOURCE` / `DDNS_IPV6_SOURCE` | `https://api.ipify.org` / `https://api6.ipify.org` | Public-IP detection URLs |

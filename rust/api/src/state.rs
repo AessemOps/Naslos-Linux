@@ -173,7 +173,11 @@ impl AppState {
     /// terminal failure alerts: the retryable agent-down window is owned by the
     /// health watcher's agent-unreachable alert, so a transient outage does not
     /// spam a job_failure per tick.
-    pub async fn fail_storage_schedule(&self, entry: &crate::server::storage_schedules::StorageSchedule, error: &str) {
+    pub async fn fail_storage_schedule(
+        &self,
+        entry: &crate::server::storage_schedules::StorageSchedule,
+        error: &str,
+    ) {
         self.storage_schedules
             .record_result(&entry.id, "failed", error);
         let what = match entry.kind {

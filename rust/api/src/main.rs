@@ -83,7 +83,8 @@ async fn main() {
                     notify_state
                         .notify_job_failure(&kind, &subject, &error)
                         .await;
-                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
             },
         ));
     }

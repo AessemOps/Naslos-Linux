@@ -448,3 +448,22 @@ fn human_bytes_cases() {
         assert_eq!(human_bytes(n), want, "human_bytes({n})");
     }
 }
+
+#[tokio::test]
+async fn all_datasets_preserves_the_quota_columns() {
+    let host = FakeHost::new();
+    // A filesystem row with quota/refquota appended after acltype.
+    let row = "tank/media\t1073741824\t21474836480\t1073741824\t/var/mnt/tank/media\tyes\t-\t-\t-\t-\t42\tposix\t2147483648\t1073741824";
+    let runner = Arc::new(FakeRunner::new(&[row, ""]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+    let datasets = c.all_datasets().await.expect("list");
+    assert_eq!(datasets.len(), 1);
+    assert_eq!(datasets[0].quota_bytes, Some(2_147_483_648));
+    assert_eq!(datasets[0].refquota_bytes, Some(1_073_741_824));
+    assert!(
+        calls.lock().unwrap()[0].contains("quota,refquota"),
+        "the quota columns must be requested: {:?}",
+        calls.lock().unwrap()
+    );
+}
