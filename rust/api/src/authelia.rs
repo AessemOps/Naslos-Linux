@@ -54,7 +54,7 @@ pub fn notifier_fragment(smtp: &crate::smtp::Settings) -> String {
     out.push_str("  disable_startup_check: true\n");
     out.push_str("  smtp:\n");
     out.push_str(&format!("    address: {}\n", quote(&address)));
-    out.push_str("    timeout: '5 seconds'\n");
+    out.push_str("    timeout: 5s\n");
     if !smtp.username.is_empty() {
         out.push_str(&format!("    username: {}\n", quote(&smtp.username)));
     }
@@ -64,10 +64,6 @@ pub fn notifier_fragment(smtp: &crate::smtp::Settings) -> String {
     out.push_str(&format!("    sender: {}\n", quote(&smtp.from)));
     out.push_str("    identifier: 'localhost'\n");
     out.push_str("    subject: '[Naslos] {title}'\n");
-    out.push_str(&format!(
-        "    startup_check_address: {}\n",
-        quote(&smtp.from)
-    ));
     out.push_str(&format!("    disable_require_tls: {plaintext}\n"));
     out.push_str(&format!("    disable_starttls: {plaintext}\n"));
     out.push_str("    tls:\n      minimum_version: 'TLS1.2'\n");
@@ -75,9 +71,12 @@ pub fn notifier_fragment(smtp: &crate::smtp::Settings) -> String {
 }
 
 /// A JSON string literal is a valid YAML double-quoted scalar, including for a
-/// password with metacharacters.
+/// password with metacharacters. `{{` is escaped with a template action because
+/// Authelia renders every config file (including this fragment) through its Go
+/// template filter before parsing it as YAML.
 fn quote(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+    let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    quoted.replace("{{", "{{ \"{{\" }}")
 }
 
 /// Push the API-rendered notifier block into the Authelia pod. Called at API
@@ -413,5 +412,16 @@ mod notifier_tests {
                 .count();
             assert_eq!(providers, 1, "Authelia accepts exactly one notifier");
         }
+    }
+
+    #[test]
+    fn a_password_with_template_markers_is_escaped_for_the_filter() {
+        let mut settings = smtp();
+        settings.password = "pre{{post".into();
+        let fragment = notifier_fragment(&settings);
+        assert!(
+            fragment.contains("pre{{ \"{{\" }}post"),
+            "the Go template filter must not interpret a password: {fragment}"
+        );
     }
 }

@@ -43,9 +43,7 @@ impl Guard {
     pub fn retry_after(&self, uid: &str) -> Option<Duration> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
-        let Some(entry) = inner.get_mut(uid) else {
-            return None;
-        };
+        let entry = inner.get_mut(uid)?;
         if let Some(until) = entry.banned_until {
             if until > now {
                 return Some(until - now);
@@ -207,6 +205,18 @@ mod tests {
 
         guard.record_success("alice");
         assert!(guard.retry_after("alice").is_none());
+    }
+
+    #[test]
+    fn the_body_cannot_name_a_target_uid() {
+        // The deserializer has no uid field, so a caller-supplied uid is
+        // silently ignored; the handler only ever reads `Remote-User`.
+        let body: PasswordChangeBody = serde_json::from_str(
+            r#"{"uid":"someone-else","currentPassword":"old","newPassword":"new"}"#,
+        )
+        .unwrap();
+        assert_eq!(body.current_password, "old");
+        assert_eq!(body.new_password, "new");
     }
 
     #[test]
