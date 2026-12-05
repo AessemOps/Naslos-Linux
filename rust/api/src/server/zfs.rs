@@ -584,18 +584,27 @@ fn spawn_consumer_retry(state: Arc<AppState>) {
 
 /// Apply shares and app routes once, reporting every failure.
 async fn apply_encrypted_consumers_once(state: &AppState) -> Result<(), String> {
+    // Read the dataset state once and reuse it for both consumers, so a
+    // lock/unlock does not hit the agent twice.
+    let snapshot: Option<Vec<crate::agent::Dataset>> = match &state.agent {
+        Some(agent) => match agent.list_datasets().await {
+            Ok(datasets) => Some(datasets),
+            Err(e) => {
+                tracing::warn!("could not read datasets after an encryption state change: {e}");
+                None
+            }
+        },
+        None => None,
+    };
     let mut errs = Vec::new();
-    match crate::server::shares::apply_shares_config(state).await {
+    match crate::server::shares::apply_shares_config_with_snapshot(state, snapshot.as_deref()).await
+    {
         Ok(_) => tracing::info!("re-applied shares after an encryption state change"),
         Err(e) => errs.push(format!("shares: {e}")),
     }
     if let Some(manager) = state.app_manager.clone() {
         // Only the lock-gated routes need to move here; the full startup
         // reconcile is not re-run from a lock/periodic event.
-        let snapshot: Option<Vec<crate::agent::Dataset>> = match &state.agent {
-            Some(agent) => agent.list_datasets().await.ok(),
-            None => None,
-        };
         if let Err(e) = manager.reconcile_key_state(snapshot.as_deref()).await {
             errs.push(format!("app routes: {e}"));
         }
