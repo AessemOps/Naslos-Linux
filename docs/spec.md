@@ -1079,6 +1079,53 @@ never by name: the agent runs only
   redirect MUST be suppressed while already on the portal and for a short
   cooldown so it cannot loop, and genuine API `401`/`403` responses MUST remain
   errors. *(tests: `ui/tests/session.spec.ts`)*
+- **FR-IDN-19** — `PUT /api/account/password` MUST change only the caller's
+  password and MUST be reachable by the authenticated baseline
+  (`naslos_users`), not admin-only. The body is
+  `{currentPassword, newPassword}` and MUST NOT accept a uid. The current
+  password MUST be verified by an LDAP bind as that user before the write, and
+  a successful change MUST update both LDAP and the Samba NT hash through the
+  same path as the admin password change (`FR-IDN-09`). The route is an unsafe
+  `PUT`, so the existing audit middleware records every attempt and its
+  outcome. **[IMPLEMENTED]** *(tests:
+  `user_routes_are_baseline_and_owner_routes_are_admin`,
+  `account_password_is_baseline_and_needs_identity`,
+  `password_verification_rejects_input_before_any_dial`,
+  `the_body_cannot_name_a_target_uid`,
+  `three_failures_ban_and_a_success_clears`)*
+- **FR-IDN-20** — Password-change brute force MUST be regulated per uid in the
+  style of Authelia: 3 failed current-password checks inside 2 minutes ban
+  further attempts for 5 minutes, answering `429` with `Retry-After`; a
+  success clears the counter. Every failed attempt remains in the audit log
+  (FR-AUD-03). **[IMPLEMENTED]** *(tests:
+  `three_failures_ban_and_a_success_clears`,
+  `failures_outside_the_window_do_not_accumulate`)*
+- **FR-IDN-21** — The `/account` UI page MUST show the caller's account, the
+  password-change form and a link to Authelia's TOTP/WebAuthn registration
+  portal. The link MUST NOT be admin-gated. **[IMPLEMENTED]** *(test:
+  `ui/tests/account.spec.ts`)*
+- **FR-IDN-22** — The Authelia notifier MUST be derived from the API-owned
+  SMTP alert-channel settings (the same relay configured under Notifications),
+  so 2FA enrolment/elevated-session mail is delivered by email. The chart MUST
+  seed a filesystem notifier that remains the fallback whenever SMTP is not
+  configured or unusable. The API MUST render the notifier into its own
+  Secret and restart Authelia only when the fragment changes; the wiring MUST
+  be declarative and MUST survive a web upgrade without new installer
+  override keys (`upgrade::overrides::KEYS` stays 8). Authelia MUST see exactly
+  one notifier provider; the SMTP variant keeps `disable_startup_check` on so
+  a relay outage cannot crash-loop authentication. Authelia's built-in password
+  reset stays disabled: `FR-IDN-17` forbids the Authelia bind from writing
+  passwords, so self-service changes use the verified `/account` path above.
+  **[IMPLEMENTED]** *(tests: `no_smtp_keeps_the_filesystem_fallback`,
+  `an_enabled_but_incomplete_channel_falls_back_safely`,
+  `starttls_maps_to_the_submission_scheme`,
+  `implicit_tls_and_plaintext_use_the_right_scheme_and_switches`,
+  `the_fragment_always_has_one_provider`)*
+- **FR-IDN-23** — An administrator lockout (lost password and/or lost second
+  factor) MUST be recoverable from the installer recovery ZIP or an admin
+  `talosconfig` without reinstalling the node. The exact steps MUST be
+  documented in `docs/operations.md` and linked from the README.
+  **[IMPLEMENTED — documented runbook]**
 
 ### 3.2.1 External directory (`FR-EXT`)
 
@@ -3101,61 +3148,6 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
   `refused_mcp_calls_are_audited_without_arguments`,
   `mcp_mutations_fail_closed_when_audit_is_degraded`; receiver mutations
   refuse with 503 while the audit log is degraded)*
-
-### 3.18 Self-service account & recovery (`FR-IDN-19…23`)
-
-A signed-in user changes their own password and reaches 2FA enrolment without
-an administrator. The account is always the caller's own: the target uid comes
-only from the trusted `Remote-User` header, never from the request body, so a
-`naslos_users` member cannot target another uid even by guessing it.
-
-- **FR-IDN-19** — `PUT /api/account/password` MUST change only the caller's
-  password and MUST be reachable by the authenticated baseline
-  (`naslos_users`), not admin-only. The body is
-  `{currentPassword, newPassword}` and MUST NOT accept a uid. The current
-  password MUST be verified by an LDAP bind as that user before the write, and
-  a successful change MUST update both LDAP and the Samba NT hash through the
-  same path as the admin password change (`FR-IDN-09`). The route is an unsafe
-  `PUT`, so the existing audit middleware records every attempt and its
-  outcome. **[IMPLEMENTED]** *(tests:
-  `user_routes_are_baseline_and_owner_routes_are_admin`,
-  `account_password_is_baseline_and_needs_identity`,
-  `password_verification_rejects_input_before_any_dial`,
-  `the_body_cannot_name_a_target_uid`,
-  `three_failures_ban_and_a_success_clears`)*
-- **FR-IDN-20** — Password-change brute force MUST be regulated per uid in the
-  style of Authelia: 3 failed current-password checks inside 2 minutes ban
-  further attempts for 5 minutes, answering `429` with `Retry-After`; a
-  success clears the counter. Every failed attempt remains in the audit log
-  (FR-AUD-03). **[IMPLEMENTED]** *(tests:
-  `three_failures_ban_and_a_success_clears`,
-  `failures_outside_the_window_do_not_accumulate`)*
-- **FR-IDN-21** — The `/account` UI page MUST show the caller's account, the
-  password-change form and a link to Authelia's TOTP/WebAuthn registration
-  portal. The link MUST NOT be admin-gated. **[IMPLEMENTED]** *(test:
-  `ui/tests/account.spec.ts`)*
-- **FR-IDN-22** — The Authelia notifier MUST be derived from the API-owned
-  SMTP alert-channel settings (the same relay configured under Notifications),
-  so 2FA enrolment/elevated-session mail is delivered by email. The chart MUST
-  seed a filesystem notifier that remains the fallback whenever SMTP is not
-  configured or unusable. The API MUST render the notifier into its own
-  Secret and restart Authelia only when the fragment changes; the wiring MUST
-  be declarative and MUST survive a web upgrade without new installer
-  override keys (`upgrade::overrides::KEYS` stays 8). Authelia MUST see exactly
-  one notifier provider; the SMTP variant keeps `disable_startup_check` on so
-  a relay outage cannot crash-loop authentication. Authelia's built-in password
-  reset stays disabled: `FR-IDN-17` forbids the Authelia bind from writing
-  passwords, so self-service changes use the verified `/account` path above.
-  **[IMPLEMENTED]** *(tests: `no_smtp_keeps_the_filesystem_fallback`,
-  `an_enabled_but_incomplete_channel_falls_back_safely`,
-  `starttls_maps_to_the_submission_scheme`,
-  `implicit_tls_and_plaintext_use_the_right_scheme_and_switches`,
-  `the_fragment_always_has_one_provider`)*
-- **FR-IDN-23** — An administrator lockout (lost password and/or lost second
-  factor) MUST be recoverable from the installer recovery ZIP or an admin
-  `talosconfig` without reinstalling the node. The exact steps MUST be
-  documented in `docs/operations.md` and linked from the README.
-  **[IMPLEMENTED — documented runbook]**
 
 ---
 
