@@ -193,6 +193,16 @@ floor. Settings live in `ALERT_SMTP_CONFIG` (default
 `/var/lib/naslos/smtp.json`, mode `0600` because it may hold the password), set
 by the chart value `api.smtpFile`.
 
+The saved channel is also the source for Authelia's notifier (FR-IDN-22): after
+a successful save or reset the API renders `/config-notifier/notifier.yml` from
+it and restarts Authelia only when the fragment changed, so 2FA enrolment and
+elevated-session codes go out by email. The TLS mode maps to the Authelia
+address scheme (`starttls` → `submission://`, `implicit` → `submissions://`,
+`none` → `smtp://`). With SMTP disabled the chart-seeded filesystem notifier is
+the fallback, and the fragment is never written half-valid, so Authelia cannot
+crash-loop on a bad relay. `to` is not used by the notifier: Authelia sends to
+each user's LDAP `mail` attribute.
+
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Channel on/off switch |

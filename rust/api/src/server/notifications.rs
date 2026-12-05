@@ -215,11 +215,15 @@ pub async fn webhook_test_post(State(state): State<Arc<AppState>>) -> Response {
 
 /// Mirror the saved SMTP relay into Authelia's notifier fragment. A failure is
 /// logged, never fatal: the alert channel itself is already saved and the
-/// previous (safe) notifier fragment keeps working.
-async fn reconcile_notifier(state: &Arc<AppState>) {
-    if let Err(e) = crate::authelia::reconcile_notifier(state).await {
-        tracing::warn!("could not update the Authelia notifier from the SMTP channel: {e}");
-    }
+/// previous (safe) notifier fragment keeps working. Runs off the request path
+/// because it talks to the cluster (kubectl) and restarts Authelia.
+fn reconcile_notifier(state: &Arc<AppState>) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::authelia::reconcile_notifier(&state).await {
+            tracing::warn!("could not update the Authelia notifier from the SMTP channel: {e}");
+        }
+    });
 }
 
 /// `GET /api/notifications/smtp`
@@ -297,7 +301,7 @@ pub async fn smtp_put(State(state): State<Arc<AppState>>, body: Body) -> Respons
         .update_settings(settings, req.password.as_deref())
     {
         Ok(()) => {
-            reconcile_notifier(&state).await;
+            reconcile_notifier(&state);
             json(
                 StatusCode::OK,
                 serde_json::json!({ "status": "smtp settings updated" }),
@@ -316,7 +320,7 @@ pub async fn smtp_delete(State(state): State<Arc<AppState>>) -> Response {
         Ok(()) => {
             // Removing the relay must also restore Authelia's filesystem
             // fallback (FR-IDN-22).
-            reconcile_notifier(&state).await;
+            reconcile_notifier(&state);
             json(
                 StatusCode::OK,
                 serde_json::json!({ "status": "smtp channel removed" }),

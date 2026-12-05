@@ -209,10 +209,17 @@ impl Syncer for KubeSyncer {
             .get_json("secret", &self.notifier_secret, &self.namespace)
             .await?;
         let Some(current) = current else {
-            return Err(format!(
-                "Authelia notifier Secret {}/{} is missing; reinstall the chart to seed it",
-                self.namespace, self.notifier_secret
-            ));
+            // Not seeded yet (for example the chart that ships this feature has
+            // not been installed). Leave creation to Helm: writing it here
+            // would strip Helm's ownership metadata and break the next
+            // upgrade. The pod template mounts the chart's Secret, so nothing
+            // starts without it anyway.
+            tracing::warn!(
+                "Authelia notifier Secret {}/{} is not present yet; the chart seeds the filesystem fallback",
+                self.namespace,
+                self.notifier_secret
+            );
+            return Ok(());
         };
         let data = current.get("data").cloned().unwrap_or_default();
         let encoded = data
