@@ -255,14 +255,15 @@ async fn run_metrics_collector(state: Arc<AppState>) {
         .map(std::time::Duration::from_secs)
         .unwrap_or(std::time::Duration::from_secs(5));
 
-    collect_once(&state, &talos).await;
+    let mut read_log = AgentReadLog::default();
+    collect_once(&state, &talos, &mut read_log).await;
     tracing::info!("Metrics collector started (interval {:?})", interval);
 
     let mut ticker = tokio::time::interval(interval);
     ticker.tick().await;
     loop {
         ticker.tick().await;
-        collect_once(&state, &talos).await;
+        collect_once(&state, &talos, &mut read_log).await;
     }
 }
 
@@ -391,7 +392,11 @@ async fn run_update_checker(state: Arc<AppState>) {
     }
 }
 
-async fn collect_once(state: &AppState, talos: &naslos_api::talos::TalosClient) {
+async fn collect_once(
+    state: &AppState,
+    talos: &naslos_api::talos::TalosClient,
+    read_log: &mut AgentReadLog,
+) {
     let mut tm = talos.get_system_metrics().await;
     // The host filesystem's usage is only visible from the agent (the CLI's
     // `mountstatus` has no size/available); the Go API used the Talos Mounts API.
@@ -438,9 +443,49 @@ async fn collect_once(state: &AppState, talos: &naslos_api::talos::TalosClient) 
         // otherwise the banner silently vanishes on a transient read failure
         // even though the datasets are still locked.
         let previous = state.metrics.get().zfs.locked_datasets;
-        tm.zfs.locked_datasets = carry_locked_datasets(agent.list_datasets().await, previous);
+        let read = agent.list_datasets().await;
+        read_log.record(&read);
+        tm.zfs.locked_datasets = carry_locked_datasets(read, previous);
     }
     state.metrics.update(tm);
+}
+
+/// Tracks the last locked-dataset read outcome so a sustained agent outage
+/// warns once on the transition instead of every metrics tick (every 5 s).
+#[derive(Default)]
+struct AgentReadLog {
+    last_error: Option<String>,
+}
+
+impl AgentReadLog {
+    /// Record one read outcome. Returns whether a warning was emitted, so the
+    /// caller (and the tests) can tell a fresh failure from a repeat.
+    fn record(
+        &mut self,
+        read: &Result<Vec<naslos_api::agent::Dataset>, naslos_api::agent::AgentError>,
+    ) -> bool {
+        match read {
+            Ok(_) => {
+                if let Some(previous) = self.last_error.take() {
+                    tracing::info!(
+                        "locked-dataset state refresh recovered (last error: {previous})"
+                    );
+                }
+                false
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if self.last_error.as_deref() == Some(message.as_str()) {
+                    return false;
+                }
+                tracing::warn!(
+                    "could not refresh locked-dataset state; keeping the last known list: {e}"
+                );
+                self.last_error = Some(message);
+                true
+            }
+        }
+    }
 }
 
 /// The dashboard's locked-dataset list for this collection: the freshly read
@@ -453,12 +498,7 @@ fn carry_locked_datasets(
 ) -> Vec<naslos_api::dataset_encryption::LockedDataset> {
     match read {
         Ok(datasets) => naslos_api::dataset_encryption::locked_datasets(&datasets),
-        Err(e) => {
-            tracing::warn!(
-                "could not refresh locked-dataset state; keeping the last known list: {e}"
-            );
-            previous
-        }
+        Err(_) => previous,
     }
 }
 
@@ -490,7 +530,7 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::carry_locked_datasets;
+    use super::{carry_locked_datasets, AgentReadLog};
     use naslos_api::agent::AgentError;
     use naslos_api::dataset_encryption::LockedDataset;
 
@@ -528,5 +568,29 @@ mod tests {
             previous.clone(),
         );
         assert_eq!(list, previous, "the banner must not vanish on a blip");
+    }
+
+    #[test]
+    fn a_sustained_agent_failure_warns_only_on_the_transition() {
+        let mut log = AgentReadLog::default();
+        let down = || {
+            Err(AgentError {
+                status: 0,
+                message: "connection refused".into(),
+            })
+        };
+        assert!(log.record(&down()), "the first failure is a transition");
+        assert!(
+            !log.record(&down()),
+            "a second identical failure must not warn again"
+        );
+        assert!(!log.record(&down()), "a sustained outage must stay quiet");
+        // Recovery clears the state, so a later failure is a new transition.
+        let up = Ok(vec![naslos_api::agent::Dataset::default()]);
+        assert!(!log.record(&up), "recovery is logged at info, not warn");
+        assert!(
+            log.record(&down()),
+            "a new outage after recovery warns again"
+        );
     }
 }
