@@ -419,6 +419,18 @@ impl Manager {
         locked
     }
 
+    /// Whether any share's `locked` flag would change under `datasets`, without
+    /// mutating the store. The periodic key-state reconcile uses this to
+    /// re-apply the shares config only on an actual change (FR-ENC-09), so a
+    /// tick with no lock-state movement does not push a new config.
+    pub fn locked_state_differs(&self, datasets: &[crate::agent::Dataset]) -> bool {
+        self.shares.values().any(|share| {
+            let is_locked =
+                crate::dataset_encryption::locked_dataset_for_path(&share.path, datasets).is_some();
+            share.locked != is_locked
+        })
+    }
+
     /// The share definitions with the transient `locked` flag cleared, in name
     /// order. Two snapshots compare equal when no persisted field changed.
     fn definitions_snapshot(&self) -> Vec<Share> {
@@ -1254,6 +1266,31 @@ mod tests {
         let reloaded = Manager::new(store.to_str().unwrap(), "/var/mnt");
         let media = reloaded.get("media").expect("media share reloads");
         assert!(!media.locked, "a restarted share must not start locked");
+    }
+
+    #[test]
+    fn locked_state_differs_only_when_a_flag_would_move() {
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "media".into(),
+            path: "/var/mnt/tank/media".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        let locked = [locked_dataset("tank/media", "/var/mnt/tank/media")];
+        let unlocked = [crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset("tank/media", "/var/mnt/tank/media")
+        }];
+
+        // From the persisted all-false state, a locked read is a change.
+        assert!(m.locked_state_differs(&locked));
+        m.apply_locked_state(&locked);
+        // Re-reading the same state is not a change, so the tick is a no-op.
+        assert!(!m.locked_state_differs(&locked));
+        // Unlocking moves the flag back.
+        assert!(m.locked_state_differs(&unlocked));
     }
 
     #[test]

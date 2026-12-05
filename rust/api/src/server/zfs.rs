@@ -590,7 +590,57 @@ async fn apply_encrypted_consumers_once(state: &AppState) -> Result<(), String> 
         Err(e) => errs.push(format!("shares: {e}")),
     }
     if let Some(manager) = state.app_manager.clone() {
-        if let Err(e) = manager.reconcile_routes().await {
+        // Only the lock-gated routes need to move here; the full startup
+        // reconcile is not re-run from a lock/periodic event.
+        let snapshot: Option<Vec<crate::agent::Dataset>> = match &state.agent {
+            Some(agent) => agent.list_datasets().await.ok(),
+            None => None,
+        };
+        if let Err(e) = manager.reconcile_key_state(snapshot.as_deref()).await {
+            errs.push(format!("app routes: {e}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+/// The periodic tick: a lightweight key-state reconcile (FR-ENC-09).
+///
+/// Reads the dataset lock state once, re-applies the shares config only when a
+/// share's locked flag actually changed, and withdraws or restores only the app
+/// routes whose withheld state changed. The full startup reconcile
+/// (`reconcile_routes`) is never re-run from this tick.
+async fn key_state_tick_once(state: &AppState) -> Result<(), String> {
+    let snapshot: Option<Vec<crate::agent::Dataset>> = match &state.agent {
+        Some(agent) => match agent.list_datasets().await {
+            Ok(datasets) => Some(datasets),
+            Err(e) => {
+                tracing::warn!("key-state reconcile could not read datasets: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let mut errs = Vec::new();
+    if let Some(datasets) = snapshot.as_deref() {
+        // Re-apply shares only if a share's locked flag moved. When the read
+        // failed the snapshot is `None`; the apply path fails closed on its own.
+        let changed = state.shares.lock().unwrap().locked_state_differs(datasets);
+        if changed {
+            match crate::server::shares::apply_shares_config_with_snapshot(state, Some(datasets))
+                .await
+            {
+                Ok(_) => tracing::info!("re-applied shares after a lock-state change"),
+                Err(e) => errs.push(format!("shares: {e}")),
+            }
+        }
+    }
+    if let Some(manager) = state.app_manager.clone() {
+        if let Err(e) = manager.reconcile_key_state(snapshot.as_deref()).await {
             errs.push(format!("app routes: {e}"));
         }
     }
@@ -634,8 +684,9 @@ where
 /// if a lock/unlock's best-effort call fails (or the process was busy), shares
 /// on a now-locked dataset and app routes on one are withdrawn within one
 /// interval instead of waiting for a restart or an unrelated share edit. The
-/// interval defaults to 60 s and is configurable with
-/// `ENCRYPTION_RECONCILE_SECONDS`.
+/// tick is lightweight (see [`key_state_tick_once`]); the full startup
+/// reconcile is never re-run here. The interval defaults to 60 s and is
+/// configurable with `ENCRYPTION_RECONCILE_SECONDS`.
 pub async fn run_key_state_reconciler(state: Arc<AppState>) {
     let interval = std::env::var("ENCRYPTION_RECONCILE_SECONDS")
         .ok()
@@ -650,7 +701,9 @@ pub async fn run_key_state_reconciler(state: Arc<AppState>) {
     tracing::info!("Key-state reconciler started (interval {interval:?})");
     loop {
         ticker.tick().await;
-        reconcile_encrypted_consumers(state.clone()).await;
+        if let Err(e) = key_state_tick_once(&state).await {
+            tracing::warn!("key-state reconcile: {e}");
+        }
     }
 }
 

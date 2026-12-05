@@ -82,7 +82,7 @@ pub async fn shares_post(State(state): State<Arc<AppState>>, body: Body) -> Resp
         Ok(s) => s,
         Err(e) => return bad_request(&e),
     };
-    if let Err(e) = apply_shares_config_locked(&state).await {
+    if let Err(e) = apply_shares_config_locked(&state, None).await {
         // The node never got the new share: roll the record back so the next
         // create does not see a phantom share, and report the failure.
         let _ = state.shares.lock().unwrap().delete(&created.name);
@@ -127,7 +127,7 @@ pub async fn share_detail_put(
         Ok(s) => s,
         Err(e) => return bad_request(&e),
     };
-    if let Err(e) = apply_shares_config_locked(&state).await {
+    if let Err(e) = apply_shares_config_locked(&state, None).await {
         if let Some(previous) = previous {
             let _ = state.shares.lock().unwrap().restore(previous);
         }
@@ -151,7 +151,7 @@ pub async fn share_detail_delete(
     if let Err(e) = state.shares.lock().unwrap().delete(&name) {
         return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
     }
-    if let Err(e) = apply_shares_config_locked(&state).await {
+    if let Err(e) = apply_shares_config_locked(&state, None).await {
         let _ = state.shares.lock().unwrap().restore(previous);
         return apply_failure("share deletion was not applied to the node", e);
     }
@@ -275,7 +275,7 @@ pub async fn shares_apply_post(State(state): State<Arc<AppState>>) -> Response {
     if let Some(resp) = store_unavailable(&state) {
         return resp;
     }
-    match apply_shares_config_locked(&state).await {
+    match apply_shares_config_locked(&state, None).await {
         Ok(status) => json(StatusCode::OK, serde_json::to_value(status).unwrap()),
         Err(e) => apply_failure("failed to apply shares config", e),
     }
@@ -403,14 +403,25 @@ async fn ldap_nss_groups(state: &AppState) -> Result<Vec<NssGroup>, String> {
 pub async fn apply_shares_config(
     state: &AppState,
 ) -> Result<crate::agent::SharesConfigStatus, String> {
+    apply_shares_config_with_snapshot(state, None).await
+}
+
+/// Like [`apply_shares_config`], but reuses an already-read dataset snapshot so
+/// the periodic key-state reconcile reads the agent only once (FR-ENC-09).
+pub async fn apply_shares_config_with_snapshot(
+    state: &AppState,
+    datasets: Option<&[crate::agent::Dataset]>,
+) -> Result<crate::agent::SharesConfigStatus, String> {
     let _apply = APPLY_LOCK.lock().await;
-    apply_shares_config_locked(state).await
+    apply_shares_config_locked(state, datasets).await
 }
 
 /// The body of [`apply_shares_config`], for callers already holding the apply
 /// lock (they must, otherwise two mutations can interleave with their apply).
+/// `datasets` is a snapshot the caller already read; `None` reads it here.
 async fn apply_shares_config_locked(
     state: &AppState,
+    datasets: Option<&[crate::agent::Dataset]>,
 ) -> Result<crate::agent::SharesConfigStatus, String> {
     state.shares.lock().unwrap().require_loaded()?;
     state.samba_users.lock().unwrap().require_loaded()?;
@@ -432,27 +443,42 @@ async fn apply_shares_config_locked(
         .agent
         .clone()
         .ok_or_else(|| "agent client not configured".to_string())?;
-    match client.list_datasets().await {
-        Ok(datasets) => {
-            let locked = state.shares.lock().unwrap().apply_locked_state(&datasets);
+    let read_failed;
+    match datasets {
+        Some(datasets) => {
+            let locked = state.shares.lock().unwrap().apply_locked_state(datasets);
             if !locked.is_empty() {
                 tracing::warn!(
                     "skipping shares on locked encrypted datasets: {}",
                     locked.join(", ")
                 );
             }
+            read_failed = None;
         }
-        Err(e) => {
-            let pure_removal = state.shares.lock().unwrap().change_is_pure_removal();
-            if !pure_removal {
-                return Err(format!(
-                    "cannot verify dataset encryption state while applying shares; refusing to push a config that may serve a now-locked dataset (the running config is left in place): {e}"
-                ));
+        None => match client.list_datasets().await {
+            Ok(datasets) => {
+                let locked = state.shares.lock().unwrap().apply_locked_state(&datasets);
+                if !locked.is_empty() {
+                    tracing::warn!(
+                        "skipping shares on locked encrypted datasets: {}",
+                        locked.join(", ")
+                    );
+                }
+                read_failed = None;
             }
-            tracing::warn!(
-                "could not read dataset encryption state while applying shares; only removals are pushed, keeping the running config otherwise: {e}"
-            );
+            Err(e) => read_failed = Some(e),
+        },
+    }
+    if let Some(e) = read_failed {
+        let pure_removal = state.shares.lock().unwrap().change_is_pure_removal();
+        if !pure_removal {
+            return Err(format!(
+                "cannot verify dataset encryption state while applying shares; refusing to push a config that may serve a now-locked dataset (the running config is left in place): {e}"
+            ));
         }
+        tracing::warn!(
+            "could not read dataset encryption state while applying shares; only removals are pushed, keeping the running config otherwise: {e}"
+        );
     }
 
     let bundle = state.shares.lock().unwrap().render_config_bundle();

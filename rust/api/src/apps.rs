@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use futures::{stream, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::app_env::{self, EnvMeta, EnvVar};
@@ -872,6 +872,11 @@ pub struct Manager {
     /// route is skipped and the UI shows why (FR-ENC-09). Recomputed on every
     /// reconcile; clearing it (after an unlock) restores the app.
     locked_apps: Mutex<HashMap<String, Vec<String>>>,
+    /// Apps whose route is currently withdrawn because of a locked or unknown
+    /// lock state. The lightweight key-state reconcile compares against this so
+    /// it only re-writes the routes whose state changed, instead of running the
+    /// whole startup reconcile (FR-ENC-09).
+    withheld_apps: Mutex<HashSet<String>>,
     /// CPU/RAM/network cache for the Installed tab (`GET /api/apps/usage`).
     usage: crate::app_usage::UsageCollector,
     /// Registry tag→digest resolver, cached for `IMAGE_CHECK_TTL`.
@@ -1147,6 +1152,7 @@ impl Manager {
             app_dns: cfg.app_dns,
             agent: cfg.agent,
             locked_apps: Mutex::new(HashMap::new()),
+            withheld_apps: Mutex::new(HashSet::new()),
             usage: crate::app_usage::UsageCollector::default(),
             image_digests: crate::images::ImageDigestCache::from_env(),
             image_drift: Mutex::new(HashMap::new()),
@@ -2674,6 +2680,9 @@ impl Manager {
                     locked.join(", ")
                 )
             })?;
+            if let Ok(mut set) = self.withheld_apps.lock() {
+                set.insert(rec.name.clone());
+            }
             tracing::warn!(
                 "app {:?}: route withheld because dataset(s) {} are locked or unknown",
                 rec.name,
@@ -2696,6 +2705,56 @@ impl Manager {
             .inspect_err(|e| {
                 let _ = self.store.update(&rec.name, |r| r.last_error = e.clone());
             })
+            .inspect(|_| {
+                if let Ok(mut set) = self.withheld_apps.lock() {
+                    set.remove(&rec.name);
+                }
+            })
+    }
+
+    /// The lightweight key-state reconcile for the periodic tick (FR-ENC-09).
+    ///
+    /// Unlike [`reconcile_routes`], this does NOT run the startup routine
+    /// (release backfill, Helm discovery, NetworkPolicy pruning, DNS). It works
+    /// off the dataset snapshot the caller already read and then withdraws or
+    /// restores only the app routes whose withheld state changed, through the
+    /// single [`apply_route`] chokepoint.
+    ///
+    /// `datasets` is `None` when the encryption state is unknown; every routed
+    /// app that is not already withheld is then withdrawn (fail closed).
+    pub async fn reconcile_key_state(
+        &self,
+        datasets: Option<&[crate::agent::Dataset]>,
+    ) -> Result<(), String> {
+        let Some(_router) = &self.router else {
+            return Ok(());
+        };
+        let mut errs = Vec::new();
+        for rec in self.store.list() {
+            if rec.orphaned {
+                continue;
+            }
+            let should_withhold = match self.lock_state_for(&rec, datasets) {
+                Some(locked) => !locked.is_empty(),
+                None => true,
+            };
+            let is_withheld = self
+                .withheld_apps
+                .lock()
+                .map(|set| set.contains(&rec.name))
+                .unwrap_or(false);
+            if should_withhold == is_withheld {
+                continue;
+            }
+            if let Err(e) = self.apply_route(&rec, "", datasets).await {
+                errs.push(format!("app {:?}: {e}", rec.name));
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
     }
 
     /// The Services a release rendered.
@@ -7622,5 +7681,59 @@ mod route_lock_tests {
         assert!(!status.locked);
         assert!(status.reason.is_empty());
         assert!(status.datasets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_key_state_tick_only_writes_routes_whose_state_changed() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        mgr.store.upsert(record_with_dataset()).unwrap();
+
+        let locked = vec![locked_dataset()];
+        let unlocked = vec![crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset()
+        }];
+
+        // A known-unlocked read leaves the served route untouched.
+        mgr.reconcile_key_state(Some(&unlocked)).await.unwrap();
+        assert!(router.applies.lock().unwrap().is_empty());
+        assert!(router.deletes.lock().unwrap().is_empty());
+
+        // Locking withdraws it once.
+        mgr.reconcile_key_state(Some(&locked)).await.unwrap();
+        assert_eq!(router.deletes.lock().unwrap().as_slice(), ["plex"]);
+        assert!(router.applies.lock().unwrap().is_empty());
+
+        // A second tick at the same state must not write the route again.
+        mgr.reconcile_key_state(Some(&locked)).await.unwrap();
+        assert_eq!(router.deletes.lock().unwrap().len(), 1);
+
+        // Unlocking restores it.
+        mgr.reconcile_key_state(Some(&unlocked)).await.unwrap();
+        assert_eq!(router.applies.lock().unwrap().as_slice(), ["plex"]);
+    }
+
+    #[tokio::test]
+    async fn the_key_state_tick_withdraws_when_the_state_is_unknown() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        mgr.store.upsert(record_with_dataset()).unwrap();
+
+        // First an unlocked reconcile so the route is considered served.
+        let unlocked = vec![crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset()
+        }];
+        mgr.reconcile_key_state(Some(&unlocked)).await.unwrap();
+        assert!(router.deletes.lock().unwrap().is_empty());
+
+        // An unreadable read (None) must withdraw the route, not serve it.
+        mgr.reconcile_key_state(None).await.unwrap();
+        assert_eq!(
+            router.deletes.lock().unwrap().as_slice(),
+            ["plex"],
+            "an unknown state must withdraw the route"
+        );
     }
 }
