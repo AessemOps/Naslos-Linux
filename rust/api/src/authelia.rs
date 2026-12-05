@@ -80,15 +80,81 @@ fn quote(value: &str) -> String {
     quoted.replace("{{", "{{ `{{` }}")
 }
 
+/// Serialises and coalesces Authelia notifier reconciles (FR-IDN-22).
+///
+/// A change bumps a version; a drain applies the *current* desired fragment,
+/// then re-checks the version and repeats, so a save that races a delete can
+/// never leave the removed relay behind in the Secret. Because each iteration
+/// re-reads the live settings, the last save/delete wins deterministically.
+#[derive(Default)]
+pub struct NotifierQueue {
+    /// Held for the whole get-secret/patch-secret/delete-pod sequence so only
+    /// one reconcile touches the cluster at a time.
+    gate: tokio::sync::Mutex<()>,
+    version: std::sync::atomic::AtomicU64,
+}
+
+impl NotifierQueue {
+    /// Signal that the desired fragment may have changed, superseding any
+    /// in-flight or not-yet-applied reconcile. Returns the new version.
+    pub fn bump(&self) -> u64 {
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Apply the current desired fragment, waiting for any in-flight reconcile.
+    /// If the settings change while a write is running, the newer fragment is
+    /// applied too before this returns.
+    pub async fn drain<D, S, Fut>(&self, desired: D, sync: S) -> Result<(), String>
+    where
+        D: Fn() -> String,
+        S: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let _gate = self.gate.lock().await;
+        loop {
+            let version = self.version.load(std::sync::atomic::Ordering::SeqCst);
+            sync(desired()).await?;
+            if self.version.load(std::sync::atomic::Ordering::SeqCst) == version {
+                return Ok(());
+            }
+            // A newer change arrived during the write: apply it too so the
+            // last submit always wins.
+        }
+    }
+}
+
+/// The process-wide notifier queue (a single API instance owns the cluster
+/// writes). A static keeps every submit/drain, request-time or startup, on the
+/// same lock without threading a new field through `AppState`.
+pub fn notifier_queue() -> &'static NotifierQueue {
+    static QUEUE: std::sync::OnceLock<NotifierQueue> = std::sync::OnceLock::new();
+    QUEUE.get_or_init(NotifierQueue::default)
+}
+
 /// Push the API-rendered notifier block into the Authelia pod. Called at API
 /// startup and whenever the SMTP alert settings change so a web upgrade (which
 /// re-renders the chart but keeps the API-owned Secret) converges again.
 pub async fn reconcile_notifier(state: &crate::state::AppState) -> Result<(), String> {
-    let Some(syncer) = &state.sso else {
+    notifier_queue().bump();
+    drain_notifier(state).await
+}
+
+/// Apply the newest queued notifier fragment through the state's syncer.
+pub async fn drain_notifier(state: &crate::state::AppState) -> Result<(), String> {
+    let Some(syncer) = state.sso.clone() else {
         return Ok(());
     };
-    let fragment = notifier_fragment(&state.smtp.get_settings());
-    syncer.sync_notifier(&fragment).await
+    notifier_queue()
+        .drain(
+            || notifier_fragment(&state.smtp.get_settings()),
+            |fragment| {
+                let syncer = syncer.clone();
+                async move { syncer.sync_notifier(&fragment).await }
+            },
+        )
+        .await
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -252,6 +318,104 @@ fn fragments_equal(existing: &str, desired: &str) -> bool {
     match (got, want) {
         (Ok(g), Ok(w)) => g == w,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod notifier_queue_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Last-write-wins: a save followed by a delete (both before the drain
+    /// applies anything) writes only the delete.
+    #[tokio::test]
+    async fn a_superseded_fragment_is_never_written() {
+        let queue = NotifierQueue::default();
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let desired = Arc::new(Mutex::new("smtp-relay".to_string()));
+
+        // Save, then delete, before any drain runs.
+        queue.bump();
+        *desired.lock().unwrap() = "filesystem".to_string();
+        queue.bump();
+
+        let sunk = written.clone();
+        let want = desired.clone();
+        queue
+            .drain(
+                || want.lock().unwrap().clone(),
+                |fragment| {
+                    let sunk = sunk.clone();
+                    async move {
+                        sunk.lock().unwrap().push(fragment);
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(*written.lock().unwrap(), vec!["filesystem".to_string()]);
+    }
+
+    /// A save that is still writing when a delete arrives must not leave the
+    /// relay behind: the drain re-reads the settings and applies the newer
+    /// fragment, so the final write is the delete.
+    #[tokio::test]
+    async fn a_later_change_wins_even_while_a_write_is_in_flight() {
+        let queue = Arc::new(NotifierQueue::default());
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let desired = Arc::new(Mutex::new("smtp-relay".to_string()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let writes = Arc::new(AtomicUsize::new(0));
+
+        queue.bump();
+        let drain_queue = queue.clone();
+        let drain_written = written.clone();
+        let drain_desired = desired.clone();
+        let drain_started = started.clone();
+        let drain_release = release.clone();
+        let drain_writes = writes.clone();
+        let drain = tokio::spawn(async move {
+            drain_queue
+                .drain(
+                    || drain_desired.lock().unwrap().clone(),
+                    |fragment| {
+                        let written = drain_written.clone();
+                        let started = drain_started.clone();
+                        let release = drain_release.clone();
+                        let writes = drain_writes.clone();
+                        async move {
+                            written.lock().unwrap().push(fragment);
+                            // Only the first (save) write blocks; the second
+                            // (delete) applies immediately.
+                            if writes.fetch_add(1, Ordering::SeqCst) == 0 {
+                                started.notify_one();
+                                release.notified().await;
+                            }
+                            Ok(())
+                        }
+                    },
+                )
+                .await
+        });
+
+        // Wait until the first (save) write is in flight, then enqueue the
+        // delete, then let the write finish.
+        started.notified().await;
+        *desired.lock().unwrap() = "filesystem".to_string();
+        queue.bump();
+        release.notify_one();
+        drain.await.unwrap().unwrap();
+
+        let writes = written.lock().unwrap().clone();
+        assert_eq!(writes.first().map(String::as_str), Some("smtp-relay"));
+        assert_eq!(
+            writes.last().map(String::as_str),
+            Some("filesystem"),
+            "the last change must be the final write: {writes:?}"
+        );
     }
 }
 

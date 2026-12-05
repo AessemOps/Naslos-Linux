@@ -217,10 +217,16 @@ pub async fn webhook_test_post(State(state): State<Arc<AppState>>) -> Response {
 /// logged, never fatal: the alert channel itself is already saved and the
 /// previous (safe) notifier fragment keeps working. Runs off the request path
 /// because it talks to the cluster (kubectl) and restarts Authelia.
+///
+/// The change is announced synchronously in request order, then the shared
+/// queue serialises the cluster writes and re-applies the latest settings if
+/// another change lands mid-write, so a save followed by a delete can never
+/// leave the removed relay behind (FR-IDN-22).
 fn reconcile_notifier(state: &Arc<AppState>) {
+    crate::authelia::notifier_queue().bump();
     let state = state.clone();
     tokio::spawn(async move {
-        if let Err(e) = crate::authelia::reconcile_notifier(&state).await {
+        if let Err(e) = crate::authelia::drain_notifier(&state).await {
             tracing::warn!("could not update the Authelia notifier from the SMTP channel: {e}");
         }
     });
