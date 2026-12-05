@@ -3617,25 +3617,32 @@ corresponding test in the same PR.
   `AI_Handoff.md`/`docs/AUDIT-2026-09-19-REPORT.md`; a release MUST NOT claim
   conformance to an [OPEN] requirement.
 - **VER-5** — The **1.0** release MUST NOT be cut until every exit criterion
-  below holds; each is a gate, not a target. (a) The P0 backlog is done — no P0
-  item is still open in its decision record (`docs/acl.md`,
-  `docs/rbac-audit.md`, …). (b) No `[OPEN]` MUST remains in the storage,
+  below holds; each is a gate, not a target. (a) All ten P0 items are done:
+  API-owned node settings (the Buddy receive store survives a web upgrade);
+  disk replace/offline/online/attach/detach with a resilver UI; opt-in
+  per-pool hot-spare auto-activation; pool-capacity/quota/scrub and
+  job-failure alerts; scheduled SMART self-tests; a network NUT UPS client
+  with graceful shutdown; dataset property edit plus snapshot/rollback/clone;
+  self-service password change with an Authelia SMTP notifier and admin-lockout
+  recovery; FR-ENC-09 locked-path preflight; and scheduled config backup with a
+  disaster-recovery drill. (b) No `[OPEN]` MUST remains in the storage,
   identity or backup sections (§3.1 `FR-STO`/`FR-DHK`/`FR-ENC`/`FR-NVME`/
   `FR-ZVOL`/`FR-REP`/`FR-QUO`, §3.2 `FR-IDN`/`FR-EXT`, §3.8 `FR-BUD`): every
-  remaining gap there is either implemented or moved out of those sections with
-  a stable ID, so 1.0 cannot satisfy VER-4 by shipping an `[OPEN]` storage,
-  identity or backup MUST. (c) The Playwright suite from `AGENTS.md` is green on
-  the production profile with no skip standing in for a missing setup (a
-  `test.skip` is acceptable only for a documented, deliberately-unconfigured
-  feature; a skip that hides an install or fixture gap is a failure). (d) An
-  **N-1→N web-upgrade drill** passes on an installer-profile node: start at the
-  previous `vX.Y.Z` pack, upgrade to the release candidate through the ordinary
-  web-upgrade path (FR-UPD/FR-INSTALL), and verify node Ready, pods Running,
-  admin login at `/authelia`, SMB login, and a clean rollback when the candidate
-  is rejected. (e) The node completes a **7-day soak** on the release candidate
-  with no crash-loop, no unexplained pod restart, and no data-loss or identity
-  error in the audit log for the soak window. This is a release-process gate
-  (verified by review and the release checklist, not a Rust test), so it has no
-  `T-`/test row of its own; each criterion names the artifact that proves it.
+  MUST there is either implemented or explicitly re-scoped from MUST to
+  SHOULD/MAY in place with a written rationale. An `[OPEN]` MUST is not
+  satisfied by moving it to another section. (c) The Playwright suite from
+  `AGENTS.md` is green on the production profile with no skip standing in for a
+  missing setup (a `test.skip` is acceptable only for a documented,
+  deliberately-unconfigured feature; a skip that hides an install or fixture
+  gap is a failure). (d) An **N-1→N web-upgrade drill** passes on an
+  installer-profile node: start at the previous `vX.Y.Z` pack, upgrade to the
+  release candidate through the ordinary web-upgrade path (FR-UPD/FR-INSTALL),
+  and verify node Ready, pods Running, admin login at `/authelia`, SMB login,
+  and a clean rollback when the candidate is rejected. (e) The node completes a
+  **7-day soak** on the release candidate with no crash-loop, no unexplained pod
+  restart, and no data-loss or identity error in the audit log for the soak
+  window. This is a release-process gate (verified by review and the release
+  checklist, not a Rust test), so it has no `T-`/test row of its own; each
+  criterion names the artifact that proves it.
 
 ---
