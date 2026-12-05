@@ -347,6 +347,24 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// An app's encrypted-dataset lock status for the API view (FR-ENC-09). An
+/// unknown state is `locked` with a `lockStateUnknown` reason so the view
+/// agrees with the withdrawn route.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AppLockStatus {
+    locked: bool,
+    /// The locked datasets backing the app; empty when the state is unknown.
+    datasets: Vec<String>,
+    /// A machine-readable reason when no specific dataset can be named.
+    reason: String,
+}
+
+impl AppLockStatus {
+    fn unlocked() -> Self {
+        Self::default()
+    }
+}
+
 /// A record enriched with live release status for API responses.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct View {
@@ -397,6 +415,16 @@ pub struct View {
     /// reconcile after the dataset is unlocked.
     #[serde(default, rename = "locked", skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// Why the app is locked when the encryption state could not be read
+    /// (`lockStateUnknown`), so the UI can say the route was withdrawn without
+    /// blaming a specific dataset (FR-ENC-09). Empty when the reason is known
+    /// from `lockedDatasets`.
+    #[serde(
+        default,
+        rename = "lockedReason",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub locked_reason: String,
     /// The locked encrypted datasets backing this app's attachments.
     #[serde(
         default,
@@ -2339,9 +2367,10 @@ impl Manager {
         // attachment is on a locked encrypted dataset (FR-ENC-09).
         let datasets = self.datasets_snapshot().await;
         for view in &mut views {
-            let locked = self.locked_datasets_for(&view.record, datasets.as_deref());
-            view.locked = !locked.is_empty();
-            view.locked_datasets = locked;
+            let status = self.lock_status_for(&view.record, datasets.as_deref());
+            view.locked = status.locked;
+            view.locked_datasets = status.datasets;
+            view.locked_reason = status.reason;
         }
         views.sort_by(|a, b| a.record.name.cmp(&b.record.name));
         Ok(views)
@@ -3316,9 +3345,10 @@ impl Manager {
             drift.as_ref(),
         );
         let datasets = self.datasets_snapshot().await;
-        let locked = self.locked_datasets_for(&rec, datasets.as_deref());
-        view.locked = !locked.is_empty();
-        view.locked_datasets = locked;
+        let status = self.lock_status_for(&rec, datasets.as_deref());
+        view.locked = status.locked;
+        view.locked_datasets = status.datasets;
+        view.locked_reason = status.reason;
         Ok(view)
     }
 
@@ -3336,19 +3366,28 @@ impl Manager {
             .and_then(|drift| drift.get(name).cloned())
     }
 
-    /// The locked encrypted datasets backing `rec`'s attached registry
-    /// datasets, or empty when none is locked (FR-ENC-09).
-    ///
-    /// Each attached dataset's host path is checked against the agent's current
-    /// dataset state: a path equal to or beneath a locked dataset would mount
-    /// an empty directory, so the app must not be served. Fails closed on an
-    /// agent error by reusing the last known result for that app.
-    fn locked_datasets_for(
+    /// The lock status shown in the API view. An unknown state is reported as
+    /// locked with the `lockStateUnknown` reason, matching the withdrawn route
+    /// so `GET /api/apps` never claims a withheld app is being served
+    /// (FR-ENC-09).
+    fn lock_status_for(
         &self,
         rec: &Record,
         datasets: Option<&[crate::agent::Dataset]>,
-    ) -> Vec<String> {
-        self.lock_state_for(rec, datasets).unwrap_or_default()
+    ) -> AppLockStatus {
+        match self.lock_state_for(rec, datasets) {
+            Some(locked) if locked.is_empty() => AppLockStatus::unlocked(),
+            Some(locked) => AppLockStatus {
+                locked: true,
+                datasets: locked,
+                reason: String::new(),
+            },
+            None => AppLockStatus {
+                locked: true,
+                datasets: Vec::new(),
+                reason: "lockStateUnknown".to_string(),
+            },
+        }
     }
 
     /// The locked datasets backing `rec`, or `None` when the encryption state
@@ -7550,5 +7589,38 @@ mod route_lock_tests {
         mgr.apply_route(&rec, "", None).await.unwrap();
         assert!(router.applies.lock().unwrap().is_empty());
         assert_eq!(router.deletes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_unknown_lock_state_is_reported_as_locked_in_the_view() {
+        let (mgr, _dir) = manager(
+            Arc::new(RecordingRouter::default()),
+            Some(registry_with("/var/mnt/tank/media")),
+        );
+        let rec = record_with_dataset();
+
+        // No snapshot: the agent is unavailable, so the state is unknown.
+        let status = mgr.lock_status_for(&rec, None);
+        assert!(status.locked, "an unknown state must read as locked");
+        assert_eq!(status.reason, "lockStateUnknown");
+        assert!(status.datasets.is_empty());
+    }
+
+    #[test]
+    fn a_known_unlocked_state_is_not_reported_as_locked() {
+        let (mgr, _dir) = manager(
+            Arc::new(RecordingRouter::default()),
+            Some(registry_with("/var/mnt/tank/media")),
+        );
+        let rec = record_with_dataset();
+        let datasets = vec![crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset()
+        }];
+
+        let status = mgr.lock_status_for(&rec, Some(&datasets));
+        assert!(!status.locked);
+        assert!(status.reason.is_empty());
+        assert!(status.datasets.is_empty());
     }
 }

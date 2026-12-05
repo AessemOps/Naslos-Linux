@@ -30,8 +30,12 @@
       {#if app.locked}
         <span
           class="badge badge-warn"
-          title={`Paused: dataset ${(app.lockedDatasets ?? []).join(', ')} is locked. Unlock it from the pool page to serve this app again.`}
-        >locked dataset</span>
+          title={app.lockedDatasets && app.lockedDatasets.length > 0
+            ? `Paused: dataset ${app.lockedDatasets.join(', ')} is locked. Unlock it from the pool page to serve this app again.`
+            : app.lockedReason === 'lockStateUnknown'
+              ? 'Paused: the encrypted-dataset lock state could not be read. The route is withheld until it can be verified.'
+              : 'Paused: an attached dataset is locked.'}
+        >{app.lockedDatasets && app.lockedDatasets.length > 0 ? 'locked dataset' : 'lock unknown'}</span>
       {/if}
       {#if app.orphaned}
         <span class="badge badge-warn" title="Found in the cluster without a catalog entry">orphaned</span>
