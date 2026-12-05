@@ -52,9 +52,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   either raw-key (the API generates the 32-byte key into a Secret in
   `naslos-keys`) or passphrase-keyed (supplied once, never stored, re-entered
   after every boot); an administrator explicitly unlocks after boot (no
-  auto-unlock). Replication of an encrypted dataset is raw-only
+  auto-unlock). Replication of a raw-key encrypted dataset is raw-only
   (`zfs send -w`), creates the replica, and unlocks it with the copied source
-  key. Raw Buddy sends and in-place conversion are `[OPEN]` (see
+  key; a passphrase-keyed source has no key Secret to copy, so it is refused.
+  Raw Buddy sends and migration tooling are `[OPEN]` (see
   [docs/dataset-encryption.md](docs/dataset-encryption.md)).
 - **Block volumes (zvol).** Create, list, resize, and delete zvols through a
   validated API and agent surface: growth-only resize, in-use refusals, no

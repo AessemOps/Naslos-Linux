@@ -302,7 +302,8 @@ The admin password is only required while the `admin` step is still pending.
   `ldaps://` is not listening yet, which used to restart it with container
   backoff for one cycle while OpenLDAP initialised. The chart now renders a
   best-effort `wait-for-ldap` init container (UID 65534, no capabilities,
-  read-only root) that probes `<openldap-service>:636` for up to ~60 s before
+  read-only root) that probes `<openldap-service>:636` for up to ~2 min (30 attempts of a 2 s
+  connect timeout plus a 2 s sleep; ~60 s when connects fail fast) before
   Authelia starts; it exits 0 on timeout so a genuinely-down directory never
   blocks the portal. If Authelia still restarts after that window, check the
   LDAP pod logs and the `naslos-openldap` Secret's `authelia-password` (a
