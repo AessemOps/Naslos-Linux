@@ -3375,6 +3375,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `network.spec.ts` — hub navigation | The Settings → Network card reaches `/settings/network` |
 | `mcp.spec.ts` — MCP settings | FR-MCP-01/02/03/07 (disabled-by-default view, token create/reveal-once/revoke flow, scope choice, recent-calls table; leaves the endpoint disabled and no tokens behind) |
 | `session.spec.ts` — expiry challenge (mocked) | FR-IDN-18 (an HTML 401 and a followed redirect to the portal both navigate to `/authelia/?rd=<current page>`; a genuine JSON 401 keeps the page and renders the API error) |
+| `account.spec.ts` — self-service account | FR-IDN-21 (identity, password form, the 2FA portal link, and a client-side mismatch that never calls the API; FR-IDN-19/20 need a live LDAP drill) |
 
 Share serving, the account mirror and group access involve the node, so they
 are additionally verified against the live VM (not by Playwright):
@@ -3393,6 +3394,11 @@ are additionally verified against the live VM (not by Playwright):
 | `naslos-samba` logs each share path with its backing mount | FR-SHR-01 |
 | `avahi-browse -rt _smb._tcp` lists the server at the LAN address | FR-SHR-08 |
 | `netbios name` in `smb.conf` equals the advertised discovery name | FR-SHR-10 |
+| Change the password from **Account** as a `naslos_users` member, then SMB login with the new one | FR-IDN-19 (uid from `Remote-User`; LDAP and the Samba NT hash both change) |
+| Three wrong current passwords → `429` + `Retry-After`; a correct one clears the ban | FR-IDN-20 |
+| Configure the Notifications SMTP relay, enrol a TOTP device, and receive the elevated-session code by email | FR-IDN-22 (`smtp` notifier; the filesystem code path is no longer used) |
+| Remove the SMTP relay, enrol a second account, and read the code from `/config/notification.txt` | FR-IDN-22 (filesystem fallback stays safe) |
+| Lock an admin out (clear the password + second factor) and recover from the recovery ZIP per `docs/operations.md` | FR-IDN-23 |
 
 Rust tests cover the parts that need no node: `rust/api/src/identity.rs`
 (NT-hash known vectors against OpenSSL-computed values);

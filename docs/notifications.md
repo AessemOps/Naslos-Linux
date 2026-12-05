@@ -257,7 +257,9 @@ LAN-aware guard instead of the strict webhook guard:
 
 The chart's network policy still has to allow the egress: use the configured
 `networkPolicy.extraEgressCIDRs` (or a `nodeCIDR` that already covers the LAN)
-for a relay outside the cluster.
+for a relay outside the cluster. The same allowance covers Authelia, which
+sends the notifier mail from its own pod in the same namespace (FR-IDN-22), so
+verify delivery from both the API's **Send test** and a 2FA enrolment.
 
 ### Message and delivery
 

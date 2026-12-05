@@ -83,6 +83,29 @@ fn bad_request(msg: &str) -> Response {
     json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": msg }))
 }
 
+/// Reject a new password that Authelia's `password_policy.standard` (chart
+/// value: 8-72 chars, upper, lower, number) would refuse at sign-in. Without
+/// this a user could "change" their password to one the portal rejects and
+/// lock themselves out.
+fn validate_new_password(password: &str) -> Result<(), &'static str> {
+    if password.chars().count() < 8 {
+        return Err("new password must be at least 8 characters");
+    }
+    if password.chars().count() > 72 {
+        return Err("new password must be at most 72 characters");
+    }
+    if !password.chars().any(|c| c.is_ascii_uppercase()) {
+        return Err("new password must contain an uppercase letter");
+    }
+    if !password.chars().any(|c| c.is_ascii_lowercase()) {
+        return Err("new password must contain a lowercase letter");
+    }
+    if !password.chars().any(|c| c.is_ascii_digit()) {
+        return Err("new password must contain a number");
+    }
+    Ok(())
+}
+
 #[derive(Default, serde::Deserialize)]
 struct PasswordChangeBody {
     #[serde(default, rename = "currentPassword")]
@@ -128,6 +151,11 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
     }
     if body.new_password.is_empty() {
         return bad_request("new password is required");
+    }
+    // Check the policy before the bind: a weak new password must not consume a
+    // current-password attempt against the regulation window.
+    if let Err(message) = validate_new_password(&body.new_password) {
+        return bad_request(message);
     }
 
     let Some(client) = state.identity.clone() else {
@@ -206,6 +234,16 @@ mod tests {
 
         guard.record_success("alice");
         assert!(guard.retry_after("alice").is_none());
+    }
+
+    #[test]
+    fn the_new_password_mirrors_the_authelia_policy() {
+        assert!(validate_new_password("GoodPass1").is_ok());
+        assert!(validate_new_password("short1A").is_err());
+        assert!(validate_new_password("alllowercase1").is_err());
+        assert!(validate_new_password("ALLUPPERCASE1").is_err());
+        assert!(validate_new_password("NoNumbersHere").is_err());
+        assert!(validate_new_password(&"A1".repeat(37)).is_err(), "74 > 72");
     }
 
     #[test]
