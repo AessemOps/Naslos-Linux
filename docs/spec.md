@@ -1085,21 +1085,29 @@ never by name: the agent runs only
   `{currentPassword, newPassword}` and MUST NOT accept a uid. The current
   password MUST be verified by an LDAP bind as that user before the write, and
   a successful change MUST update both LDAP and the Samba NT hash through the
-  same path as the admin password change (`FR-IDN-09`). The route is an unsafe
+  same path as the admin password change (`FR-IDN-09`). Only the LDAP
+  `invalidCredentials` (49) bind result means a wrong password; any other
+  non-success result (for example `busy`, `unavailable`,
+  `confidentialityRequired`, `unwillingToPerform`) or a transport failure MUST
+  answer `503` without counting as a failed attempt. The route is an unsafe
   `PUT`, so the existing audit middleware records every attempt and its
   outcome. **[IMPLEMENTED]** *(tests:
   `user_routes_are_baseline_and_owner_routes_are_admin`,
   `account_password_is_baseline_and_needs_identity`,
   `password_verification_rejects_input_before_any_dial`,
+  `only_invalid_credentials_is_a_wrong_password`,
   `the_body_cannot_name_a_target_uid`,
   `three_failures_ban_and_a_success_clears`)*
 - **FR-IDN-20** — Password-change brute force MUST be regulated per uid in the
   style of Authelia: 3 failed current-password checks inside 2 minutes ban
   further attempts for 5 minutes, answering `429` with `Retry-After`; a
-  success clears the counter. Every failed attempt remains in the audit log
+  success clears the counter. The ban check and the attempt it guards MUST be
+  serialised per uid, so a parallel burst cannot exceed the retry budget.
+  Every failed attempt remains in the audit log
   (FR-AUD-03). **[IMPLEMENTED]** *(tests:
   `three_failures_ban_and_a_success_clears`,
-  `failures_outside_the_window_do_not_accumulate`)*
+  `failures_outside_the_window_do_not_accumulate`,
+  `a_parallel_burst_cannot_exceed_max_retries_binds`)*
 - **FR-IDN-21** — The `/account` UI page MUST show the caller's account, the
   password-change form and a link to Authelia's TOTP/WebAuthn registration
   portal. The link MUST NOT be admin-gated. **[IMPLEMENTED]** *(test:
@@ -1109,7 +1117,9 @@ never by name: the agent runs only
   so 2FA enrolment/elevated-session mail is delivered by email. The chart MUST
   seed a filesystem notifier that remains the fallback whenever SMTP is not
   configured or unusable. The API MUST render the notifier into its own
-  Secret and restart Authelia only when the fragment changes; the wiring MUST
+  Secret and restart Authelia only when the fragment changes; concurrent
+  reconciles MUST be serialised so a save that races a delete leaves the
+  latest state, never a removed relay; the wiring MUST
   be declarative and MUST survive a web upgrade without new installer
   override keys (`upgrade::overrides::KEYS` stays 8). Authelia MUST see exactly
   one notifier provider; the SMTP variant keeps `disable_startup_check` on so
@@ -1120,7 +1130,9 @@ never by name: the agent runs only
   `an_enabled_but_incomplete_channel_falls_back_safely`,
   `starttls_maps_to_the_submission_scheme`,
   `implicit_tls_and_plaintext_use_the_right_scheme_and_switches`,
-  `the_fragment_always_has_one_provider`)*
+  `the_fragment_always_has_one_provider`,
+  `a_superseded_fragment_is_never_written`,
+  `a_later_change_wins_even_while_a_write_is_in_flight`)*
 - **FR-IDN-23** — An administrator lockout (lost password and/or lost second
   factor) MUST be recoverable from the installer recovery ZIP or an admin
   `talosconfig` without reinstalling the node. The exact steps MUST be

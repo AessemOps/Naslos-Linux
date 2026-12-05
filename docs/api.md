@@ -99,8 +99,12 @@ degraded log refuses every later unsafe request until repaired.
 
 **Errors:** `400` for a missing field or a wrong current password (the latter
 also counts toward the per-uid regulation), `429` with `Retry-After` after 3
-failures inside 2 minutes (banned for 5 minutes; FR-IDN-20), `503` when LDAP is
-not configured or unreachable. Every attempt, including failures, appears in
+failures inside 2 minutes (banned for 5 minutes; FR-IDN-20; the ban check and
+the attempt it guards are serialised per uid, so a parallel burst cannot exceed
+the retry budget), `503` when LDAP is
+not configured, unreachable, or answers a bind result other than
+`invalidCredentials` (49) — a `503` is never counted as a failed attempt.
+Every attempt, including failures, appears in
 the audit log through the normal middleware.
 
 ### Groups
