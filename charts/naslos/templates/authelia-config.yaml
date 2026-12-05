@@ -259,16 +259,18 @@ data:
         # the bypasses and the two_factor subject rule.
         {{ `{{ fileContent "/config-sso/rules.yml" | nindent 4 }}` }}
 
-    notifier:
-      disable_startup_check: false
-      filesystem:
-        filename: /config/notification.txt
+    # The notifier block is NOT defined here. It comes from the API-owned
+    # fragment /config-notifier/notifier.yml (templates/authelia-notifier.yaml
+    # seeds the filesystem fallback; the API replaces it from the SMTP alert
+    # channel, FR-IDN-22). Keeping it in exactly one file prevents Authelia
+    # from seeing two providers at once.
 
     # Registering the first second-factor device is a "credential management"
     # action, so Authelia requires an elevated session whose one-time code is
-    # delivered by the notifier above. There is no mail relay here, so the code
-    # is only written to /config/notification.txt: the operator has to read it
-    # out for the one-time enrolment, hence the generous lifespan.
+    # delivered by the notifier above. When SMTP is configured the code is
+    # emailed; otherwise it is written to /config/notification.txt and the
+    # operator reads it out for the one-time enrolment, hence the generous
+    # lifespan.
     identity_validation:
       elevated_session:
         code_lifespan: '1 hour'

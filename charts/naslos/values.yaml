@@ -823,11 +823,19 @@ authelia:
       - name: authelia-sso
         configMap:
           name: naslos-authelia-sso
+      # API-rendered notifier fragment (FR-IDN-22). The chart seeds the safe
+      # filesystem fallback; the API replaces it from the SMTP alert channel.
+      - name: authelia-notifier
+        secret:
+          secretName: naslos-authelia-notifier
       - name: tmp
         emptyDir: {}
     extraVolumeMounts:
       - name: authelia-sso
         mountPath: /config-sso
+        readOnly: true
+      - name: authelia-notifier
+        mountPath: /config-notifier
         readOnly: true
       - name: tmp
         mountPath: /tmp
@@ -838,6 +846,11 @@ authelia:
     # / `configMap.key` / `configMap.disabled` — NOT `configMap.enabled`/`name`.
     existingConfigMap: authelia-config
     key: configuration.yml
+    # The notifier block lives only in the API-owned fragment file, so Authelia
+    # never sees two providers at once. Loaded after configuration.yml, so it
+    # can add/replace that one top-level section.
+    extraConfigs:
+      - /config-notifier/notifier.yml
     # AUDIT-M3: take the LDAP bind password from the naslos-openldap Secret
     # instead of the ConfigMap. The subchart only renders
     # AUTHELIA_AUTHENTICATION_BACKEND_LDAP_PASSWORD_FILE when `ldap.enabled` is

@@ -141,6 +141,19 @@ async fn main() {
         });
     }
 
+    // Reconcile Authelia's SMTP notifier from the API-owned alert channel
+    // settings. The chart seeds the filesystem fallback; this converges the
+    // fragment after a restart or a web upgrade without any Helm value
+    // (FR-IDN-22).
+    {
+        let notifier_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = naslos_api::authelia::reconcile_notifier(&notifier_state).await {
+                tracing::warn!("startup Authelia notifier reconcile failed: {e}");
+            }
+        });
+    }
+
     // Scheduled buddy backups: catch-up + interval.
     {
         let scheduler_state = state.clone();

@@ -5,6 +5,7 @@
 //! handler is not in this slice return a documented 501 Not Implemented so the
 //! route surface (and its auth) already matches Go.
 
+pub mod account;
 pub mod app_jobs;
 pub mod apps;
 pub mod buddy;
@@ -43,7 +44,7 @@ use crate::state::AppState;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::Response;
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::Router;
 use std::sync::Arc;
 
@@ -58,6 +59,7 @@ fn user_routes() -> Router<Arc<AppState>> {
         .route("/api/auth/me", get(handlers::auth_me))
         .route("/api/dashboard", get(handlers::dashboard))
         .route("/api/metrics", get(handlers::metrics))
+        .route("/api/account/password", put(account::account_password_put))
 }
 
 /// Admin-only owner routes. Handlers not in S1 answer 501. No auth layers for
@@ -763,10 +765,19 @@ mod tests {
                 axum::http::Method::DELETE,
                 "/api/datasets/quotas?dataset=tank%2Fdata&kind=user&name=mcp-probe".to_string(),
             ),
+            (axum::http::Method::PUT, "/api/account/password".to_string()),
         ] {
             out.push((method, path));
         }
         out
+    }
+
+    /// Routes any authenticated user may reach (the baseline surface).
+    fn is_baseline_route(uri: &str) -> bool {
+        uri.starts_with("/api/auth/")
+            || uri.starts_with("/api/dashboard")
+            || uri.starts_with("/api/metrics")
+            || uri.starts_with("/api/account/")
     }
 
     fn signed(
@@ -869,10 +880,7 @@ mod tests {
         let state = Arc::new(AppState::for_test("test-secret"));
         let app = build_router(state);
         for (method, uri) in route_inventory() {
-            if uri.starts_with("/api/auth/")
-                || uri.starts_with("/api/dashboard")
-                || uri.starts_with("/api/metrics")
-            {
+            if is_baseline_route(&uri) {
                 // User routes: authenticated, not admin-gated.
                 let response = app
                     .clone()
@@ -975,10 +983,7 @@ mod tests {
             );
             // With a forged identity AND the secret but no admin group:
             // still 403 on owner routes.
-            if uri.starts_with("/api/auth/")
-                || uri.starts_with("/api/dashboard")
-                || uri.starts_with("/api/metrics")
-            {
+            if is_baseline_route(&uri) {
                 continue;
             }
             let response = app
@@ -1207,10 +1212,7 @@ mod tests {
         let app = build_router(state);
         for groups in ["naslos_operators", "naslos_readonly"] {
             for (method, uri) in route_inventory() {
-                if uri.starts_with("/api/auth/")
-                    || uri.starts_with("/api/dashboard")
-                    || uri.starts_with("/api/metrics")
-                {
+                if is_baseline_route(&uri) {
                     continue;
                 }
                 let response = app

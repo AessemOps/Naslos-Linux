@@ -4,9 +4,92 @@
 //! `access_control` as one file, so a change also restarts the workload (the
 //! cluster sync arrives in a later slice).
 
+use base64::Engine;
+
 /// The ConfigMap keys the chart mounts at `/config-sso`.
 pub const COOKIES_KEY: &str = "cookies.yml";
 pub const RULES_KEY: &str = "rules.yml";
+/// The Secret key the chart mounts at `/config-notifier` (FR-IDN-22).
+pub const NOTIFIER_KEY: &str = "notifier.yml";
+
+const FILESYSTEM_NOTIFIER: &str = "\
+notifier:
+  disable_startup_check: false
+  filesystem:
+    filename: /config/notification.txt
+";
+
+/// Render the Authelia `notifier` block from the API-owned SMTP alert channel
+/// settings. When SMTP is not configured (or its settings are unusable) the
+/// filesystem notifier stays the fallback, exactly as before this feature.
+/// The rendered block is a whole `notifier` mapping and replaces the chart's
+/// static block, so Authelia never sees two notifier providers at once.
+pub fn notifier_fragment(smtp: &crate::smtp::Settings) -> String {
+    let usable = smtp.enabled
+        && !smtp.host.is_empty()
+        && !smtp.from.is_empty()
+        && crate::smtp::validate_fields(smtp).is_ok();
+    if !usable {
+        return FILESYSTEM_NOTIFIER.to_string();
+    }
+
+    let scheme = match smtp.tls.as_str() {
+        "implicit" => "submissions",
+        "starttls" => "submission",
+        _ => "smtp",
+    };
+    let host = if smtp.host.contains(':') {
+        // IPv6 literals need brackets in the address URL.
+        format!("[{}]", smtp.host)
+    } else {
+        smtp.host.clone()
+    };
+    let address = format!("{scheme}://{host}:{}", smtp.port);
+    let plaintext = smtp.tls == "none";
+
+    let mut out = String::new();
+    out.push_str("notifier:\n");
+    // The startup check connects to the relay, and a transient outage must not
+    // crash-loop Authelia and take authentication down with it.
+    out.push_str("  disable_startup_check: true\n");
+    out.push_str("  smtp:\n");
+    out.push_str(&format!("    address: {}\n", quote(&address)));
+    out.push_str("    timeout: '5 seconds'\n");
+    if !smtp.username.is_empty() {
+        out.push_str(&format!("    username: {}\n", quote(&smtp.username)));
+    }
+    if !smtp.password.is_empty() {
+        out.push_str(&format!("    password: {}\n", quote(&smtp.password)));
+    }
+    out.push_str(&format!("    sender: {}\n", quote(&smtp.from)));
+    out.push_str("    identifier: 'localhost'\n");
+    out.push_str("    subject: '[Naslos] {title}'\n");
+    out.push_str(&format!(
+        "    startup_check_address: {}\n",
+        quote(&smtp.from)
+    ));
+    out.push_str(&format!("    disable_require_tls: {plaintext}\n"));
+    out.push_str(&format!("    disable_starttls: {plaintext}\n"));
+    out.push_str("    tls:\n      minimum_version: 'TLS1.2'\n");
+    out
+}
+
+/// A JSON string literal is a valid YAML double-quoted scalar, including for a
+/// password with metacharacters.
+fn quote(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Push the API-rendered notifier block into the Authelia pod. Called at API
+/// startup and whenever the SMTP alert settings change so a web upgrade (which
+/// re-renders the chart but keeps the API-owned Secret) converges again.
+pub async fn reconcile_notifier(state: &crate::state::AppState) -> Result<(), String> {
+    let Some(syncer) = &state.sso else {
+        return Ok(());
+    };
+    let fragment = notifier_fragment(&state.smtp.get_settings());
+    syncer.sync_notifier(&fragment).await
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Cookie {
@@ -63,6 +146,9 @@ pub fn fragments(domains: &[String]) -> Result<(String, String), String> {
 #[async_trait::async_trait]
 pub trait Syncer: Send + Sync {
     async fn sync(&self, domains: &[String]) -> Result<(), String>;
+    /// Replace the API-owned notifier fragment and restart Authelia when it
+    /// changed (FR-IDN-22).
+    async fn sync_notifier(&self, fragment: &str) -> Result<(), String>;
 }
 
 /// A syncer over the bundled `kubectl` client.
@@ -70,6 +156,7 @@ pub struct KubeSyncer {
     client: std::sync::Arc<crate::kube::Client>,
     namespace: String,
     config_map: String,
+    notifier_secret: String,
     pod: String,
 }
 
@@ -80,6 +167,8 @@ impl KubeSyncer {
             namespace: namespace.to_string(),
             config_map: std::env::var("AUTHELIA_SSO_CONFIGMAP")
                 .unwrap_or_else(|_| "naslos-authelia-sso".to_string()),
+            notifier_secret: std::env::var("AUTHELIA_NOTIFIER_SECRET")
+                .unwrap_or_else(|_| "naslos-authelia-notifier".to_string()),
             pod: std::env::var("AUTHELIA_POD").unwrap_or_else(|_| "naslos-authelia-0".to_string()),
         }
     }
@@ -112,6 +201,36 @@ impl Syncer for KubeSyncer {
             .patch_merge("configmap", &self.config_map, &self.namespace, &patch)
             .await?;
         // Deleting the pod keeps the API's write scope to the ConfigMap.
+        self.client.delete_pod(&self.pod, &self.namespace).await
+    }
+
+    async fn sync_notifier(&self, fragment: &str) -> Result<(), String> {
+        let current = self
+            .client
+            .get_json("secret", &self.notifier_secret, &self.namespace)
+            .await?;
+        let Some(current) = current else {
+            return Err(format!(
+                "Authelia notifier Secret {}/{} is missing; reinstall the chart to seed it",
+                self.namespace, self.notifier_secret
+            ));
+        };
+        let data = current.get("data").cloned().unwrap_or_default();
+        let encoded = data
+            .get(NOTIFIER_KEY)
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let existing = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap_or_default();
+        if String::from_utf8_lossy(&existing).trim() == fragment.trim() {
+            return Ok(());
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(fragment.as_bytes());
+        let patch = serde_json::json!({ "data": { NOTIFIER_KEY: encoded } });
+        self.client
+            .patch_merge("secret", &self.notifier_secret, &self.namespace, &patch)
+            .await?;
         self.client.delete_pod(&self.pod, &self.namespace).await
     }
 }
@@ -185,5 +304,114 @@ mod tests {
         let (cookies, rules) = fragments(&[]).unwrap();
         assert_eq!(cookies.trim(), "[]");
         assert_eq!(rules.trim(), "[]");
+    }
+}
+
+#[cfg(test)]
+mod notifier_tests {
+    use super::*;
+    use crate::smtp::Settings;
+
+    fn smtp() -> Settings {
+        Settings {
+            enabled: true,
+            host: "mail.example.com".into(),
+            port: 587,
+            tls: "starttls".into(),
+            username: "naslos".into(),
+            password: "s3cr\"et".into(),
+            from: "naslos@example.com".into(),
+            to: vec!["admin@example.com".into()],
+            ..Default::default()
+        }
+    }
+
+    fn parsed(fragment: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(fragment).expect("the fragment must be valid YAML")
+    }
+
+    #[test]
+    fn no_smtp_keeps_the_filesystem_fallback() {
+        let fragment = notifier_fragment(&Settings::default());
+        assert!(fragment.contains("filesystem:"));
+        assert!(!fragment.contains("smtp:"));
+        let value = parsed(&fragment);
+        assert_eq!(
+            value["notifier"]["filesystem"]["filename"],
+            "/config/notification.txt"
+        );
+        assert!(!fragment.contains("\n  smtp:"));
+    }
+
+    #[test]
+    fn an_enabled_but_incomplete_channel_falls_back_safely() {
+        let settings = Settings {
+            enabled: true,
+            host: "mail.example.com".into(),
+            from: String::new(),
+            ..Default::default()
+        };
+        let fragment = notifier_fragment(&settings);
+        assert!(
+            fragment.contains("filesystem:"),
+            "an incomplete SMTP channel must never produce an invalid notifier block"
+        );
+    }
+
+    #[test]
+    fn starttls_maps_to_the_submission_scheme() {
+        let fragment = notifier_fragment(&smtp());
+        let value = parsed(&fragment);
+        let smtp = &value["notifier"]["smtp"];
+        assert_eq!(smtp["address"], "submission://mail.example.com:587");
+        assert_eq!(smtp["username"], "naslos");
+        assert_eq!(smtp["password"], "s3cr\"et");
+        assert_eq!(smtp["sender"], "naslos@example.com");
+        assert_eq!(smtp["disable_require_tls"], false);
+        assert_eq!(smtp["disable_starttls"], false);
+        // Authentication must never disable the notifier's startup check by
+        // accident: the SMTP path intentionally skips it to avoid a crash-loop.
+        assert_eq!(value["notifier"]["disable_startup_check"], true);
+    }
+
+    #[test]
+    fn implicit_tls_and_plaintext_use_the_right_scheme_and_switches() {
+        let mut implicit = smtp();
+        implicit.tls = "implicit".into();
+        implicit.port = 465;
+        let value = parsed(&notifier_fragment(&implicit));
+        assert_eq!(
+            value["notifier"]["smtp"]["address"],
+            "submissions://mail.example.com:465"
+        );
+
+        let mut plain = smtp();
+        plain.tls = "none".into();
+        plain.port = 25;
+        plain.username = String::new();
+        plain.password = String::new();
+        let fragment = notifier_fragment(&plain);
+        let value = parsed(&fragment);
+        assert_eq!(
+            value["notifier"]["smtp"]["address"],
+            "smtp://mail.example.com:25"
+        );
+        assert_eq!(value["notifier"]["smtp"]["disable_require_tls"], true);
+        assert_eq!(value["notifier"]["smtp"]["disable_starttls"], true);
+        assert!(!fragment.contains("\n    username:"));
+    }
+
+    #[test]
+    fn the_fragment_always_has_one_provider() {
+        for settings in [Settings::default(), smtp()] {
+            let fragment = notifier_fragment(&settings);
+            let value = parsed(&fragment);
+            let notifier = value["notifier"].as_mapping().expect("a notifier mapping");
+            let providers = ["filesystem", "smtp"]
+                .iter()
+                .filter(|key| notifier.contains_key(*key))
+                .count();
+            assert_eq!(providers, 1, "Authelia accepts exactly one notifier");
+        }
     }
 }

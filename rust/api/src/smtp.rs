@@ -155,7 +155,7 @@ fn normalize(settings: &mut Settings) -> Result<(), String> {
 
 /// Validate everything except the network target. Used by the send path,
 /// which resolves the host asynchronously and applies the target guard there.
-fn validate_fields(settings: &Settings) -> Result<(), String> {
+pub(crate) fn validate_fields(settings: &Settings) -> Result<(), String> {
     if !matches!(settings.tls.as_str(), "starttls" | "implicit" | "none") {
         return Err(format!("unknown SMTP TLS mode {:?}", settings.tls));
     }

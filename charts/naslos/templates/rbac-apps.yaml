@@ -139,7 +139,9 @@ subjects:
 # controller recreates it against the new fragments). Deleting a pod cannot
 # change the pod spec, so the pod-template secrets (the LDAP bind password and
 # the Authelia session/storage/jwt keys) stay out of the API's reach - unlike a
-# workload patch. resourceNames scopes both rules to the one object each.
+# workload patch. resourceNames scopes every rule to the one object each.
+# FR-IDN-22 adds the API-owned notifier Secret (SMTP relay from the alert
+# channel); it is scoped by name so no other platform Secret becomes readable.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -151,6 +153,10 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: ["naslos-authelia-sso"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["naslos-authelia-notifier"]
     verbs: ["get", "update", "patch"]
   - apiGroups: [""]
     resources: ["pods"]

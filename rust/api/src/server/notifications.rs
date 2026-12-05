@@ -213,6 +213,15 @@ pub async fn webhook_test_post(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// Mirror the saved SMTP relay into Authelia's notifier fragment. A failure is
+/// logged, never fatal: the alert channel itself is already saved and the
+/// previous (safe) notifier fragment keeps working.
+async fn reconcile_notifier(state: &Arc<AppState>) {
+    if let Err(e) = crate::authelia::reconcile_notifier(state).await {
+        tracing::warn!("could not update the Authelia notifier from the SMTP channel: {e}");
+    }
+}
+
 /// `GET /api/notifications/smtp`
 pub async fn smtp_get(State(state): State<Arc<AppState>>) -> Response {
     let s = state.smtp.get_settings();
@@ -287,10 +296,13 @@ pub async fn smtp_put(State(state): State<Arc<AppState>>, body: Body) -> Respons
         .smtp
         .update_settings(settings, req.password.as_deref())
     {
-        Ok(()) => json(
-            StatusCode::OK,
-            serde_json::json!({ "status": "smtp settings updated" }),
-        ),
+        Ok(()) => {
+            reconcile_notifier(&state).await;
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "smtp settings updated" }),
+            )
+        }
         Err(e) => json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": e }),
@@ -301,10 +313,15 @@ pub async fn smtp_put(State(state): State<Arc<AppState>>, body: Body) -> Respons
 /// `DELETE /api/notifications/smtp`
 pub async fn smtp_delete(State(state): State<Arc<AppState>>) -> Response {
     match state.smtp.clear() {
-        Ok(()) => json(
-            StatusCode::OK,
-            serde_json::json!({ "status": "smtp channel removed" }),
-        ),
+        Ok(()) => {
+            // Removing the relay must also restore Authelia's filesystem
+            // fallback (FR-IDN-22).
+            reconcile_notifier(&state).await;
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "smtp channel removed" }),
+            )
+        }
         Err(e) => json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": e }),

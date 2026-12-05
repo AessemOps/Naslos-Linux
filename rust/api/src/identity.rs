@@ -386,6 +386,19 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<Ldap, String> {
+        let mut ldap = self.dial().await?;
+        ldap.simple_bind(&self.bind_dn, &self.bind_pass)
+            .await
+            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?
+            .success()
+            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?;
+        Ok(ldap)
+    }
+
+    /// Dial (and drive) a fresh LDAP connection without binding it. Used by the
+    /// caller-password check, which must not share or disturb the service
+    /// account's connection.
+    async fn dial(&self) -> Result<Ldap, String> {
         let mut settings = LdapConnSettings::new().set_conn_timeout(CONNECT_TIMEOUT);
         let url = if let Some(cfg) = &self.tls {
             settings = settings.set_config(cfg.clone());
@@ -393,18 +406,40 @@ impl Client {
         } else {
             format!("ldap://{}", self.addr)
         };
-        let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &url)
+        let (conn, ldap) = LdapConnAsync::with_settings(settings, &url)
             .await
             .map_err(|e| format!("connecting to LDAP {}: {e}", self.addr))?;
         tokio::spawn(async move {
             let _ = conn.drive().await;
         });
-        ldap.simple_bind(&self.bind_dn, &self.bind_pass)
-            .await
-            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?
-            .success()
-            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?;
         Ok(ldap)
+    }
+
+    /// Verify a user's current password by binding as that user (FR-IDN-19).
+    ///
+    /// The bind uses a dedicated connection so a wrong password can never
+    /// affect the service-account connection. Any bind rejection is reported as
+    /// `invalid credentials`; connection failures keep their transport wording
+    /// so the caller can answer `503` instead of blaming the password.
+    pub async fn verify_password(&self, uid: &str, password: &str) -> Result<(), String> {
+        let uid = normalize_uid(uid);
+        validate_identity_name("username", &uid)?;
+        if password.is_empty() {
+            return Err("invalid credentials".to_string());
+        }
+        let dn = self.person_dn(&uid);
+        let mut ldap = self.dial().await?;
+        let bind = ldap
+            .simple_bind(&dn, password)
+            .await
+            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, dn))?;
+        let valid = bind.success().is_ok();
+        let _ = ldap.unbind().await;
+        if valid {
+            Ok(())
+        } else {
+            Err("invalid credentials".to_string())
+        }
     }
 
     /// Run an operation, reconnecting and retrying once on a connection error.
@@ -719,6 +754,27 @@ mod tests {
         assert!(resolve_bind_pass(None).is_err());
         assert!(resolve_bind_pass(Some("  ")).is_err());
         assert!(resolve_bind_pass(Some("/nonexistent/naslos")).is_err());
+    }
+
+    #[tokio::test]
+    async fn password_verification_rejects_input_before_any_dial() {
+        let cfg = Config {
+            host: "127.0.0.1".into(),
+            port: 1,
+            ..Default::default()
+        };
+        let client = Client::new(&cfg).expect("a plaintext loopback client");
+        // An invalid uid is refused by validation, never dialled.
+        assert!(client.verify_password("", "password").await.is_err());
+        assert!(client
+            .verify_password("../etc/passwd", "password")
+            .await
+            .is_err());
+        // An empty password is never a valid bind and must not dial either.
+        assert_eq!(
+            client.verify_password("alice", "").await.unwrap_err(),
+            "invalid credentials"
+        );
     }
 
     #[test]

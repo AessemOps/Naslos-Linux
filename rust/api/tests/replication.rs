@@ -282,6 +282,7 @@ fn state_with_agent_and_kube(
         shares: Mutex::new(SharesManager::new("", "/var/mnt")),
         samba_users: Mutex::new(SambaUserStore::new("")),
         identity: None,
+        account_guard: Default::default(),
         external_directory: naslos_api::directory::Store::disabled(),
         charts: None,
         catalog: Arc::new(naslos_api::state::CatalogHolder::new()),
