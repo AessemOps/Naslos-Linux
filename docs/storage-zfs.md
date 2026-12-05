@@ -108,7 +108,10 @@ pool name, and the API routes are admin-only and audited.
 
 Guards are shared with pool create/add-vdev: every new disk must be a whole
 disk under `/dev`, must belong to no pool (active or **exported**) and must not
-be mounted or held. A hot spare of the same pool may be consumed by a replace.
+be mounted or held. A hot spare of the same pool is exempt from that guard (it
+is both a pool member and ZFS-labelled) and may be consumed by a replace: the
+API resolves an `AVAIL` spare from the agent's own `zpool status`, never from
+the caller, and refuses an `INUSE` spare.
 The agent never trusts a caller-supplied vdev/target: it resolves the member
 from `zpool status`, and runs `zpool` argv-only (no shell). A RAIDZ vdev is
 never "attached to" here — that is the expansion action (FR-STO-12). A scrub,

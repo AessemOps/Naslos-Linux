@@ -1202,6 +1202,15 @@ fn normalize_dev_path(raw: &str) -> Option<String> {
     normalize_member_path(raw)
 }
 
+/// Whether the caller's path names this spare member. `zpool status` may print
+/// a bare node (`sdf`) while the UI sends `/dev/sdf`; compare the final path
+/// component, matching the agent's own spare lookup.
+fn matches_spare_name(caller: &str, printed: &str) -> bool {
+    let caller = caller.trim().trim_end_matches('/');
+    let printed = printed.trim().trim_end_matches('/');
+    caller == printed || caller.rsplit('/').next() == printed.rsplit('/').next()
+}
+
 #[derive(Default, Deserialize)]
 struct LogBody {
     #[serde(default)]
@@ -1337,28 +1346,56 @@ pub async fn pool_replace_post(
     let Some(old) = normalize_member_path(&req.old) else {
         return bad_request("the failed disk must be a member name or an absolute /dev path");
     };
-    let raw_new = req.new.trim();
-    let new_disk = if raw_new.is_empty() {
-        String::new()
-    } else {
-        let Some(disk) = normalize_dev_path(raw_new) else {
-            return bad_request(&format!(
-                "disk {raw_new:?} must be an absolute path under /dev"
-            ));
-        };
-        disk
-    };
     if req.confirm.trim() != pool {
         return bad_request("replacing a disk requires confirm=<pool name>");
     }
     if let Err(e) = require_pool(&state, &pool).await {
         return bad_request(&e);
     }
+    let raw_new = req.new.trim();
+    let mut new_disk = String::new();
+    let mut same_pool_spare = false;
+    if !raw_new.is_empty() {
+        // A hot spare of THIS pool is a legitimate replace target even though
+        // `zpool status` lists it as a pool member and it carries a ZFS label.
+        // Resolve it from the agent's own health, never from the client: only a
+        // spare this pool reports may skip the FR-STO-08 add-disk guard.
+        let client = match agent(&state) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        let health = match client.pool_health(&pool).await {
+            Ok(h) => h,
+            Err(e) => return write_agent_error(&e),
+        };
+        if let Some(spare) = health
+            .spares
+            .iter()
+            .find(|spare| matches_spare_name(raw_new, &spare.name))
+        {
+            if !spare.state.eq_ignore_ascii_case("AVAIL") {
+                return bad_request(&format!(
+                    "spare {} is not available (state {}); it cannot replace a failed disk",
+                    spare.name, spare.state
+                ));
+            }
+            new_disk = spare.name.clone();
+            same_pool_spare = true;
+        } else {
+            let Some(disk) = normalize_dev_path(raw_new) else {
+                return bad_request(&format!(
+                    "disk {raw_new:?} must be an absolute path under /dev"
+                ));
+            };
+            new_disk = disk;
+        }
+    }
     // A replacement disk is written, so it must pass the SAME FR-STO-08 guard
     // as add-vdev: a whole disk the node reported usable, in no active/exported
     // pool, and no ZFS label. A disk with another filesystem needs the wipe
-    // confirmation. An in-place replace (empty `new`) writes no new disk.
-    if !new_disk.is_empty() {
+    // confirmation. An in-place replace (empty `new`) writes no new disk, and a
+    // resolved same-pool AVAIL spare is exempt (the agent verifies it again).
+    if !new_disk.is_empty() && !same_pool_spare {
         if let Err(e) = validate_add_disks(
             &state,
             "single",

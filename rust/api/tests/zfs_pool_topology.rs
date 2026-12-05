@@ -19,11 +19,13 @@ use tower::ServiceExt;
 const SECRET: &str = "test-proxy-secret";
 
 /// What the fake pool-health route returns. An `expand` block makes the pool
-/// look busy; a scan line with "in progress" makes it look scrubbing.
+/// look busy; a scan line with "in progress" makes it look scrubbing; `spares`
+/// are the `spares` group members the pool reports.
 #[derive(Clone)]
 struct Health {
     expand_in_progress: bool,
     scrubbing: bool,
+    spares: Vec<(&'static str, &'static str)>,
 }
 
 impl Health {
@@ -31,6 +33,7 @@ impl Health {
         Self {
             expand_in_progress: false,
             scrubbing: false,
+            spares: Vec::new(),
         }
     }
 
@@ -40,6 +43,16 @@ impl Health {
         } else {
             "scrub repaired 0B in 00:01:23 with 0 errors on Sun Nov 17 02:00:00 2024"
         };
+        let spares: Vec<Value> = self
+            .spares
+            .iter()
+            .map(|(name, state)| {
+                json!({
+                    "name": name, "state": state,
+                    "read": "0", "write": "0", "cksum": "0"
+                })
+            })
+            .collect();
         let mut body = json!({
             "name": "tank",
             "state": "ONLINE",
@@ -48,6 +61,9 @@ impl Health {
             "config": [],
             "ioStats": {}
         });
+        if !spares.is_empty() {
+            body["spares"] = Value::Array(spares);
+        }
         if self.expand_in_progress {
             body["expand"] = json!({
                 "vdev": "raidz2-0",
@@ -320,6 +336,7 @@ async fn raidz_expand_is_refused_while_an_expansion_runs() {
     let h = spawn(Health {
         expand_in_progress: true,
         scrubbing: false,
+        spares: Vec::new(),
     })
     .await;
     let (status, body) = call(
@@ -342,6 +359,7 @@ async fn raidz_expand_is_refused_while_a_scrub_runs() {
     let h = spawn(Health {
         expand_in_progress: false,
         scrubbing: true,
+        spares: Vec::new(),
     })
     .await;
     let (status, body) = call(
@@ -546,6 +564,7 @@ async fn log_add_is_refused_while_an_expansion_runs() {
     let h = spawn(Health {
         expand_in_progress: true,
         scrubbing: false,
+        spares: Vec::new(),
     })
     .await;
     let (status, body) = call(
@@ -662,6 +681,7 @@ async fn replace_is_refused_while_a_raidz_expansion_runs() {
     let h = spawn(Health {
         expand_in_progress: true,
         scrubbing: false,
+        spares: Vec::new(),
     })
     .await;
     let (status, body) = call(
@@ -681,6 +701,7 @@ async fn replace_is_allowed_while_a_scrub_runs() {
     let h = spawn(Health {
         expand_in_progress: false,
         scrubbing: true,
+        spares: Vec::new(),
     })
     .await;
     let (status, _body) = call(
@@ -845,6 +866,81 @@ async fn replace_refuses_a_disk_already_in_a_pool() {
         state(&h.base),
         "POST",
         "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdb", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("already belongs"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_accepts_a_same_pool_avail_spare() {
+    // A spare of THIS pool is a legitimate replace target even though it is a
+    // pool member (`list_pools().disks`) and carries a ZFS label: the health
+    // response reports it under `spares`, so the add-disk guard is skipped.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![("/dev/sdf", "AVAIL")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdf", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("replace tank"), "{requests:?}");
+    assert!(requests[0].contains("/dev/sdf"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn replace_refuses_an_in_use_spare() {
+    // An `INUSE` spare is already serving a failed disk and is not a target.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![("/dev/sdf", "INUSE")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdf", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("not available"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_refuses_a_labelled_disk_that_is_not_this_pools_spare() {
+    // A disk carrying a ZFS label is still refused unless the agent's own
+    // health reports it as an AVAIL spare of this pool.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![("/dev/sdf", "AVAIL")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        // /dev/sdb is a member of the pool, not its spare.
         Some(json!({ "old": "/dev/sdc", "new": "/dev/sdb", "confirm": "tank" })),
     )
     .await;
