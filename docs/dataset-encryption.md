@@ -309,20 +309,28 @@ therefore treats a locked root as unserviceable:
   dataset".
 - **Fail closed**: when the encryption state is unknown (the agent client is
   absent or a dataset read fails) a share or app whose state cannot be verified
-  is refused or withdrawn, never served. A share apply never pushes a config
-  from stale flags: if the agent read fails it refuses and leaves the running
-  Samba/NFS config (correct at the last good read) in place, unless the change
-  only removes shares (the running config already exported them, so the push
-  can only drop the removed ones and cannot resurrect a now-locked share). App
-  route writes withdraw the route for a locked or unknown state, and the API
-  view reports an unknown state as `locked: true` with `lockReason:
-  lockStateUnknown` so it never claims a withheld app is served.
+  is refused or withdrawn, never served. A share apply never republishes a
+  config from stale flags: if the agent read fails it pushes a **reduced**
+  config that omits every share whose path is on or beneath a dataset known to
+  be encrypted from the last successful read, while shares on known-plain paths
+  keep serving. Encryption is a create-time property, so that remembered set
+  cannot be stale in the unsafe direction. If no successful read has ever
+  happened (cold start) every share's lock state is unknown, so every share is
+  omitted. If the reduced push itself fails, the API keeps a pending-apply flag
+  and the periodic tick retries until the node acknowledges the config, so a
+  lock cannot leave a share exported until a restart. App route writes withdraw
+  the route for a locked or unknown state, and the API view reports an unknown
+  state as `locked: true` with `lockReason: lockStateUnknown` so it never claims
+  a withheld app is served.
 - **Shares**: create/update (`POST`/`PUT /api/shares`) refuse a path on or
   beneath a locked dataset with a message naming the dataset and the Unlock
   flow. On reconcile (`apply_shares_config`, used at startup and after every
   mutation) the manager recomputes each share's transient `locked` flag and the
   Samba/Ganesha renderers skip locked shares, so neither server serves an empty
-  mountpoint. The flag is transient and is stripped before `shares.json` is
+  mountpoint. A failed dataset read withdraws the shares under a known-encrypted
+  dataset instead of leaving them exported (see the fail-closed bullet), and a
+  failed push stays pending until the node acknowledges it (see the retry
+  bullet). The flag is transient and is stripped before `shares.json` is
   written, so a restart never starts with a stale locked share and a later
   apply after the unlock restores the share automatically.
   `POST /api/datasets/unlock` and `/api/datasets/lock` re-apply the share config
@@ -338,13 +346,17 @@ therefore treats a locked root as unserviceable:
   view, with `lockedReason: lockStateUnknown` when no dataset can be named.
   Unlocking the dataset re-runs the app reconcile and re-applies the route.
 - **Retry and periodic reconcile**: a key change runs one bounded inline
-  consumer apply (5 s) and hands the rest to a background retry with backoff,
-  releasing the per-root dataset guard first so a slow agent does not block the
-  response or a later `change-key`/destroy. A lightweight key-state reconciler
-  runs every 60 s (`ENCRYPTION_RECONCILE_SECONDS`) from `main`: it reads the
-  lock state once, re-applies the shares config only when a share's locked flag
-  actually changed, and withdraws or restores only the app routes whose
-  withheld state changed (through `apply_route`). The full startup route
+  consumer apply (5 s) and hands the rest to a single-flight background retry
+  with backoff, releasing the per-root dataset guard first so a slow agent does
+  not block the response or a later `change-key`/destroy. At most one retry
+  chain runs at a time; a trigger that arrives while it is running only sets a
+  dirty flag so the chain repeats once more instead of spawning another, so a
+  slow agent cannot multiply the full reconcile once per tick. A lightweight
+  key-state reconciler runs every 60 s (`ENCRYPTION_RECONCILE_SECONDS`) from
+  `main`: it reads the lock state once, re-applies the shares config only when a
+  share's locked flag actually changed or a previous push is still pending, and
+  withdraws or restores only the app routes whose withheld state changed
+  (through `apply_route`). The full startup route
   reconcile (release backfill, Helm discovery, NetworkPolicy pruning, DNS) runs
   at startup only, never on the tick. The dashboard's `zfs.lockedDatasets` list
   is carried over on a transient agent read failure so the banner does not
@@ -400,6 +412,6 @@ therefore treats a locked root as unserviceable:
 | Encrypted send | FR-ENC-07 | **Implemented** (raw-only local replication, destination created by the first raw send, same-key Secret copy, unlock-before-mount, mixed-chain refusal, single-root rule) |
 | Buddy raw send | FR-ENC-08 | `[OPEN]`: decide and implement `-w` for encrypted sources without changing the receiver's zero-knowledge guarantee |
 | Cloud raw send | FR-REP-11/12 | **Implemented**: encrypted sources always send raw; restore requires the dataset key and the bucket never holds plaintext |
-| Shares/apps | FR-ENC-09 | **Implemented**: share/app preflight refuses a path on/beneath a locked root and reconcile skips it (with a visible `locked` status), auto-restoring on unlock; an unknown state fails closed (route withdrawn, app reported `lockedReason: lockStateUnknown`, share apply refuses rather than re-pushing stale flags, pure removals excepted); a lightweight 60 s key-state tick re-applies only what changed; dashboard shows "N datasets locked"; destroy confirmation and key deletion are implemented |
+| Shares/apps | FR-ENC-09 | **Implemented**: share/app preflight refuses a path on/beneath a locked root and reconcile skips it (with a visible `locked` status), auto-restoring on unlock; an unknown state fails closed (route withdrawn, app reported `lockedReason: lockStateUnknown`, share apply pushes a reduced config that omits shares under a known-encrypted dataset and every share on a cold start, and a failed push is retried until acknowledged); a lightweight 60 s key-state tick re-applies only what changed (or is pending), with a single-flight background retry; dashboard shows "N datasets locked"; destroy confirmation and key deletion are implemented |
 | Key rotation/backup | FR-ENC-10 | **Implemented** (`zfs change-key` raw↔passphrase via `POST /api/datasets/change-key` with a crash-safe staged Secret; key backup is the documented Secret backup, and the config export reports `fullRestore:false` with `backupGaps`) |
 | Migration tooling | FR-ENC-01 | `[OPEN]`: optional guided create+send/receive migration; never an in-place conversion |

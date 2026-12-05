@@ -420,12 +420,17 @@ flag is transient and is not written to `shares.json`, so a restart never
 starts with a stale locked share; the stored definition is unchanged, so
 unlocking the dataset and re-applying brings the share back automatically. The
 check fails closed: when the agent is unavailable or a dataset read fails, the
-apply is refused and the running Samba/NFS config (correct at the last good
-read) is left in place rather than re-publishing stale flags that may now be
-wrong; the one exception is a change that only removes shares, which is safe to
-push because it can only drop an export. `POST /api/shares/apply` (and every
-mutation that re-applies) can therefore return `502` with `refusing to push`
-while the agent is unreachable (FR-ENC-09; see
+apply pushes a **reduced** config that omits every share whose path is on or
+beneath a dataset known to be encrypted from the last successful read (encryption
+is a create-time property, so that remembered set cannot be stale in the unsafe
+direction) while shares on known-plain paths keep serving; with no successful
+read ever (cold start) every share is omitted. It never re-publishes stale flags
+that may now be wrong. If that reduced push itself fails, the API keeps a
+pending-apply flag and the periodic key-state tick retries until the node
+acknowledges the config. `POST /api/shares/apply` (and every mutation that
+re-applies) therefore normally succeeds even while the agent's dataset read is
+failing, but returns `502` when the config push to the agent fails (FR-ENC-09;
+see
 [dataset-encryption.md](dataset-encryption.md#locked-path-consumer-preflight-fr-enc-09)).
 
 #### Share permissions (POSIX ACL editor)
