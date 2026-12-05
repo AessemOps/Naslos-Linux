@@ -421,6 +421,11 @@ async fn collect_once(state: &AppState, talos: &naslos_api::talos::TalosClient) 
                     .collect(),
             );
         }
+        // Locked encrypted datasets drive the dashboard "N datasets locked"
+        // banner (FR-ENC-09); an agent error keeps the last known list.
+        if let Ok(datasets) = agent.list_datasets().await {
+            tm.zfs.locked_datasets = naslos_api::dataset_encryption::locked_datasets(&datasets);
+        }
     }
     state.metrics.update(tm);
 }

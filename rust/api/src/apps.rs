@@ -392,6 +392,18 @@ pub struct View {
     /// for its tag (a new upstream image was released).
     #[serde(default, rename = "imageUpdateAvailable")]
     pub image_update_available: bool,
+    /// The app's attached dataset is on a locked encrypted dataset, so its
+    /// route is withheld and it is not served (FR-ENC-09). Cleared on the next
+    /// reconcile after the dataset is unlocked.
+    #[serde(default, rename = "locked", skip_serializing_if = "is_false")]
+    pub locked: bool,
+    /// The locked encrypted datasets backing this app's attachments.
+    #[serde(
+        default,
+        rename = "lockedDatasets",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub locked_datasets: Vec<String>,
     /// Short digest the running pod pulled; empty when no image drift is known.
     #[serde(
         default,
@@ -773,6 +785,9 @@ pub struct Config {
     pub pool_provisioner_image: String,
     /// App CNAME maintenance (FR-DNS-09); absent when DNS is unavailable.
     pub app_dns: Option<Arc<dyn AppDns>>,
+    /// The agent client, used to read dataset encryption state so a path on a
+    /// locked dataset is never mounted (FR-ENC-09).
+    pub agent: Option<Arc<crate::agent::Client>>,
 }
 
 /// A chart copied for one install/upgrade job. Dropping it removes the
@@ -823,6 +838,12 @@ pub struct Manager {
     datasets: Option<Arc<crate::datasets::Registry>>,
     pool_provisioner_image: String,
     app_dns: Option<Arc<dyn AppDns>>,
+    /// Agent client for dataset encryption state (FR-ENC-09 preflight).
+    agent: Option<Arc<crate::agent::Client>>,
+    /// Apps whose attached datasets are on a locked encrypted dataset, so their
+    /// route is skipped and the UI shows why (FR-ENC-09). Recomputed on every
+    /// reconcile; clearing it (after an unlock) restores the app.
+    locked_apps: Mutex<HashMap<String, Vec<String>>>,
     /// CPU/RAM/network cache for the Installed tab (`GET /api/apps/usage`).
     usage: crate::app_usage::UsageCollector,
     /// Registry tag→digest resolver, cached for `IMAGE_CHECK_TTL`.
@@ -1096,6 +1117,8 @@ impl Manager {
             datasets: cfg.datasets,
             pool_provisioner_image: cfg.pool_provisioner_image,
             app_dns: cfg.app_dns,
+            agent: cfg.agent,
+            locked_apps: Mutex::new(HashMap::new()),
             usage: crate::app_usage::UsageCollector::default(),
             image_digests: crate::images::ImageDigestCache::from_env(),
             image_drift: Mutex::new(HashMap::new()),
@@ -2292,6 +2315,14 @@ impl Manager {
                 return Err(e);
             }
         }
+        // One dataset read for the whole listing, then mark each app whose
+        // attachment is on a locked encrypted dataset (FR-ENC-09).
+        let datasets = self.datasets_snapshot().await;
+        for view in &mut views {
+            let locked = self.locked_datasets_for(&view.record, datasets.as_deref());
+            view.locked = !locked.is_empty();
+            view.locked_datasets = locked;
+        }
         views.sort_by(|a, b| a.record.name.cmp(&b.record.name));
         Ok(views)
     }
@@ -2531,9 +2562,31 @@ impl Manager {
             return Ok(());
         };
         let sso = self.sso_domains();
+        // Read the encryption state once: an app whose attached dataset is
+        // locked has its route withheld (FR-ENC-09). A reconcile after the
+        // dataset is unlocked clears the lock and re-applies the route, so the
+        // app returns automatically.
+        let datasets = self.datasets_snapshot().await;
         let mut errs = Vec::new();
         for rec in self.store.list() {
             if rec.orphaned {
+                continue;
+            }
+            let locked = self.locked_datasets_for(&rec, datasets.as_deref());
+            if !locked.is_empty() {
+                // Withhold the route so clients cannot reach a half-served app.
+                if let Err(e) = router.delete(&self.target_namespace(&rec), &rec.name).await {
+                    errs.push(format!(
+                        "app {:?}: withdrawing the route for a locked dataset: {e}",
+                        rec.name
+                    ));
+                } else {
+                    tracing::warn!(
+                        "app {:?}: route withheld because dataset(s) {} are locked",
+                        rec.name,
+                        locked.join(", ")
+                    );
+                }
                 continue;
             }
             let base = if rec.base_domain.is_empty() {
@@ -2765,6 +2818,18 @@ impl Manager {
                 .get(name)
                 .ok_or_else(|| format!("dataset {name:?} is not registered"))?;
             records.push(record);
+        }
+        // Refuse to attach a dataset whose host path is on a locked encrypted
+        // dataset (FR-ENC-09): the mount would be an empty directory and every
+        // write would vanish when the key is later loaded. Fail closed when the
+        // encryption state cannot be read.
+        if let Some(client) = &self.agent {
+            let datasets = client.list_datasets().await.map_err(|e| {
+                format!("cannot verify dataset encryption state before attaching datasets: {e}")
+            })?;
+            if let Some((name, locked)) = locked_attachment(&records, &datasets) {
+                return Err(locked_attachment_message(&name, &locked));
+            }
         }
         // Reserve each dataset before creating a claim. The reservation is
         // persisted, so two concurrent installs cannot both claim a private
@@ -3217,7 +3282,18 @@ impl Manager {
             catalog_app.as_ref(),
             drift.as_ref(),
         );
+        let datasets = self.datasets_snapshot().await;
+        let locked = self.locked_datasets_for(&rec, datasets.as_deref());
+        view.locked = !locked.is_empty();
+        view.locked_datasets = locked;
         Ok(view)
+    }
+
+    /// The agent's dataset list, or `None` when the agent is unavailable. Used
+    /// to evaluate locked-dataset state (FR-ENC-09).
+    async fn datasets_snapshot(&self) -> Option<Vec<crate::agent::Dataset>> {
+        let client = self.agent.clone()?;
+        client.list_datasets().await.ok()
     }
 
     fn image_drift_for(&self, name: &str) -> Option<crate::images::ImageDrift> {
@@ -3225,6 +3301,73 @@ impl Manager {
             .lock()
             .ok()
             .and_then(|drift| drift.get(name).cloned())
+    }
+
+    /// The locked encrypted datasets backing `rec`'s attached registry
+    /// datasets, or empty when none is locked (FR-ENC-09).
+    ///
+    /// Each attached dataset's host path is checked against the agent's current
+    /// dataset state: a path equal to or beneath a locked dataset would mount
+    /// an empty directory, so the app must not be served. Fails closed on an
+    /// agent error by reusing the last known result for that app.
+    fn locked_datasets_for(
+        &self,
+        rec: &Record,
+        datasets: Option<&[crate::agent::Dataset]>,
+    ) -> Vec<String> {
+        if rec.datasets.is_empty() {
+            return Vec::new();
+        }
+        let Some(datasets) = datasets else {
+            return self
+                .locked_apps
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&rec.name).cloned())
+                .unwrap_or_default();
+        };
+        let Some(registry) = &self.datasets else {
+            return Vec::new();
+        };
+        let mut locked: Vec<String> = Vec::new();
+        for name in &rec.datasets {
+            let Some(record) = registry.get(name) else {
+                continue;
+            };
+            if let Some(dataset) =
+                crate::dataset_encryption::locked_dataset_for_path(&record.host_path, datasets)
+            {
+                if !locked.iter().any(|existing| existing == &dataset.name) {
+                    locked.push(dataset.name.clone());
+                }
+            }
+        }
+        locked.sort();
+        if let Ok(mut map) = self.locked_apps.lock() {
+            if locked.is_empty() {
+                map.remove(&rec.name);
+            } else {
+                map.insert(rec.name.clone(), locked.clone());
+            }
+        }
+        locked
+    }
+
+    /// The apps (with the locked datasets backing them) whose attached dataset
+    /// is locked, in name order. Used by the reconcile loop and the dashboard
+    /// banner (FR-ENC-09).
+    pub fn locked_app_names(&self) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = self
+            .locked_apps
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .map(|(name, datasets)| (name.clone(), datasets.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Manual "Check now": forget cached registry lookups first, then rebuild
@@ -4630,6 +4773,25 @@ fn upgrade_merged_values(
 /// Build the Helm values for a dataset selection: one entry per dataset plus
 /// the legacy single-claim keys (baseline) or the first host path (privileged)
 /// so older chart releases keep working.
+/// The first selected dataset whose host path is on (or beneath) a locked
+/// encrypted dataset, with the locked dataset's name (FR-ENC-09).
+fn locked_attachment(
+    records: &[crate::datasets::ManagedDataset],
+    datasets: &[crate::agent::Dataset],
+) -> Option<(String, String)> {
+    records.iter().find_map(|record| {
+        crate::dataset_encryption::locked_dataset_for_path(&record.host_path, datasets)
+            .map(|locked| (record.name.clone(), locked.name.clone()))
+    })
+}
+
+/// The refusal message for attaching a dataset on a locked encrypted dataset.
+fn locked_attachment_message(dataset: &str, locked: &str) -> String {
+    format!(
+        "dataset {dataset:?} is on encrypted dataset {locked} which is locked. Unlock it (Encryption → Unlock) before attaching it to an app"
+    )
+}
+
 pub fn dataset_helm_values(
     app: &str,
     privileged: bool,
@@ -6389,8 +6551,8 @@ mod host_uniqueness_tests {
 #[cfg(test)]
 mod dataset_layout_tests {
     use super::{
-        chart_tree_mentions_datasets, claim_name, dataset_helm_values, normalize_dataset_names,
-        strip_dataset_values,
+        chart_tree_mentions_datasets, claim_name, dataset_helm_values, locked_attachment,
+        locked_attachment_message, normalize_dataset_names, strip_dataset_values,
     };
     use crate::datasets::{ManagedDataset, Registry};
     use serde_json::json;
@@ -6511,6 +6673,96 @@ mod dataset_layout_tests {
         )
         .unwrap();
         assert!(!chart_tree_mentions_datasets(legacy.path()));
+    }
+
+    fn locked_dataset(name: &str, mountpoint: &str) -> crate::agent::Dataset {
+        crate::agent::Dataset {
+            name: name.into(),
+            mountpoint: mountpoint.into(),
+            encryption: "aes-256-gcm".into(),
+            keystatus: "unavailable".into(),
+            encryption_root: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_attachment_on_a_locked_dataset_is_refused() {
+        let locked = locked_dataset("tank/media", "/var/mnt/tank/media");
+        let records = vec![ManagedDataset {
+            name: "media".into(),
+            host_path: "/var/mnt/tank/media".into(),
+            shared: false,
+            warning_acknowledged: false,
+            created_at: None,
+            attached_to: Vec::new(),
+        }];
+        let found = locked_attachment(&records, std::slice::from_ref(&locked));
+        assert_eq!(found, Some(("media".to_string(), "tank/media".to_string())));
+        let message = locked_attachment_message("media", "tank/media");
+        assert!(message.contains("locked"), "{message}");
+        assert!(message.contains("Unlock"), "{message}");
+    }
+
+    #[test]
+    fn an_attachment_on_an_unlocked_or_plain_dataset_is_allowed() {
+        let unlocked = crate::agent::Dataset {
+            name: "tank/media".into(),
+            mountpoint: "/var/mnt/tank/media".into(),
+            encryption: "aes-256-gcm".into(),
+            keystatus: "available".into(),
+            encryption_root: "tank/media".into(),
+            ..Default::default()
+        };
+        let plain = crate::agent::Dataset {
+            name: "tank/plain".into(),
+            mountpoint: "/var/mnt/tank/plain".into(),
+            encryption: "off".into(),
+            keystatus: "none".into(),
+            ..Default::default()
+        };
+        let records = vec![
+            ManagedDataset {
+                name: "media".into(),
+                host_path: "/var/mnt/tank/media".into(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            },
+            ManagedDataset {
+                name: "plain".into(),
+                host_path: "/var/mnt/tank/plain".into(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            },
+        ];
+        assert!(locked_attachment(&records, &[unlocked, plain]).is_none());
+    }
+
+    #[test]
+    fn an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not() {
+        let locked = locked_dataset("tank/media", "/var/mnt/tank/media");
+        let below = vec![ManagedDataset {
+            name: "movies".into(),
+            host_path: "/var/mnt/tank/media/movies".into(),
+            shared: false,
+            warning_acknowledged: false,
+            created_at: None,
+            attached_to: Vec::new(),
+        }];
+        let sibling = vec![ManagedDataset {
+            name: "media2".into(),
+            host_path: "/var/mnt/tank/media2".into(),
+            shared: false,
+            warning_acknowledged: false,
+            created_at: None,
+            attached_to: Vec::new(),
+        }];
+        assert!(locked_attachment(&below, std::slice::from_ref(&locked)).is_some());
+        assert!(locked_attachment(&sibling, &[locked]).is_none());
     }
 }
 

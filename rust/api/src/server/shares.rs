@@ -324,7 +324,13 @@ async fn dataset_mountpoints(state: &AppState) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-/// Reject a share path that is not on a ZFS dataset.
+/// Reject a share path that is not on a ZFS dataset, or that is on (or beneath)
+/// a locked encrypted dataset (FR-ENC-09).
+///
+/// A locked dataset has no mountpoint, so serving its path would expose an
+/// empty directory on the parent dataset — silently accepting writes that
+/// vanish when the key is loaded. The check fails closed: when the agent cannot
+/// report dataset state, the share is refused rather than served blind.
 async fn require_dataset_path(state: &AppState, path: &str) -> Result<(), String> {
     let client = state.agent.clone().ok_or_else(|| {
         format!("cannot verify that {path} is on a ZFS dataset (agent unavailable)")
@@ -332,6 +338,12 @@ async fn require_dataset_path(state: &AppState, path: &str) -> Result<(), String
     let datasets = client.list_datasets().await.map_err(|e| {
         format!("cannot verify that {path} is on a ZFS dataset (agent unavailable): {e}")
     })?;
+    if let Some(locked) = crate::dataset_encryption::locked_dataset_for_path(path, &datasets) {
+        return Err(format!(
+            "{path} is on encrypted dataset {} which is locked. Unlock it (Encryption → Unlock) before creating or moving a share onto it; serving the path now would expose an empty mountpoint",
+            locked.name
+        ));
+    }
     let mountpoints: Vec<String> = datasets.into_iter().map(|d| d.mountpoint).collect();
     if crate::shares::path_on_dataset(path, &mountpoints).1 {
         return Ok(());
@@ -402,6 +414,30 @@ async fn apply_shares_config_locked(
 ) -> Result<crate::agent::SharesConfigStatus, String> {
     state.shares.lock().unwrap().require_loaded()?;
     state.samba_users.lock().unwrap().require_loaded()?;
+
+    // Refresh which shares are on a locked dataset before rendering
+    // (FR-ENC-09). A share on a locked path is skipped from the Samba/NFS
+    // config, so it never serves an empty mountpoint; unlocking the dataset and
+    // re-applying brings it back automatically. A failed dataset read is not
+    // fatal here: the previous `locked` flags stay in force, so an agent blip
+    // never un-skips a share that was locked.
+    if let Some(client) = state.agent.clone() {
+        match client.list_datasets().await {
+            Ok(datasets) => {
+                let locked = state.shares.lock().unwrap().apply_locked_state(&datasets);
+                if !locked.is_empty() {
+                    tracing::warn!(
+                        "skipping shares on locked encrypted datasets: {}",
+                        locked.join(", ")
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(
+                "could not read dataset encryption state while applying shares; keeping the previous locked state: {e}"
+            ),
+        }
+    }
+
     let bundle = state.shares.lock().unwrap().render_config_bundle();
 
     // Resolve LDAP group membership BEFORE locking the account store: a

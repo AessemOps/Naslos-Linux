@@ -180,6 +180,13 @@ impl AppState {
         let providers = Arc::new(crate::providers::Registry::load(
             &std::env::var("DDNS_PROVIDERS_DIR").unwrap_or_default(),
         ));
+        let agent = match crate::agent::Client::from_env() {
+            Ok(client) => Some(Arc::new(client)),
+            Err(e) => {
+                tracing::error!("agent client unavailable: {e}");
+                None
+            }
+        };
         let ddns = build_ddns(&providers, &kube, &apps_namespace);
         let app_manager = build_app_manager(
             &charts,
@@ -190,6 +197,7 @@ impl AppState {
             &apps_namespace,
             Some(datasets_registry.clone()),
             ddns.as_ref().map(|manager| manager.store_arc()),
+            agent.clone(),
         );
 
         let certs: Option<Arc<dyn crate::certs::Reconciler>> = kube.as_ref().map(|k| {
@@ -211,13 +219,7 @@ impl AppState {
             audit,
             metrics: Manager::new(),
             talos,
-            agent: match crate::agent::Client::from_env() {
-                Ok(client) => Some(Arc::new(client)),
-                Err(e) => {
-                    tracing::error!("agent client unavailable: {e}");
-                    None
-                }
-            },
+            agent,
             vmd: match crate::vmd::Client::from_env() {
                 Ok(client) => Some(Arc::new(client)),
                 Err(e) => {
@@ -527,6 +529,7 @@ fn build_app_manager(
     apps_namespace: &str,
     datasets: Option<Arc<crate::datasets::Registry>>,
     ddns_store: Option<Arc<crate::ddns::Store>>,
+    agent: Option<Arc<crate::agent::Client>>,
 ) -> Option<Arc<crate::apps::Manager>> {
     let charts = charts.clone()?;
     let apps_ns = apps_namespace.to_string();
@@ -640,6 +643,7 @@ fn build_app_manager(
         pool_provisioner_image: std::env::var("APPS_POOL_PROVISIONER_IMAGE")
             .unwrap_or_else(|_| "rancher/local-path-provisioner:v0.0.26".to_string()),
         app_dns,
+        agent,
     };
     match crate::apps::Manager::new(cfg) {
         Ok(m) => Some(Arc::new(m)),

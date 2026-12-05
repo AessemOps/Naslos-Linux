@@ -27,6 +27,12 @@
         </button>
       </h3>
       <StatusBadge state={app.status} tone={statusTone(app.status)} />
+      {#if app.locked}
+        <span
+          class="badge badge-warn"
+          title={`Paused: dataset ${(app.lockedDatasets ?? []).join(', ')} is locked. Unlock it from the pool page to serve this app again.`}
+        >locked dataset</span>
+      {/if}
       {#if app.orphaned}
         <span class="badge badge-warn" title="Found in the cluster without a catalog entry">orphaned</span>
       {/if}

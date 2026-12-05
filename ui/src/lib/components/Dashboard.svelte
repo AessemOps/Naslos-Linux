@@ -83,6 +83,18 @@
     if (refreshTimer) clearInterval(refreshTimer);
   });
 
+  // Locked encrypted datasets whose key is not loaded (FR-ENC-09): their
+  // mountpoint is absent, so no share or app serves them until an administrator
+  // unlocks the dataset. The banner links to the pool page's unlock flow.
+  $: lockedDatasets = data.zfs?.lockedDatasets ?? [];
+  $: lockedCount = lockedDatasets.length;
+  $: lockedPools = Array.from(
+    new Set(lockedDatasets.map((ds) => ds.name.split('/')[0]).filter(Boolean))
+  );
+  // The unlock control lives on each pool's page; link to the first pool with a
+  // locked dataset so the banner is a one-click path to it.
+  $: lockedUnlockHref = lockedPools.length > 0 ? `/pools/${encodeURIComponent(lockedPools[0])}` : '/pools';
+
   // ZFS ARC is reclaimable cache, so show it beside the raw used figure instead
   // of letting it look like anonymous application memory.
   $: memoryArc = data.memory?.arcSize ?? 0;
@@ -179,6 +191,19 @@
       values={uptimeSamples}
     />
   </div>
+
+  {#if lockedCount > 0}
+    <div class="callout callout-warn mt-4" role="alert" data-testid="locked-datasets-banner">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <span class="text-sm">
+          <strong>{lockedCount}</strong>
+          {lockedCount === 1 ? 'dataset is' : 'datasets are'} locked — encrypted data is not mounted, so
+          shares and apps on {lockedCount === 1 ? 'it' : 'them'} are paused until unlocked.
+        </span>
+        <a class="btn btn-primary" href={lockedUnlockHref}>Unlock</a>
+      </div>
+    </div>
+  {/if}
 
   <div class="mt-6 space-y-6">
     <HistoryCard />

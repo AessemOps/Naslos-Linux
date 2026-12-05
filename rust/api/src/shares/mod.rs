@@ -65,6 +65,18 @@ pub struct Share {
     pub created_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub enabled: bool,
+    /// Transient reconcile state: the share's path is on a locked encrypted
+    /// dataset, so it is skipped from the rendered Samba/NFS config rather than
+    /// serving an empty mountpoint (FR-ENC-09). Recomputed from the agent's
+    /// dataset list on every apply and never written to the share store; the
+    /// stored definition is unchanged, so unlocking the dataset brings the
+    /// share back. Included in API responses so the UI can show the status.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// `POST /api/shares` request.
@@ -373,6 +385,28 @@ impl Manager {
             .ok_or_else(|| format!("share {name:?} not found"))
     }
 
+    /// Recompute the transient `locked` flag for every share from the agent's
+    /// dataset list (FR-ENC-09).
+    ///
+    /// A share whose path is on (or beneath) a locked encrypted dataset is
+    /// marked locked and skipped by the renderers, so Samba/NFS never serve an
+    /// empty mountpoint. The stored definitions are untouched: a later apply
+    /// after the dataset is unlocked clears the flag and the share returns.
+    /// Returns the names that are now locked, sorted.
+    pub fn apply_locked_state(&mut self, datasets: &[crate::agent::Dataset]) -> Vec<String> {
+        let mut locked = Vec::new();
+        for share in self.shares.values_mut() {
+            let is_locked =
+                crate::dataset_encryption::locked_dataset_for_path(&share.path, datasets).is_some();
+            share.locked = is_locked;
+            if is_locked {
+                locked.push(share.name.clone());
+            }
+        }
+        locked.sort();
+        locked
+    }
+
     pub fn create(&mut self, req: &CreateShareRequest) -> Result<Share, String> {
         validate_share_name(&req.name)?;
         let clean_path = self.normalize_path(&req.path)?;
@@ -404,6 +438,7 @@ impl Manager {
             audit: req.audit,
             created_at: Some(Utc::now()),
             enabled: req.enabled.unwrap_or(true),
+            locked: false,
         };
         validate_share_fields(&share)?;
         let mut next = self.shares.clone();
@@ -546,7 +581,13 @@ impl Manager {
     /// that is not newer than the one already applied, and the API serialises
     /// applies, so an out-of-order push can never win (R-054).
     pub fn render_config_bundle(&mut self) -> ConfigBundle {
-        let enabled = self.shares.values().filter(|s| s.enabled).count() as i32;
+        // A locked share is not served, so it is not counted in the applied
+        // share count either (FR-ENC-09).
+        let enabled = self
+            .shares
+            .values()
+            .filter(|s| s.enabled && !s.locked)
+            .count() as i32;
         self.apply_seq = self.apply_seq.saturating_add(1);
         ConfigBundle {
             samba_conf: self.generate_samba_config(),
@@ -826,6 +867,7 @@ mod tests {
             audit: false,
             created_at: None,
             enabled: true,
+            locked: false,
         };
         assert!(validate_share_fields(&share).is_ok());
         for path in [
@@ -970,6 +1012,7 @@ mod tests {
             audit: false,
             created_at: None,
             enabled: true,
+            locked: false,
         };
         for description in ["line\\", "comment # hidden"] {
             share.description = description.into();
@@ -1021,5 +1064,114 @@ mod tests {
             "/var/mnt/tank/media"
         );
         assert_eq!(clean_path("/var/mnt/tank/"), "/var/mnt/tank");
+    }
+
+    fn locked_dataset(name: &str, mountpoint: &str) -> crate::agent::Dataset {
+        crate::agent::Dataset {
+            name: name.into(),
+            mountpoint: mountpoint.into(),
+            encryption: "aes-256-gcm".into(),
+            keystatus: "unavailable".into(),
+            encryption_root: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn plain_dataset(name: &str, mountpoint: &str) -> crate::agent::Dataset {
+        crate::agent::Dataset {
+            name: name.into(),
+            mountpoint: mountpoint.into(),
+            encryption: "off".into(),
+            keystatus: "none".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock() {
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "media".into(),
+            path: "/var/mnt/tank/media".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        m.create(&CreateShareRequest {
+            name: "docs".into(),
+            path: "/var/mnt/tank/docs".into(),
+            protocol: Protocol::Nfs,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Lock tank/media (but not tank/docs): the media share becomes locked
+        // and is dropped from both renderers, while docs is still served.
+        let datasets = vec![
+            plain_dataset("tank", "/var/mnt/tank"),
+            locked_dataset("tank/media", "/var/mnt/tank/media"),
+            plain_dataset("tank/docs", "/var/mnt/tank/docs"),
+        ];
+        let locked = m.apply_locked_state(&datasets);
+        assert_eq!(locked, vec!["media".to_string()]);
+        assert!(m.get("media").unwrap().locked);
+        assert!(!m.get("docs").unwrap().locked);
+
+        let samba = m.generate_samba_config();
+        assert!(!samba.contains("[media]"), "locked SMB share was served");
+        // The NFS share on an unlocked dataset is still exported.
+        assert!(m.generate_ganesha_config().contains("Pseudo = /docs;"));
+
+        // Unlock: the next apply clears the flag and the share is served again.
+        let unlocked = vec![
+            plain_dataset("tank", "/var/mnt/tank"),
+            plain_dataset("tank/media", "/var/mnt/tank/media"),
+            plain_dataset("tank/docs", "/var/mnt/tank/docs"),
+        ];
+        assert!(m.apply_locked_state(&unlocked).is_empty());
+        assert!(m.generate_samba_config().contains("[media]"));
+        assert!(m.generate_ganesha_config().contains("Pseudo = /docs;"));
+    }
+
+    #[test]
+    fn a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not() {
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "nested".into(),
+            path: "/var/mnt/tank/media/movies".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        m.create(&CreateShareRequest {
+            name: "sibling".into(),
+            path: "/var/mnt/tank/media2".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let datasets = vec![locked_dataset("tank/media", "/var/mnt/tank/media")];
+        let locked = m.apply_locked_state(&datasets);
+        // Only the share beneath the locked dataset is skipped; the
+        // `/tank/media2` sibling shares a string prefix but is not on it.
+        assert_eq!(locked, vec!["nested".to_string()]);
+    }
+
+    #[test]
+    fn a_locked_share_is_not_counted_as_applied() {
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "media".into(),
+            path: "/var/mnt/tank/media".into(),
+            protocol: Protocol::Smb,
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(m.render_config_bundle().share_count, 1);
+
+        m.apply_locked_state(&[locked_dataset("tank/media", "/var/mnt/tank/media")]);
+        assert_eq!(m.render_config_bundle().share_count, 0);
     }
 }

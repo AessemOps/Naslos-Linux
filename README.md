@@ -52,8 +52,11 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   dataset: the API generates the 32-byte key into a Secret in `naslos-keys`,
   and an administrator explicitly unlocks after boot (no auto-unlock).
   Replication of an encrypted dataset is raw-only (`zfs send -w`), creates the
-  replica, and unlocks it with the copied source key. Passphrase keys, raw
-  Buddy sends, and in-place conversion are `[OPEN]` (see
+  replica, and unlocks it with the copied source key. Shares and apps on a
+  locked dataset are refused on create/edit and skipped on reconcile (with a
+  visible status and a dashboard "N datasets locked" banner), then restored
+  automatically on unlock. Passphrase keys, raw Buddy sends, and in-place
+  conversion are `[OPEN]` (see
   [docs/dataset-encryption.md](docs/dataset-encryption.md)).
 - **Block volumes (zvol).** Create, list, resize, and delete zvols through a
   validated API and agent surface: growth-only resize, in-use refusals, no

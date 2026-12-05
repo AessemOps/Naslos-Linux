@@ -2,12 +2,13 @@
 
 **Status:** raw-key custody, encrypted dataset create, `keystatus`, explicit
 unlock and lock, passphrase-keyed datasets (create + unlock over stdin), key
-rotation (`zfs change-key`, raw↔passphrase) and a config export that refuses to
-claim a full restore, and encrypted (raw) replication are implemented
-(FR-ENC-01/02/03/04/05/06/07/10). Key backup is the documented Secret-backup
+rotation (`zfs change-key`, raw↔passphrase), locked-path consumer preflight for
+shares and apps (FR-ENC-09), a config export that refuses to claim a full
+restore, and encrypted (raw) replication are implemented
+(FR-ENC-01/02/03/04/05/06/07/09/10). Key backup is the documented Secret-backup
 path; the config export reports `fullRestore:false` with the `backupGaps`.
-Raw Buddy sends, live consumer refusal (FR-ENC-08/09) and migration tooling
-(FR-ENC-01) remain `[OPEN]`. The normative requirements and their markers are in
+Raw Buddy sends (FR-ENC-08) and migration tooling (FR-ENC-01) remain `[OPEN]`.
+The normative requirements and their markers are in
 [spec.md](spec.md#312-dataset-encryption-at-rest-fr-enc).
 
 This document records the decision the parity backlog asked for (key custody for
@@ -288,6 +289,39 @@ data-moving operation, not a property change.
   A `key`/`passphrase` dataset option is still rejected by the option
   allow-list.
 
+### Locked-path consumer preflight (FR-ENC-09)
+
+Because a locked dataset has no mountpoint, a share or app pointed at it would
+silently expose an **empty directory** on the parent dataset: clients write into
+a path that disappears when the key is loaded, and reads show nothing. The API
+therefore treats a locked root as unserviceable:
+
+- **Detection** (`rust/api/src/dataset_encryption.rs`): `locked_dataset_for_path`
+  matches a host path against the agent's `Dataset` list, considering a dataset
+  locked when `encryption` is a real cipher and `keystatus=unavailable`. The
+  match is component-boundary aware (`/var/mnt/tank/a` is not beneath
+  `/var/mnt/tank/ab`) and returns the **deepest** locked dataset when roots are
+  nested. A dataset whose stored mountpoint is empty/`none` falls back to the
+  platform convention `/var/mnt/<pool>/<relative>` so an empty mountpoint is
+  never treated as "no dataset".
+- **Shares**: create/update (`POST`/`PUT /api/shares`) refuse a path on or
+  beneath a locked dataset with a message naming the dataset and the Unlock
+  flow. On reconcile (`apply_shares_config`, used at startup and after every
+  mutation) the manager recomputes each share's transient `locked` flag and the
+  Samba/Ganesha renderers skip locked shares, so neither server serves an empty
+  mountpoint. The flag is not persisted, so a later apply after the unlock
+  restores the share automatically; it is surfaced as `locked` on `GET
+  /api/shares`.
+- **Apps**: attaching a registry dataset (install/upgrade) fails closed when its
+  host path is on/beneath a locked dataset. On the startup reconcile each app's
+  attached datasets are re-evaluated; a locked app gets `locked`/
+  `lockedDatasets` in its API view and its Traefik route is withdrawn, so it is
+  not reachable half-served. Unlocking the dataset and reconciling re-applies
+  the route.
+- **Dashboard**: `GET /api/dashboard` carries `zfs.lockedDatasets`, and the
+  dashboard renders an "N datasets locked — Unlock" banner linking to the
+  owning pool's page, where the existing Unlock button lives.
+
 ### Key rotation and key backup (FR-ENC-10)
 
 - `POST /api/datasets/change-key {name, keyformat}` rotates an encryption
@@ -334,6 +368,6 @@ data-moving operation, not a property change.
 | Encrypted send | FR-ENC-07 | **Implemented** (raw-only local replication, destination created by the first raw send, same-key Secret copy, unlock-before-mount, mixed-chain refusal, single-root rule) |
 | Buddy raw send | FR-ENC-08 | `[OPEN]`: decide and implement `-w` for encrypted sources without changing the receiver's zero-knowledge guarantee |
 | Cloud raw send | FR-REP-11/12 | **Implemented**: encrypted sources always send raw; restore requires the dataset key and the bucket never holds plaintext |
-| Shares/apps | FR-ENC-09 | `[OPEN]`: refuse locked paths in share/app preflight and reconciliation; destroy confirmation and key deletion are implemented |
+| Shares/apps | FR-ENC-09 | **Implemented**: share/app preflight refuses a path on/beneath a locked root and reconcile skips it (with a visible `locked` status), auto-restoring on unlock; dashboard shows "N datasets locked"; destroy confirmation and key deletion are implemented |
 | Key rotation/backup | FR-ENC-10 | **Implemented** (`zfs change-key` raw↔passphrase via `POST /api/datasets/change-key` with a crash-safe staged Secret; key backup is the documented Secret backup, and the config export reports `fullRestore:false` with `backupGaps`) |
 | Migration tooling | FR-ENC-01 | `[OPEN]`: optional guided create+send/receive migration; never an in-place conversion |

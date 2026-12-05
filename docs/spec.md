@@ -551,11 +551,27 @@ and `zfs change-key` only rewraps an existing key.
   destroyed with it and the data is unrecoverable without a backup); after a
   successful destroy the API MUST delete the key Secret(s), and MUST bind that
   deletion to the encryption roots/GUIDs it verified before the destroy. Key
-  deletion MUST be presented as irreversible. **[OPEN]** for consumers: a share
-  or app mount whose path is inside a locked encrypted dataset MUST be refused
-  rather than served empty or served from the parent dataset. Verified by
+  deletion MUST be presented as irreversible. A locked encrypted dataset (one
+  whose key is not loaded, so it has no mountpoint) MUST NOT be served: a share
+  or app whose path is on, or beneath, a locked encrypted dataset MUST be
+  refused on create/edit and skipped on reconcile rather than served empty or
+  served from the parent dataset, and the skip MUST be visible in the API/UI
+  (a share `locked` flag, an app `locked`/`lockedDatasets` status, and a
+  dashboard "N datasets locked" banner linking to the unlock flow). Path
+  matching MUST be component-boundary aware (`/var/mnt/tank/a` is not beneath
+  `/var/mnt/tank/ab`) and MUST pick the most specific (deepest) dataset when
+  encryption roots are nested. Reconcile MUST bring the share/app back
+  automatically once the dataset is unlocked. Verified by
   `datasets_delete` (confirm + GUID verification + post-destroy Secret
-  deletion) and `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`.
+  deletion), `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`,
+  and the locked-path tests
+  `dataset_encryption::tests::a_locked_dataset_matches_its_mountpoint_and_descendants_only`,
+  `dataset_encryption::tests::a_nested_encryption_root_wins_over_its_parent`,
+  `dataset_encryption::tests::a_locked_dataset_without_a_mountpoint_uses_the_platform_convention`,
+  `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`,
+  `shares::tests::a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`,
+  `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused` and
+  `apps::dataset_layout_tests::an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not`.
 - **FR-ENC-10** — Key lifecycle: the owner MUST be able to rotate an
   encryption root's key with `zfs change-key` (raw→passphrase and back) through
   `POST /api/datasets/change-key`. A raw target key is minted by the API into
@@ -3436,11 +3452,14 @@ there is no live cloud drill in CI):
 | `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`, `secret_material_is_never_exported` | FR-CFG-01/03 (cloud sections and no credential/Secret-name export) |
 
 Dataset encryption is verified by the pure planners, key-custody tests and
-the agent's command/keyfile tests (FR-ENC-05/08/09-consumers/10 remain
-`[OPEN]`; their tests ship with the implementation):
+the agent's command/keyfile tests (FR-ENC-05/08/10 remain `[OPEN]`; their tests
+ship with the implementation):
 
 | Test | Verifies |
 | --- | --- |
+| `dataset_encryption::tests::a_locked_dataset_matches_its_mountpoint_and_descendants_only`, `a_nested_encryption_root_wins_over_its_parent`, `a_locked_dataset_without_a_mountpoint_uses_the_platform_convention`, `locked_datasets_lists_only_locked_encrypted_roots`, `a_path_outside_any_dataset_is_never_locked` (`naslos_api::dataset_encryption`) | FR-ENC-09 (component-boundary locked-path detection, deepest nested root, empty-mountpoint fallback, banner list) |
+| `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`, `a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`, `a_locked_share_is_not_counted_as_applied` (`naslos_api::shares`) | FR-ENC-09 (share reconcile skips a locked/…-beneath path in both renderers, prefix sibling is unaffected, unlock restores it) |
+| `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused`, `an_attachment_on_an_unlocked_or_plain_dataset_is_allowed`, `an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not` (`naslos_api::apps`) | FR-ENC-09 (app attach preflight refuses a locked path, allows unlocked/plain, boundary-aware) |
 | `naslos_agent::zfs::encryption::tests::planner_matches_shared_fixture`, `naslos_api::dataset_encryption::tests::planner_matches_shared_fixture` | FR-ENC-01/02 (algorithm and key-format allow-list, `keylocation` refusal, `copies=3`, `encryption=off` consistency; the shared fixture is the API/agent parity oracle) |
 | `naslos_api::server::zfs::tests::encryption_options_accept_raw_keys_and_refuse_passphrases`, `naslos_agent::zfs::encryption::tests::raw_key_creation_is_accepted_and_passphrase_is_refused` | FR-ENC-02/05 (raw is implemented, passphrase is refused with `[OPEN]`) |
 | `key_material_is_never_a_dataset_option` (both crates) | FR-ENC-02/03 (a `key`/`passphrase` field is rejected and its value is not echoed) |

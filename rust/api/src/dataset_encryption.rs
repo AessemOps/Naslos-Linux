@@ -201,6 +201,82 @@ pub fn validate_key_secret_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The mountpoint a dataset is expected to expose. ZFS reports a stored
+/// `mountpoint` even for a locked dataset, but a dataset with an inherited or
+/// cleared mountpoint reports an empty value or `none`; in that case fall back
+/// to the platform convention `/var/mnt/<pool>/<relative path>` so a locked
+/// path is still matched against the place it would have been mounted.
+pub fn dataset_mountpoint(dataset: &crate::agent::Dataset) -> Option<String> {
+    let mountpoint = dataset.mountpoint.trim().trim_end_matches('/');
+    if !mountpoint.is_empty() && mountpoint != "none" && mountpoint != "-" {
+        return Some(mountpoint.to_string());
+    }
+    let (pool, rest) = dataset.name.split_once('/')?;
+    if pool.is_empty() || rest.is_empty() {
+        return None;
+    }
+    Some(format!("/var/mnt/{pool}/{rest}"))
+}
+
+/// Whether a dataset is encrypted and its key is not loaded (locked).
+pub fn dataset_is_locked(dataset: &crate::agent::Dataset) -> bool {
+    let encrypted =
+        !dataset.encryption.is_empty() && dataset.encryption != "off" && dataset.encryption != "-";
+    encrypted && dataset.keystatus == "unavailable"
+}
+
+/// The locked dataset that backs `path` (equal to its mountpoint or beneath
+/// it). Matching is component-boundary aware, so `/var/mnt/tank/a` is not
+/// considered beneath `/var/mnt/tank/ab`.
+///
+/// Returns the deepest such dataset, since a nested encryption root's
+/// mountpoint is the most specific one.
+pub fn locked_dataset_for_path<'a>(
+    path: &str,
+    datasets: &'a [crate::agent::Dataset],
+) -> Option<&'a crate::agent::Dataset> {
+    let path = crate::shares::clean_path(path);
+    if !path.starts_with('/') {
+        return None;
+    }
+    datasets
+        .iter()
+        .filter(|dataset| dataset_is_locked(dataset))
+        .filter_map(|dataset| dataset_mountpoint(dataset).map(|mp| (dataset, mp)))
+        .filter(|(_, mountpoint)| {
+            path == *mountpoint || path.starts_with(&format!("{mountpoint}/"))
+        })
+        .max_by_key(|(_, mountpoint)| mountpoint.len())
+        .map(|(dataset, _)| dataset)
+}
+
+/// One locked encrypted dataset, as reported to the dashboard and the
+/// share/app reconcile status.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LockedDataset {
+    pub name: String,
+    pub mountpoint: String,
+    #[serde(rename = "encryptionRoot")]
+    pub encryption_root: String,
+}
+
+/// Every locked encrypted dataset with the mountpoint it would expose.
+pub fn locked_datasets(datasets: &[crate::agent::Dataset]) -> Vec<LockedDataset> {
+    let mut out: Vec<LockedDataset> = datasets
+        .iter()
+        .filter(|dataset| dataset_is_locked(dataset))
+        .filter_map(|dataset| {
+            dataset_mountpoint(dataset).map(|mountpoint| LockedDataset {
+                name: dataset.name.clone(),
+                mountpoint,
+                encryption_root: dataset.encryption_root.clone(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 /// Deterministic Secret name for a dataset.
 ///
 /// A readable slug plus a truncated SHA-256 digest keeps the name stable across
@@ -705,5 +781,140 @@ mod tests {
         let err = parse_key_secret_candidates(&wrong, "tank/media").unwrap_err();
         assert!(err.contains("does not belong"), "{err}");
         assert!(!err.contains(&old.to_base64()), "{err}");
+    }
+
+    fn dataset(
+        name: &str,
+        mountpoint: &str,
+        encryption: &str,
+        keystatus: &str,
+    ) -> crate::agent::Dataset {
+        crate::agent::Dataset {
+            name: name.to_string(),
+            mountpoint: mountpoint.to_string(),
+            encryption: encryption.to_string(),
+            keystatus: keystatus.to_string(),
+            encryption_root: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_locked_dataset_matches_its_mountpoint_and_descendants_only() {
+        let datasets = vec![
+            dataset("tank", "/var/mnt/tank", "off", "none"),
+            dataset(
+                "tank/locked",
+                "/var/mnt/tank/locked",
+                "aes-256-gcm",
+                "unavailable",
+            ),
+        ];
+
+        // The mountpoint itself and anything beneath it is on the locked
+        // dataset.
+        assert_eq!(
+            locked_dataset_for_path("/var/mnt/tank/locked", &datasets).map(|d| d.name.as_str()),
+            Some("tank/locked")
+        );
+        assert_eq!(
+            locked_dataset_for_path("/var/mnt/tank/locked/media/movies", &datasets)
+                .map(|d| d.name.as_str()),
+            Some("tank/locked")
+        );
+
+        // A sibling with a shared prefix is NOT beneath it: /tank/locked2 must
+        // not match /tank/locked.
+        assert!(locked_dataset_for_path("/var/mnt/tank/locked2", &datasets).is_none());
+        assert!(locked_dataset_for_path("/var/mnt/tank/locked-other", &datasets).is_none());
+        // An unencrypted sibling is not locked.
+        assert!(locked_dataset_for_path("/var/mnt/tank/free", &datasets).is_none());
+    }
+
+    #[test]
+    fn a_nested_encryption_root_wins_over_its_parent() {
+        let datasets = vec![
+            dataset("tank", "/var/mnt/tank", "off", "none"),
+            dataset(
+                "tank/outer",
+                "/var/mnt/tank/outer",
+                "aes-256-gcm",
+                "unavailable",
+            ),
+            // An unlocked child of a locked parent is still unreadable? No: an
+            // unlocked child can be read, so it must NOT be treated as locked,
+            // but a locked nested root must be the specific match.
+            dataset(
+                "tank/outer/inner",
+                "/var/mnt/tank/outer/inner",
+                "aes-256-gcm",
+                "unavailable",
+            ),
+        ];
+        assert_eq!(
+            locked_dataset_for_path("/var/mnt/tank/outer/inner/dir", &datasets)
+                .map(|d| d.name.as_str()),
+            Some("tank/outer/inner"),
+        );
+        assert_eq!(
+            locked_dataset_for_path("/var/mnt/tank/outer/other", &datasets)
+                .map(|d| d.name.as_str()),
+            Some("tank/outer"),
+        );
+    }
+
+    #[test]
+    fn a_locked_dataset_without_a_mountpoint_uses_the_platform_convention() {
+        // A locked dataset reports `mountpoint` from ZFS even when unmounted,
+        // but an inherited/cleared value must still match the conventional
+        // path so an empty mountpoint can never be served.
+        let locked = dataset("tank/locked", "none", "aes-256-gcm", "unavailable");
+        assert_eq!(
+            locked_dataset_for_path("/var/mnt/tank/locked/a", std::slice::from_ref(&locked))
+                .map(|d| d.name.as_str()),
+            Some("tank/locked")
+        );
+
+        let empty = dataset("tank/locked", "", "aes-256-gcm", "unavailable");
+        assert_eq!(
+            dataset_mountpoint(&empty).as_deref(),
+            Some("/var/mnt/tank/locked")
+        );
+    }
+
+    #[test]
+    fn locked_datasets_lists_only_locked_encrypted_roots() {
+        let datasets = vec![
+            dataset("tank", "/var/mnt/tank", "off", "none"),
+            dataset(
+                "tank/open",
+                "/var/mnt/tank/open",
+                "aes-256-gcm",
+                "available",
+            ),
+            dataset(
+                "tank/shut",
+                "/var/mnt/tank/shut",
+                "aes-256-gcm",
+                "unavailable",
+            ),
+        ];
+        let locked = locked_datasets(&datasets);
+        assert_eq!(locked.len(), 1);
+        assert_eq!(locked[0].name, "tank/shut");
+        assert_eq!(locked[0].mountpoint, "/var/mnt/tank/shut");
+        assert_eq!(locked[0].encryption_root, "tank/shut");
+    }
+
+    #[test]
+    fn a_path_outside_any_dataset_is_never_locked() {
+        let datasets = vec![dataset(
+            "tank/locked",
+            "/var/mnt/tank/locked",
+            "aes-256-gcm",
+            "unavailable",
+        )];
+        assert!(locked_dataset_for_path("/etc/passwd", &datasets).is_none());
+        assert!(locked_dataset_for_path("relative/path", &datasets).is_none());
     }
 }
