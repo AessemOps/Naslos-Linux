@@ -42,12 +42,14 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   tuning (`ashift=12`, `compression=zstd`, `xattr=sa`, `acltype=posix` —
   OpenZFS's reporting name; `posixacl` is an input alias — `atime=off`), and
   discovery of pools already on disk via `zpool import`.
-- **Grow a pool without rebuilding it.** Widen a RAIDZ vdev by one disk
-  (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
-  replacement only — the extension ships `zed` but starts no ZED service), add
-  a mirrored special (metadata) vdev with a `special_small_blocks` dataset
-  option, and add or remove a separate log (SLOG/ZIL) vdev. A cache (L2ARC)
-  disk is supported at pool creation.
+- **Grow or repair a pool without rebuilding it.** Widen a RAIDZ vdev by one
+  disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
+  replacement only — the extension ships `zed` but starts no ZED service),
+  replace a failed disk, take a member offline/online, and attach/detach a
+  mirror leg from the pool page, with live scrub/resilver progress and the pool
+  name typed for destructive actions. Add a mirrored special (metadata) vdev
+  with a `special_small_blocks` dataset option, and add or remove a separate
+  log (SLOG/ZIL) vdev. A cache (L2ARC) disk is supported at pool creation.
 - **Encryption at rest.** ZFS native encryption is created with the dataset,
   either raw-key (the API generates the 32-byte key into a Secret in
   `naslos-keys`) or passphrase-keyed (supplied once, never stored, re-entered

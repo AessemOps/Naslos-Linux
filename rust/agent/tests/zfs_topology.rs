@@ -936,3 +936,291 @@ async fn add_log_refuses_while_a_scrub_runs() {
         .iter()
         .any(|c| c.first().map(String::as_str) == Some("add")));
 }
+
+// ---- Disk replacement and per-vdev lifecycle (FR-STO-16) ------------------
+
+/// A two-disk mirror; `failed` makes one leg FAULTED, `offline` makes it
+/// OFFLINE, and neither makes both legs ONLINE.
+fn mirror_status(failed: bool, offline: bool) -> String {
+    let leg = if failed {
+        "FAULTED"
+    } else if offline {
+        "OFFLINE"
+    } else {
+        "ONLINE"
+    };
+    let state = if failed || offline {
+        "DEGRADED"
+    } else {
+        "ONLINE"
+    };
+    format!(
+        "  pool: tank
+ state: {state}
+  scan: scrub repaired 0B in 00:01:23 with 0 errors on Sun Nov 17 02:00:00 2024
+config:
+
+\tNAME          STATE     READ WRITE CKSUM
+\ttank          {state}       0     0     0
+\t  mirror-0    {state}       0     0     0
+\t    sdb       ONLINE       0     0     0
+\t    sdc       {leg}       0     0     0
+
+errors: No known data errors
+"
+    )
+}
+
+#[tokio::test]
+async fn replace_disk_builds_the_replace_argv_argv_only() {
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(true, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdf"]);
+
+    c.replace_disk("tank", "/dev/sdc", "/dev/sdf", false)
+        .await
+        .expect("replace the faulted leg");
+
+    let recorded = calls.lock().unwrap().clone();
+    let replace = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("replace"))
+        .expect("a zpool replace ran");
+    assert_eq!(
+        replace,
+        &vec![
+            "replace".to_string(),
+            "tank".to_string(),
+            "sdc".to_string(),
+            "/dev/sdf".to_string()
+        ],
+        "the old member must be the name zpool status printed, and the new disk a separate argv"
+    );
+}
+
+#[tokio::test]
+async fn replace_disk_can_replace_in_place() {
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(true, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.replace_disk("tank", "sdc", "", false)
+        .await
+        .expect("in-place replace");
+
+    let recorded = calls.lock().unwrap().clone();
+    let replace = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("replace"))
+        .expect("a zpool replace ran");
+    assert_eq!(
+        replace,
+        &vec!["replace".to_string(), "tank".to_string(), "sdc".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn replace_disk_refuses_a_device_that_is_not_a_member() {
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(true, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdg"]);
+
+    let err = c
+        .replace_disk("tank", "/dev/sdg", "/dev/sdf", false)
+        .await
+        .expect_err("only a real member can be replaced");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("replace")));
+}
+
+#[tokio::test]
+async fn replace_disk_refuses_while_an_expansion_is_in_progress() {
+    let host = FakeHost::new();
+    let runner = make_runner(&expanding_status());
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdf"]);
+
+    let err = c
+        .replace_disk("tank", "sdb", "/dev/sdf", false)
+        .await
+        .expect_err("an expansion blocks a replace");
+    assert!(matches!(err, ZfsError::Conflict(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("replace")));
+}
+
+#[tokio::test]
+async fn offline_disk_builds_the_offline_argv() {
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.offline_disk("tank", "/dev/sdb", false)
+        .await
+        .expect("offline a healthy leg");
+
+    let recorded = calls.lock().unwrap().clone();
+    let offline = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("offline"))
+        .expect("a zpool offline ran");
+    assert_eq!(
+        offline,
+        &vec!["offline".to_string(), "tank".to_string(), "sdb".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn offline_refuses_a_spare_and_the_only_stripe_disk() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(true, false));
+    let c = make_client(&host, runner);
+
+    let err = c
+        .offline_disk("tank", "sdf", false)
+        .await
+        .expect_err("a spare is not offlined");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+
+    // A single-disk stripe pool would fault if its only disk went offline.
+    let single = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n\t  sdb ONLINE\n\nerrors: No known data errors\n";
+    let host = FakeHost::new();
+    let runner = make_runner(single);
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    let err = c
+        .offline_disk("tank", "sdb", false)
+        .await
+        .expect_err("the only data disk must stay online");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("offline")));
+}
+
+#[tokio::test]
+async fn online_disk_builds_the_online_argv() {
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(false, true));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.online_disk("tank", "sdc", false)
+        .await
+        .expect("bring an offline leg back");
+
+    let recorded = calls.lock().unwrap().clone();
+    let online = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("online"))
+        .expect("a zpool online ran");
+    assert_eq!(
+        online,
+        &vec!["online".to_string(), "tank".to_string(), "sdc".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn attach_disk_builds_the_attach_argv_for_a_mirror() {
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdf"]);
+
+    c.attach_disk("tank", "mirror-0", "/dev/sdf", false)
+        .await
+        .expect("attach to the mirror");
+
+    let recorded = calls.lock().unwrap().clone();
+    let attach = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("attach"))
+        .expect("a zpool attach ran");
+    assert_eq!(
+        attach,
+        &vec![
+            "attach".to_string(),
+            "tank".to_string(),
+            "mirror-0".to_string(),
+            "/dev/sdf".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn attach_disk_refuses_a_raidz_vdev() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+    seed(&host, &["sdf"]);
+
+    let err = c
+        .attach_disk("tank", "raidz2-0", "/dev/sdf", false)
+        .await
+        .expect_err("RAIDZ uses the expansion route, not a mirror attach");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("attach")));
+}
+
+#[tokio::test]
+async fn detach_disk_builds_the_detach_argv_for_a_mirror_member() {
+    let host = FakeHost::new();
+    let runner = make_runner(&mirror_status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    c.detach_disk("tank", "/dev/sdb")
+        .await
+        .expect("detach a mirror leg");
+
+    let recorded = calls.lock().unwrap().clone();
+    let detach = recorded
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("detach"))
+        .expect("a zpool detach ran");
+    assert_eq!(
+        detach,
+        &vec!["detach".to_string(), "tank".to_string(), "sdb".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn detach_disk_refuses_a_raidz_member() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let calls = runner.calls();
+    let c = make_client(&host, runner);
+
+    let err = c
+        .detach_disk("tank", "sdb")
+        .await
+        .expect_err("a RAIDZ member is not detached");
+    assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.first().map(String::as_str) == Some("detach")));
+}

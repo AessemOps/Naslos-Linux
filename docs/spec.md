@@ -401,6 +401,59 @@ Requirement IDs are stable: never renumber, only deprecate.
   `log_add_is_refused_while_an_expansion_runs`,
   `log_remove_requires_a_dev_path_or_a_bare_node`,
   `log_remove_accepts_the_bare_node_the_health_endpoint_printed`)*
+- **FR-STO-16** — A pool MUST support replacing a failed member disk and the
+  per-vdev lifecycle actions, all argv-only with no shell interpolation:
+  - **replace** (`zpool replace [-f] <pool> <old> [<new>]`): `<old>` MUST be a
+    disk member read from `zpool status` (never an arbitrary string); `<new>`
+    MAY be empty for an in-place replacement, a free whole disk, or a hot spare
+    of the same pool. A replacement disk MUST pass the FR-STO-08 guards and
+    MUST NOT belong to another pool. A RAIDZ expansion in flight MUST refuse
+    the replace; a scrub or another resilver MUST NOT (the replace queues its
+    own resilver).
+  - **offline/online** (`zpool offline [-t]` / `zpool online [-e]`): the target
+    MUST be a real member; a hot spare and the only disk of a stripe MUST NOT
+    be taken offline.
+  - **attach/detach (mirrors)**: `zpool attach [-f] <pool> <vdev> <disk>` takes
+    a top-level mirror or single-disk vdev resolved from `zpool status` (never
+    a caller-supplied arbitrary target), and `zpool detach <pool> <device>`
+    accepts only a member of a top-level mirror. A RAIDZ vdev MUST be refused
+    here (FR-STO-12 owns expansion), and a scrub/resilver/expansion in flight
+    MUST refuse attach and detach.
+
+  The API routes (`POST /api/volumes/zfs/{pool}/replace`, `/offline`,
+  `/online`, `/attach`, `/detach`) MUST be admin-only and audited; `replace`,
+  `attach` and `detach` MUST require `confirm` equal to the pool name (a disk
+  is written and a resilver starts). The agent MUST parse the `scan:` block,
+  including its indented continuation line, into the scan's function
+  (`scrub`/`resilver`), in-progress flag, percentage, rate and remaining time,
+  and the UI MUST show the scrub/resilver progress on the pool page. The UI
+  MUST offer **Replace disk** on a FAULTED/UNAVAIL/DEGRADED/REMOVED/OFFLINE
+  leaf vdev plus offline/online/attach/detach where valid, and MUST require
+  the pool name typed before replace, attach and detach. *(tests:
+  `zfs::operations::tests::parse_scan_reads_a_resilver_in_progress_with_its_continuation`,
+  `zfs::operations::tests::parse_scan_reads_a_finished_scrub`,
+  `zfs::topology::tests::disk_members_distinguish_mirror_legs_stripes_and_spares`,
+  `zfs::topology::tests::mirror_attach_targets_exclude_raidz_and_resolve_a_mirror_member`,
+  `zfs::topology::tests::offline_blocker_refuses_a_spare_and_the_only_stripe`,
+  `zfs_agent::replace_disk_builds_the_replace_argv_argv_only`,
+  `zfs_agent::replace_disk_can_replace_in_place`,
+  `zfs_agent::replace_disk_refuses_a_device_that_is_not_a_member`,
+  `zfs_agent::replace_disk_refuses_while_an_expansion_is_in_progress`,
+  `zfs_agent::offline_disk_builds_the_offline_argv`,
+  `zfs_agent::offline_refuses_a_spare_and_the_only_stripe_disk`,
+  `zfs_agent::online_disk_builds_the_online_argv`,
+  `zfs_agent::attach_disk_builds_the_attach_argv_for_a_mirror`,
+  `zfs_agent::attach_disk_refuses_a_raidz_vdev`,
+  `zfs_agent::detach_disk_builds_the_detach_argv_for_a_mirror_member`,
+  `zfs_agent::detach_disk_refuses_a_raidz_member`,
+  `replace_requires_the_typed_pool_name`,
+  `replace_forwards_member_and_disk_when_valid`,
+  `replace_is_refused_while_a_raidz_expansion_runs`,
+  `replace_is_allowed_while_a_scrub_runs`,
+  `offline_and_online_forward_the_member`,
+  `attach_requires_the_typed_pool_name_and_a_dev_disk`,
+  `attach_forwards_a_valid_mirror_target`,
+  `detach_requires_the_typed_pool_name`)*
 
 ### 3.1.1 Disk health (`FR-DHK`)
 

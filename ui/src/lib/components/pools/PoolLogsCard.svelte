@@ -47,7 +47,7 @@
     A separate log (ZIL/SLOG) device absorbs synchronous writes. Losing it costs write
     performance, not data: ZFS falls back to the pool's main vdevs. A pool has
     <strong>only one</strong> logs group, and a mirrored log is replaced with
-    <code class="font-mono text-xs">zpool replace</code>, not removed.
+    <strong>Replace disk</strong>, not removed.
   </p>
 
   {#if logs.length === 0}

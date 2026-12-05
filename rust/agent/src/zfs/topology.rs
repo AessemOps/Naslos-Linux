@@ -1,6 +1,7 @@
 //! Pool topology changes beyond `zpool add <vdev>`: RAIDZ expansion
-//! (OpenZFS 2.3+, FR-STO-12), hot spares (FR-STO-13) and a mirrored special
-//! (metadata) vdev (FR-STO-14).
+//! (OpenZFS 2.3+, FR-STO-12), hot spares (FR-STO-13), a mirrored special
+//! (metadata) vdev (FR-STO-14), a separate log (FR-STO-15) and disk
+//! replacement (`replace`/`offline`/`online`/`attach`/`detach`, FR-STO-16).
 //!
 //! Every operation reuses the `add_vdev` guards — the pool must exist, the
 //! disk must be a whole disk that resolves under `/dev`, it must belong to no
@@ -14,7 +15,6 @@ use super::types::{PoolDevice, PoolHealth};
 use super::{ZfsClient, ZPOOL_BIN};
 use crate::invalid;
 use crate::zfs::validation::{ZfsError, ZfsResult};
-
 /// A disk count a mirror needs. The special vdev is mirror-only here because
 /// a single-disk special vdev turns the pool's metadata into one point of
 /// failure (FR-STO-14).
@@ -204,6 +204,236 @@ pub fn spare_in_use(health: &PoolHealth, disk: &str) -> bool {
     health.spares.iter().any(|member| {
         disk_basename(&member.name) == want && member.state.eq_ignore_ascii_case("INUSE")
     })
+}
+
+/// A real disk member of a pool, with the top-level vdev it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskMember {
+    /// The member name exactly as `zpool status` printed it.
+    pub name: String,
+    pub state: String,
+    /// The top-level vdev label (`mirror-0`, `raidz2-0`) or, for a stripe, the
+    /// pool name. Used to tell a mirror member from a RAIDZ member.
+    pub vdev: String,
+    /// `mirror`, `raidz`, `stripe`, `special`, `log` or `spare` (lowercased).
+    pub kind: String,
+}
+
+/// Recursively flatten a vdev subtree into its leaf disks.
+fn collect_members(dev: &PoolDevice, vdev: &str, kind: &str, out: &mut Vec<DiskMember>) {
+    match dev.devices.as_deref() {
+        Some(children) if !children.is_empty() => {
+            for child in children {
+                collect_members(child, vdev, kind, out);
+            }
+        }
+        _ => out.push(DiskMember {
+            name: dev.name.clone(),
+            state: dev.state.clone(),
+            vdev: vdev.to_string(),
+            kind: kind.to_string(),
+        }),
+    }
+}
+
+/// Every real disk member of a pool, across the data tree and the auxiliary
+/// groups. Group rows (`mirror-N`, `raidzN-M`, `spares`) are not members.
+///
+/// The top-level kind is taken from the vdev name so a caller can require a
+/// mirror member (detach) or refuse a RAIDZ member where only expansion
+/// applies. The daemon never trusts a caller-supplied vdev name; it resolves
+/// one from this list.
+pub fn disk_members(health: &PoolHealth) -> Vec<DiskMember> {
+    let mut members = Vec::new();
+    let pool = health.name.as_str();
+    if let Some(pool_row) = health.config.first() {
+        for vdev in pool_row.devices.as_deref().unwrap_or_default() {
+            let lower = vdev.name.to_ascii_lowercase();
+            let kind = if lower.starts_with("mirror") {
+                "mirror"
+            } else if lower.starts_with("raidz") {
+                "raidz"
+            } else {
+                "stripe"
+            };
+            // A single-disk top-level vdev is itself a leaf and keeps the pool
+            // name as its vdev label.
+            if vdev
+                .devices
+                .as_deref()
+                .map(<[PoolDevice]>::is_empty)
+                .unwrap_or(true)
+            {
+                members.push(DiskMember {
+                    name: vdev.name.clone(),
+                    state: vdev.state.clone(),
+                    vdev: pool.to_string(),
+                    kind: kind.to_string(),
+                });
+            } else {
+                collect_members(vdev, &vdev.name, kind, &mut members);
+            }
+        }
+    }
+    if let Some(special) = health.special.as_ref() {
+        for vdev in special.devices.as_deref().unwrap_or_default() {
+            if vdev
+                .devices
+                .as_deref()
+                .map(<[PoolDevice]>::is_empty)
+                .unwrap_or(true)
+            {
+                members.push(DiskMember {
+                    name: vdev.name.clone(),
+                    state: vdev.state.clone(),
+                    vdev: special.name.clone(),
+                    kind: "special".to_string(),
+                });
+            } else {
+                collect_members(vdev, &vdev.name, "special", &mut members);
+            }
+        }
+    }
+    for member in &health.logs {
+        if member
+            .devices
+            .as_deref()
+            .map(<[PoolDevice]>::is_empty)
+            .unwrap_or(true)
+        {
+            members.push(DiskMember {
+                name: member.name.clone(),
+                state: member.state.clone(),
+                vdev: "logs".to_string(),
+                kind: "log".to_string(),
+            });
+        } else {
+            collect_members(member, &member.name, "log", &mut members);
+        }
+    }
+    for spare in &health.spares {
+        members.push(DiskMember {
+            name: spare.name.clone(),
+            state: spare.state.clone(),
+            vdev: "spares".to_string(),
+            kind: "spare".to_string(),
+        });
+    }
+    members
+}
+
+/// Whether `printed` and `caller` name the same device (`sdb`, `/dev/sdb`,
+/// `/dev/disk/by-id/...`), comparing the literal basename and, when both
+/// resolve, the real device node.
+fn same_device(host_root: &std::path::Path, printed: &str, caller: &str) -> bool {
+    if printed == caller || disk_basename(printed) == disk_basename(caller) {
+        return true;
+    }
+    match (
+        resolved_basename(host_root, printed),
+        resolved_basename(host_root, caller),
+    ) {
+        (Some(want), Some(got)) => want == got,
+        _ => false,
+    }
+}
+
+/// Resolve a caller's device name to the exact name `zpool status` printed.
+pub fn resolve_member(
+    host_root: &std::path::Path,
+    health: &PoolHealth,
+    disk: &str,
+) -> Option<DiskMember> {
+    disk_members(health)
+        .into_iter()
+        .find(|member| same_device(host_root, &member.name, disk))
+}
+
+/// The top-level data vdevs that accept a mirror `attach` (FR-STO-16): an
+/// existing mirror, or a single-disk stripe that becomes a mirror. RAIDZ has
+/// its own expansion route (FR-STO-12) and is deliberately excluded.
+pub fn mirror_attach_targets(health: &PoolHealth) -> Vec<String> {
+    let Some(pool_row) = health.config.first() else {
+        return Vec::new();
+    };
+    pool_row
+        .devices
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|vdev| {
+            let lower = vdev.name.to_ascii_lowercase();
+            if lower.starts_with("raidz") {
+                return false;
+            }
+            lower.starts_with("mirror")
+                || vdev
+                    .devices
+                    .as_deref()
+                    .map(<[PoolDevice]>::is_empty)
+                    .unwrap_or(true)
+        })
+        .map(|vdev| vdev.name.clone())
+        .collect()
+}
+
+/// Resolve a caller-named attach target to a vdev `zpool attach` accepts.
+///
+/// An empty name selects the only mirror/stripe vdev; several vdevs must be
+/// named. A leaf inside a mirror is accepted and mapped to its mirror vdev.
+pub fn resolve_attach_target(
+    host_root: &std::path::Path,
+    health: &PoolHealth,
+    requested: &str,
+) -> ZfsResult<String> {
+    let candidates = mirror_attach_targets(health);
+    if requested.trim().is_empty() {
+        return match candidates.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err(invalid!(
+                "pool {} has no mirror or single-disk vdev to attach a disk to",
+                health.name
+            )),
+            many => Err(invalid!(
+                "pool {} has several vdevs that can take an attached disk ({}); name one",
+                health.name,
+                many.join(", ")
+            )),
+        };
+    }
+    let requested = requested.trim();
+    if let Some(exact) = candidates.iter().find(|candidate| *candidate == requested) {
+        return Ok(exact.clone());
+    }
+    // A mirror member can be named directly; attach to its mirror vdev.
+    if let Some(member) = disk_members(health)
+        .into_iter()
+        .find(|m| m.kind == "mirror" && same_device(host_root, &m.name, requested))
+    {
+        return Ok(member.vdev);
+    }
+    Err(invalid!(
+        "pool {} has no mirror or single-disk vdev {:?} that can take an attached disk (use the RAIDZ expansion action for a raidz vdev)",
+        health.name,
+        requested
+    ))
+}
+
+/// Whether a member may be taken offline. A spare is removed, not offlined,
+/// and the only data disk of a stripe cannot be offlined without losing the
+/// pool.
+pub fn offline_blocker(member: &DiskMember) -> Option<String> {
+    match member.kind.as_str() {
+        "spare" => Some(format!(
+            "{} is a hot spare; remove it instead of taking it offline",
+            member.name
+        )),
+        // A stripe vdev has exactly one disk: offlining it faults that vdev.
+        "stripe" => Some(
+            "it is the only disk of its vdev; taking it offline would fault the vdev".to_string(),
+        ),
+        _ => None,
+    }
 }
 
 impl ZfsClient {
@@ -676,6 +906,326 @@ impl ZfsClient {
             ))),
         }
     }
+
+    // ---- Disk replacement and per-vdev lifecycle (FR-STO-16) --------------
+
+    /// Replace a failed/offline member with a whole disk, or with itself in
+    /// place: `zpool replace [-f] <pool> <old> <new>`.
+    ///
+    /// `old` MUST be a member read from `zpool status` (never an arbitrary
+    /// string). An empty `new` replaces in place, which is the usual flow when
+    /// the failed disk was swapped in the same slot; otherwise `new` is a free
+    /// whole disk, or a hot spare of the *same* pool (which zpool consumes).
+    /// A running RAIDZ expansion blocks the replace; a scrub or resilver does
+    /// not, because the replace itself queues a resilver.
+    pub async fn replace_disk(
+        &self,
+        pool: &str,
+        old: &str,
+        new: &str,
+        force: bool,
+    ) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let old = old.trim();
+        let new = new.trim();
+        if old.is_empty() {
+            return Err(ZfsError::Validation("the failed disk is required".into()));
+        }
+        if self
+            .host_exec(ZPOOL_BIN, &args2("list", pool))
+            .await
+            .is_err()
+        {
+            return Err(invalid!("pool {:?} not found", pool));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        if let Some(expand) = health.expand.as_ref().filter(|e| e.in_progress) {
+            let vdev = if expand.vdev.is_empty() {
+                "a RAIDZ vdev".to_string()
+            } else {
+                expand.vdev.clone()
+            };
+            return Err(crate::conflict!(
+                "a RAIDZ expansion of {vdev} is in progress on pool {pool}; wait for it to finish before replacing a disk"
+            ));
+        }
+        let old_member = resolve_member(&self.host_root, &health, old)
+            .ok_or_else(|| invalid!("disk {} is not a member of pool {pool}", old))?;
+
+        let new_arg = if new.is_empty() {
+            None
+        } else {
+            // A hot spare of this pool is a legitimate `zpool replace` target:
+            // zpool consumes it into the vdev. Do not apply the foreign-pool
+            // ownership guard to it.
+            let spare = disk_members(&health).into_iter().find(|member| {
+                member.kind == "spare" && same_device(&self.host_root, &member.name, new)
+            });
+            if let Some(spare) = spare {
+                if spare_in_use(&health, &spare.name) {
+                    return Err(crate::conflict!(
+                        "spare {} is already serving a failed disk",
+                        spare.name
+                    ));
+                }
+                self.validate_whole_disk(new)?;
+                Some(spare.name)
+            } else {
+                let members = self.pool_members_strict().await?;
+                let importable = self.importable_members().await?;
+                let clean = self.normalize_disk_set_for_host(
+                    std::slice::from_ref(&new.to_string()),
+                    &members,
+                )?;
+                let dev = clean[0].clone();
+                if let Some(owner) = importable.get(&dev) {
+                    return Err(invalid!(
+                        "disk {} belongs to exported pool {:?}; import or destroy that pool first",
+                        dev,
+                        owner
+                    ));
+                }
+                if let Some(reason) = disk_in_use(&self.host_root, &dev) {
+                    return Err(crate::conflict!(
+                        "refusing to replace with {dev} in pool {pool}: {reason}"
+                    ));
+                }
+                Some(dev)
+            }
+        };
+
+        if let Some(new_arg) = new_arg.as_ref() {
+            if same_device(&self.host_root, new_arg, &old_member.name) {
+                return Err(invalid!(
+                    "the replacement disk {} is the failed disk itself",
+                    new_arg
+                ));
+            }
+        }
+
+        let mut argv: Vec<String> = vec!["replace".into()];
+        if force {
+            argv.push("-f".into());
+        }
+        argv.push(pool.to_string());
+        argv.push(old_member.name.clone());
+        if let Some(new_arg) = new_arg {
+            argv.push(new_arg);
+        }
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "replacing {} in pool {pool}: {}: {}",
+                old_member.name,
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Take a member offline: `zpool offline [-t] <pool> <device>`.
+    ///
+    /// The target must be a real member read from `zpool status`. A spare is
+    /// removed rather than offlined, and a stripe's only data disk is refused
+    /// because offlining it would fault the pool.
+    pub async fn offline_disk(&self, pool: &str, disk: &str, temporary: bool) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("disk is required".into()));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        let member = resolve_member(&self.host_root, &health, disk)
+            .ok_or_else(|| invalid!("disk {} is not a member of pool {pool}", disk))?;
+        if member.state.eq_ignore_ascii_case("OFFLINE") {
+            return Err(invalid!("disk {} is already offline", member.name));
+        }
+        if let Some(reason) = offline_blocker(&member) {
+            return Err(invalid!("cannot offline {}: {reason}", member.name));
+        }
+
+        let mut argv: Vec<String> = vec!["offline".into()];
+        if temporary {
+            argv.push("-t".into());
+        }
+        argv.push(pool.to_string());
+        argv.push(member.name.clone());
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "taking {} offline in pool {pool}: {}: {}",
+                member.name,
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Bring a member back online: `zpool online [-e] <pool> <device>`.
+    pub async fn online_disk(&self, pool: &str, disk: &str, expand: bool) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("disk is required".into()));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        let member = resolve_member(&self.host_root, &health, disk)
+            .ok_or_else(|| invalid!("disk {} is not a member of pool {pool}", disk))?;
+        if member.kind == "spare" {
+            return Err(invalid!(
+                "{} is a hot spare; a spare is removed or replaces a disk, it is not brought online",
+                member.name
+            ));
+        }
+        if member.state.eq_ignore_ascii_case("ONLINE") {
+            return Err(invalid!("disk {} is already online", member.name));
+        }
+
+        let mut argv: Vec<String> = vec!["online".into()];
+        if expand {
+            argv.push("-e".into());
+        }
+        argv.push(pool.to_string());
+        argv.push(member.name.clone());
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "bringing {} online in pool {pool}: {}: {}",
+                member.name,
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Attach a whole disk to an existing mirror (or convert a single-disk
+    /// vdev into a mirror): `zpool attach [-f] <pool> <vdev> <new>`.
+    ///
+    /// The target is resolved from `zpool status` (a mirror or stripe vdev, or
+    /// one of its members); RAIDZ is refused because that is expansion
+    /// (FR-STO-12), not a mirror attach. The new disk passes the FR-STO-08
+    /// guards, and a running scrub/resilver/expansion blocks the attach.
+    pub async fn attach_disk(
+        &self,
+        pool: &str,
+        vdev: &str,
+        disk: &str,
+        force: bool,
+    ) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("disk path is required".into()));
+        }
+        if self
+            .host_exec(ZPOOL_BIN, &args2("list", pool))
+            .await
+            .is_err()
+        {
+            return Err(invalid!("pool {:?} not found", pool));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        if let Some(reason) = attach_blocker(&health) {
+            return Err(crate::conflict!("{reason}"));
+        }
+        let target = resolve_attach_target(&self.host_root, &health, vdev)?;
+
+        let members = self.pool_members_strict().await?;
+        let importable = self.importable_members().await?;
+        let clean =
+            self.normalize_disk_set_for_host(std::slice::from_ref(&disk.to_string()), &members)?;
+        let dev = clean[0].clone();
+        if let Some(owner) = importable.get(&dev) {
+            return Err(invalid!(
+                "disk {} belongs to exported pool {:?}; import or destroy that pool first",
+                dev,
+                owner
+            ));
+        }
+        if let Some(reason) = disk_in_use(&self.host_root, &dev) {
+            return Err(crate::conflict!(
+                "refusing to attach {dev} to pool {pool}: {reason}"
+            ));
+        }
+
+        let mut argv: Vec<String> = vec!["attach".into()];
+        if force {
+            argv.push("-f".into());
+        }
+        argv.push(pool.to_string());
+        argv.push(target.clone());
+        argv.push(dev.clone());
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "attaching {dev} to {target} in pool {pool}: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Detach a disk from a mirror: `zpool detach <pool> <device>`.
+    ///
+    /// Only a member of a top-level mirror may be detached; a RAIDZ member, a
+    /// stripe disk, a spare or a log/special member is refused. A scrub,
+    /// resilver or expansion in flight blocks it.
+    pub async fn detach_disk(&self, pool: &str, disk: &str) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("disk is required".into()));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        let member = resolve_member(&self.host_root, &health, disk)
+            .ok_or_else(|| invalid!("disk {} is not a member of pool {pool}", disk))?;
+        if member.kind != "mirror" {
+            return Err(invalid!(
+                "disk {} is not a member of a mirror vdev in pool {pool}; only a mirror member can be detached",
+                member.name
+            ));
+        }
+        if let Some(reason) = attach_blocker(&health) {
+            return Err(crate::conflict!("{reason}"));
+        }
+        let mirror_disks = disk_members(&health)
+            .into_iter()
+            .filter(|m| m.kind == "mirror" && m.vdev == member.vdev)
+            .count();
+        if mirror_disks < 2 {
+            return Err(invalid!(
+                "mirror {} has fewer than two disks; there is nothing to detach",
+                member.vdev
+            ));
+        }
+
+        match self
+            .host_exec(ZPOOL_BIN, &args(&["detach", pool, &member.name]))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "detaching {} from pool {pool}: {}: {}",
+                member.name,
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
 }
 
 /// `[a, b]` as `Vec<String>` (kept local so the module does not depend on the
@@ -818,5 +1368,85 @@ mod tests {
             ..Default::default()
         });
         assert!(has_vdev_group(&h, "special"));
+    }
+
+    fn mirror_health() -> PoolHealth {
+        let leaf = |name: &str, state: &str| PoolDevice {
+            name: name.to_string(),
+            state: state.to_string(),
+            ..Default::default()
+        };
+        PoolHealth {
+            name: "tank".to_string(),
+            config: vec![PoolDevice {
+                name: "tank".to_string(),
+                state: "DEGRADED".to_string(),
+                devices: Some(vec![
+                    PoolDevice {
+                        name: "mirror-0".to_string(),
+                        state: "DEGRADED".to_string(),
+                        devices: Some(vec![leaf("sdb", "ONLINE"), leaf("sdc", "FAULTED")]),
+                        ..Default::default()
+                    },
+                    leaf("sdd", "ONLINE"),
+                ]),
+                ..Default::default()
+            }],
+            spares: vec![spare("sdf", "AVAIL")],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn disk_members_distinguish_mirror_legs_stripes_and_spares() {
+        let members = disk_members(&mirror_health());
+        let kinds: Vec<(&str, &str)> = members
+            .iter()
+            .map(|m| (m.name.as_str(), m.kind.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("sdb", "mirror"),
+                ("sdc", "mirror"),
+                ("sdd", "stripe"),
+                ("sdf", "spare")
+            ]
+        );
+        assert_eq!(members[1].vdev, "mirror-0");
+    }
+
+    #[test]
+    fn mirror_attach_targets_exclude_raidz_and_resolve_a_mirror_member() {
+        let h = mirror_health();
+        assert_eq!(mirror_attach_targets(&h), vec!["mirror-0", "sdd"]);
+        let root = std::path::Path::new("/nonexistent-host");
+        assert_eq!(
+            resolve_attach_target(root, &h, "mirror-0").unwrap(),
+            "mirror-0"
+        );
+        // A mirror member resolves to its mirror vdev.
+        assert_eq!(resolve_attach_target(root, &h, "sdb").unwrap(), "mirror-0");
+
+        let raidz = health(vec![device("tank", "ONLINE", &["raidz2-0"])]);
+        assert!(mirror_attach_targets(&raidz).is_empty());
+        assert!(resolve_attach_target(root, &raidz, "raidz2-0").is_err());
+    }
+
+    #[test]
+    fn offline_blocker_refuses_a_spare_and_the_only_stripe() {
+        let h = mirror_health();
+        let spare = resolve_member(std::path::Path::new("/nonexistent-host"), &h, "sdf").unwrap();
+        assert!(offline_blocker(&spare).is_some());
+
+        let mut single = health(vec![device("tank", "ONLINE", &[])]);
+        single.config[0].devices = Some(vec![PoolDevice {
+            name: "sdb".to_string(),
+            state: "ONLINE".to_string(),
+            ..Default::default()
+        }]);
+        let member =
+            resolve_member(std::path::Path::new("/nonexistent-host"), &single, "sdb").unwrap();
+        assert!(offline_blocker(&member).is_some());
     }
 }

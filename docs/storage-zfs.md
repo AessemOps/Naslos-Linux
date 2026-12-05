@@ -86,6 +86,81 @@ The device tree preserves indentation: top-level vdevs (mirror, raidz, cache)
 nest their child disks under `devices`. The UI renders this on the
 **Pool Health** page (`/pools/{name}`) with color-coded state badges.
 
+## Replacing a disk (FR-STO-16)
+
+A failed or failing member is replaced from the pool page; no terminal is
+needed. `zpool status` is parsed into the vdev tree, and each row offers the
+actions valid for its state:
+
+| Vdev state | Actions |
+| --- | --- |
+| `FAULTED`, `UNAVAIL`, `REMOVED`, `DEGRADED`, `OFFLINE` | **Replace disk** |
+| `ONLINE` | **Offline** |
+| `OFFLINE` | **Online** |
+| member of a top-level `mirror-N` | **Detach** (and **Attach disk** on the mirror) |
+| a single-disk (stripe) vdev | **Attach disk** (converts it to a mirror) |
+
+**Replace disk** picks a free whole disk (or replaces in place in the same
+slot) and runs `zpool replace`; ZFS copies the pool's data and starts a
+resilver. **Attach disk** runs `zpool attach` and also starts a resilver;
+**Detach** removes a mirror leg. Replace, attach and detach require typing the
+pool name, and the API routes are admin-only and audited.
+
+Guards are shared with pool create/add-vdev: every new disk must be a whole
+disk under `/dev`, must belong to no pool (active or **exported**) and must not
+be mounted or held. A hot spare of the same pool may be consumed by a replace.
+The agent never trusts a caller-supplied vdev/target: it resolves the member
+from `zpool status`, and runs `zpool` argv-only (no shell). A RAIDZ vdev is
+never "attached to" here — that is the expansion action (FR-STO-12). A scrub,
+resilver or expansion in flight refuses attach/detach and a replace waits for
+an expansion.
+
+### Resilver progress
+
+While a replace or mirror attach rebuilds, `zpool status` prints a `scan:`
+block. The agent parses it into `scanStatus` on the pool health response:
+
+```json
+{
+  "scan": "resilver in progress since ...",
+  "scanStatus": {
+    "function": "resilver",
+    "state": "in progress",
+    "inProgress": true,
+    "percent": "35.20",
+    "rate": "171M/s",
+    "remaining": "00:42:00",
+    "detail": "resilver in progress since ... 35.20% done"
+  }
+}
+```
+
+The pool page shows this as a progress card. The pool stays usable during a
+resilver; do not remove the new disk or reboot the node.
+
+### Drill on a file-backed pool (no free disk)
+
+The production node has no spare disk, so the replacement workflow can be
+exercised on a throwaway **file-backed** pool in a host shell (these are not
+whole disks, so the agent's `/dev` guards correctly refuse them through the
+API; this drill validates ZFS itself and the status parsing):
+
+```sh
+truncate -s 1G /tmp/drill1.img /tmp/drill2.img /tmp/drill3.img
+zpool create drill mirror /tmp/drill1.img /tmp/drill2.img
+zpool attach drill /tmp/drill1.img /tmp/drill3.img   # add a third leg
+zpool offline drill /tmp/drill1.img                  # simulate a failure
+zpool status drill                                   # scan: resilver ...
+zpool detach drill /tmp/drill1.img                   # remove the failed leg
+zpool status drill                                   # state ONLINE again
+zpool destroy drill
+rm -f /tmp/drill1.img /tmp/drill2.img /tmp/drill3.img
+```
+
+The same sequence through the API uses the pool-name confirmation for
+`replace`/`attach`/`detach`; the resilver percentage is visible on the pool
+page from the parsed `scanStatus`.
+
 ## Import existing pools
 
 Pools that already exist on disk but are not currently imported can be discovered

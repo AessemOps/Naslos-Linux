@@ -6,7 +6,7 @@ use super::devices::{
     vdev_label, vdev_minimum_disks, whole_disk_path,
 };
 use super::types::{
-    ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand, PoolHealth, PoolIOStats,
+    ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand, PoolHealth, PoolIOStats, PoolScan,
     ZfsDiskHealth,
 };
 use super::{args, ZfsClient, WIPEFS_BIN, ZFS_BIN, ZPOOL_BIN};
@@ -1049,7 +1049,86 @@ fn parse_pool_health_with(name: &str, out: &str, keep_groups: bool) -> PoolHealt
     let mut index = 0;
     health.config = build_device_tree(&entries, &mut index, 0);
     health.expand = parse_expand(out);
+    // The scan line is captured above for display; also parse its progress so
+    // the pool page can show a scrub/resilver percentage (FR-STO-16).
+    health.scan_status = parse_scan(out);
     health
+}
+
+/// Parse the `scan:` block of `zpool status`, including its indented
+/// continuation line for an in-progress scrub or resilver (FR-STO-16).
+///
+/// Returns `None` when the pool printed no scan line, or when the line does
+/// not describe a scrub/resilver (for example `scrub canceled`, which carries
+/// no progress).
+pub fn parse_scan(out: &str) -> Option<PoolScan> {
+    let mut lines = out.lines();
+    let mut block: Vec<&str> = Vec::new();
+    for line in lines.by_ref() {
+        let Some(rest) = line.trim().strip_prefix("scan:") else {
+            continue;
+        };
+        block.push(rest.trim());
+        // An in-progress scan wraps onto indented continuation lines; a
+        // finished scan is a single line.
+        for cont in lines.by_ref() {
+            let trimmed = cont.trim();
+            if trimmed.is_empty() || (!cont.starts_with(' ') && !cont.starts_with('\t')) {
+                break;
+            }
+            block.push(trimmed);
+        }
+        break;
+    }
+    if block.is_empty() {
+        return None;
+    }
+    let joined = block.join(" ");
+    Some(parse_scan_block(&joined))
+}
+
+/// Parse the joined text of one `scan:` block into a [`PoolScan`].
+fn parse_scan_block(text: &str) -> PoolScan {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let function = words.first().copied().unwrap_or("").to_string();
+    let in_progress = text.contains(" in progress");
+    let state = if in_progress {
+        "in progress"
+    } else if function == "resilver" || function == "scrub" {
+        "completed"
+    } else {
+        ""
+    };
+    let percent = words
+        .iter()
+        .find_map(|w| w.strip_suffix('%'))
+        .filter(|p| p.chars().any(|c| c.is_ascii_digit()))
+        .unwrap_or("")
+        .to_string();
+    let rate = words
+        .iter()
+        .find(|w| w.trim_end_matches(',').ends_with("/s"))
+        .map(|w| w.trim_end_matches(',').to_string())
+        .unwrap_or_default();
+    let remaining = words
+        .iter()
+        .position(|w| *w == "done,")
+        .map(|i| {
+            let rest = &words[i + 1..];
+            let end = rest.iter().position(|w| *w == "to").unwrap_or(rest.len());
+            rest[..end].join(" ")
+        })
+        .unwrap_or_default();
+
+    PoolScan {
+        function,
+        state: state.to_string(),
+        in_progress,
+        percent,
+        rate,
+        remaining,
+        detail: text.to_string(),
+    }
 }
 
 /// Parse the `expand:` block of `zpool status` (OpenZFS RAIDZ expansion).
@@ -1336,5 +1415,44 @@ tank        1.2T   3.4T
         assert_eq!(parse_fragmentation("n/a"), None);
         assert_eq!(parse_fragmentation("150"), None);
         assert_eq!(parse_fragmentation("-1"), None);
+    }
+
+    #[test]
+    fn parse_scan_reads_a_resilver_in_progress_with_its_continuation() {
+        let out = "\
+  pool: tank
+ state: DEGRADED
+  scan: resilver in progress since Sun Jan  4 01:00:00 2026
+        1.20T / 3.40T scanned at 171M/s, 35.20% done, 00:42:00 to go
+config:
+
+\tNAME STATE
+\ttank DEGRADED
+\terror No known data errors
+";
+        let scan = parse_scan(out).expect("scan block");
+        assert_eq!(scan.function, "resilver");
+        assert_eq!(scan.state, "in progress");
+        assert!(scan.in_progress);
+        assert_eq!(scan.percent, "35.20");
+        assert_eq!(scan.rate, "171M/s");
+        assert_eq!(scan.remaining, "00:42:00");
+        assert!(scan.detail.contains("scanned"), "{}", scan.detail);
+    }
+
+    #[test]
+    fn parse_scan_reads_a_finished_scrub() {
+        let out = "  pool: tank\n state: ONLINE\n  scan: scrub repaired 0B in 00:01:23 with 0 errors on Sun Nov 17 02:00:00 2024\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n";
+        let scan = parse_scan(out).expect("scan block");
+        assert_eq!(scan.function, "scrub");
+        assert_eq!(scan.state, "completed");
+        assert!(!scan.in_progress);
+        assert!(scan.percent.is_empty());
+        assert!(scan.rate.is_empty());
+    }
+
+    #[test]
+    fn parse_scan_returns_none_without_a_block() {
+        assert!(parse_scan("  pool: tank\n state: ONLINE\nconfig:\n\n").is_none());
     }
 }

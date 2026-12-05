@@ -3,6 +3,7 @@
   // API reports them, and the vdev tree. The device states render through the
   // shared StatusBadge so no page-local colour table is needed.
   import StatusBadge from '$lib/components/StatusBadge.svelte';
+  import VdevNode from '$lib/components/pools/VdevNode.svelte';
 
   interface PoolDevice {
     name: string;
@@ -29,6 +30,7 @@
     ioStats: PoolIOStats;
     expand?: PoolExpand;
     special?: PoolDevice;
+    scanStatus?: PoolScan;
   }
 
   interface PoolExpand {
@@ -43,7 +45,20 @@
     detail: string;
   }
 
+  interface PoolScan {
+    function: string;
+    state: string;
+    inProgress: boolean;
+    percent: string;
+    rate: string;
+    remaining: string;
+    detail: string;
+  }
+
   export let health: PoolHealth;
+  /// Called when a vdev action button is pressed; the pool page opens the
+  /// matching modal (FR-STO-16).
+  export let onAction: (action: string, device: string, vdev: string) => void = () => {};
 </script>
 
 <div class="grid grid-cols-1 gap-4 md:grid-cols-4">
@@ -133,6 +148,31 @@
   </div>
 {/if}
 
+{#if health.scanStatus?.inProgress}
+  <div class="card mt-6" data-testid="scan-progress">
+    <h2 class="mb-2 text-xl font-bold">
+      {health.scanStatus.function === 'resilver' ? 'Resilver in progress' : 'Scrub in progress'}
+    </h2>
+    <p class="text-sm text-gray-400">{health.scanStatus.detail}</p>
+    {#if health.scanStatus.percent}
+      <div class="mt-3 h-2 w-full overflow-hidden rounded bg-naslos-border">
+        <div
+          class="h-full bg-naslos-primary transition-all"
+          style="width: {health.scanStatus.percent}%"
+        ></div>
+      </div>
+    {/if}
+    <div class="mt-2 flex flex-wrap gap-4 text-sm text-gray-300">
+      {#if health.scanStatus.percent}<span>{health.scanStatus.percent}% done</span>{/if}
+      {#if health.scanStatus.rate}<span>{health.scanStatus.rate}</span>{/if}
+      {#if health.scanStatus.remaining}<span>{health.scanStatus.remaining} remaining</span>{/if}
+    </div>
+    <p class="mt-2 text-xs text-gray-500">
+      The pool stays usable while it reflows. Do not remove the new disk or reboot the node.
+    </p>
+  </div>
+{/if}
+
 {#if health.special}
   <div class="card mt-6" data-testid="special-vdev">
     <h2 class="mb-2 text-xl font-bold">Special (metadata) vdev</h2>
@@ -140,73 +180,23 @@
       Holds metadata (and small blocks, per dataset <code class="font-mono text-xs">special_small_blocks</code>).
       This vdev cannot be removed, and losing it loses the whole pool.
     </p>
-    <div class="rounded-lg bg-naslos-dark p-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="font-mono font-medium">{health.special.name}</span>
-        <StatusBadge state={health.special.state} />
-      </div>
-      <div class="mt-2 space-y-1 border-l-2 border-naslos-border pl-4">
-        {#each health.special.devices ?? [] as vdev (vdev.name)}
-          <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
-            <div class="flex items-center gap-2">
-              <span class="text-gray-500" aria-hidden="true">└</span>
-              <span class="font-mono">{vdev.name}</span>
-              <StatusBadge state={vdev.state} />
-            </div>
-          </div>
-          {#if vdev.devices && vdev.devices.length > 0}
-            <div class="ml-4 space-y-1 border-l-2 border-naslos-border pl-4">
-              {#each vdev.devices as disk (disk.name)}
-                <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
-                  <div class="flex items-center gap-2">
-                    <span class="text-gray-500" aria-hidden="true">└</span>
-                    <span class="font-mono">{disk.name}</span>
-                    <StatusBadge state={disk.state} />
-                  </div>
-                  <div class="font-mono text-xs text-gray-500">
-                    Read: {disk.read || '0'} · Write: {disk.write || '0'} · Cksum: {disk.cksum || '0'}
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        {/each}
-      </div>
+    <div class="space-y-2">
+      {#each health.special.devices ?? [] as vdev (vdev.name)}
+        <VdevNode node={vdev} kind="special" depth={0} {onAction} />
+      {/each}
     </div>
   </div>
 {/if}
 
-<div class="card mt-6">
+<div class="card mt-6" data-testid="device-config">
   <h2 class="mb-4 text-xl font-bold">Device Configuration</h2>
-  <div class="space-y-2">
-    {#each health.config as dev (dev.name)}
-      <div class="rounded-lg bg-naslos-dark p-3">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-3">
-            <span class="font-mono font-medium">{dev.name}</span>
-            <StatusBadge state={dev.state} />
-          </div>
-          <div class="font-mono text-xs text-gray-500">
-            Read: {dev.read || '0'} · Write: {dev.write || '0'} · Cksum: {dev.cksum || '0'}
-          </div>
-        </div>
-        {#if dev.devices && dev.devices.length > 0}
-          <div class="mt-2 space-y-1 border-l-2 border-naslos-border pl-4">
-            {#each dev.devices as child (child.name)}
-              <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
-                <div class="flex items-center gap-2">
-                  <span class="text-gray-500" aria-hidden="true">└</span>
-                  <span class="font-mono">{child.name}</span>
-                  <StatusBadge state={child.state} />
-                </div>
-                <div class="font-mono text-xs text-gray-500">
-                  Read: {child.read || '0'} · Write: {child.write || '0'} · Cksum: {child.cksum || '0'}
-                </div>
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </div>
-    {/each}
-  </div>
+  {#if health.config[0]?.devices?.length}
+    <div class="space-y-2">
+      {#each health.config[0].devices as vdev (vdev.name)}
+        <VdevNode node={vdev} kind="data" depth={0} {onAction} />
+      {/each}
+    </div>
+  {:else}
+    <p class="text-sm text-gray-400">No vdevs reported.</p>
+  {/if}
 </div>

@@ -31,12 +31,12 @@
   <p class="mb-3 text-xs text-gray-500">
     A spare is a standby disk in the pool. The <code class="font-mono text-xs">siderolabs/zfs</code>
     extension ships the ZED binary but starts no ZED service, so a spare is
-    <strong>not activated automatically</strong>: replace a failed disk by hand with
-    <code class="font-mono text-xs">zpool replace {poolName} &lt;failed&gt; &lt;spare&gt;</code>.
+    <strong>not activated automatically</strong>: use the <strong>Replace disk</strong>
+    action on the failed vdev's row to consume it.
   </p>
 
   {#if spares.length === 0}
-    <p class="text-sm text-gray-400">No hot spares in this pool.</p>
+    <p class="text-sm text-gray-400">No hot spares in {poolName || 'this pool'}.</p>
   {:else}
     <div class="space-y-2">
       {#each spares as spare (spare.name)}

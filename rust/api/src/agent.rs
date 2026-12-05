@@ -260,6 +260,32 @@ pub struct PoolHealth {
     /// The pool's separate log (SLOG/ZIL) vdevs (FR-STO-15).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<PoolDevice>,
+    /// Parsed `scan:` block for a running/finished scrub or resilver (FR-STO-16).
+    #[serde(
+        default,
+        rename = "scanStatus",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scan_status: Option<PoolScan>,
+}
+
+/// The `scan:` block of `zpool status` (mirrors the agent's `PoolScan`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolScan {
+    #[serde(default)]
+    pub function: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, rename = "inProgress")]
+    pub in_progress: bool,
+    #[serde(default)]
+    pub percent: String,
+    #[serde(default)]
+    pub rate: String,
+    #[serde(default)]
+    pub remaining: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// The `expand:` block of `zpool status` (mirrors the agent's `PoolExpand`).
@@ -812,6 +838,90 @@ impl Client {
                 &format!("/api/v1/pools/{pool}/special"),
             )
             .json(&serde_json::json!({ "disks": disks, "confirm": confirm })),
+        )
+        .await
+    }
+
+    /// Replace a failed member with a whole disk (or itself in place):
+    /// `zpool replace [-f] <pool> <old> <new>` (FR-STO-16).
+    pub async fn replace_pool_disk(
+        &self,
+        pool: &str,
+        old: &str,
+        new: &str,
+        force: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/replace"),
+            )
+            .json(&serde_json::json!({ "old": old, "new": new, "force": force })),
+        )
+        .await
+    }
+
+    /// Take a member offline (`zpool offline [-t] <pool> <device>`, FR-STO-16).
+    pub async fn offline_pool_disk(
+        &self,
+        pool: &str,
+        disk: &str,
+        temporary: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/offline"),
+            )
+            .json(&serde_json::json!({ "disk": disk, "temporary": temporary })),
+        )
+        .await
+    }
+
+    /// Bring a member online (`zpool online [-e] <pool> <device>`, FR-STO-16).
+    pub async fn online_pool_disk(
+        &self,
+        pool: &str,
+        disk: &str,
+        expand: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/online"),
+            )
+            .json(&serde_json::json!({ "disk": disk, "expand": expand })),
+        )
+        .await
+    }
+
+    /// Attach a whole disk to a mirror (`zpool attach [-f] <pool> <vdev>
+    /// <disk>`, FR-STO-16).
+    pub async fn attach_pool_disk(
+        &self,
+        pool: &str,
+        vdev: &str,
+        disk: &str,
+        force: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/attach"),
+            )
+            .json(&serde_json::json!({ "vdev": vdev, "disk": disk, "force": force })),
+        )
+        .await
+    }
+
+    /// Detach a disk from a mirror (`zpool detach <pool> <device>`, FR-STO-16).
+    pub async fn detach_pool_disk(&self, pool: &str, disk: &str) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/detach"),
+            )
+            .json(&serde_json::json!({ "disk": disk })),
         )
         .await
     }

@@ -187,6 +187,26 @@ fn owner_routes() -> Router<Arc<AppState>> {
             post(zfs::pool_log_post).delete(zfs::pool_log_delete),
         )
         .route(
+            "/api/volumes/zfs/{pool}/replace",
+            post(zfs::pool_replace_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/offline",
+            post(zfs::pool_offline_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/online",
+            post(zfs::pool_online_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/attach",
+            post(zfs::pool_attach_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/detach",
+            post(zfs::pool_detach_post),
+        )
+        .route(
             "/api/volumes/zfs/{pool}",
             get(zfs::pool_detail_get).delete(zfs::pool_detail_delete),
         )
@@ -769,6 +789,26 @@ mod tests {
             (
                 axum::http::Method::DELETE,
                 "/api/datasets/quotas?dataset=tank%2Fdata&kind=user&name=mcp-probe".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/replace".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/offline".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/online".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/attach".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/detach".to_string(),
             ),
         ] {
             out.push((method, path));
