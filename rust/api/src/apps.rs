@@ -2822,15 +2822,15 @@ impl Manager {
         // Refuse to attach a dataset whose host path is on a locked encrypted
         // dataset (FR-ENC-09): the mount would be an empty directory and every
         // write would vanish when the key is later loaded. Fail closed when the
-        // encryption state cannot be read.
-        if let Some(client) = &self.agent {
-            let datasets = client.list_datasets().await.map_err(|e| {
+        // encryption state cannot be read, including when no agent client is
+        // configured: skipping the check would attach the dataset unchecked.
+        let datasets = match &self.agent {
+            Some(client) => Some(client.list_datasets().await.map_err(|e| {
                 format!("cannot verify dataset encryption state before attaching datasets: {e}")
-            })?;
-            if let Some((name, locked)) = locked_attachment(&records, &datasets) {
-                return Err(locked_attachment_message(&name, &locked));
-            }
-        }
+            })?),
+            None => None,
+        };
+        require_unlocked_attachments(datasets.as_deref(), &records)?;
         // Reserve each dataset before creating a claim. The reservation is
         // persisted, so two concurrent installs cannot both claim a private
         // dataset. Only newly attached entries are detached on failure.
@@ -4792,6 +4792,25 @@ fn locked_attachment_message(dataset: &str, locked: &str) -> String {
     )
 }
 
+/// Refuse attachments whose host path is on a locked encrypted dataset
+/// (FR-ENC-09). `datasets` is `None` when the agent client is unavailable, so
+/// the encryption state is unknown: fail closed rather than attach unchecked.
+fn require_unlocked_attachments(
+    datasets: Option<&[crate::agent::Dataset]>,
+    records: &[crate::datasets::ManagedDataset],
+) -> Result<(), String> {
+    let Some(datasets) = datasets else {
+        return Err(
+            "cannot verify dataset encryption state before attaching datasets: the agent client is not configured"
+                .to_string(),
+        );
+    };
+    if let Some((name, locked)) = locked_attachment(records, datasets) {
+        return Err(locked_attachment_message(&name, &locked));
+    }
+    Ok(())
+}
+
 pub fn dataset_helm_values(
     app: &str,
     privileged: bool,
@@ -6552,7 +6571,8 @@ mod host_uniqueness_tests {
 mod dataset_layout_tests {
     use super::{
         chart_tree_mentions_datasets, claim_name, dataset_helm_values, locked_attachment,
-        locked_attachment_message, normalize_dataset_names, strip_dataset_values,
+        locked_attachment_message, normalize_dataset_names, require_unlocked_attachments,
+        strip_dataset_values,
     };
     use crate::datasets::{ManagedDataset, Registry};
     use serde_json::json;
@@ -6702,6 +6722,22 @@ mod dataset_layout_tests {
         let message = locked_attachment_message("media", "tank/media");
         assert!(message.contains("locked"), "{message}");
         assert!(message.contains("Unlock"), "{message}");
+    }
+
+    #[test]
+    fn attachment_preflight_fails_closed_when_the_agent_is_unavailable() {
+        let records = vec![ManagedDataset {
+            name: "media".into(),
+            host_path: "/var/mnt/tank/media".into(),
+            shared: false,
+            warning_acknowledged: false,
+            created_at: None,
+            attached_to: Vec::new(),
+        }];
+        // Unknown encryption state (no agent client) must refuse, not skip.
+        let err = require_unlocked_attachments(None, &records)
+            .expect_err("an unknown encryption state must refuse the attach");
+        assert!(err.contains("agent client is not configured"), "{err}");
     }
 
     #[test]
