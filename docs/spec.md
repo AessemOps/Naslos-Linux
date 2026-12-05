@@ -560,18 +560,35 @@ and `zfs change-key` only rewraps an existing key.
   dashboard "N datasets locked" banner linking to the unlock flow). Path
   matching MUST be component-boundary aware (`/var/mnt/tank/a` is not beneath
   `/var/mnt/tank/ab`) and MUST pick the most specific (deepest) dataset when
-  encryption roots are nested. Reconcile MUST bring the share/app back
-  automatically once the dataset is unlocked. Verified by
+  encryption roots are nested, then evaluate that dataset's lock state (an
+  unlocked nested encryption root is readable and MUST NOT be refused because
+  an ancestor is locked). The check MUST fail closed: when the encryption
+  state is unknown (the agent is unavailable or a dataset read fails) a share
+  or app whose state cannot be verified MUST be refused or withdrawn, never
+  served. Every route write MUST pass through a single lock check, so an
+  exposure edit cannot recreate a route for a locked (or unknown) dataset
+  between reconciles. Reconcile MUST bring the share/app back automatically
+  once the dataset is unlocked, and a bounded retry plus a periodic key-state
+  reconcile (default 60 s) MUST guarantee that a failed post-lock/unlock
+  re-apply cannot leave a locked dataset exported until a restart. The
+  transient share `locked` flag MUST NOT be persisted. Verified by
   `datasets_delete` (confirm + GUID verification + post-destroy Secret
   deletion), `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`,
-  and the locked-path tests
+  `server::zfs::tests::retry_bounded_retries_until_success`, and the
+  locked-path tests
   `dataset_encryption::tests::a_locked_dataset_matches_its_mountpoint_and_descendants_only`,
   `dataset_encryption::tests::a_nested_encryption_root_wins_over_its_parent`,
+  `dataset_encryption::tests::an_unlocked_nested_root_is_not_shadowed_by_its_locked_parent`,
   `dataset_encryption::tests::a_locked_dataset_without_a_mountpoint_uses_the_platform_convention`,
   `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`,
   `shares::tests::a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`,
-  `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused` and
-  `apps::dataset_layout_tests::an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not`.
+  `shares::tests::the_transient_locked_flag_is_never_persisted`,
+  `share_apply_failure::a_first_apply_refuses_when_the_dataset_read_fails`,
+  `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused`,
+  `apps::dataset_layout_tests::an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not`,
+  `apps::dataset_layout_tests::attachment_preflight_fails_closed_when_the_agent_is_unavailable`
+  and
+  `apps::route_lock_tests::apply_route_fails_closed_when_the_state_is_unknown`.
 - **FR-ENC-10** — Key lifecycle: the owner MUST be able to rotate an
   encryption root's key with `zfs change-key` (raw→passphrase and back) through
   `POST /api/datasets/change-key`. A raw target key is minted by the API into

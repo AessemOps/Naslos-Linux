@@ -297,29 +297,49 @@ a path that disappears when the key is loaded, and reads show nothing. The API
 therefore treats a locked root as unserviceable:
 
 - **Detection** (`rust/api/src/dataset_encryption.rs`): `locked_dataset_for_path`
-  matches a host path against the agent's `Dataset` list, considering a dataset
-  locked when `encryption` is a real cipher and `keystatus=unavailable`. The
-  match is component-boundary aware (`/var/mnt/tank/a` is not beneath
-  `/var/mnt/tank/ab`) and returns the **deepest** locked dataset when roots are
-  nested. A dataset whose stored mountpoint is empty/`none` falls back to the
-  platform convention `/var/mnt/<pool>/<relative>` so an empty mountpoint is
-  never treated as "no dataset".
+  matches a host path against the agent's `Dataset` list. The match is
+  component-boundary aware (`/var/mnt/tank/a` is not beneath
+  `/var/mnt/tank/ab`); it first selects the **deepest** dataset covering the
+  path and only then evaluates its lock state (locked when `encryption` is a
+  real cipher and `keystatus=unavailable`). A nested encryption root has an
+  independent key, so an unlocked child of a locked ancestor is readable and is
+  not refused, while a locked child still wins over its parent. A dataset whose
+  stored mountpoint is empty/`none` falls back to the platform convention
+  `/var/mnt/<pool>/<relative>` so an empty mountpoint is never treated as "no
+  dataset".
+- **Fail closed**: when the encryption state is unknown (the agent client is
+  absent or a dataset read fails) a share or app whose state cannot be verified
+  is refused or withdrawn, never served. A first share apply that has never
+  computed the lock state in this process refuses the push; a later read
+  failure keeps the last computed flags. App route writes withdraw the route
+  for a locked or unknown state.
 - **Shares**: create/update (`POST`/`PUT /api/shares`) refuse a path on or
   beneath a locked dataset with a message naming the dataset and the Unlock
   flow. On reconcile (`apply_shares_config`, used at startup and after every
   mutation) the manager recomputes each share's transient `locked` flag and the
   Samba/Ganesha renderers skip locked shares, so neither server serves an empty
-  mountpoint. The flag is not persisted, so a later apply after the unlock
-  restores the share automatically. `POST /api/datasets/unlock` and
-  `/api/datasets/lock` re-apply the share config immediately after a successful
-  key change, so the restore/withdrawal does not wait for a restart or a share
-  edit; it is surfaced as `locked` on `GET /api/shares`.
+  mountpoint. The flag is transient and is stripped before `shares.json` is
+  written, so a restart never starts with a stale locked share and a later
+  apply after the unlock restores the share automatically.
+  `POST /api/datasets/unlock` and `/api/datasets/lock` re-apply the share config
+  immediately after a successful key change, so the restore/withdrawal does not
+  wait for a restart or a share edit; it is surfaced as `locked` on
+  `GET /api/shares`.
 - **Apps**: attaching a registry dataset (install/upgrade) fails closed when its
-  host path is on/beneath a locked dataset. On the startup reconcile each app's
-  attached datasets are re-evaluated; a locked app gets `locked`/
-  `lockedDatasets` in its API view and its Traefik route is withdrawn, so it is
-  not reachable half-served. Unlocking the dataset re-runs the app reconcile
-  immediately (and on the next restart), re-applying the route.
+  host path is on/beneath a locked dataset, and also when the agent is
+  unavailable (the state cannot be verified). Every route write
+  (`apply_route`) re-checks the lock, so an exposure edit cannot recreate a
+  route for a locked app between reconciles; a locked (or unknown) app has its
+  Traefik route withdrawn and carries `locked`/`lockedDatasets` in its API
+  view. Unlocking the dataset re-runs the app reconcile and re-applies the
+  route.
+- **Retry and periodic reconcile**: a key change re-applies shares and app
+  routes with a bounded retry/backoff, and a key-state reconciler re-runs the
+  same pair every 60 s (`ENCRYPTION_RECONCILE_SECONDS`) from `main`, so a
+  failed best-effort call cannot leave a locked dataset exported until a
+  restart. The dashboard's `zfs.lockedDatasets` list is carried over on a
+  transient agent read failure so the banner does not vanish while datasets
+  are still locked.
 - **Dashboard**: `GET /api/dashboard` carries `zfs.lockedDatasets`, and the
   dashboard renders an "N datasets locked — Unlock" banner linking to the
   owning pool's page, where the existing Unlock button lives.

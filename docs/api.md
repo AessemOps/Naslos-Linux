@@ -415,9 +415,16 @@ and [nfsv3.md](nfsv3.md) for NFSv3 (not served).
 A share whose path is on (or beneath) a **locked encrypted dataset** is refused
 on create/update (`400`, naming the dataset and the Unlock flow) and skipped on
 reconcile: the Samba/Ganesha renderers omit it rather than serving an empty
-mountpoint, and `GET /api/shares` reports `locked: true` for it. The stored
-definition is unchanged, so unlocking the dataset and re-applying brings the
-share back automatically (FR-ENC-09; see
+mountpoint, and `GET /api/shares` reports `locked: true` for it. The `locked`
+flag is transient and is not written to `shares.json`, so a restart never
+starts with a stale locked share; the stored definition is unchanged, so
+unlocking the dataset and re-applying brings the share back automatically. The
+check fails closed: when the agent is unavailable or a dataset read fails on a
+first apply (no lock state computed yet in this process), the apply is refused
+rather than exporting a share that may be on a locked dataset. `POST
+/api/shares/apply` (and every mutation that re-applies) can therefore return
+`502` with `refusing to serve shares` while the agent is unreachable (FR-ENC-09;
+see
 [dataset-encryption.md](dataset-encryption.md#locked-path-consumer-preflight-fr-enc-09)).
 
 #### Share permissions (POSIX ACL editor)
