@@ -565,17 +565,27 @@ and `zfs change-key` only rewraps an existing key.
   an ancestor is locked). The check MUST fail closed: when the encryption
   state is unknown (the agent is unavailable or a dataset read fails) a share
   or app whose state cannot be verified MUST be refused or withdrawn, never
-  served. Every route write MUST pass through a single lock check, so an
-  exposure edit cannot recreate a route for a locked (or unknown) dataset
-  between reconciles. Reconcile MUST bring the share/app back automatically
-  once the dataset is unlocked, and a bounded retry plus a periodic key-state
-  reconcile (default 60 s) MUST guarantee that a failed post-lock/unlock
-  re-apply cannot leave a locked dataset exported until a restart. The
+  served, and the API view MUST report that app as `locked: true` with
+  `lockedReason: lockStateUnknown` so it does not claim a withheld app is
+  served. A share apply MUST NOT re-publish stale flags from an earlier read: on
+  a dataset-read failure it MUST leave the running config in place (refusing the
+  push) unless the change only removes shares. Every route write MUST pass
+  through a single lock check, so an exposure edit cannot recreate a route for a
+  locked (or unknown) dataset between reconciles. Reconcile MUST bring the
+  share/app back automatically once the dataset is unlocked. A key change MUST
+  run one bounded inline consumer apply and hand a failure or timeout to a
+  background retry with backoff, releasing the per-root dataset guard before any
+  long work; a periodic key-state reconcile (default 60 s) MUST be lightweight
+  (re-read the lock state, re-apply the shares config only when a share's locked
+  flag changed, and withdraw or restore only the app routes whose lock state
+  changed) so a failed post-lock/unlock re-apply cannot leave a locked dataset
+  exported until a restart without re-running the full startup reconcile. The
   transient share `locked` flag MUST NOT be persisted. Verified by
   `datasets_delete` (confirm + GUID verification + post-destroy Secret
   deletion), `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`,
-  `server::zfs::tests::retry_bounded_retries_until_success`, and the
-  locked-path tests
+  `server::zfs::tests::retry_bounded_retries_until_success`,
+  `server::zfs::tests::bounded_inline_attempt_hands_off_when_it_times_out`,
+  and the locked-path tests
   `dataset_encryption::tests::a_locked_dataset_matches_its_mountpoint_and_descendants_only`,
   `dataset_encryption::tests::a_nested_encryption_root_wins_over_its_parent`,
   `dataset_encryption::tests::an_unlocked_nested_root_is_not_shadowed_by_its_locked_parent`,
@@ -583,12 +593,19 @@ and `zfs change-key` only rewraps an existing key.
   `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`,
   `shares::tests::a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`,
   `shares::tests::the_transient_locked_flag_is_never_persisted`,
+  `shares::tests::locked_state_differs_only_when_a_flag_would_move`,
+  `shares::tests::a_pure_removal_is_recognised_but_an_addition_or_edit_is_not`,
   `share_apply_failure::a_first_apply_refuses_when_the_dataset_read_fails`,
+  `share_apply_failure::a_later_dataset_read_failure_does_not_repush_stale_unlocked_flags`,
+  `share_apply_failure::a_later_dataset_read_failure_still_pushes_a_pure_removal`,
   `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused`,
   `apps::dataset_layout_tests::an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not`,
-  `apps::dataset_layout_tests::attachment_preflight_fails_closed_when_the_agent_is_unavailable`
+  `apps::dataset_layout_tests::attachment_preflight_fails_closed_when_the_agent_is_unavailable`,
+  `apps::route_lock_tests::apply_route_fails_closed_when_the_state_is_unknown`,
+  `apps::route_lock_tests::an_unknown_lock_state_is_reported_as_locked_in_the_view`,
+  `apps::route_lock_tests::the_key_state_tick_only_writes_routes_whose_state_changed`
   and
-  `apps::route_lock_tests::apply_route_fails_closed_when_the_state_is_unknown`.
+  `apps::route_lock_tests::the_key_state_tick_withdraws_when_the_state_is_unknown`.
 - **FR-ENC-10** — Key lifecycle: the owner MUST be able to rotate an
   encryption root's key with `zfs change-key` (raw→passphrase and back) through
   `POST /api/datasets/change-key`. A raw target key is minted by the API into
