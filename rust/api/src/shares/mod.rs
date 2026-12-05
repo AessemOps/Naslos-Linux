@@ -178,6 +178,11 @@ pub struct Manager {
     /// Monotonic counter folded into each rendered revision, so two applies
     /// rendered in the same millisecond still order deterministically.
     apply_seq: u64,
+    /// Whether `locked` has been computed from a successful agent dataset read
+    /// in this process. Until then the persisted flags (all false) do not
+    /// reflect reality, so a failed read must refuse the push rather than
+    /// export shares on a locked dataset (FR-ENC-09).
+    locked_state_known: bool,
 }
 
 /// Save a copy of an unparsable store before refusing to touch it.
@@ -231,6 +236,7 @@ impl Manager {
             loaded: false,
             load_error: None,
             apply_seq: 0,
+            locked_state_known: false,
         };
         m.load();
         m
@@ -410,8 +416,17 @@ impl Manager {
                 locked.push(share.name.clone());
             }
         }
+        self.locked_state_known = true;
         locked.sort();
         locked
+    }
+
+    /// Whether the share lock flags reflect a successful agent dataset read in
+    /// this process. A first apply that has never read the state must refuse
+    /// (FR-ENC-09): the persisted flags are all `false`, so rendering them
+    /// would export shares on a locked dataset from an empty mountpoint.
+    pub fn locked_state_known(&self) -> bool {
+        self.locked_state_known
     }
 
     pub fn create(&mut self, req: &CreateShareRequest) -> Result<Share, String> {

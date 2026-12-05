@@ -418,23 +418,38 @@ async fn apply_shares_config_locked(
     // Refresh which shares are on a locked dataset before rendering
     // (FR-ENC-09). A share on a locked path is skipped from the Samba/NFS
     // config, so it never serves an empty mountpoint; unlocking the dataset and
-    // re-applying brings it back automatically. A failed dataset read is not
-    // fatal here: the previous `locked` flags stay in force, so an agent blip
-    // never un-skips a share that was locked.
-    if let Some(client) = state.agent.clone() {
-        match client.list_datasets().await {
-            Ok(datasets) => {
-                let locked = state.shares.lock().unwrap().apply_locked_state(&datasets);
-                if !locked.is_empty() {
-                    tracing::warn!(
-                        "skipping shares on locked encrypted datasets: {}",
-                        locked.join(", ")
-                    );
-                }
+    // re-applying brings it back automatically.
+    //
+    // A failed dataset read fails closed: if this process has never computed
+    // the lock state (a first apply after a restart), the persisted flags are
+    // all `false` and rendering them would export shares on a locked dataset
+    // from the empty parent mountpoint. Refuse instead. Once a successful read
+    // has happened the previous flags stay in force, so an agent blip never
+    // un-skips a share that was locked.
+    let client = state
+        .agent
+        .clone()
+        .ok_or_else(|| "agent client not configured".to_string())?;
+    match client.list_datasets().await {
+        Ok(datasets) => {
+            let locked = state.shares.lock().unwrap().apply_locked_state(&datasets);
+            if !locked.is_empty() {
+                tracing::warn!(
+                    "skipping shares on locked encrypted datasets: {}",
+                    locked.join(", ")
+                );
             }
-            Err(e) => tracing::warn!(
+        }
+        Err(e) => {
+            let known = state.shares.lock().unwrap().locked_state_known();
+            if !known {
+                return Err(format!(
+                    "cannot verify dataset encryption state while applying shares; refusing to serve shares that may be on a locked dataset: {e}"
+                ));
+            }
+            tracing::warn!(
                 "could not read dataset encryption state while applying shares; keeping the previous locked state: {e}"
-            ),
+            );
         }
     }
 
@@ -454,10 +469,6 @@ async fn apply_shares_config_locked(
         )
     };
 
-    let client = state
-        .agent
-        .clone()
-        .ok_or_else(|| "agent client not configured".to_string())?;
     let req = SharesConfigRequest {
         samba_conf: bundle.samba_conf,
         ganesha_conf: bundle.ganesha_conf,

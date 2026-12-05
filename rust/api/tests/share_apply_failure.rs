@@ -63,6 +63,35 @@ async fn fake_agent(fail_first: bool, fail_always: bool) -> String {
     format!("http://{addr}")
 }
 
+/// A fake agent whose dataset listing fails while its config apply succeeds.
+async fn fake_agent_with_broken_datasets() -> String {
+    let app = Router::new()
+        .route(
+            "/api/v1/datasets",
+            get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "datasets down").into_response() }),
+        )
+        .route(
+            "/api/v1/shares/config",
+            put(|| async {
+                Json(serde_json::json!({
+                    "applied": true,
+                    "revision": "r1",
+                    "sambaConfPath": "/var/lib/naslos/smb.conf",
+                    "ganeshaConfPath": "/var/lib/naslos/ganesha.conf",
+                    "smbShareCount": 1,
+                    "nfsExportCount": 0
+                }))
+                .into_response()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
 fn state_with_agent(base: &str) -> Arc<AppState> {
     let mut state = AppState::for_test(SECRET);
     state.agent = Some(Arc::new(
@@ -176,4 +205,44 @@ async fn mutations_and_applies_return_503_when_the_share_store_is_corrupt() {
 
     // The unparsed file is never replaced by a mutation.
     assert_eq!(std::fs::read_to_string(&store).unwrap(), "{not json");
+}
+
+#[tokio::test]
+async fn a_first_apply_refuses_when_the_dataset_read_fails() {
+    // The share store already contains a share (as after a restart), but this
+    // process has never computed its lock state. The datasets endpoint fails
+    // while the config apply would succeed, so applying blindly would export
+    // a share that may sit on a locked dataset from an empty mountpoint.
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("shares.json");
+    std::fs::write(
+        &store,
+        serde_json::to_vec(&serde_json::json!([
+            { "name": "media", "path": "/var/mnt/tank/media", "protocol": "smb", "enabled": true }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let base = fake_agent_with_broken_datasets().await;
+    let mut state = AppState::for_test(SECRET);
+    state.shares = std::sync::Mutex::new(naslos_api::shares::Manager::new(
+        store.to_str().unwrap(),
+        "/var/mnt",
+    ));
+    state.samba_users = std::sync::Mutex::new(naslos_api::shares::SambaUserStore::new(""));
+    state.agent = Some(Arc::new(
+        naslos_api::agent::Client::new(&base, "token", "").unwrap(),
+    ));
+    let state = Arc::new(state);
+
+    let (status, body) = call(state, "POST", "/api/shares/apply", None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("refusing to serve shares"),
+        "{body}"
+    );
 }
