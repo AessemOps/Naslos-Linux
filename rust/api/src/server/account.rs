@@ -192,7 +192,10 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
     match client.verify_password(&uid, &body.current_password).await {
         Ok(()) => {}
         Err(crate::identity::VerifyError::Unavailable(e)) => {
-            tracing::warn!("password verification for {uid} could not run: {e}");
+            // The check could not run: answer 503, do not count it against the
+            // regulation window, and record it as an error (the audit
+            // middleware maps the 5xx outcome to `failed`/`server_error`).
+            tracing::error!("password verification for {uid} could not run: {e}");
             return json(
                 StatusCode::SERVICE_UNAVAILABLE,
                 serde_json::json!({ "error": "Identity/LDAP is unavailable" }),
