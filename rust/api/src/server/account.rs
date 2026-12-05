@@ -17,6 +17,7 @@ use axum::response::Response;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// Authelia-style regulation: this many failures inside [`FIND_TIME`] ban the
 /// uid for [`BAN_TIME`].
@@ -30,6 +31,10 @@ pub const BAN_TIME: Duration = Duration::from_secs(5 * 60);
 #[derive(Default)]
 pub struct Guard {
     inner: Mutex<HashMap<String, Entry>>,
+    /// One async mutex per uid, so a burst of concurrent attempts for the same
+    /// uid is serialised across the whole check/bind/record sequence. Without
+    /// it, N requests all pass the ban check before any failure is recorded.
+    locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -39,6 +44,21 @@ struct Entry {
 }
 
 impl Guard {
+    /// Serialise attempts for one uid. The returned guard is held across the
+    /// ban check, the LDAP bind and the failure/success record, so the check
+    /// and the attempt it guards are atomic with respect to each other
+    /// (FR-IDN-20).
+    pub async fn lock(&self, uid: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            locks
+                .entry(uid.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
+    }
+
     /// How long the uid is still banned, if at all.
     pub fn retry_after(&self, uid: &str) -> Option<Duration> {
         let now = Instant::now();
@@ -127,6 +147,10 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
     if let Err(e) = crate::identity::validate_identity_name("username", &uid) {
         return bad_request(&e);
     }
+
+    // Hold this uid's lock across the ban check, the bind and the record so a
+    // parallel burst cannot pass the check before an earlier failure lands.
+    let _attempt = state.account_guard.lock(&uid).await;
 
     if let Some(wait) = state.account_guard.retry_after(&uid) {
         let seconds = wait.as_secs().max(1);
@@ -256,6 +280,43 @@ mod tests {
         .unwrap();
         assert_eq!(body.current_password, "old");
         assert_eq!(body.new_password, "new");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_parallel_burst_cannot_exceed_max_retries_binds() {
+        // Mirrors the handler's critical section: lock the uid, check the ban,
+        // then only a non-banned attempt runs a "bind" and records a failure.
+        // Without the per-uid lock every task would pass `retry_after` before
+        // any failure landed, yielding N binds despite MAX_RETRIES = 3.
+        let guard = Arc::new(Guard::default());
+        let binds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let guard = guard.clone();
+            let binds = binds.clone();
+            tasks.push(tokio::spawn(async move {
+                let _attempt = guard.lock("alice").await;
+                if guard.retry_after("alice").is_some() {
+                    return;
+                }
+                // A real bind is an await point; yield so a broken guard lets
+                // the other tasks race past the check here.
+                tokio::task::yield_now().await;
+                binds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                guard.record_failure("alice");
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(
+            binds.load(std::sync::atomic::Ordering::SeqCst) <= MAX_RETRIES,
+            "a parallel burst must not get more than {MAX_RETRIES} guesses"
+        );
+        assert!(
+            guard.retry_after("alice").is_some(),
+            "the burst bans the uid"
+        );
     }
 
     #[test]
