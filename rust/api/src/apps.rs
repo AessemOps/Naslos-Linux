@@ -2664,9 +2664,8 @@ impl Manager {
         router
             .apply(rec, &namespace, &base, &self.sso_domains())
             .await
-            .map_err(|e| {
+            .inspect_err(|e| {
                 let _ = self.store.update(&rec.name, |r| r.last_error = e.clone());
-                e
             })
     }
 
