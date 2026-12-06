@@ -324,7 +324,7 @@ impl AppState {
             node_settings: node_settings.clone(),
             ups: Arc::new({
                 let runtime = crate::ups::Runtime::new(node_settings.ups());
-                runtime.sync_settings(node_settings.ups(), node_settings.generation());
+                runtime.sync_settings(node_settings.ups());
                 runtime
             }),
             buddy: build_buddy_receiver(&node_settings),

@@ -17,7 +17,9 @@ sidecar and no new privileged pod.
    - `ups_comms_lost` — the server stopped answering during an outage,
    - `ups_shutdown` — the configured policy fired and the node is powering off.
    Alerts use transition hysteresis: one alert per outage, re-armed only after
-   utility power returns.
+   utility power returns. Recovery has its own `ups_power_restored` event at
+   warning severity, so default settings deliver it. Alert delivery runs off the
+   poll loop, so a slow endpoint never eats the graceful VM-stop window.
 3. A manual **Test connection** or the dashboard card never starts a shutdown:
    only the poll loop drives the policy machine.
 4. When the **shutdown policy** is reached, runs a bounded sequence:
@@ -27,8 +29,11 @@ sidecar and no new privileged pod.
    4. flush host writes (`sync` through the agent),
    5. power the node off through the Talos API.
    It **never** runs `zpool export`: Talos owns the pool lifecycle across a
-   power-off. If utility power returns while the sequence is still in the VM
-   stages, it is cancelled and the VMs it stopped are brought back.
+   power-off. If utility power returns before the node has powered off (a
+   positive `OL` with no `OB`), the sequence is cancelled and the VMs and app
+   workloads it stopped are brought back. A failed Talos power-off is retried
+   with backoff (10 s, 20 s, 40 s, then 60 s) and alerted (`ups_shutdown_failed`)
+   while the cancel remains available.
 
 ## Configuration
 
@@ -46,8 +51,14 @@ Everything is set on the **UPS** settings panel in the UI (or
 | `gracefulVmTimeoutSeconds` | Graceful VM-stop window before the force-stop (30–1800, default 120). |
 | credentials | Write-only `username`/`password`, stored in the `naslos-ups-credentials` Secret. Read-only variables need no credentials. |
 
-The **Test connection** button calls `POST /api/system/ups/test` and reports the
-live status, charge and runtime without changing anything.
+The **Test connection** button calls `POST /api/system/ups/test` with the
+**unsaved form values**, so it works before saving and never reports a
+previously saved host. The probe validates the form with the same rule as a save
+and reports the live status, charge and runtime without changing anything.
+
+Numeric inputs are validated client-side (a cleared field is an error, not a
+silent default), and the status block refreshes after a save or a successful
+probe.
 
 ## Network egress (required)
 
@@ -84,6 +95,14 @@ Then set `host` to that lab machine, `upsName` to the dummy UPS, and use
 **Test connection**. Change the dummy driver's state file to `ups.status: OB LB`
 and a low `battery.charge` to watch the alerts and, with a throwaway node, the
 shutdown sequence. **Never run this against the production node.**
+
+## Credentials and target validation
+
+UPS names and usernames are single space-free tokens; a password may contain
+spaces but never a control character or line break. Values are rejected in the
+settings API before they reach the NUT stream, and again at the client, so a
+stray newline can never inject a protocol command. A malformed
+`battery.charge` reads as unknown, never 0%.
 
 ## Implementation
 

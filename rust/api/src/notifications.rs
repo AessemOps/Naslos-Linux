@@ -29,6 +29,10 @@ pub const EVENT_UPS_LOW_BATTERY: &str = "ups_low_battery";
 pub const EVENT_UPS_SHUTDOWN: &str = "ups_shutdown";
 /// The NUT server stopped answering during an outage (FR-UPS-03).
 pub const EVENT_UPS_COMMS_LOST: &str = "ups_comms_lost";
+/// Utility power returned and a shutdown sequence was cancelled (FR-UPS-04).
+pub const EVENT_UPS_POWER_RESTORED: &str = "ups_power_restored";
+/// The Talos power-off failed; the API retries with backoff (FR-UPS-04).
+pub const EVENT_UPS_SHUTDOWN_FAILED: &str = "ups_shutdown_failed";
 /// The event name used by a channel's manual test action. It is not routable.
 pub const EVENT_TEST: &str = "test";
 
@@ -80,6 +84,8 @@ impl Default for Settings {
                 EVENT_UPS_LOW_BATTERY.to_string(),
                 EVENT_UPS_SHUTDOWN.to_string(),
                 EVENT_UPS_COMMS_LOST.to_string(),
+                EVENT_UPS_POWER_RESTORED.to_string(),
+                EVENT_UPS_SHUTDOWN_FAILED.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,

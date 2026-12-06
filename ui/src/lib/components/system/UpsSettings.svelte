@@ -51,12 +51,14 @@
   let loaded = false;
   let enabled = false;
   let host = '';
-  let port = 3493;
+  // Numeric fields stay raw strings so a cleared input is an error, never a
+  // silent fallback to the server default (see `numberField`).
+  let port = '3493';
   let upsName = '';
   let trigger: 'batteryPercent' | 'secondsOnBattery' = 'batteryPercent';
-  let batteryPercent = 20;
-  let onBatterySeconds = 300;
-  let gracefulVmTimeoutSeconds = 120;
+  let batteryPercent = '20';
+  let onBatterySeconds = '300';
+  let gracefulVmTimeoutSeconds = '120';
   let credentialsSet = false;
   let username = '';
   let password = '';
@@ -69,6 +71,31 @@
     return e instanceof ApiError ? e.message : fallback;
   }
 
+  // A cleared or non-integer numeric input is an error, never omitted (which
+  // would let the server store a default the form still shows blank).
+  function intField(raw: unknown, label: string): number | null {
+    // A number input binds `number | null | undefined`; normalize to a string
+    // before validating so a cleared field is an error, not a coercion.
+    const trimmed = String(raw ?? '').trim();
+    if (!/^-?\d+$/.test(trimmed)) {
+      error = `${label} must be a whole number.`;
+      return null;
+    }
+    const value = Number(trimmed);
+    if (!Number.isInteger(value)) {
+      error = `${label} must be a whole number.`;
+      return null;
+    }
+    return value;
+  }
+
+  function applyStatus(status?: UpsSettings['status']) {
+    if (!status) return;
+    statusText = status.status ?? '';
+    statusConnected = status.connected ?? false;
+    statusError = status.lastError ?? '';
+  }
+
   async function load() {
     loading = true;
     error = '';
@@ -78,12 +105,12 @@
       const ups = settings.ups;
       enabled = ups.enabled;
       host = ups.host;
-      port = ups.port || 3493;
+      port = String(ups.port || 3493);
       upsName = ups.upsName;
       trigger = ups.shutdownTrigger;
-      batteryPercent = ups.batteryPercent;
-      onBatterySeconds = ups.onBatterySeconds;
-      gracefulVmTimeoutSeconds = ups.gracefulVmTimeoutSeconds;
+      batteryPercent = String(ups.batteryPercent);
+      onBatterySeconds = String(ups.onBatterySeconds);
+      gracefulVmTimeoutSeconds = String(ups.gracefulVmTimeoutSeconds);
       credentialsSet = ups.credentialsSet;
       statusText = ups.status?.status ?? '';
       statusConnected = ups.status?.connected ?? false;
@@ -112,6 +139,14 @@
       error = 'Enter both a username and a password, or leave both empty.';
       return;
     }
+    const portValue = intField(port, 'Port');
+    if (portValue === null) return;
+    const batteryValue = intField(batteryPercent, 'Battery percent');
+    if (batteryValue === null) return;
+    const onBatteryValue = intField(onBatterySeconds, 'On-battery seconds');
+    if (onBatteryValue === null) return;
+    const gracefulValue = intField(gracefulVmTimeoutSeconds, 'Graceful VM timeout');
+    if (gracefulValue === null) return;
     saving = true;
     error = '';
     saved = '';
@@ -121,12 +156,12 @@
         ups: {
           enabled,
           host,
-          port,
+          port: portValue,
           upsName,
           shutdownTrigger: trigger,
-          batteryPercent,
-          onBatterySeconds,
-          gracefulVmTimeoutSeconds,
+          batteryPercent: batteryValue,
+          onBatterySeconds: onBatteryValue,
+          gracefulVmTimeoutSeconds: gracefulValue,
           ...credentialsBody()
         }
       };
@@ -136,6 +171,7 @@
         body: JSON.stringify(body)
       });
       credentialsSet = settings.ups.credentialsSet;
+      applyStatus(settings.ups.status);
       username = '';
       password = '';
       clearCredentials = false;
@@ -148,11 +184,28 @@
   }
 
   async function test() {
+    // Probe the *form* values so Test works before saving and never reports a
+    // previously saved host. The server validates the body with the same
+    // normalize as a save.
+    const portValue = intField(port, 'Port');
+    if (portValue === null) return;
+    const credentials = credentialsBody();
     testing = true;
     error = '';
     testResult = null;
     try {
-      testResult = await api<TestResponse>('/api/system/ups/test', { method: 'POST' });
+      testResult = await api<TestResponse>('/api/system/ups/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host, port: portValue, upsName, ...credentials })
+      });
+      // Refresh the status block so it agrees with the inline result.
+      try {
+        const settings = await api<SettingsResponse>('/api/system/settings');
+        applyStatus(settings.ups.status);
+      } catch {
+        // A status refresh failure must not fail the successful probe.
+      }
     } catch (e) {
       error = message(e, 'Failed to reach the UPS server');
     } finally {

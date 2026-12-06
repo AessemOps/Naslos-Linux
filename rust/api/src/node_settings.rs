@@ -161,36 +161,73 @@ impl Default for UpsSettings {
     }
 }
 
+/// A UPS setting was rejected. Typed so route handlers map it to `400` without
+/// string matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsValidationError(pub String);
+
+impl std::fmt::Display for UpsValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UpsValidationError {}
+
 impl UpsSettings {
     /// Trim and validate a declarative UPS setting. Credentials are not part of
     /// this document, so this only checks the poll target and the policy
     /// bounds.
-    pub fn normalize(&mut self) -> Result<(), String> {
+    pub fn normalize(&mut self) -> Result<(), UpsValidationError> {
         self.host = self.host.trim().to_string();
         self.ups_name = self.ups_name.trim().to_string();
         if self.port == 0 {
             self.port = default_ups_port();
         }
+        if self.enabled || !self.host.is_empty() || !self.ups_name.is_empty() {
+            if !self.host.is_empty() && self.host.contains(char::is_whitespace) {
+                return Err(UpsValidationError(
+                    "the UPS host must not contain whitespace".to_string(),
+                ));
+            }
+            if self.host.contains(['\n', '\r']) {
+                return Err(UpsValidationError(
+                    "the UPS host must not contain a line break".to_string(),
+                ));
+            }
+        }
         if self.enabled {
             if self.host.is_empty() {
-                return Err("a UPS host is required when the UPS client is enabled".to_string());
+                return Err(UpsValidationError(
+                    "a UPS host is required when the UPS client is enabled".to_string(),
+                ));
             }
             if self.ups_name.is_empty() {
-                return Err("a UPS name is required when the UPS client is enabled".to_string());
+                return Err(UpsValidationError(
+                    "a UPS name is required when the UPS client is enabled".to_string(),
+                ));
             }
             if self.ups_name.contains(char::is_whitespace) {
-                return Err("the UPS name must not contain whitespace".to_string());
+                return Err(UpsValidationError(
+                    "the UPS name must not contain whitespace".to_string(),
+                ));
             }
         }
         if self.battery_percent == 0 || self.battery_percent >= 100 {
-            return Err("batteryPercent must be between 1 and 99".to_string());
+            return Err(UpsValidationError(
+                "batteryPercent must be between 1 and 99".to_string(),
+            ));
         }
         // A too-short on-battery window would shut the node down on a blip.
         if self.on_battery_seconds < 30 {
-            return Err("onBatterySeconds must be at least 30".to_string());
+            return Err(UpsValidationError(
+                "onBatterySeconds must be at least 30".to_string(),
+            ));
         }
         if !(30..=1800).contains(&self.graceful_vm_timeout_seconds) {
-            return Err("gracefulVmTimeoutSeconds must be between 30 and 1800".to_string());
+            return Err(UpsValidationError(
+                "gracefulVmTimeoutSeconds must be between 30 and 1800".to_string(),
+            ));
         }
         Ok(())
     }
@@ -382,6 +419,9 @@ pub struct Store {
     /// compares it so a retry cannot re-apply a snapshot an admin has replaced
     /// (or re-enable receive after a disable).
     generation: AtomicU64,
+    /// UPS-section writes only. Kept apart from `generation` (Buddy's CAS
+    /// token) so an unrelated save cannot invalidate a Buddy writer.
+    ups_generation: AtomicU64,
     loaded: AtomicBool,
     load_error: Mutex<Option<String>>,
 }
@@ -421,6 +461,7 @@ impl Store {
                 ..Default::default()
             }),
             generation: AtomicU64::new(0),
+            ups_generation: AtomicU64::new(0),
             loaded: AtomicBool::new(path.is_empty()),
             load_error: Mutex::new(None),
         };
@@ -489,17 +530,36 @@ impl Store {
 
     /// Replace the UPS section. The caller supplies the credential flag
     /// (server-owned) because only the credential write can change the Secret.
-    pub fn update_ups(&self, mut ups: UpsSettings) -> Result<(), String> {
-        self.require_loaded()?;
+    /// Validate the whole UPS section without writing anything. The caller
+    /// runs this before touching the credential Secret, so a rejected PUT
+    /// changes nothing.
+    pub fn validate_ups(&self, mut ups: UpsSettings) -> Result<UpsSettings, UpsValidationError> {
         ups.normalize()?;
+        Ok(ups)
+    }
+
+    /// Replace the UPS section of an already-normalized value.
+    ///
+    /// The UPS section has its own write generation (see [`Self::ups_generation`])
+    /// and deliberately does **not** bump the Buddy CAS generation: that token
+    /// belongs to Buddy writers, and an unrelated UPS save must not make a
+    /// concurrent Buddy reconcile look stale.
+    pub fn update_ups(&self, ups: UpsSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let ups = self.validate_ups(ups).map_err(|e| e.0)?;
         let mut current = self.inner.lock().unwrap();
         let mut candidate = current.clone();
         candidate.version = SCHEMA_VERSION;
         candidate.ups = ups;
         self.save_locked(&candidate)?;
         *current = candidate;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.ups_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// The UPS-section write generation, independent of the Buddy CAS token.
+    pub fn ups_generation(&self) -> u64 {
+        self.ups_generation.load(Ordering::SeqCst)
     }
 
     /// Record whether the credential Secret currently has a username/password.
@@ -515,7 +575,7 @@ impl Store {
         candidate.ups.credentials_set = set;
         self.save_locked(&candidate)?;
         *current = candidate;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.ups_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 

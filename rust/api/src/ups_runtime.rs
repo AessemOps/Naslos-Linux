@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use crate::notifications::{
     Notification, EVENT_UPS_COMMS_LOST, EVENT_UPS_LOW_BATTERY, EVENT_UPS_ON_BATTERY,
-    EVENT_UPS_SHUTDOWN, SEVERITY_CRITICAL, SEVERITY_ERROR, SEVERITY_INFO, SEVERITY_WARNING,
+    EVENT_UPS_POWER_RESTORED, EVENT_UPS_SHUTDOWN, EVENT_UPS_SHUTDOWN_FAILED, SEVERITY_CRITICAL,
+    SEVERITY_ERROR, SEVERITY_WARNING,
 };
 use crate::state::AppState;
 use crate::ups::{Action, NutTarget, UpsReading};
@@ -35,9 +36,7 @@ fn poll_interval() -> std::time::Duration {
 /// opens a socket.
 pub async fn run(state: Arc<AppState>) {
     loop {
-        state
-            .ups
-            .sync_settings(state.node_settings.ups(), state.node_settings.generation());
+        state.ups.sync_settings(state.node_settings.ups());
         let settings = state.node_settings.ups();
         let actions = if settings.poll_ready() {
             poll_once(&state).await
@@ -98,37 +97,34 @@ async fn vms_running(state: &AppState) -> u32 {
 pub async fn execute(state: &Arc<AppState>, action: Action) {
     match action {
         Action::AlertOnBattery => {
-            alert(
+            spawn_alert(
                 state,
                 EVENT_UPS_ON_BATTERY,
                 "UPS on battery",
-                "The UPS lost utility power; the node is running on battery.",
+                "The UPS lost utility power; the node is running on battery.".to_string(),
                 SEVERITY_WARNING,
                 "battery",
-            )
-            .await;
+            );
         }
         Action::AlertLowBattery => {
-            alert(
+            spawn_alert(
                 state,
                 EVENT_UPS_LOW_BATTERY,
                 "UPS low battery",
-                "The UPS reports a low battery. The configured shutdown policy will power the node off.",
+                "The UPS reports a low battery. The configured shutdown policy will power the node off.".to_string(),
                 SEVERITY_CRITICAL,
                 "battery",
-            )
-            .await;
+            );
         }
         Action::AlertCommsLost => {
-            alert(
+            spawn_alert(
                 state,
                 EVENT_UPS_COMMS_LOST,
                 "UPS unreachable",
-                "The UPS server stopped answering. The node cannot react to a power loss until it recovers.",
+                "The UPS server stopped answering. The node cannot react to a power loss until it recovers.".to_string(),
                 SEVERITY_ERROR,
                 "battery",
-            )
-            .await;
+            );
         }
         Action::AlertShutdownInitiated => {
             let settings = state.node_settings.ups();
@@ -140,30 +136,31 @@ pub async fn execute(state: &Arc<AppState>, action: Action) {
                     format!("{} seconds on battery", settings.on_battery_seconds)
                 }
             };
-            alert(
+            spawn_alert(
                 state,
                 EVENT_UPS_SHUTDOWN,
                 "UPS shutdown started",
-                &format!(
+                format!(
                     "The shutdown policy fired ({policy}). Stopping workloads and powering off."
                 ),
                 SEVERITY_CRITICAL,
                 "battery",
-            )
-            .await;
+            );
         }
         Action::AlertPowerRestored => {
-            alert(
+            // Its own event id and WARNING severity so default settings deliver
+            // it: an operator must learn that a shutdown was cancelled.
+            spawn_alert(
                 state,
-                EVENT_UPS_ON_BATTERY,
+                EVENT_UPS_POWER_RESTORED,
                 "UPS power restored",
-                "Utility power returned before the shutdown point; the shutdown sequence was cancelled.",
-                SEVERITY_INFO,
+                "Utility power returned before the shutdown point; the shutdown sequence was cancelled.".to_string(),
+                SEVERITY_WARNING,
                 "battery",
-            )
-            .await;
+            );
         }
         Action::CancelShutdown => cancel_shutdown(state).await,
+        Action::RestoreApps => restore_apps(state).await,
         Action::GracefulStopVms => graceful_stop_vms(state).await,
         Action::ForceStopVms => force_stop_vms(state).await,
         Action::ScaleDownApps => scale_down_apps(state).await,
@@ -172,29 +169,31 @@ pub async fn execute(state: &Arc<AppState>, action: Action) {
     }
 }
 
-async fn alert(
-    state: &AppState,
-    event: &str,
-    title: &str,
-    message: &str,
-    severity: &str,
-    tag: &str,
+/// Queue a notification on a detached task. Delivery must never run on the
+/// poll loop's critical path: a slow or unresponsive endpoint would otherwise
+/// eat the bounded graceful VM-stop window.
+fn spawn_alert(
+    state: &Arc<AppState>,
+    event: &'static str,
+    title: &'static str,
+    message: String,
+    severity: &'static str,
+    tag: &'static str,
 ) {
-    let notif = Notification {
-        title: title.to_string(),
-        message: message.to_string(),
-        severity: severity.to_string(),
-        tags: vec![tag.to_string()],
-    };
-    crate::webhook::deliver_logged(
-        &state.notifications,
-        &state.webhook,
-        &state.smtp,
-        &state.syslog,
-        event,
-        &notif,
-    )
-    .await;
+    let notifications = state.notifications.clone();
+    let webhook = state.webhook.clone();
+    let smtp = state.smtp.clone();
+    let syslog = state.syslog.clone();
+    tokio::spawn(async move {
+        let notif = Notification {
+            title: title.to_string(),
+            message,
+            severity: severity.to_string(),
+            tags: vec![tag.to_string()],
+        };
+        crate::webhook::deliver_logged(&notifications, &webhook, &smtp, &syslog, event, &notif)
+            .await;
+    });
 }
 
 /// Ask vmd to gracefully stop every running VM and persist the desired state so
@@ -286,13 +285,58 @@ async fn sync_disks(state: &AppState) {
 }
 
 /// Power the node off through Talos.
-async fn shutdown_node(state: &AppState) {
+async fn shutdown_node(state: &Arc<AppState>) {
     let Some(talos) = state.talos.as_ref() else {
         tracing::error!("UPS shutdown: Talos is not configured; the node cannot be powered off");
+        spawn_alert(
+            state,
+            EVENT_UPS_SHUTDOWN_FAILED,
+            "UPS shutdown failed",
+            "The node could not be powered off: Talos is not configured. This will be retried; returning utility power cancels the shutdown and restores workloads."
+                .to_string(),
+            SEVERITY_CRITICAL,
+            "battery",
+        );
         return;
     };
     if let Err(e) = talos.shutdown().await {
-        tracing::error!("UPS shutdown: Talos power-off failed: {e}");
+        // The sequence retries with backoff and stays cancellable, so a
+        // transient Talos error does not strand the node with workloads down.
+        tracing::error!("UPS shutdown: Talos power-off failed, will retry: {e}");
+        spawn_alert(
+            state,
+            EVENT_UPS_SHUTDOWN_FAILED,
+            "UPS shutdown failed",
+            format!(
+                "The Talos power-off failed ({e}). This will be retried; returning utility power cancels the shutdown and restores workloads."
+            ),
+            SEVERITY_CRITICAL,
+            "battery",
+        );
+    }
+}
+
+/// Re-enable the app workloads a shutdown/cancel scaled down. Every installed
+/// app's workloads go back to one replica, the catalog default; an operator can
+/// re-adjust after the node is stable.
+async fn restore_apps(state: &Arc<AppState>) {
+    let Some(kube) = state.kube.as_ref() else {
+        return;
+    };
+    let Some(manager) = state.app_manager.as_ref() else {
+        return;
+    };
+    for record in manager.records() {
+        let namespace = manager.record_namespace(&record);
+        let selector = format!("app.kubernetes.io/instance={}", record.name);
+        for kind in ["deployment", "statefulset"] {
+            if let Err(e) = kube.scale_labeled(&namespace, kind, &selector, 1).await {
+                tracing::warn!(
+                    "UPS cancel: restoring app {} {kind}s in {namespace} failed: {e}",
+                    record.name
+                );
+            }
+        }
     }
 }
 

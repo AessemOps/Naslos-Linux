@@ -39,9 +39,9 @@
 
   $: tone =
     status?.phase === 'shutting-down'
-      ? 'callout-bad'
+      ? 'callout callout-bad'
       : status?.onBattery
-        ? 'callout-warn'
+        ? 'callout callout-warn'
         : 'callout';
 </script>
 

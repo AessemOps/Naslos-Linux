@@ -3496,7 +3496,8 @@ TCP 3493; there is no USB handling and no new privileged pod. See
 - **FR-UPS-01** — The UPS target MUST be API-owned node settings (D1), not Helm
   installer keys: `GET|PUT /api/system/settings` carries a `ups` section with
   `enabled`, `host`, `port` (default 3493), `upsName`, the shutdown policy and
-  the graceful VM-stop timeout. Settings MUST be admin-only and audited, MUST
+  the graceful VM-stop timeout. A rejected `PUT` MUST change nothing (validate
+  before the credential Secret is written). Settings MUST be admin-only and audited, MUST
   survive a web upgrade (they live in the API-owned store, not chart values),
   and MUST be included in the config export **without any credential**.
   Credentials MUST be stored only in the `naslos-ups-credentials` Kubernetes
@@ -3512,10 +3513,18 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   TCP client (`LIST VAR`, `LOGIN` only when credentials are set), parse the
   `VAR` lines, and expose a `POST /api/system/ups/test` probe and a
   secret-free live status for the dashboard card. The client MUST cap the
-  response size and total exchange time. *(tests:
+  response size and total exchange time, MUST require a completed
+  `END LIST VAR` (a truncated response is an error, never a reading), and MUST
+  treat a malformed `battery.charge` (NaN, negative, non-numeric) as unknown,
+  never 0%. Polls are keyed to the UPS section only: an unrelated node-settings
+  write MUST NOT reset a live machine. *(tests:
   `parses_var_lines_and_quoted_values`,
   `parses_a_whole_list_var_body`,
-  `status_tokens_are_parsed_independently_of_order`)*
+  `status_tokens_are_parsed_independently_of_order`,
+  `a_truncated_list_var_is_an_error_not_a_reading`,
+  `a_complete_list_var_is_a_reading`,
+  `a_malformed_charge_reads_as_unknown_not_zero`,
+  `an_unrelated_settings_save_does_not_reset_a_shutdown`)*
 - **FR-UPS-03** — On-battery, low-battery and comms-lost alerts MUST be raised
   through every enabled channel with transition hysteresis: one alert per
   outage, re-armed only after utility power returns. *(tests:
@@ -3527,14 +3536,18 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   sequence — gracefully stop VMs through vmd, force-stop any survivor after the
   graceful window, scale app workloads down, flush host writes, then power the
   node off through Talos — and MUST NEVER run `zpool export`. The sequence MUST
-  be a testable state machine with an injectable clock, and utility power
-  returning before the shutdown point (while the sequence is still in the VM
-  stages) MUST cancel it and restore the VMs it stopped. *(tests:
+  be a testable state machine with an injectable clock. Utility power returning
+  before the node has powered off MUST cancel it and restore the VMs and app
+  workloads it stopped; only a positive `OL` (with no `OB`) counts as power
+  restored. A failed Talos power-off MUST be retried with backoff and alerted,
+  not latched. *(tests:
   `seconds_on_battery_trigger_uses_elapsed_time`,
   `power_return_cancels_before_the_shutdown_point`,
   `bounded_graceful_stop_then_force_then_shutdown`,
   `all_vms_stopping_early_skips_the_force_stop`,
-  `no_cancel_after_the_app_scale_down_starts`)*
+  `no_cancel_after_the_app_scale_down_starts`,
+  `an_ambiguous_status_does_not_cancel_a_shutdown`,
+  `a_failed_talos_power_off_retries_and_stays_cancellable`)*
 - **FR-UPS-05** — Network egress to the NUT host MUST be explicit: the chart
   value `networkPolicy.upsCIDR` (default empty = no egress) MUST render an API
   egress NetworkPolicy on TCP 3493. It is operator chart config, not an

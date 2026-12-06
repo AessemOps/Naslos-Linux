@@ -165,6 +165,11 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
 }
 
 /// Persist the UPS section and (when supplied) rotate the credential Secret.
+///
+/// Order matters: validate the candidate *first* so a rejected PUT changes
+/// nothing, then write the Secret, then persist the section with the credential
+/// flag reflecting the Secret that was actually written. That keeps
+/// `credentials_set` truthful even if the Kubernetes write fails.
 #[allow(clippy::result_large_err)]
 async fn apply_ups(state: &AppState, update: UpsUpdate) -> Result<(), Response> {
     let mut settings = state.node_settings.ups();
@@ -181,19 +186,12 @@ async fn apply_ups(state: &AppState, update: UpsUpdate) -> Result<(), Response> 
     settings.on_battery_seconds = update.on_battery_seconds;
     settings.graceful_vm_timeout_seconds = update.graceful_vm_timeout_seconds;
 
-    // Credentials: write the Secret before the settings so the stored flag is
-    // truthful. A supplied-but-empty password clears the Secret.
-    match (update.username.as_deref(), update.password.as_deref()) {
-        (None, None) => {}
-        (Some(""), _) | (_, Some("")) => {
-            settings.credentials_set = false;
-            if let Err(message) = write_credentials(state, "", "").await {
-                return Err(json(
-                    StatusCode::BAD_GATEWAY,
-                    serde_json::json!({ "error": message }),
-                ));
-            }
-        }
+    // Classify the credentials request and check it before anything is
+    // written. `None` keeps the current Secret, `Some((u, p))` rotates it, and
+    // an explicit empty password clears it.
+    let credential_change = match (update.username.as_deref(), update.password.as_deref()) {
+        (None, None) => None,
+        (Some(""), _) | (_, Some("")) => Some(None),
         (user, pass) => {
             let username = user.unwrap_or_default();
             let password = pass.unwrap_or_default();
@@ -205,7 +203,47 @@ async fn apply_ups(state: &AppState, update: UpsUpdate) -> Result<(), Response> 
                     }),
                 ));
             }
-            if let Err(message) = write_credentials(state, username, password).await {
+            // Reject control characters before they reach the NUT stream.
+            if username
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+                || password.chars().any(char::is_control)
+            {
+                return Err(json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "error": "the UPS username must be a single word and the password must not contain control characters"
+                    }),
+                ));
+            }
+            Some(Some((username.to_string(), password.to_string())))
+        }
+    };
+
+    // Validate the declarative section (with the credential flag not yet
+    // decided) before touching the Secret.
+    if let Err(e) = state.node_settings.validate_ups(settings.clone()) {
+        return Err(json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": e.0 }),
+        ));
+    }
+
+    // Apply the credential change. `credentials_set` follows the write: a
+    // failed Secret write leaves the flag unchanged and the request fails.
+    match credential_change {
+        None => {}
+        Some(None) => {
+            if let Err(message) = write_credentials(state, "", "").await {
+                return Err(json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({ "error": message }),
+                ));
+            }
+            settings.credentials_set = false;
+        }
+        Some(Some((username, password))) => {
+            if let Err(message) = write_credentials(state, &username, &password).await {
                 return Err(json(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({ "error": message }),
@@ -216,16 +254,12 @@ async fn apply_ups(state: &AppState, update: UpsUpdate) -> Result<(), Response> 
     }
 
     if let Err(e) = state.node_settings.update_ups(settings) {
-        let status = if e.contains("required") || e.contains("must be") {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        return Err(json(status, serde_json::json!({ "error": e })));
+        return Err(json(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": e }),
+        ));
     }
-    state
-        .ups
-        .sync_settings(state.node_settings.ups(), state.node_settings.generation());
+    state.ups.sync_settings(state.node_settings.ups());
     Ok(())
 }
 
@@ -286,30 +320,121 @@ pub async fn read_credentials(state: &AppState) -> Result<(String, String), Stri
     Ok((decode("username")?, decode("password")?))
 }
 
-/// `POST /api/system/ups/test` — connect to the configured NUT server and read
-/// its variables. Does not change any setting.
-pub async fn ups_test(State(state): State<Arc<AppState>>) -> Response {
-    let settings = state.node_settings.ups();
-    if settings.host.is_empty() || settings.ups_name.is_empty() {
-        return json(
-            StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": "set a UPS host and name before testing" }),
-        );
-    }
-    let (username, password) = match read_credentials(&state).await {
-        Ok(pair) => pair,
-        Err(message) => {
-            state.ups.record_error(&message);
+/// An unsaved probe body for the Test button. Every field is optional so an
+/// empty body still tests the persisted target.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TestRequest {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    ups_name: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// `POST /api/system/ups/test` — connect to a NUT server and read its
+/// variables. With a JSON body it probes the **form** values (validated with
+/// the same `normalize` as a save) so Test works before saving; with an empty
+/// body it probes the persisted settings. A probe never changes a setting and
+/// never drives the policy machine.
+pub async fn ups_test(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let raw = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
             return json(
-                StatusCode::BAD_GATEWAY,
-                serde_json::json!({ "error": message }),
-            );
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": "test request body is too large" }),
+            )
         }
     };
-    let target = crate::ups::NutTarget::from_settings(&settings, &username, &password);
+    let request: TestRequest = if raw.iter().all(u8::is_ascii_whitespace) {
+        TestRequest::default()
+    } else {
+        match serde_json::from_slice(&raw) {
+            Ok(request) => request,
+            Err(e) => {
+                return json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("invalid test request: {e}") }),
+                )
+            }
+        }
+    };
+
+    let persisted = state.node_settings.ups();
+    let probing_form = request.host.is_some()
+        || request.port.is_some()
+        || request.ups_name.is_some()
+        || request.username.is_some()
+        || request.password.is_some();
+
+    // Build the candidate from the form where supplied, else the persisted
+    // settings, and validate it exactly as a save would.
+    let mut candidate = persisted.clone();
+    if let Some(host) = request.host {
+        candidate.host = host;
+    }
+    if let Some(port) = request.port {
+        candidate.port = if port == 0 { default_port() } else { port };
+    }
+    if let Some(name) = request.ups_name {
+        candidate.ups_name = name;
+    }
+    // A probe must be able to test a target before it is enabled, so it always
+    // validates the connection fields.
+    candidate.enabled = true;
+    let candidate = match state.node_settings.validate_ups(candidate) {
+        Ok(candidate) => candidate,
+        Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e.0 })),
+    };
+
+    // Credentials: the form pair wins; otherwise the stored Secret.
+    let (username, password) = match (request.username, request.password) {
+        (Some(user), Some(pass)) => {
+            if user.chars().any(|c| c.is_whitespace() || c.is_control())
+                || pass.chars().any(char::is_control)
+            {
+                return json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "error": "the UPS username must be a single word and the password must not contain control characters"
+                    }),
+                );
+            }
+            (user, pass)
+        }
+        (None, None) => match read_credentials(&state).await {
+            Ok(pair) => pair,
+            Err(message) => {
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({ "error": message }),
+                )
+            }
+        },
+        _ => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "supply both username and password, or neither"
+                }),
+            )
+        }
+    };
+
+    let target = crate::ups::NutTarget::from_settings(&candidate, &username, &password);
     match crate::ups::fetch_reading(&target, crate::ups::NUT_TIMEOUT).await {
         Ok(reading) => {
-            state.ups.record_reading(&reading);
+            // Only a probe of the *persisted* target updates the live status;
+            // probing unsaved values must not overwrite the dashboard.
+            if !probing_form {
+                state.ups.record_reading(&reading);
+            }
             json(
                 StatusCode::OK,
                 serde_json::json!({
@@ -323,7 +448,9 @@ pub async fn ups_test(State(state): State<Arc<AppState>>) -> Response {
             )
         }
         Err(e) => {
-            state.ups.record_error(&e.0);
+            if !probing_form {
+                state.ups.record_error(&e.0);
+            }
             json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e.0 }))
         }
     }

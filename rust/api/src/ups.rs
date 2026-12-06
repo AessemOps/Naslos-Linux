@@ -31,6 +31,14 @@ pub const NUT_TIMEOUT: Duration = Duration::from_secs(5);
 /// forever into memory.
 pub const NUT_MAX_LINES: usize = 512;
 
+/// A cap on a single protocol line, so a server that never sends a newline
+/// cannot grow one `read_line` buffer without limit.
+pub const NUT_MAX_LINE_BYTES: usize = 8 * 1024;
+
+/// A cap on the whole response body, so `NUT_MAX_LINES` giant lines still
+/// cannot exhaust memory.
+pub const NUT_MAX_BODY_BYTES: usize = 256 * 1024;
+
 /// Wall-clock seconds since the epoch. The single source of `now` for the
 /// machine, so tests can pass any value.
 pub fn now_epoch() -> u64 {
@@ -80,14 +88,18 @@ pub struct UpsReading {
 impl UpsReading {
     pub fn from_vars(vars: &HashMap<String, String>) -> Self {
         let status = vars.get("ups.status").cloned().unwrap_or_default();
+        // A malformed charge must read as unknown, never 0%: `NaN`/negative
+        // would otherwise satisfy any percent floor and start a shutdown on
+        // the first on-battery tick. `is_finite() && >= 0.0` rejects both.
         let battery_percent = vars
             .get("battery.charge")
             .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .map(|v| v.clamp(0.0, 100.0).round() as u8);
         let runtime_seconds = vars
             .get("battery.runtime")
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .map(|v| v.round() as u64);
         Self {
             status,
@@ -171,13 +183,45 @@ impl std::error::Error for NutError {}
 /// Read `LIST VAR` from the NUT server and distil it into an [`UpsReading`].
 ///
 /// `LOGIN` runs only when both a username and password are supplied. The whole
-/// exchange is bounded by `timeout`, and the line count is capped so a rogue
-/// server cannot exhaust memory.
+/// exchange is bounded by `timeout`, by a total byte cap (`take`) and by a
+/// per-line cap, and a truncated response without a completed `END LIST VAR` is
+/// an error, never a reading.
 pub async fn fetch_reading(target: &NutTarget, timeout: Duration) -> Result<UpsReading, NutError> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    type BoundedReader = BufReader<tokio::io::Take<tokio::net::tcp::OwnedReadHalf>>;
+
+    async fn read_bounded_line(reader: &mut BoundedReader) -> Result<(usize, String), NutError> {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| NutError(format!("reading from the UPS server failed: {e}")))?;
+        if line.len() > NUT_MAX_LINE_BYTES {
+            return Err(NutError("a UPS server response line was too long".into()));
+        }
+        Ok((read, line))
+    }
 
     if target.host.trim().is_empty() || target.ups_name.trim().is_empty() {
         return Err(NutError("the UPS host and name must be set".into()));
+    }
+    // The target values are interpolated into the NUT stream, so reject a line
+    // break or control character here, at the last layer before the wire.
+    if !is_safe_nut_token(&target.ups_name) {
+        return Err(NutError(
+            "the UPS name contains whitespace or control characters".into(),
+        ));
+    }
+    if !target.username.is_empty() && !is_safe_nut_token(&target.username) {
+        return Err(NutError(
+            "the UPS username contains whitespace or control characters".into(),
+        ));
+    }
+    if !target.password.is_empty() && !is_safe_nut_secret(&target.password) {
+        return Err(NutError(
+            "the UPS password contains control characters".into(),
+        ));
     }
     let port = if target.port == 0 {
         DEFAULT_PORT
@@ -189,7 +233,9 @@ pub async fn fetch_reading(target: &NutTarget, timeout: Duration) -> Result<UpsR
             .await
             .map_err(|e| NutError(format!("connecting to the UPS server failed: {e}")))?;
         let (read_half, mut write_half) = stream.into_split();
-        let mut reader = BufReader::new(read_half);
+        // `take` bounds the whole response (including the LOGIN replies), so
+        // a server that never terminates cannot allocate without limit.
+        let mut reader = BufReader::new(read_half.take(NUT_MAX_BODY_BYTES as u64));
 
         if !target.username.is_empty() && !target.password.is_empty() {
             for line in [
@@ -206,11 +252,7 @@ pub async fn fetch_reading(target: &NutTarget, timeout: Duration) -> Result<UpsR
                 .await
                 .map_err(|e| NutError(format!("writing to the UPS server failed: {e}")))?;
             for _ in 0..2 {
-                let mut reply = String::new();
-                reader
-                    .read_line(&mut reply)
-                    .await
-                    .map_err(|e| NutError(format!("reading from the UPS server failed: {e}")))?;
+                let (_, reply) = read_bounded_line(&mut reader).await?;
                 if !reply.trim_start().starts_with("OK") {
                     return Err(NutError("the UPS server rejected the credentials".into()));
                 }
@@ -228,12 +270,9 @@ pub async fn fetch_reading(target: &NutTarget, timeout: Duration) -> Result<UpsR
 
         let mut body = String::new();
         let mut lines = 0usize;
+        let mut completed = false;
         loop {
-            let mut line = String::new();
-            let read = reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| NutError(format!("reading from the UPS server failed: {e}")))?;
+            let (read, line) = read_bounded_line(&mut reader).await?;
             if read == 0 {
                 break;
             }
@@ -241,18 +280,24 @@ pub async fn fetch_reading(target: &NutTarget, timeout: Duration) -> Result<UpsR
             if lines > NUT_MAX_LINES {
                 return Err(NutError("the UPS server response was too long".into()));
             }
-            body.push_str(&line);
-            if line.trim_start().starts_with("END LIST VAR") {
-                break;
-            }
             if line.trim_start().starts_with("ERR ") {
                 return Err(NutError(format!(
                     "the UPS server refused the request: {}",
                     line.trim()
                 )));
             }
+            body.push_str(&line);
+            if line.trim_start().starts_with("END LIST VAR") {
+                completed = true;
+                break;
+            }
         }
         let _ = write_half.write_all(b"LOGOUT\n").await;
+        if !completed {
+            return Err(NutError(
+                "the UPS server response ended before END LIST VAR".into(),
+            ));
+        }
         Ok(parse_var_list(&body))
     };
 
@@ -265,6 +310,18 @@ pub async fn fetch_reading(target: &NutTarget, timeout: Duration) -> Result<UpsR
         ));
     }
     Ok(UpsReading::from_vars(&vars))
+}
+
+/// A NUT token (a UPS name or username) is a single space-free word with no
+/// control characters.
+fn is_safe_nut_token(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A NUT secret may contain spaces, but never a line break or control
+/// character (which would inject another protocol line).
+fn is_safe_nut_secret(value: &str) -> bool {
+    !value.chars().any(char::is_control)
 }
 
 // ---- Shutdown sequence ------------------------------------------------------
@@ -301,6 +358,8 @@ pub enum Action {
     AlertPowerRestored,
     /// Undo a partial graceful stop after a cancel.
     CancelShutdown,
+    /// Re-enable the app workloads a cancel found scaled down.
+    RestoreApps,
     GracefulStopVms,
     ForceStopVms,
     ScaleDownApps,
@@ -315,6 +374,10 @@ pub struct ShutdownSequence {
     /// When the graceful window ends. After this the sequence force-stops.
     deadline: u64,
     graceful_issued: bool,
+    /// When the next Talos power-off attempt is due, and how many have run.
+    /// A failed attempt is retried with backoff instead of latching.
+    next_talos_attempt: u64,
+    talos_attempts: u32,
 }
 
 impl ShutdownSequence {
@@ -324,6 +387,8 @@ impl ShutdownSequence {
             stage: ShutdownStage::GracefulVms,
             deadline: now.saturating_add(timeout_secs),
             graceful_issued: false,
+            next_talos_attempt: 0,
+            talos_attempts: 0,
         }
     }
 
@@ -331,14 +396,26 @@ impl ShutdownSequence {
         self.stage
     }
 
-    /// Whether utility power returning now can still abort the sequence. Once
-    /// app workloads are scaled down the node completes the power-off; a fresh
-    /// boot restores them.
+    /// Whether utility power returning now can still abort the sequence. The VM
+    /// stages and a retrying Talos power-off are cancellable: a cancel
+    /// re-enables the app workloads and restarts the VMs this sequence stopped.
+    /// The scale-down/sync stages are single-tick transitions, so there is no
+    /// meaningful window where a cancel could land between them.
     pub fn cancellable(&self) -> bool {
         matches!(
             self.stage,
-            ShutdownStage::GracefulVms | ShutdownStage::ForceVms
+            ShutdownStage::GracefulVms | ShutdownStage::ForceVms | ShutdownStage::TalosShutdown
         )
+    }
+
+    /// The backoff before the next Talos power-off attempt: 10 s, doubling, up
+    /// to 60 s. No attempt happens after a successful power-off (the node is
+    /// gone), so the retry only matters for an API/Talos error.
+    fn talos_backoff(attempts: u32) -> u64 {
+        // attempts is the count already made (>= 1): the first retry waits 10 s,
+        // then 20, 40, capped at 60.
+        let shift = attempts.saturating_sub(1).min(3);
+        (10u64 << shift).min(60)
     }
 
     /// The next action, or `None` while the graceful window is still open and
@@ -370,9 +447,23 @@ impl ShutdownSequence {
             }
             ShutdownStage::SyncDisks => {
                 self.stage = ShutdownStage::TalosShutdown;
+                // Issue the first attempt now and arm the backoff for a retry
+                // if it fails.
+                self.talos_attempts = 1;
+                self.next_talos_attempt =
+                    now.saturating_add(Self::talos_backoff(self.talos_attempts));
                 Some(Action::ShutdownNode)
             }
-            ShutdownStage::TalosShutdown | ShutdownStage::Done => None,
+            ShutdownStage::TalosShutdown => {
+                if now < self.next_talos_attempt {
+                    return None;
+                }
+                self.talos_attempts = self.talos_attempts.saturating_add(1);
+                self.next_talos_attempt =
+                    now.saturating_add(Self::talos_backoff(self.talos_attempts));
+                Some(Action::ShutdownNode)
+            }
+            ShutdownStage::Done => None,
         }
     }
 }
@@ -438,6 +529,31 @@ impl Machine {
         self.sequence.as_ref()
     }
 
+    /// Apply a changed UPS section without discarding live state. Thresholds
+    /// and the target are replaced, but an in-progress sequence keeps its
+    /// stage/deadline and the phase/latches are preserved: a settings save (or
+    /// an unrelated Buddy save) must never restart a running shutdown or the
+    /// on-battery countdown. Disabling the client explicitly does stop it.
+    pub fn apply_settings(&mut self, settings: UpsSettings) {
+        if self.settings == settings {
+            return;
+        }
+        let was_ready = self.settings.poll_ready();
+        self.settings = settings;
+        // A shutdown already past its trigger keeps running even if the client
+        // is switched off or its target cleared: aborting mid-sequence would
+        // leave VMs stopped and apps scaled down with no power-off.
+        if self.sequence.is_some() {
+            return;
+        }
+        if !self.settings.poll_ready() {
+            self.phase = Phase::Disabled;
+            self.clear_outage_latches();
+        } else if !was_ready {
+            self.phase = Phase::Online;
+        }
+    }
+
     fn clear_outage_latches(&mut self) {
         self.on_battery_alerted = false;
         self.low_battery_alerted = false;
@@ -453,9 +569,10 @@ impl Machine {
         vms_running: u32,
         now: u64,
     ) -> Vec<Action> {
-        if !self.settings.poll_ready() {
+        // A sequence already in progress always finishes, even if the client
+        // was disabled or its target cleared after the trigger.
+        if !self.settings.poll_ready() && self.sequence.is_none() {
             self.phase = Phase::Disabled;
-            self.sequence = None;
             self.clear_outage_latches();
             return Vec::new();
         }
@@ -464,10 +581,15 @@ impl Machine {
         if let Some(mut sequence) = self.sequence.take() {
             if sequence.cancellable() {
                 if let Some(reading) = reading {
-                    if !reading.on_battery() {
+                    // Only a positive "online" cancels: `OL` present and `OB`
+                    // absent. An empty/partial status, `LB`, `ALARM` or `CHRG`
+                    // says nothing about utility power and must not restart the
+                    // VMs mid-shutdown.
+                    if reading.online() && !reading.on_battery() {
                         self.phase = Phase::Online;
                         self.clear_outage_latches();
                         actions.push(Action::CancelShutdown);
+                        actions.push(Action::RestoreApps);
                         actions.push(Action::AlertPowerRestored);
                         return actions;
                     }
@@ -497,11 +619,16 @@ impl Machine {
         self.comms_lost_alerted = false;
 
         if !reading.on_battery() {
-            if self.phase == Phase::OnBattery {
-                actions.push(Action::AlertPowerRestored);
+            // A positive `OL` is "online"; anything ambiguous (empty status,
+            // `ALARM`, `CHRG`) leaves the phase untouched rather than claiming
+            // power was restored.
+            if reading.online() {
+                if self.phase == Phase::OnBattery {
+                    actions.push(Action::AlertPowerRestored);
+                }
+                self.phase = Phase::Online;
+                self.clear_outage_latches();
             }
-            self.phase = Phase::Online;
-            self.clear_outage_latches();
             return actions;
         }
 
@@ -592,8 +719,9 @@ impl UpsStatus {
 pub struct Runtime {
     machine: std::sync::Mutex<Machine>,
     status: std::sync::Mutex<UpsStatus>,
-    /// The settings generation the machine was built for.
-    generation: std::sync::atomic::AtomicU64,
+    /// The UPS section the machine was built for. Keyed to the section, not the
+    /// document-wide generation, so a Buddy save never rebuilds it.
+    last_settings: std::sync::Mutex<UpsSettings>,
     /// VMs this shutdown stopped, so a cancel can restore them.
     stopped_vms: std::sync::Mutex<Vec<String>>,
 }
@@ -612,23 +740,26 @@ impl Runtime {
             ..Default::default()
         };
         Self {
-            machine: std::sync::Mutex::new(Machine::new(settings)),
+            machine: std::sync::Mutex::new(Machine::new(settings.clone())),
             status: std::sync::Mutex::new(status),
-            generation: std::sync::atomic::AtomicU64::new(0),
+            last_settings: std::sync::Mutex::new(settings.clone()),
             stopped_vms: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    /// Rebuild the machine when the settings generation changed. The caller
-    /// passes the current settings; an unchanged generation is a no-op.
-    pub fn sync_settings(&self, settings: UpsSettings, generation: u64) {
-        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
-            return;
+    /// Reconfigure the machine when the UPS section changed. The comparison is
+    /// on the section value, not the document-wide settings generation, so an
+    /// unrelated (e.g. Buddy) save is a no-op and never disturbs a shutdown.
+    pub fn sync_settings(&self, settings: UpsSettings) {
+        {
+            let mut last = self.last_settings.lock().unwrap();
+            if *last == settings {
+                return;
+            }
+            *last = settings.clone();
         }
         let mut machine = self.machine.lock().unwrap();
-        *machine = Machine::new(settings.clone());
-        self.generation
-            .store(generation, std::sync::atomic::Ordering::SeqCst);
+        machine.apply_settings(settings.clone());
         let mut status = self.status.lock().unwrap();
         status.enabled = settings.enabled;
         status.configured = settings.poll_ready();
@@ -840,10 +971,28 @@ mod tests {
         assert_eq!(sync, vec![Action::SyncDisks]);
         let shutdown = machine.tick(Some(&reading("OB", Some(5))), 0, 123);
         assert_eq!(shutdown, vec![Action::ShutdownNode]);
-        // Terminal.
-        assert!(machine
-            .tick(Some(&reading("OB", Some(4))), 0, 124)
-            .is_empty());
+        // A failed power-off is not terminal: it retries after the backoff.
+        let between = machine.tick(Some(&reading("OB", Some(4))), 0, 124);
+        assert!(between.is_empty(), "unexpected {between:?}");
+        let retry = machine.tick(Some(&reading("OB", Some(3))), 0, 134);
+        assert_eq!(retry, vec![Action::ShutdownNode]);
+    }
+
+    #[test]
+    fn a_failed_talos_power_off_retries_and_stays_cancellable() {
+        let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
+        machine.tick(Some(&reading("OB", Some(10))), 0, 0);
+        machine.tick(Some(&reading("OB", Some(9))), 0, 1);
+        machine.tick(Some(&reading("OB", Some(9))), 0, 2);
+        assert_eq!(
+            machine.tick(Some(&reading("OB", Some(9))), 0, 3),
+            vec![Action::ShutdownNode]
+        );
+        // Power returns during the retry window: cancel restores workloads.
+        let actions = machine.tick(Some(&reading("OL", Some(50))), 0, 4);
+        assert!(actions.contains(&Action::CancelShutdown), "{actions:?}");
+        assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
+        assert_eq!(machine.phase(), Phase::Online);
     }
 
     #[test]
@@ -877,6 +1026,154 @@ mod tests {
         // Power returns, but scaling down has begun: no cancel.
         let actions = machine.tick(Some(&reading("OL", Some(50))), 0, 20);
         assert!(!actions.contains(&Action::CancelShutdown));
+    }
+
+    #[test]
+    fn an_ambiguous_status_does_not_cancel_a_shutdown() {
+        // Empty, LB, ALARM and CHRG say nothing about utility power; only a
+        // positive OL cancels. These must not restart the VMs mid-shutdown.
+        for status in ["", "LB", "ALARM", "CHRG", "OB LB"] {
+            let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
+            machine.tick(Some(&reading("OB", Some(10))), 1, 0);
+            let actions = machine.tick(Some(&reading(status, Some(50))), 1, 10);
+            assert!(
+                !actions.contains(&Action::CancelShutdown),
+                "status {status:?} must not cancel: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_charge_reads_as_unknown_not_zero() {
+        // NaN/negative/non-numeric must not satisfy the percent floor.
+        for raw in ["NaN", "-5", "not-a-number", ""] {
+            let mut vars = HashMap::new();
+            vars.insert("ups.status".to_string(), "OB".to_string());
+            vars.insert("battery.charge".to_string(), raw.to_string());
+            let reading = UpsReading::from_vars(&vars);
+            assert_eq!(reading.battery_percent, None, "charge {raw:?}");
+        }
+        // A real value still parses and clamps.
+        let mut vars = HashMap::new();
+        vars.insert("battery.charge".to_string(), "108.4".to_string());
+        assert_eq!(UpsReading::from_vars(&vars).battery_percent, Some(100));
+    }
+
+    #[test]
+    fn an_unrelated_settings_save_does_not_reset_a_shutdown() {
+        let runtime = Runtime::new(settings(ShutdownTrigger::BatteryPercent));
+        runtime.tick(Some(&reading("OB", Some(10))), 2, 0);
+        // The sequence is now in the graceful stage.
+        assert!(runtime.machine.lock().unwrap().sequence().is_some());
+        // A Buddy save bumps the document generation but not the UPS section;
+        // `sync_settings` sees the same section and must be a no-op.
+        runtime.sync_settings(settings(ShutdownTrigger::BatteryPercent));
+        let machine = runtime.machine.lock().unwrap();
+        assert!(
+            machine.sequence().is_some(),
+            "an unchanged UPS section must not reset a live sequence"
+        );
+        assert_eq!(machine.phase(), Phase::ShuttingDown);
+    }
+
+    #[test]
+    fn a_changed_threshold_keeps_the_live_sequence_and_latches() {
+        let runtime = Runtime::new(settings(ShutdownTrigger::SecondsOnBattery));
+        runtime.tick(Some(&reading("OB", Some(60))), 1, 0);
+        // New thresholds arrive mid-outage.
+        let mut changed = settings(ShutdownTrigger::SecondsOnBattery);
+        changed.on_battery_seconds = 45;
+        runtime.sync_settings(changed);
+        let machine = runtime.machine.lock().unwrap();
+        // The outage start is preserved, so the countdown is not restarted...
+        assert_eq!(machine.on_battery_since, 0);
+        // ...and the on-battery alert latch is kept (no duplicate alert).
+        assert!(machine.on_battery_alerted);
+        assert_eq!(machine.phase(), Phase::OnBattery);
+    }
+
+    #[test]
+    fn disabling_the_client_after_a_trigger_does_not_abandon_the_sequence() {
+        let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
+        machine.tick(Some(&reading("OB", Some(10))), 1, 0);
+        let mut disabled = settings(ShutdownTrigger::BatteryPercent);
+        disabled.enabled = false;
+        machine.apply_settings(disabled);
+        assert!(
+            machine.sequence().is_some(),
+            "a triggered shutdown must finish even if the client is disabled"
+        );
+        assert_eq!(machine.phase(), Phase::ShuttingDown);
+    }
+
+    /// Serve one canned reply then close, for the protocol tests.
+    async fn one_shot_server(reply: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let (read, mut write) = stream.split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                // Read the LIST VAR command, then answer.
+                let _ = reader.read_line(&mut line).await;
+                let _ = write.write_all(reply.as_bytes()).await;
+                let _ = write.flush().await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_truncated_list_var_is_an_error_not_a_reading() {
+        let port = one_shot_server("BEGIN LIST VAR nas\nVAR nas ups.status \"OB\"\n").await;
+        let target = NutTarget {
+            host: "127.0.0.1".into(),
+            port,
+            ups_name: "nas".into(),
+            username: String::new(),
+            password: String::new(),
+        };
+        let error = fetch_reading(&target, Duration::from_secs(2))
+            .await
+            .expect_err("a response without END LIST VAR must fail");
+        assert!(error.0.contains("END LIST VAR"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_complete_list_var_is_a_reading() {
+        let port = one_shot_server(
+            "BEGIN LIST VAR nas\nVAR nas ups.status \"OL\"\nVAR nas battery.charge \"90\"\nEND LIST VAR nas\n",
+        )
+        .await;
+        let target = NutTarget {
+            host: "127.0.0.1".into(),
+            port,
+            ups_name: "nas".into(),
+            username: String::new(),
+            password: String::new(),
+        };
+        let reading = fetch_reading(&target, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(reading.online());
+        assert_eq!(reading.battery_percent, Some(90));
+    }
+
+    #[tokio::test]
+    async fn unsafe_target_tokens_are_refused_before_the_wire() {
+        let target = NutTarget {
+            host: "127.0.0.1".into(),
+            port: 1,
+            ups_name: "nas\nLOGOUT".into(),
+            username: String::new(),
+            password: String::new(),
+        };
+        let error = fetch_reading(&target, Duration::from_millis(50))
+            .await
+            .expect_err("a line break in the name must be refused");
+        assert!(error.0.contains("control"), "{error}");
     }
 
     #[test]

@@ -957,6 +957,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_ups_put_changes_nothing() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        // A whitespace UPS name is a 400, and the stored section is untouched.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":true,"host":"ups.lan","upsName":"my ups","batteryPercent":25,"onBatterySeconds":120,"gracefulVmTimeoutSeconds":60}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state.node_settings.ups(),
+            crate::node_settings::UpsSettings::default()
+        );
+        // The UPS section has its own write generation; a rejected PUT must not
+        // bump it.
+        assert_eq!(state.node_settings.ups_generation(), 0);
+
+        // A credential pair with a control character is refused before any
+        // Secret write (there is no kube client in the test state, so a write
+        // attempt would surface as 502, not 400).
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":true,"host":"ups.lan","upsName":"nas","batteryPercent":25,"onBatterySeconds":120,"gracefulVmTimeoutSeconds":60,"username":"monitor","password":"a\nb"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!state.node_settings.ups().credentials_set);
+    }
+
+    #[tokio::test]
+    async fn the_ups_test_endpoint_probes_the_form_without_saving() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+        let mut request = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::POST,
+            "/api/system/ups/test",
+            false,
+        );
+        request.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        // Unsaved form values: the host is not yet persisted, but validation of
+        // the form itself must pass and the probe fail at connect (502), not
+        // 400 "set a host".
+        *request.body_mut() =
+            Body::from(r#"{"host":"ups.lan","port":3493,"upsName":"nas"}"#.to_string());
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        // The probe never persists the form.
+        assert_eq!(
+            state.node_settings.ups(),
+            crate::node_settings::UpsSettings::default()
+        );
+    }
+
+    #[tokio::test]
     async fn settings_surface_a_refused_buddy_receive_reason() {
         let state = Arc::new(AppState::for_test("test-secret"));
         // The 0.7.79 seed: a receive host path under a share.

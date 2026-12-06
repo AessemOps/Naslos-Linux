@@ -72,6 +72,8 @@ export const eventTypes: EventType[] = [
   { id: 'ups_low_battery', label: 'UPS Low Battery' },
   { id: 'ups_shutdown', label: 'UPS Shutdown' },
   { id: 'ups_comms_lost', label: 'UPS Comms Lost' },
+  { id: 'ups_power_restored', label: 'UPS Power Restored' },
+  { id: 'ups_shutdown_failed', label: 'UPS Shutdown Failed' },
   { id: 'vm_failed', label: 'VM Failed to Start' },
   { id: 'vm_exited_unexpected', label: 'VM Unexpected Exit' }
 ];

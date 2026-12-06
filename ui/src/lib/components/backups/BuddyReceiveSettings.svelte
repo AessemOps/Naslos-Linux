@@ -157,7 +157,7 @@
     </label>
 
     {#if enabled && refusedReason}
-      <div class="callout-bad mb-3" role="alert">
+      <div class="callout callout-bad mb-3" role="alert">
         <p class="font-medium">Buddy receive is refused for the saved dataset.</p>
         <p class="mt-1 text-sm">{refusedReason}</p>
         <p class="mt-1 text-sm">
