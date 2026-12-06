@@ -177,10 +177,20 @@ pub async fn disks_selftest_post(State(state): State<Arc<AppState>>, body: Body)
     }
 
     let now = chrono::Utc::now();
+    // Record the disk's power-on hours at start so the result poll can tell this
+    // run's log entry from a previous one.
+    let start_hours = agent.disk_health().await.ok().and_then(|report| {
+        report
+            .disks
+            .into_iter()
+            .find(|d| d.device == req.device)
+            .and_then(|d| d.smart.power_on_hours)
+    });
     let _ = state.smart_selftests.update(&req.device, |entry| {
         entry.pending = Some(crate::smart_selftest_schedule::PendingTest {
             kind: kind.as_str().to_string(),
             started_at: now,
+            start_hours,
         });
     });
 

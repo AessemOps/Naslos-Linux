@@ -63,6 +63,10 @@ pub struct PendingTest {
     /// `"short"` or `"long"`.
     pub kind: String,
     pub started_at: DateTime<Utc>,
+    /// The disk's power-on hours when the test was started, when reported. A log
+    /// entry older than this is a previous test, not this run's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_hours: Option<u64>,
 }
 
 /// Per-disk scheduler state: what was last started and the last result.
@@ -537,6 +541,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
             entry.pending = Some(PendingTest {
                 kind: kind.to_string(),
                 started_at: now,
+                start_hours: disk.smart.power_on_hours,
             });
         });
         let parsed =
@@ -624,31 +629,41 @@ pub fn evaluate_pending(
     let entry = log
         .entries
         .iter()
-        .find(|entry| entry.kind == pending.kind)
-        .or_else(|| log.entries.first());
-    Some(match entry {
-        Some(entry) => Outcome {
-            kind: pending.kind.clone(),
-            status: if entry.status == "in progress" {
-                "in progress".to_string()
-            } else if entry.status == "completed" {
-                "completed".to_string()
+        .filter(|entry| entry.kind == pending.kind)
+        .find(|entry| {
+            // A log entry from before this test started is a previous run, not
+            // this one's result. Compare lifetime hours when both are known.
+            match (entry.hours, pending.start_hours) {
+                (Some(entry_hours), Some(start_hours)) => entry_hours >= start_hours,
+                _ => true,
+            }
+        })
+        .or_else(|| {
+            if pending.start_hours.is_none() {
+                log.entries.iter().find(|e| e.kind == pending.kind)
             } else {
-                "unknown".to_string()
-            },
-            passed: entry.passed,
-            hours: entry.hours,
-            result: entry.result.clone(),
-            finished_at: now,
+                None
+            }
+        });
+    let Some(entry) = entry else {
+        // The log has no entry for this run yet (the device may not have written
+        // it). Keep the test pending; the stale branch above abandons it if the
+        // device never reports.
+        return None;
+    };
+    Some(Outcome {
+        kind: pending.kind.clone(),
+        status: if entry.status == "in progress" {
+            "in progress".to_string()
+        } else if entry.status == "completed" {
+            "completed".to_string()
+        } else {
+            "unknown".to_string()
         },
-        None => Outcome {
-            kind: pending.kind.clone(),
-            status: "unknown".to_string(),
-            passed: false,
-            hours: None,
-            result: log.message.clone(),
-            finished_at: now,
-        },
+        passed: entry.passed,
+        hours: entry.hours,
+        result: entry.result.clone(),
+        finished_at: now,
     })
 }
 
@@ -754,6 +769,7 @@ mod tests {
         let pending = PendingTest {
             kind: "short".to_string(),
             started_at: utc(2026, 1, 5, 10, 0),
+            start_hours: None,
         };
         let decision = decide_start(
             Some(&pending),
@@ -772,6 +788,7 @@ mod tests {
         let pending = PendingTest {
             kind: "short".to_string(),
             started_at: utc(2026, 1, 1, 0, 0),
+            start_hours: None,
         };
         let decision = decide_start(
             Some(&pending),
@@ -914,6 +931,7 @@ mod tests {
         let pending = PendingTest {
             kind: "short".to_string(),
             started_at: utc(2026, 1, 5, 2, 0),
+            start_hours: None,
         };
         let log = SelfTestLog {
             available: true,
@@ -940,6 +958,7 @@ mod tests {
         let pending = PendingTest {
             kind: "long".to_string(),
             started_at: utc(2026, 1, 5, 2, 0),
+            start_hours: None,
         };
         let log = SelfTestLog {
             available: true,
@@ -948,6 +967,30 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_pending(&pending, &log, utc(2026, 1, 5, 4, 0)).is_none());
+    }
+
+    #[test]
+    fn a_log_entry_older_than_the_start_is_not_this_runs_result() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let pending = PendingTest {
+            kind: "long".to_string(),
+            started_at: utc(2026, 1, 5, 2, 0),
+            start_hours: Some(500),
+        };
+        // A stale completed entry from a previous month (hours far behind the
+        // start) must not be read as this run's failure.
+        let log = SelfTestLog {
+            available: true,
+            entries: vec![SelfTestEntry {
+                kind: "long".to_string(),
+                status: "completed".to_string(),
+                passed: false,
+                hours: Some(100),
+                result: "Completed: read failure".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert!(evaluate_pending(&pending, &log, utc(2026, 1, 5, 2, 10)).is_none());
     }
 
     #[test]
@@ -962,6 +1005,7 @@ mod tests {
                 entry.pending = Some(PendingTest {
                     kind: "short".to_string(),
                     started_at: utc(2026, 1, 4, 2, 0),
+                    start_hours: None,
                 });
             })
             .unwrap();
