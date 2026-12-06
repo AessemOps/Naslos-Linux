@@ -84,19 +84,32 @@
   async function loadAll() {
     loading = true;
     error = '';
+    // The receive-settings card loads its own settings and dataset list, so a
+    // failure here must not blank the whole page: that would hide the card and
+    // its fail-closed "could not be loaded" state. Datasets feed the send
+    // pickers only; a failure leaves them empty and every other card usable.
+    let datasetError = '';
     try {
-      const [id, scheduleData, datasetData] = await Promise.all([
+      const [id, scheduleData] = await Promise.all([
         loadIdentity(),
-        api<{ schedules?: Schedule[] }>('/api/buddy/schedules'),
-        api<DatasetSummary[]>('/api/datasets')
+        api<{ schedules?: Schedule[] }>('/api/buddy/schedules')
       ]);
       identity = id;
       schedules = Array.isArray(scheduleData.schedules) ? scheduleData.schedules : [];
-      datasets = Array.isArray(datasetData) ? datasetData : [];
     } catch (e) {
       error = 'Failed to load backup state: ' + message(e);
+    }
+    try {
+      const datasetData = await api<DatasetSummary[]>('/api/datasets');
+      datasets = Array.isArray(datasetData) ? datasetData : [];
+    } catch (e) {
+      datasets = [];
+      datasetError = message(e);
     } finally {
       loading = false;
+    }
+    if (datasetError) {
+      console.error('dataset list failed', datasetError);
     }
     await loadReceiver();
   }

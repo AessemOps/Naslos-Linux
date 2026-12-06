@@ -112,9 +112,11 @@ test('the pool page offers replacement, offline/detach and shows resilver progre
 
   await page.goto(`/pools/${pool.name}`);
 
-  // Resilver progress is parsed from the scan status, not just echoed.
+  // Resilver progress is parsed from the scan status, not just echoed. The
+  // scan detail paragraph and the progress span both contain "35.20% done", so
+  // scope to the progress span to avoid a strict-mode double match.
   await expect(page.getByRole('heading', { name: 'Resilver in progress' })).toBeVisible();
-  await expect(page.getByText('35.20% done')).toBeVisible();
+  await expect(page.getByTestId('scan-progress').getByText('35.20% done', { exact: true })).toBeVisible();
 
   // A three-leg mirror: the failed leg offers Replace, and because two healthy
   // legs remain, Offline on a healthy leg and Detach are valid. (A two-leg
@@ -139,10 +141,12 @@ test('the pool page offers replacement, offline/detach and shows resilver progre
   await expect(dialog).toBeHidden();
   expect(mutations).toHaveLength(0);
 
-  // Reopening offers the pool's AVAIL hot spare as a replace target (B).
+  // Reopening offers the pool's AVAIL hot spare as a replace target (B). The
+  // "hot spare" badge and the "Use this pool's hot spare" label both match a
+  // bare text query, so assert the badge exactly.
   await page.getByRole('button', { name: 'Replace disk' }).click();
   await expect(dialog.getByText('/dev/naslos-spare')).toBeVisible();
-  await expect(dialog.getByText('hot spare')).toBeVisible();
+  await expect(dialog.getByText('hot spare', { exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(dialog).toBeHidden();
 });
