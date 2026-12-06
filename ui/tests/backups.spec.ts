@@ -13,11 +13,17 @@ import { test, expect } from '@playwright/test';
 // The receiver a page-driven send targets is the browser's origin. The API pod
 // cannot always resolve that name: the appliance publishes naslos.local over
 // mDNS, which cluster DNS does not answer, so a self-send fails with "lookup
-// naslos.local: no such host". A production run can point the self-send tests at
-// the in-cluster API with NASLOS_RECEIVER_URL (the peer protocol and the stored
-// chains are identical either way).
+// naslos.local: no such host". The self-send tests therefore default to the
+// in-cluster API Service (the peer protocol and the stored chains are identical
+// either way), so a run with no extra configuration is green.
+// NASLOS_RECEIVER_URL overrides it; set it to `origin` to target the browser's
+// origin on a network with a real DNS record for the appliance.
+const DEFAULT_RECEIVER_URL = 'http://naslos-api.naslos.svc.cluster.local:8080';
+
 function receiverURL(page: import('@playwright/test').Page): string {
-  return process.env.NASLOS_RECEIVER_URL ?? new URL(page.url()).origin;
+  const configured = process.env.NASLOS_RECEIVER_URL?.trim();
+  if (configured === 'origin') return new URL(page.url()).origin;
+  return configured || DEFAULT_RECEIVER_URL;
 }
 
 async function buddyIdentity(request: any): Promise<any> {
