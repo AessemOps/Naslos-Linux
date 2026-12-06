@@ -574,8 +574,10 @@ impl Machine {
         if !was_ready && self.sequence.is_none() {
             self.phase = Phase::Online;
         }
-        // A changed policy is explicit operator intent: re-arm the trigger.
-        self.trigger_suppressed = false;
+        // A policy change does NOT re-arm the trigger: the UPS is still on
+        // battery, so re-enabling here would re-trigger within one poll and
+        // undo the operator's cancel. Only a positive `OL` re-arms (see
+        // `tick`), matching FR-UPS-04.
         Vec::new()
     }
 
@@ -731,6 +733,12 @@ impl Machine {
         self.sequence.is_some()
     }
 
+    /// Disarm the trigger until a positive `OL` (used when a cancel restores a
+    /// persisted record from a previous process, which has no live sequence).
+    pub fn suppress_trigger(&mut self) {
+        self.trigger_suppressed = true;
+    }
+
     /// Whether the configured policy condition is met.
     fn trigger_reached(&self, reading: &UpsReading, now: u64) -> bool {
         match self.settings.shutdown_trigger {
@@ -819,6 +827,10 @@ pub struct Runtime {
     /// counts, so a cancel restores exactly those. Keyed `namespace/kind/name`
     /// (kept in a stable order for determinism).
     scaled_apps: std::sync::Mutex<Vec<ScaledWorkload>>,
+    /// Counts actually restored by the current cancel, so the notice reflects
+    /// what really happened rather than claiming a restore that was a no-op.
+    restored_vms: std::sync::atomic::AtomicU32,
+    restored_apps: std::sync::atomic::AtomicU32,
 }
 
 /// One app workload the shutdown scaled down, with the replica count to
@@ -858,6 +870,8 @@ impl Runtime {
             last_settings: std::sync::Mutex::new(settings.clone()),
             stopped_vms: std::sync::Mutex::new(Vec::new()),
             scaled_apps: std::sync::Mutex::new(Vec::new()),
+            restored_vms: std::sync::atomic::AtomicU32::new(0),
+            restored_apps: std::sync::atomic::AtomicU32::new(0),
         };
         // Seed the restore lists from a record a previous process left behind
         // (a restart mid-outage), so a cancel can still restore the workloads.
@@ -911,6 +925,34 @@ impl Runtime {
         }
     }
 
+    pub fn note_restored_vms(&self, count: u32) {
+        self.restored_vms
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn note_restored_apps(&self, count: u32) {
+        self.restored_apps
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The counts restored by the cancel path, reset for next time.
+    pub fn take_restore_summary(&self) -> (u32, u32) {
+        (
+            self.restored_vms
+                .swap(0, std::sync::atomic::Ordering::SeqCst),
+            self.restored_apps
+                .swap(0, std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// Delete the persisted record only once nothing is left to restore. A
+    /// failed restore leaves the record so it can be retried.
+    pub fn clear_record_if_restored(&self) {
+        if !self.has_pending_restore() {
+            self.clear_record();
+        }
+    }
+
     /// Clear the persisted record after a cancel or a completed shutdown.
     pub fn clear_record(&self) {
         if self.record_path.is_empty() {
@@ -952,12 +994,25 @@ impl Runtime {
     pub fn cancel(&self) -> Vec<Action> {
         let mut machine = self.machine.lock().unwrap();
         let mut actions = machine.abort(CancelReason::Manual);
-        // A record from a previous process has no live machine: synthesize the
-        // restore so a cancel still brings the workloads back.
-        if actions.is_empty() && self.has_pending_restore() {
-            actions.push(Action::RestoreApps);
-            actions.push(Action::CancelShutdown);
-            actions.push(Action::AlertShutdownCancelled(CancelReason::Manual));
+        // A persisted record may hold apps the previous process scaled. Queue
+        // a restore whenever it exists, even if the live sequence was still in
+        // its VM stages (which alone would not request one), so the record is
+        // never dropped without restoring the workloads. Disarm the policy
+        // until `OL` returns, so a comms-loss cancel does not re-trigger.
+        if self.has_pending_restore() {
+            machine.suppress_trigger();
+            if !actions.contains(&Action::RestoreApps) {
+                actions.insert(0, Action::RestoreApps);
+            }
+            if !actions.contains(&Action::CancelShutdown) {
+                actions.push(Action::CancelShutdown);
+            }
+            if !actions
+                .iter()
+                .any(|a| matches!(a, Action::AlertShutdownCancelled(_)))
+            {
+                actions.push(Action::AlertShutdownCancelled(CancelReason::Manual));
+            }
         }
         let mut status = self.status.lock().unwrap();
         status.phase = machine.phase().as_str().to_string();
@@ -974,7 +1029,24 @@ impl Runtime {
 
     pub fn tick(&self, reading: Option<&UpsReading>, vms_running: u32, now: u64) -> Vec<Action> {
         let mut machine = self.machine.lock().unwrap();
-        let actions = machine.tick(reading, vms_running, now);
+        let mut actions = machine.tick(reading, vms_running, now);
+        // A power return can cancel the sequence while a previous process's
+        // record still holds scaled apps. That cancel must restore them too,
+        // or the record would be dropped with the workloads still down.
+        let powered_restored = actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::AlertShutdownCancelled(CancelReason::PowerRestored)
+            )
+        });
+        if powered_restored && self.has_pending_restore() && !actions.contains(&Action::RestoreApps)
+        {
+            let at = actions
+                .iter()
+                .position(|a| *a == Action::CancelShutdown)
+                .unwrap_or(0);
+            actions.insert(at, Action::RestoreApps);
+        }
         let phase = machine.phase().as_str().to_string();
         // Must agree with `Runtime::shutting_down()`: a live sequence or an
         // outstanding persisted restore record both count, so the Cancel
@@ -1472,6 +1544,30 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_change_while_on_battery_keeps_the_suppression() {
+        let runtime = Runtime::new(settings(ShutdownTrigger::BatteryPercent));
+        runtime.tick(Some(&reading("OB", Some(10))), 0, 0);
+        runtime.cancel();
+        // A settings save that only lowers the floor must not re-arm the
+        // policy while the UPS is still on battery: that would undo the cancel.
+        let mut changed = settings(ShutdownTrigger::BatteryPercent);
+        changed.battery_percent = 50;
+        runtime.sync_settings(changed);
+        let next = runtime.tick(Some(&reading("OB", Some(10))), 0, 15);
+        assert!(
+            !next.contains(&Action::AlertShutdownInitiated),
+            "a policy change must not re-trigger below the new floor: {next:?}"
+        );
+        // Only a positive `OL` re-arms it.
+        runtime.tick(Some(&reading("OL", Some(90))), 0, 30);
+        let retrigger = runtime.tick(Some(&reading("OB", Some(10))), 0, 45);
+        assert!(
+            retrigger.contains(&Action::AlertShutdownInitiated),
+            "{retrigger:?}"
+        );
+    }
+
+    #[test]
     fn a_manual_cancel_suppresses_the_trigger_until_power_returns() {
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 0, 0);
@@ -1543,6 +1639,80 @@ mod tests {
         restarted.tick(Some(&reading("OL", Some(90))), 0, 10);
         assert!(restarted.shutting_down());
         assert!(restarted.status().shutting_down);
+    }
+
+    #[test]
+    fn a_cancel_during_graceful_vms_still_restores_a_persisted_record() {
+        // After a restart mid-outage the fresh machine starts at GracefulVms;
+        // a cancel there would queue no RestoreApps on its own, but the record
+        // holds apps the previous process scaled. It must still restore them.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ups-shutdown.json");
+        let previous = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        previous.remember_stopped_vms(vec!["vm-a".into()]);
+        previous.remember_scaled_apps(vec![ScaledWorkload {
+            namespace: "ns".into(),
+            kind: "deployment".into(),
+            name: "photos".into(),
+            replicas: 4,
+        }]);
+        previous.persist_record("graceful-vms");
+
+        let restarted = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        // Drive the machine into a live GracefulVms sequence (as a fresh
+        // outage would) so `abort()` alone would not request a restore.
+        restarted.tick(Some(&reading("OB", Some(10))), 1, 0);
+        assert!(restarted.machine.lock().unwrap().shutting_down());
+        let actions = restarted.cancel();
+        assert!(
+            actions.contains(&Action::RestoreApps),
+            "a cancel must restore the persisted record: {actions:?}"
+        );
+        // The recorded prior count survives for the restore to use.
+        assert_eq!(restarted.take_scaled_apps()[0].replicas, 4);
+        // The trigger is disarmed after a cancel for a persisted record.
+        let next = restarted.tick(Some(&reading("OB", Some(10))), 0, 15);
+        assert!(!next.contains(&Action::AlertShutdownInitiated), "{next:?}");
+    }
+
+    #[test]
+    fn a_power_return_with_a_persisted_record_restores_and_clears_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ups-shutdown.json");
+        let previous = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        previous.remember_scaled_apps(vec![ScaledWorkload {
+            namespace: "ns".into(),
+            kind: "deployment".into(),
+            name: "photos".into(),
+            replicas: 2,
+        }]);
+        previous.persist_record("graceful-vms");
+
+        let restarted = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        restarted.tick(Some(&reading("OB", Some(10))), 1, 0);
+        // Power returns during the live GracefulVms sequence; the pending
+        // record must be restored even though the machine cancel alone would
+        // not request it.
+        let actions = restarted.tick(Some(&reading("OL", Some(80))), 1, 10);
+        assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
+        // The record is not cleared until the restore actually consumes it.
+        assert!(restarted.has_pending_restore());
+        assert_eq!(restarted.take_scaled_apps().len(), 1);
+        assert!(!restarted.has_pending_restore());
+        restarted.clear_record_if_restored();
+        assert!(restarted.load_record() == ShutdownRecord::default());
     }
 
     #[test]

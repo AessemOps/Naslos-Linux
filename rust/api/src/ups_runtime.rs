@@ -168,30 +168,38 @@ pub async fn execute(state: &Arc<AppState>, action: Action) {
             );
         }
         Action::AlertShutdownCancelled(reason) => {
-            // A triggered shutdown was stopped: this one must be delivered by
-            // default, so it has its own event at warning severity. The text
-            // names the actual cause (power return, an admin cancel, or the
-            // client being disabled) so it never claims power came back when
-            // it did not.
-            let (title, body) = match reason {
+            // The restore actions run before this one, so the summary is the
+            // truth about what came back; the text never claims a restore that
+            // did not happen.
+            let (vms, apps) = state.ups.take_restore_summary();
+            let restored = match (vms, apps) {
+                (0, 0) => "no workloads needed restoring".to_string(),
+                (v, 0) => format!("{v} VM(s) restarted"),
+                (0, a) => format!("{a} app workload(s) restored"),
+                (v, a) => format!("{v} VM(s) restarted and {a} app workload(s) restored"),
+            };
+            let (title, cause) = match reason {
                 crate::ups::CancelReason::PowerRestored => (
                     "UPS shutdown cancelled",
-                    "Utility power returned before the node powered off; the shutdown was cancelled and workloads were restored.",
+                    "Utility power returned before the node powered off",
                 ),
                 crate::ups::CancelReason::Manual => (
                     "UPS shutdown cancelled by operator",
-                    "An administrator cancelled the shutdown before the node powered off; workloads were restored.",
+                    "An administrator cancelled the shutdown before the node powered off",
                 ),
                 crate::ups::CancelReason::Disabled => (
                     "UPS shutdown cancelled",
-                    "The UPS client was disabled before the node powered off; the shutdown was cancelled and workloads were restored.",
+                    "The UPS client was disabled before the node powered off",
                 ),
             };
+            // Only now, after any restores, is it safe to drop the record: a
+            // failed restore kept it for a retry.
+            state.ups.clear_record_if_restored();
             spawn_alert(
                 state,
                 EVENT_UPS_POWER_RESTORED,
                 title,
-                body.to_string(),
+                format!("{cause}; {restored}."),
                 SEVERITY_WARNING,
                 "battery",
             );
@@ -382,10 +390,11 @@ async fn restore_apps(state: &Arc<AppState>) {
     let Some(kube) = state.kube.as_ref() else {
         return;
     };
+    let mut restored = 0u32;
+    let mut failed = Vec::new();
     for workload in state.ups.take_scaled_apps() {
-        // (record cleared by `cancel_shutdown` on the same cancel path)
         let selector = format!("app.kubernetes.io/instance={}", workload.name);
-        if let Err(e) = kube
+        match kube
             .scale_labeled(
                 &workload.namespace,
                 &workload.kind,
@@ -394,14 +403,24 @@ async fn restore_apps(state: &Arc<AppState>) {
             )
             .await
         {
-            tracing::warn!(
-                "UPS cancel: restoring app {} {}s in {} to {} replicas failed: {e}",
-                workload.name,
-                workload.kind,
-                workload.namespace,
-                workload.replicas
-            );
+            Ok(()) => restored += 1,
+            Err(e) => {
+                tracing::warn!(
+                    "UPS cancel: restoring app {} {}s in {} to {} replicas failed: {e}",
+                    workload.name,
+                    workload.kind,
+                    workload.namespace,
+                    workload.replicas
+                );
+                failed.push(workload);
+            }
         }
+    }
+    state.ups.note_restored_apps(restored);
+    // A failed workload goes back into the record so the next cancel retries it
+    // and the record is not silently dropped.
+    if !failed.is_empty() {
+        state.ups.merge_scaled_apps(failed);
     }
 }
 
@@ -409,21 +428,28 @@ async fn restore_apps(state: &Arc<AppState>) {
 /// stopped and clear the outage state.
 async fn cancel_shutdown(state: &Arc<AppState>) {
     let stopped = state.ups.take_stopped_vms();
-    // The sequence is aborted; its record is no longer authoritative.
-    state.ups.clear_record();
-    if stopped.is_empty() {
-        return;
-    }
+    let mut restored = 0u32;
+    let mut failed = Vec::new();
     for name in stopped {
-        if let Err(e) = state
+        match state
             .vms
             .set_desired(&name, naslos_vmd::model::DesiredState::Running)
         {
-            tracing::warn!("UPS cancel: restoring VM {name} failed: {e}");
+            Ok(()) => restored += 1,
+            Err(e) => {
+                tracing::warn!("UPS cancel: restoring VM {name} failed: {e}");
+                failed.push(name);
+            }
         }
     }
-    if let Err(e) = crate::server::virt::apply_config(state, false).await {
-        tracing::warn!("UPS cancel: pushing the VM restart failed: {e}");
+    if restored > 0 {
+        if let Err(e) = crate::server::virt::apply_config(state, false).await {
+            tracing::warn!("UPS cancel: pushing the VM restart failed: {e}");
+        }
+    }
+    state.ups.note_restored_vms(restored);
+    if !failed.is_empty() {
+        state.ups.remember_stopped_vms(failed);
     }
 }
 

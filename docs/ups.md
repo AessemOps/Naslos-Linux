@@ -48,7 +48,12 @@ sidecar and no new privileged pod.
    restart mid-outage can still restore precisely those workloads. After an
    explicit cancel or disable, the shutdown policy is **disarmed until the UPS
    reports line power (`OL`) again**, so a cancel is not undone one poll later
-   while the battery is still below the threshold; a policy change re-arms it.
+   while the battery is still below the threshold. A settings save that only
+   changes the policy while the UPS is still on battery does **not** re-arm it:
+   only a positive `OL` does. A cancel that only restores a persisted record
+   from a previous process (for example after comms loss) disarms the policy the
+   same way, and the record is deleted only after the restore actually
+   succeeds, so a failed restore is retried.
 
 ## Configuration
 
