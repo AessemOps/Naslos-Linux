@@ -121,10 +121,7 @@ pub enum Decision {
     /// The pool is busy with a resilver/scrub; skip this pass.
     Busy,
     /// A faulted leaf has not been confirmed by a second pass yet.
-    Waiting {
-        vdev: FaultedLeaf,
-        passes: u32,
-    },
+    Waiting { vdev: FaultedLeaf, passes: u32 },
     /// A vdev is already latched; do nothing (no double activation).
     AlreadyHandled { vdev: FaultedLeaf },
     /// A faulted leaf is confirmed but no AVAIL spare exists.

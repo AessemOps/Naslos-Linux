@@ -410,8 +410,8 @@ pub async fn pool_spare_post(
                     "status": "spare added",
                     "pool": pool,
                     "disk": req.disk,
-                    // No ZED service runs on Talos (only ext-zfs-service), so this spare is not
-                    // auto-activated (FR-STO-13).
+                    // No ZED service runs on Talos; the API health watcher
+                    // consumes a spare only when the pool opted in (FR-STO-13).
                     "autoActivated": false
                 }),
             )
@@ -442,6 +442,73 @@ pub async fn pool_spare_delete(
             json_response(
                 StatusCode::OK,
                 &json!({ "status": "spare removed", "pool": pool, "disk": req.disk }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `GET /api/v1/pools/{pool}/spare-autoreplace` — read a pool's opt-in flag
+/// (FR-STO-13). A pool with no property reads as OFF.
+pub async fn pool_spare_autoreplace_get(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    match zfs.spare_autoreplace_property(&pool).await {
+        Ok(value) => {
+            let enabled = crate::zfs::operations::parse_spare_autoreplace(value.as_deref());
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "pool": pool,
+                    "property": crate::zfs::operations::SPARE_AUTOREPLACE_PROPERTY,
+                    "enabled": enabled,
+                    "value": value.unwrap_or_default(),
+                }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SpareAutoreplaceRequest {
+    #[serde(default)]
+    enabled: bool,
+}
+
+/// `PUT /api/v1/pools/{pool}/spare-autoreplace` — set a pool's opt-in flag.
+pub async fn pool_spare_autoreplace_put(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: SpareAutoreplaceRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.set_spare_autoreplace_property(&pool, req.enabled).await {
+        Ok(()) => {
+            tracing::info!("set spare auto-replace on pool {} to {}", pool, req.enabled);
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "pool": pool,
+                    "property": crate::zfs::operations::SPARE_AUTOREPLACE_PROPERTY,
+                    "enabled": req.enabled,
+                }),
             )
         }
         Err(e) => write_client_error(&e),
