@@ -1370,8 +1370,88 @@ pub async fn pool_spares_post(
                 StatusCode::CREATED,
                 serde_json::json!({
                     "status": "spare added", "pool": pool, "disk": disk,
-                    // No ZED service runs: the spare is a manual replacement.
+                    // The API health watcher consumes a spare only when the
+                    // pool opted into auto-replace (FR-STO-13).
                     "autoActivated": false
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `GET /api/volumes/zfs/{pool}/spare-autoreplace` — read the per-pool opt-in
+/// for hot-spare auto-activation (FR-STO-13, admin, audited). A pool with no
+/// property reads as OFF.
+pub async fn pool_spare_autoreplace_get(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.spare_autoreplace(&pool).await {
+        Ok(flag) => json(
+            StatusCode::OK,
+            serde_json::json!({
+                "pool": pool,
+                "property": crate::spare_autoreplace::AUTOREPLACE_PROPERTY,
+                "enabled": flag.enabled,
+            }),
+        ),
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SpareAutoreplaceBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+/// `PUT /api/volumes/zfs/{pool}/spare-autoreplace` — set the per-pool opt-in
+/// for hot-spare auto-activation (FR-STO-13, admin, audited).
+pub async fn pool_spare_autoreplace_put(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: SpareAutoreplaceBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(enabled) = req.enabled else {
+        return bad_request("enabled (boolean) is required");
+    };
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.set_spare_autoreplace(&pool, enabled).await {
+        Ok(()) => {
+            tracing::info!(
+                "set spare auto-replace on pool {} to {enabled}",
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "pool": pool,
+                    "property": crate::spare_autoreplace::AUTOREPLACE_PROPERTY,
+                    "enabled": enabled,
                 }),
             )
         }

@@ -145,6 +145,15 @@ async fn spawn(health: Health) -> Harness {
             }),
         )
         .route(
+            "/api/v1/pools/{pool}/spare-autoreplace",
+            get(|| async { Json(json!({ "enabled": true })) }).put({
+                let r = requests.clone();
+                move |path: Path<String>, req: Request<Body>| {
+                    record("spare-autoreplace-set", r.clone(), Some(path), req)
+                }
+            }),
+        )
+        .route(
             "/api/v1/pools/{pool}/special",
             post({
                 let r = requests.clone();
@@ -461,6 +470,71 @@ async fn spare_remove_requires_a_dev_path() {
     assert_eq!(status, StatusCode::OK);
     let requests = h.requests.lock().unwrap().clone();
     assert!(requests[0].starts_with("spare-remove tank"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn spare_autoreplace_get_reports_the_agent_flag() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "GET",
+        "/api/volumes/zfs/tank/spare-autoreplace",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true, "{body}");
+    assert_eq!(body["pool"], "tank", "{body}");
+}
+
+#[tokio::test]
+async fn spare_autoreplace_put_requires_a_boolean() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "PUT",
+        "/api/volumes/zfs/tank/spare-autoreplace",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn spare_autoreplace_put_forwards_to_the_agent() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "PUT",
+        "/api/volumes/zfs/tank/spare-autoreplace",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].starts_with("spare-autoreplace-set tank"),
+        "{requests:?}"
+    );
+    assert!(requests[0].contains("\"enabled\":true"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn spare_autoreplace_put_accepts_false() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "PUT",
+        "/api/volumes/zfs/tank/spare-autoreplace",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert!(requests[0].contains("\"enabled\":false"), "{requests:?}");
 }
 
 #[tokio::test]

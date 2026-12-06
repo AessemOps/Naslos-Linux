@@ -389,6 +389,7 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
             }
             evaluate_capacity(state, &pools).await;
             evaluate_scrubs(state, &pools).await;
+            evaluate_spare_autoreplace(state, &pools).await;
             evaluate_quotas(state).await;
         }
     }
@@ -534,6 +535,120 @@ async fn evaluate_scrubs(state: &AppState, pools: &[Pool]) {
                     pool.name, detail, pool.name
                 ),
                 SEVERITY_ERROR,
+            )
+            .await;
+        }
+    }
+}
+
+/// Write one system audit entry for a spare auto-activation attempt. The audit
+/// log is best-effort here: the replacement already happened (or failed), so a
+/// degraded log must not abort the watcher.
+async fn audit_spare_autoreplace(
+    state: &AppState,
+    pool: &str,
+    vdev: &crate::spare_autoreplace::FaultedLeaf,
+    spare: &crate::spare_autoreplace::AvailableSpare,
+    ok: bool,
+    detail: &str,
+) {
+    let pending = crate::audit::Pending::system(
+        "api",
+        "zfs.spare_autoreplace",
+        Some(pool.to_string()),
+        serde_json::json!({
+            "pool": pool,
+            "vdev": vdev.name,
+            "vdevGroup": vdev.vdev,
+            "spare": spare.name,
+            "ok": ok,
+            "error": detail,
+        }),
+    );
+    let status = if ok { 200 } else { 500 };
+    if let Err(e) = state.audit.record_once_async(&pending, status).await {
+        tracing::warn!("could not audit the spare auto-activation: {e}");
+    }
+}
+
+/// Evaluate hot-spare auto-activation per pool (FR-STO-13, D4).
+///
+/// The decision itself lives in [`crate::spare_autoreplace::decide`]; this
+/// function reads the pool's opt-in flag and health, persists the two-pass
+/// counters and activation latches, calls the agent's replace route, and sends
+/// one alert per activation attempt.
+async fn evaluate_spare_autoreplace(state: &AppState, pools: &[Pool]) {
+    let Some(agent) = &state.agent else {
+        return;
+    };
+    for pool in pools {
+        let enabled = match agent.spare_autoreplace(&pool.name).await {
+            Ok(flag) => flag.enabled,
+            // An agent that predates the route (404) returns OFF; never guess
+            // ON, because activating a spare is destructive.
+            Err(_) => false,
+        };
+        let Ok(health) = agent.pool_health(&pool.name).await else {
+            continue;
+        };
+        let current = state.spare_autoreplace.state();
+        let (decision, next) = crate::spare_autoreplace::decide(&health, enabled, &current);
+        if next != current {
+            if let Err(e) = state.spare_autoreplace.set_state(next.clone()) {
+                tracing::warn!("could not persist spare auto-replace state: {e}");
+            }
+        }
+        let crate::spare_autoreplace::Decision::Activate { vdev, spare } = decision else {
+            continue;
+        };
+        let result = agent
+            .replace_pool_disk(&pool.name, &vdev.name, &spare.name, false)
+            .await;
+        let (ok, detail) = match &result {
+            Ok(()) => (true, String::new()),
+            Err(e) => (false, e.to_string()),
+        };
+        let attempted = crate::spare_autoreplace::record_attempt(
+            &next,
+            &vdev,
+            &spare.name,
+            ok,
+            detail.as_str(),
+        );
+        if let Err(e) = state.spare_autoreplace.set_state(attempted) {
+            tracing::warn!("could not persist spare auto-replace latch: {e}");
+        }
+        audit_spare_autoreplace(state, &pool.name, &vdev, &spare, ok, &detail).await;
+
+        let (event, severity) = (EVENT_DISK_FAILURE, SEVERITY_ERROR);
+        if ok {
+            send(
+                state,
+                event,
+                &format!(
+                    "ZFS pool {}: hot spare {} is replacing failed disk {}",
+                    pool.name, spare.name, vdev.name
+                ),
+                &format!(
+                    "Pool {} opted into sparing auto-activation. The FAULTED disk {} (vdev {}) was confirmed on two consecutive checks, and spare {} was consumed via `zpool replace`. A resilver is now running; monitor it with `zpool status {}`.",
+                    pool.name, vdev.name, vdev.vdev, spare.name, pool.name
+                ),
+                severity,
+            )
+            .await;
+        } else {
+            send(
+                state,
+                event,
+                &format!(
+                    "ZFS pool {}: could not activate hot spare {} for {}",
+                    pool.name, spare.name, vdev.name
+                ),
+                &format!(
+                    "Pool {} tried to replace the FAULTED disk {} with spare {} and the command failed: {}. It will not be retried automatically; replace the disk by hand.",
+                    pool.name, vdev.name, spare.name, detail
+                ),
+                SEVERITY_CRITICAL,
             )
             .await;
         }
