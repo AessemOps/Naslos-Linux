@@ -424,15 +424,17 @@ fn interval_seconds() -> u64 {
         .unwrap_or(900)
 }
 
-/// Run the scheduler forever (catch-up on the first tick, then on an interval).
+/// Run the scheduler forever: one catch-up tick at startup, then on an
+/// interval. The catch-up tick starts at most one test per disk (never a burst
+/// of every missed period), because a due check compares only the most recent
+/// occurrence with the last start.
 pub async fn run(state: Arc<AppState>) {
     let interval = std::time::Duration::from_secs(interval_seconds());
-    let mut ticker = tokio::time::interval(interval);
-    ticker.tick().await;
-    loop {
-        ticker.tick().await;
-        tick_once(&state, Utc::now()).await;
-    }
+    crate::schedule::run_catch_up_then_tick(interval, move |now| {
+        let state = state.clone();
+        async move { tick_once(&state, now).await }
+    })
+    .await
 }
 
 /// One scheduler tick. Public for the tests and the startup catch-up.
@@ -528,18 +530,14 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
             // A disk without SMART cannot run a test; skip quietly.
             continue;
         }
-        // Record the start *before* the agent call so a crash cannot start the
-        // same test twice from the same due occurrence.
+        // Record the pending test *before* the agent call so a crash cannot
+        // start the same test twice; `last_*_started` is only set on success so
+        // a transient start failure retries next tick rather than losing a week.
         let _ = state.smart_selftests.update(&disk.device, |entry| {
             entry.pending = Some(PendingTest {
                 kind: kind.to_string(),
                 started_at: now,
             });
-            if kind == "long" {
-                entry.last_long_started = Some(now);
-            } else {
-                entry.last_short_started = Some(now);
-            }
         });
         let parsed =
             crate::agent::SelfTestKind::parse(kind).unwrap_or(crate::agent::SelfTestKind::Short);
@@ -548,6 +546,13 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
             .await
         {
             Ok(result) if result.started => {
+                let _ = state.smart_selftests.update(&disk.device, |entry| {
+                    if kind == "long" {
+                        entry.last_long_started = Some(now);
+                    } else {
+                        entry.last_short_started = Some(now);
+                    }
+                });
                 tracing::info!("started {} SMART self-test on {}", kind, disk.device);
             }
             Ok(result) => {

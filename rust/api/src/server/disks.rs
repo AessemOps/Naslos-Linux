@@ -182,16 +182,19 @@ pub async fn disks_selftest_post(State(state): State<Arc<AppState>>, body: Body)
             kind: kind.as_str().to_string(),
             started_at: now,
         });
-        if kind == SelfTestKind::Long {
-            entry.last_long_started = Some(now);
-        } else {
-            entry.last_short_started = Some(now);
-        }
     });
 
     match agent.start_self_test(&req.device, kind, skip_standby).await {
         Ok(result) => {
-            if !result.started {
+            if result.started {
+                let _ = state.smart_selftests.update(&req.device, |entry| {
+                    if kind == SelfTestKind::Long {
+                        entry.last_long_started = Some(now);
+                    } else {
+                        entry.last_short_started = Some(now);
+                    }
+                });
+            } else {
                 let _ = state.smart_selftests.update(&req.device, |entry| {
                     entry.pending = None;
                 });
