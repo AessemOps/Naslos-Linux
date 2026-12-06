@@ -5,6 +5,7 @@
   import Button from '$lib/components/Button.svelte';
   import BackupIdentityCard from '$lib/components/backups/BackupIdentityCard.svelte';
   import BackupReceiverCard from '$lib/components/backups/BackupReceiverCard.svelte';
+  import BuddyReceiveSettings from '$lib/components/backups/BuddyReceiveSettings.svelte';
   import BackupRestoreCard from '$lib/components/backups/BackupRestoreCard.svelte';
   import BackupSchedulesCard from '$lib/components/backups/BackupSchedulesCard.svelte';
   import BackupSendCard from '$lib/components/backups/BackupSendCard.svelte';
@@ -310,6 +311,8 @@
     />
 
     <BackupRestoreCard />
+
+    <BuddyReceiveSettings on:changed={loadReceiver} />
 
     <BackupReceiverCard
       {receiver}

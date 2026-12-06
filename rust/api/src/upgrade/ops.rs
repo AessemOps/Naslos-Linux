@@ -89,6 +89,12 @@ pub async fn naslos(cli: &Cli, writer: &mut Writer) -> Result<String, String> {
         .await;
     let previous = helm_history_latest(cli).await.unwrap_or(0);
     let values = helm_current_values(cli).await?;
+    // Seed the API-owned settings before the new pack is applied. The release
+    // being upgraded *still* has the legacy `buddy.*` values; the new pack
+    // renders `buddy.enabled: false`, and the override rebuild below drops
+    // every buddy key, so seeding after the upgrade would lose a Helm-enabled
+    // receiver exactly on the path D1 exists for.
+    seed_node_settings(Path::new(&cli.state_dir), &values)?;
     let overrides = crate::upgrade::overrides::rebuild(&values)?;
     let overrides_path = Path::new(&cli.state_dir).join("upgrade-overrides.json");
     write_json(&overrides_path, &overrides)?;
@@ -601,6 +607,15 @@ async fn kubectl_apply(cli: &Cli, path: &Path) -> Result<(), String> {
     )
     .await
     .map(|_| ())
+}
+
+/// Copy the current release's Buddy values into the API-owned node-settings
+/// file when it does not exist yet. See `docs/installer-contract.md` §7.
+fn seed_node_settings(state_dir: &Path, values: &Value) -> Result<(), String> {
+    let path = state_dir.join("node-settings.json");
+    crate::node_settings::seed_from_helm_if_missing(path.to_str().unwrap_or_default(), values)
+        .map_err(|e| format!("seeding node settings from the current release: {e}"))
+        .map(|_| ())
 }
 
 async fn helm_current_values(cli: &Cli) -> Result<Value, String> {
@@ -1164,5 +1179,29 @@ mod tests {
         assert!(args.contains(&"--force-conflicts".to_string()), "{args:?}");
         assert!(args.contains(&"--reset-values".to_string()), "{args:?}");
         assert_eq!(args.first().map(String::as_str), Some("upgrade"));
+    }
+
+    #[test]
+    fn a_web_upgrade_seeds_receive_from_the_current_release_not_the_new_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let values = serde_json::json!({
+            "domain": "naslos.local",
+            "buddy": {"enabled": true, "receiveHostPath": "/var/mnt/tank/naslos-buddy"},
+        });
+        // The override rebuild drops buddy.*, so the new pack will render the
+        // installer profile (Buddy off).
+        let overrides = crate::upgrade::overrides::rebuild(&values).unwrap();
+        assert!(overrides.get("buddy").is_none());
+
+        seed_node_settings(dir.path(), &values).unwrap();
+        let store = crate::node_settings::Store::with_roots(
+            dir.path().join("node-settings.json").to_str().unwrap(),
+            "/var/mnt",
+            "/pools",
+        );
+        let buddy = store.buddy();
+        assert!(buddy.receive_enabled);
+        assert_eq!(buddy.receive_host_path, "/var/mnt/tank/naslos-buddy");
+        assert_eq!(buddy.receive_path, "/pools/tank/naslos-buddy");
     }
 }

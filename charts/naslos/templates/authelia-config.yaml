@@ -209,15 +209,16 @@ data:
           policy: bypass
           resources:
             - "^/api/health$"
-        {{- if .Values.buddy.enabled }}
         # The buddy peer API authenticates with the peers' own Ed25519 keys (a
         # peer cannot complete an interactive login), so it must not enter the
-        # login flow. Only present when the receiver is enabled (SEC-2026-F25).
+        # login flow. The receiver is always rendered and enabled at runtime
+        # from API-owned node settings (D1), so the bypass must always be
+        # present; the API answers 503 until a receive dataset is configured
+        # (SEC-2026-F25).
         - domain: {{ .Values.domain | quote }}
           policy: bypass
           resources:
             - "^/api/buddy/v1/"
-        {{- end }}
         {{- if .Values.mcp.available }}
         # The MCP endpoint authenticates with the operator's bearer tokens
         # (a programmatic client cannot complete an interactive 2FA login),

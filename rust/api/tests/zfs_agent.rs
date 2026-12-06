@@ -175,7 +175,8 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
-        buddy: None,
+        node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(
             naslos_api::server::buddy_schedules::ScheduleStore::new(""),
@@ -365,7 +366,8 @@ async fn no_agent_configured_is_502() {
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
-        buddy: None,
+        node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(
             naslos_api::server::buddy_schedules::ScheduleStore::new(""),
@@ -1162,7 +1164,8 @@ async fn zvols_without_an_agent_are_502() {
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
-        buddy: None,
+        node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(
             naslos_api::server::buddy_schedules::ScheduleStore::new(""),

@@ -54,6 +54,11 @@ pub struct ImportDocument {
     pub ddns_entries: Vec<DdnsRecord>,
     pub apps: Vec<AppRecord>,
     pub dataset_registry: Vec<DatasetRecord>,
+    /// API-owned node settings (D1). Accepted so an export round-trips; import
+    /// does not apply it because enabling Buddy receive needs live agent
+    /// validation and is done through `PUT /api/system/settings`.
+    #[serde(default)]
+    pub node_settings: Option<NodeSettingsRecord>,
     /// Present in a newer export and always `false`. Accepted so an export can
     /// round-trip; an importer MUST NOT rely on this to mean a full restore.
     #[serde(default)]
@@ -209,6 +214,22 @@ pub struct EnvRecord {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsRecord {
+    #[serde(default)]
+    pub buddy: NodeSettingsBuddyRecord,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsBuddyRecord {
+    #[serde(default)]
+    pub receive_enabled: bool,
+    #[serde(default)]
+    pub receive_dataset: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetRecord {
     pub name: String,
     pub host_path: String,
@@ -331,6 +352,7 @@ struct Plan {
     domains: Vec<DomainPlan>,
     datasets: Vec<DatasetPlan>,
     apps: Vec<SkipReport>,
+    node_settings: Option<SkipReport>,
     warnings: Vec<String>,
     structural_only: bool,
 }
@@ -507,6 +529,7 @@ async fn build_plan(state: &AppState, document: &ImportDocument) -> Result<Plan,
     let domains = plan_domains(document, state, &ddns, &mut errors);
     let datasets = plan_datasets(document, state, &mut errors).await;
     let apps = plan_apps(document, state, &mut errors);
+    let node_settings = plan_node_settings(document, state);
 
     let mut warnings = Vec::new();
     if document.base_domain != state.base_domain {
@@ -557,6 +580,7 @@ async fn build_plan(state: &AppState, document: &ImportDocument) -> Result<Plan,
         domains,
         datasets,
         apps,
+        node_settings,
         warnings,
         structural_only,
     })
@@ -1688,6 +1712,21 @@ fn plan_domains(
     plans
 }
 
+fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Option<SkipReport> {
+    let record = document.node_settings.as_ref()?;
+    let current = state.node_settings.buddy();
+    if record.buddy.receive_enabled == current.receive_enabled
+        && record.buddy.receive_dataset == current.receive_dataset
+    {
+        return None;
+    }
+    Some(SkipReport {
+        entry: "buddy".to_string(),
+        reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import (the agent validates the receive dataset)"
+            .to_string(),
+    })
+}
+
 async fn plan_datasets(
     document: &ImportDocument,
     state: &AppState,
@@ -2664,6 +2703,16 @@ fn build_report(plan: &Plan, schema_version: u32, dry_run: bool) -> ImportReport
                 .map(|entry| (entry.entry.as_str(), &entry.outcome)),
         ),
     );
+
+    let mut node_settings = SectionReport::default();
+    if let Some(skip) = &plan.node_settings {
+        node_settings.skipped.push(skip.clone());
+        node_settings.notes.push(
+            "node settings are API-owned and are not applied by config import; use PUT /api/system/settings to choose the Buddy receive dataset"
+                .to_string(),
+        );
+    }
+    sections.insert("nodeSettings".to_string(), node_settings);
 
     let mut apps = SectionReport::default();
     apps.skipped = plan.apps.clone();

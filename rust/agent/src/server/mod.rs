@@ -130,6 +130,9 @@ impl Server {
             )
             .route("/api/v1/system/disk", get(handlers::disk_usage))
             .route("/api/v1/disks/health", get(handlers::disks_health))
+            // Buddy Backup: validate a receive dataset and hand its root to the
+            // API user. Narrow and idempotent; it never creates or destroys.
+            .route("/api/v1/buddy/store", post(handlers::buddy_store_post))
             .route("/api/v1/datasets", get(handlers::datasets_all_get))
             .route(
                 "/api/v1/encryption/status/",

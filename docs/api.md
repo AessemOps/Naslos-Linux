@@ -521,7 +521,9 @@ migration snapshot, and datasets created after it are not removed.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/buddy/status` | Owner view: free space, peers, stored backups (503 when not configured) |
+| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Audited |
+| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset. The agent validates it (exists, mounted, unencrypted) and the API writes only under that dataset; a registered app dataset or a share path is refused with `409` naming the owner. The candidate mountpoint is reserved in the dataset registry before the agent chowns it, so a concurrent registration cannot land on it (released on failure). Audited |
+| GET | `/api/buddy/status` | Owner view: free space, peers, stored backups (503 until a receive dataset is configured) |
 | GET, POST, DELETE | `/api/buddy/peers` | List / authorize / revoke peer keys (authenticated session required) |
 | GET, POST | `/api/buddy/identity` | This instance's public key / create it (`replace` to overwrite) |
 | POST | `/api/buddy/send` | Back a dataset up: `202 {"jobId","status":"started"}` immediately; the send runs under a server-owned context |
@@ -734,12 +736,15 @@ value. All routes are admin-only (owner router).
   "datasetRegistry": [
     { "name": "media", "hostPath": "/var/mnt/tank/media", "shared": false,
       "warningAcknowledged": false }
-  ]
+  ],
+  "nodeSettings": {
+    "buddy": { "receiveEnabled": true, "receiveDataset": "tank/naslos-buddy" }
+  }
 }
 ```
 
-All sections are arrays (never `null`), including when the subsystem is
-unavailable. Runtime state is not exported: `lastRun`/`lastResult`/`lastError`/
+Every list section is an array (never `null`), including when the subsystem is
+unavailable; `nodeSettings` is the one object section. Runtime state is not exported: `lastRun`/`lastResult`/`lastError`/
 `nextRun`, per-receiver and per-destination results, cloud credential flags,
 `conditionalCreate` and server-owned timestamps are omitted. Cloud destinations
 are exported without credentials or the Secret name, and a created destination
@@ -1000,7 +1005,11 @@ rule, client configuration).
 | `NASLOS_NAMESPACE` | — | Namespace injected by the Helm chart |
 | `KUBECONFIG` | — | Path to kubeconfig (default: in-cluster) |
 | `BUDDY_NAME` | `naslos` | Name this instance reports to backup peers |
-| `BUDDY_RECEIVE_PATH` | unset | Dataset (mounted read-write) that stores received sealed chunks. **Unset disables the receiver** (the chart sets it when `buddy.enabled=true`). The VM profile sets `receiveHostPath: /var/mnt/test/naslos-buddy`, so chunks land on their own dataset (AUDIT-H2 / SEC-2026-C10) |
+| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1). Buddy receive enablement/dataset live here and survive a web upgrade |
+| `NASLOS_BUDDY_POOL_HOST_ROOT` | `/var/mnt` | Host path of the ZFS pools root. A receive dataset must be a child of it |
+| `NASLOS_BUDDY_MOUNT_ROOT` | `/pools` | In-pod mount of that root (fixed read-write hostPath, `HostToContainer`); the API maps a validated dataset's mountpoint here and enforces the subpath. The pod also carries group 10000, so this mount can write every share dataset (accepted residual; docs/buddy-backup.md) |
+| `NASLOS_BUDDY_SEED_ENABLED` | `false` | Migration seed only: read on first start when `node-settings.json` does not exist, then ignored. A web upgrade seeds from the current release instead |
+| `NASLOS_BUDDY_SEED_RECEIVE_HOST_PATH` | unset | Migration seed only: the legacy `buddy.receiveHostPath`, used once to seed the settings file. The dataset name is resolved through the agent, not path arithmetic |
 | `BUDDY_PEERS` | `/var/lib/naslos/buddy-peers.json` | Authorized-keys registry for backup peers |
 | `BUDDY_ENROLL_TOKEN` | — | One-time token that lets a peer authorize its own key (from the `naslos-buddy` Secret) |
 | `PROXY_SHARED_SECRET` | — | **Required.** Shared secret Traefik's `proxy-identity` middleware injects; the API refuses to start without it (from the `naslos-proxy` Secret, key `secret`). There is no opt-out |

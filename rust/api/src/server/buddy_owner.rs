@@ -26,7 +26,7 @@ fn bad_request(msg: &str) -> Response {
 
 /// `GET /api/buddy/status`
 pub async fn status(State(state): State<Arc<AppState>>) -> Response {
-    let Some(receiver) = state.buddy.as_ref() else {
+    let Some(receiver) = state.buddy.current() else {
         return unavailable();
     };
     let free = match receiver.store.free_space() {
@@ -66,7 +66,7 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
 
 /// `GET|POST|DELETE /api/buddy/peers`
 pub async fn peers_get(State(state): State<Arc<AppState>>) -> Response {
-    let Some(receiver) = state.buddy.as_ref() else {
+    let Some(receiver) = state.buddy.current() else {
         return unavailable();
     };
     json(
@@ -116,7 +116,7 @@ fn apply_peer_request(prev: Option<&Peer>, req: &PeerRequest) -> Peer {
 }
 
 pub async fn peers_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
-    let Some(receiver) = state.buddy.as_ref() else {
+    let Some(receiver) = state.buddy.current() else {
         return unavailable();
     };
     let req: PeerRequest = match super::zfs::read_json(body).await {
@@ -140,7 +140,7 @@ pub async fn peers_delete(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(receiver) = state.buddy.as_ref() else {
+    let Some(receiver) = state.buddy.current() else {
         return unavailable();
     };
     let name = query.get("name").cloned().unwrap_or_default();

@@ -48,7 +48,8 @@ Operators can register specific datasets instead of exposing `/var/mnt`:
 - `GET/POST /api/datasets/registry`, `DELETE /api/datasets/registry/{name}`.
 - A record is `{name, hostPath, shared, warningAcknowledged}`. The API checks
   that the path is an absolute, normalized ZFS mountpoint below `/var/mnt` and
-  does not overlap `buddy.receiveHostPath`; `name` is a DNS-1123 label.
+  does not overlap the Buddy receive path recorded in the API-owned node
+  settings (`PUT /api/system/settings`); `name` is a DNS-1123 label.
 - Marking a record `shared` requires `warningAcknowledged:true` and the UI shows
   a red warning plus a separate checkbox. The registry page lists every record
   and its private/shared state.
@@ -227,10 +228,10 @@ directly, so the new claim sees the same data.
 1. **Move the Buddy receive store out of the shared root.** On the VM the store
    is `test/naslos-buddy` under `/var/mnt`. The cleanest migration is to change
    that ZFS dataset's mountpoint to a directory outside the exposed root
-   (e.g. `/var/lib/naslos-buddy`) and update
-   `charts/naslos/values-vm.yaml:buddy.receiveHostPath`; the dataset and its
-   chains move with the mount, so no copy is needed. Do this in a maintenance
-   window with a pre-test snapshot, then verify `buddyctl list`.
+   (e.g. `/var/lib/naslos-buddy`) and choose it again in System → Backups →
+   Receive settings (or `PUT /api/system/settings`); the dataset and its chains
+   move with the mount, so no copy is needed. Do this in a maintenance window
+   with a pre-test snapshot, then verify `buddyctl list`.
 2. **Add the catalog `datasets` schema** (name, hostPath under an allowlisted
    root, mountPath, readOnly) and have the API reject paths outside
    `/var/mnt/<pool>/...` and any path under `buddy.receiveHostPath`.
@@ -278,7 +279,11 @@ copy. Rolling back is the reverse `zfs set mountpoint` plus the previous values.
   deliberately opt into the legacy claim still get the chart guards: an
   obviously unsafe `apps.datasets.hostPath` (`/`, `/var`, `/etc`, `/home`,
   `/root`) is rejected, and a `buddy.receiveHostPath` inside the exposed root
-  requires `apps.datasets.allowBuddyStore=true` explicitly.
+  requires `apps.datasets.allowBuddyStore=true` explicitly (the guard reads the
+  chart seed value). The API-owned store enforces the same isolation at run
+  time in both directions: choosing a receive dataset refuses a registered app
+  dataset or a share path (`409`, naming the owner), and registering a dataset
+  refuses one that overlaps the live receive mount.
 - Helm cannot create Traefik/cert-manager/RBAC objects, and the app Jobs/UI
   require explicit install confirmation (including a separate privileged
   confirmation).

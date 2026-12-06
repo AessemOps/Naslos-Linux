@@ -141,6 +141,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("DELETE", "/api/ddns/{id}", ADMIN),
     // System.
     route!("GET", "/api/system/version", ADMIN),
+    route!("GET", "/api/system/settings", ADMIN),
+    route!("PUT", "/api/system/settings", ADMIN),
     route!("GET", "/api/system/config/export", ADMIN),
     route!("POST", "/api/system/config/import", ADMIN),
     route!("GET", "/api/system/updates", ADMIN),
