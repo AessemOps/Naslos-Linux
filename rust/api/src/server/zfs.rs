@@ -3321,33 +3321,36 @@ mod tests {
         assert!(!state.shares.lock().unwrap().needs_apply());
     }
 
-    #[tokio::test]
-    async fn concurrent_retry_triggers_start_at_most_one_chain() {
-        // N triggers fire *concurrently* (join_all over spawned tasks, each
-        // released by a barrier) so the test exercises the compare-and-swap
-        // rather than a sequential check-then-set: exactly one may claim the
-        // slot and the rest only mark it dirty (FR-ENC-09).
+    #[test]
+    fn concurrent_retry_triggers_start_at_most_one_chain() {
+        // The triggers must race on *real* threads, not a current-thread
+        // runtime: `try_start_consumer_retry` has no await, so spawned tasks on
+        // a single-thread runtime would run one after another and a racy
+        // check-then-set would also claim exactly once. A `std::sync::Barrier`
+        // over OS threads releases them together, so only the compare-and-swap
+        // can keep the claim to one (FR-ENC-09).
         use std::sync::atomic::Ordering;
-        use std::sync::Arc;
+        use std::sync::{Arc, Barrier};
         let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let barrier = Arc::new(tokio::sync::Barrier::new(16));
-        let mut tasks = Vec::new();
+        let barrier = Arc::new(Barrier::new(16));
+        let mut handles = Vec::new();
         for _ in 0..16 {
             let running = running.clone();
             let dirty = dirty.clone();
             let barrier = barrier.clone();
-            tasks.push(tokio::spawn(async move {
+            handles.push(std::thread::spawn(move || {
                 // Line every trigger up so they race the CAS together.
-                barrier.wait().await;
+                barrier.wait();
                 try_start_consumer_retry(&running, &dirty)
             }));
         }
-        let outcomes = futures::future::join_all(tasks).await;
-        let claimed = outcomes
-            .into_iter()
-            .filter(|result| matches!(result, Ok(true)))
-            .count();
+        let mut claimed = 0usize;
+        for handle in handles {
+            if handle.join().expect("trigger thread panicked") {
+                claimed += 1;
+            }
+        }
         assert_eq!(claimed, 1, "exactly one concurrent trigger owns the slot");
         assert!(running.load(Ordering::SeqCst));
         assert!(dirty.load(Ordering::SeqCst));
