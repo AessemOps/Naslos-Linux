@@ -178,10 +178,15 @@ pub struct Manager {
     /// Monotonic counter folded into each rendered revision, so two applies
     /// rendered in the same millisecond still order deterministically.
     apply_seq: u64,
-    /// The mountpoints of the encrypted datasets from the last successful
-    /// dataset read. Encryption is a create-time property, so this set cannot
-    /// go stale in the unsafe direction (a plain path never becomes encrypted);
-    /// it is the basis for the fail-closed withdrawal when a later read fails.
+    /// The mountpoints of the encrypted datasets seen across successful dataset
+    /// reads. Encryption is a create-time property, so a path that was ever
+    /// under an encrypted dataset cannot have become plain; this is the
+    /// fail-closed basis for a withdrawal when a later read fails. The set is
+    /// *unioned* with each new read rather than replaced, so a read that omits
+    /// a dataset (an unimported pool, a dataset created since the last listing)
+    /// cannot erase the basis. An entry is pruned only when a successful read
+    /// shows the dataset still exists and is unencrypted, or the dataset is
+    /// gone from the read and no share references it.
     /// `None` means no successful read has ever happened (cold start), so every
     /// share's lock state is unknown.
     encrypted_mountpoints: Option<Vec<String>>,
@@ -448,22 +453,50 @@ impl Manager {
             })
     }
 
-    /// Record the encrypted dataset mountpoints from a successful read and mark
-    /// the locked flags dirty, so the next tick re-applies the config until the
-    /// node acknowledges it (FR-ENC-09). Encryption is a create-time property,
-    /// so this set is the durable basis for a fail-closed withdrawal when a
-    /// later read fails.
+    /// Record the encrypted dataset mountpoints from a successful read into the
+    /// durable fail-closed basis (FR-ENC-09). This does not touch the locked
+    /// flags or the pending-apply flag: the caller runs [`apply_locked_state`]
+    /// separately.
     ///
-    /// The set is replaced on every read: the agent lists every dataset, so the
-    /// new list is complete and cannot under-report an encrypted path.
+    /// The set is unioned, not replaced: encryption is create-time, so a path
+    /// that was ever under an encrypted dataset stays in the basis even when a
+    /// later read omits that dataset (an unimported pool, a dataset created
+    /// since the last listing). An entry is dropped only when the read proves it
+    /// can be: the dataset is still there and reports `off`, or it is absent
+    /// from the read and no current share references it.
     pub fn record_dataset_snapshot(&mut self, datasets: &[crate::agent::Dataset]) {
-        self.encrypted_mountpoints = Some(
-            datasets
+        let mut present: HashMap<String, bool> = HashMap::new();
+        for dataset in datasets {
+            if let Some(mountpoint) = crate::dataset_encryption::dataset_mountpoint(dataset) {
+                let mountpoint = clean_path(&mountpoint);
+                present.insert(
+                    mountpoint,
+                    crate::dataset_encryption::dataset_is_encrypted(dataset),
+                );
+            }
+        }
+
+        let share_paths: Vec<String> = self
+            .shares
+            .values()
+            .map(|share| clean_path(&share.path))
+            .collect();
+        let mut remembered: Vec<String> = self.encrypted_mountpoints.take().unwrap_or_default();
+        remembered.retain(|mountpoint| match present.get(mountpoint) {
+            Some(is_encrypted) => *is_encrypted,
+            None => share_paths
                 .iter()
-                .filter(|d| crate::dataset_encryption::dataset_is_encrypted(d))
-                .filter_map(crate::dataset_encryption::dataset_mountpoint)
-                .collect(),
-        );
+                .any(|path| *path == *mountpoint || path.starts_with(&format!("{mountpoint}/"))),
+        });
+
+        for (mountpoint, is_encrypted) in present {
+            if is_encrypted && !remembered.contains(&mountpoint) {
+                remembered.push(mountpoint);
+            }
+        }
+        remembered.sort();
+        remembered.dedup();
+        self.encrypted_mountpoints = Some(remembered);
     }
 
     /// Fail closed when the encryption state cannot be read (FR-ENC-09).
@@ -1446,6 +1479,112 @@ mod tests {
         let locked = m.withdraw_on_unknown_lock_state();
         assert_eq!(locked, vec!["enc".to_string(), "plain".to_string()]);
         assert_eq!(m.render_config_bundle().share_count, 0);
+    }
+
+    #[test]
+    fn a_read_that_omits_a_dataset_keeps_the_fail_closed_basis() {
+        // The remembered encrypted set must be a union, not a replacement: a
+        // read that omits the encrypted dataset (an unimported pool, a dataset
+        // created since the last listing) must not erase the basis, or a later
+        // read failure would serve the share.
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "enc".into(),
+            path: "/var/mnt/tank/enc".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        let encrypted = vec![crate::agent::Dataset {
+            name: "tank/enc".into(),
+            mountpoint: "/var/mnt/tank/enc".into(),
+            encryption: "aes-256-gcm".into(),
+            keystatus: "available".into(),
+            encryption_root: "tank/enc".into(),
+            ..Default::default()
+        }];
+        m.record_dataset_snapshot(&encrypted);
+
+        // A later read omits the encrypted dataset entirely (its pool is not
+        // imported). The basis must survive, so a read failure still withdraws.
+        m.record_dataset_snapshot(&[]);
+        let locked = m.withdraw_on_unknown_lock_state();
+        assert_eq!(locked, vec!["enc".to_string()]);
+        assert!(m.get("enc").unwrap().locked);
+
+        // A read that still lists the dataset as encrypted keeps it too.
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "enc".into(),
+            path: "/var/mnt/tank/enc".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        m.record_dataset_snapshot(&encrypted);
+        m.record_dataset_snapshot(&encrypted);
+        assert!(m
+            .withdraw_on_unknown_lock_state()
+            .contains(&"enc".to_string()));
+    }
+
+    #[test]
+    fn a_read_prunes_a_remembered_dataset_only_when_it_proves_it_plain_or_gone() {
+        // An entry leaves the basis when the read shows the dataset still exists
+        // and is unencrypted, or the dataset is gone and no share references it.
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "enc".into(),
+            path: "/var/mnt/tank/enc".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        m.create(&CreateShareRequest {
+            name: "unrelated".into(),
+            path: "/var/mnt/tank/plain".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        let encrypted = vec![
+            crate::agent::Dataset {
+                name: "tank/enc".into(),
+                mountpoint: "/var/mnt/tank/enc".into(),
+                encryption: "aes-256-gcm".into(),
+                keystatus: "available".into(),
+                encryption_root: "tank/enc".into(),
+                ..Default::default()
+            },
+            plain_dataset("tank/plain", "/var/mnt/tank/plain"),
+        ];
+        m.record_dataset_snapshot(&encrypted);
+        // Now the dataset exists but reports encryption off: prune it.
+        let plain = vec![
+            plain_dataset("tank/enc", "/var/mnt/tank/enc"),
+            plain_dataset("tank/plain", "/var/mnt/tank/plain"),
+        ];
+        m.record_dataset_snapshot(&plain);
+        // The share is under `tank/enc`, now proven plain, so a read failure
+        // leaves it serving.
+        assert!(m.withdraw_on_unknown_lock_state().is_empty());
+        assert!(!m.get("enc").unwrap().locked);
+
+        // Re-remember it, then omit it from a read with no referencing share:
+        // the entry is pruned because nothing depends on it.
+        let mut m = Manager::new("", "/var/mnt");
+        m.create(&CreateShareRequest {
+            name: "plain".into(),
+            path: "/var/mnt/tank/plain".into(),
+            protocol: Protocol::Smb,
+            ..Default::default()
+        })
+        .unwrap();
+        m.record_dataset_snapshot(&encrypted);
+        m.record_dataset_snapshot(&[plain_dataset("tank/plain", "/var/mnt/tank/plain")]);
+        // `tank/enc` is gone and unreferenced, `tank/plain` is plain; a read
+        // failure withdraws nothing.
+        assert!(m.withdraw_on_unknown_lock_state().is_empty());
     }
 
     #[test]
