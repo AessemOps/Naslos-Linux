@@ -114,6 +114,10 @@ pub struct DrSettings {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub last_targets: BTreeMap<String, String>,
+    /// Whether the last run was user-triggered ("Back up now"). A manual run is
+    /// audited as manual and excluded from the scheduled-failure hysteresis.
+    #[serde(default, rename = "lastManual")]
+    pub last_manual: bool,
     #[serde(default, rename = "nextRun", skip_serializing_if = "Option::is_none")]
     pub next_run: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -132,6 +136,7 @@ impl Default for DrSettings {
             last_result: String::new(),
             last_error: String::new(),
             last_targets: BTreeMap::new(),
+            last_manual: false,
             next_run: None,
         }
     }
@@ -494,10 +499,15 @@ impl Store {
         candidate.dr.run_at = run_at;
         candidate.dr.keep = update.keep;
         if schedule_changed {
-            // A recorded run's slot may no longer match the new cadence; clear
-            // it so the next tick recomputes from `is_due` rather than waiting
-            // for a stale (possibly week-away) slot.
-            candidate.dr.next_run = None;
+            // Recompute the next slot from the new schedule immediately (so the
+            // UI shows a Next run and the schedule takes effect at once). A run
+            // already in flight cannot clobber this: `record_dr_run` derives its
+            // next slot from the stored cadence under the same lock.
+            candidate.dr.next_run = Some(crate::schedule::next_run(
+                candidate.dr.cadence,
+                &candidate.dr.run_at,
+                chrono::Utc::now(),
+            ));
         }
         self.save_locked(&candidate)?;
         *current = candidate;
@@ -510,7 +520,7 @@ impl Store {
         at: chrono::DateTime<chrono::Utc>,
         targets: BTreeMap<String, String>,
         error: &str,
-        next: chrono::DateTime<chrono::Utc>,
+        manual: bool,
     ) -> Result<(), String> {
         self.require_loaded()?;
         let failed = targets.values().any(|v| v != "ok");
@@ -518,7 +528,14 @@ impl Store {
         let mut candidate = current.clone();
         candidate.version = SCHEMA_VERSION;
         candidate.dr.last_run = Some(at);
-        candidate.dr.next_run = Some(next);
+        // Derive the next slot from the *stored* cadence, so a schedule change
+        // that landed while this run was in flight is honoured rather than the
+        // old cadence's slot being restored.
+        candidate.dr.next_run = Some(crate::schedule::next_run(
+            candidate.dr.cadence,
+            &candidate.dr.run_at,
+            at,
+        ));
         candidate.dr.last_result = if failed { "failed" } else { "ok" }.to_string();
         candidate.dr.last_error = if failed {
             error.to_string()
@@ -526,6 +543,7 @@ impl Store {
             String::new()
         };
         candidate.dr.last_targets = targets;
+        candidate.dr.last_manual = manual;
         self.save_locked(&candidate)?;
         *current = candidate;
         Ok(())
@@ -1013,19 +1031,26 @@ mod tests {
                 at,
                 BTreeMap::from([("cloud:d1".to_string(), "ok".to_string())]),
                 "",
-                at + chrono::Duration::days(1),
+                false,
             )
             .unwrap();
         store.set_dr_acknowledged("buddy-kek", true).unwrap();
-        let recorded_next = store.dr().next_run;
+        // The recorded next slot is derived from the stored (daily) schedule.
+        let recorded_next = store.dr().next_run.unwrap();
+        assert!(recorded_next > at);
+        assert_eq!(
+            recorded_next.format("%H:%M").to_string(),
+            "03:30",
+            "the next slot comes from the stored cadence"
+        );
 
-        // The client sends a stale snapshot (its next_run is old/empty) with a
-        // changed cadence. The merge must keep the run state, update the
-        // schedule, and clear next_run so the new schedule takes effect.
+        // The client sends a stale snapshot (its last/next run values are old)
+        // with a changed cadence. The merge must keep the run state, update the
+        // schedule, and recompute a fresh next slot for the new schedule.
         let mut update = store.dr();
         update.cadence = crate::schedule::Cadence::Hourly;
         update.run_at = String::new();
-        update.next_run = None; // stale
+        update.next_run = Some(at - chrono::Duration::days(9)); // stale
         update.last_result = String::new(); // stale, must be ignored
         store.update_dr(update).unwrap();
 
@@ -1033,14 +1058,92 @@ mod tests {
         assert_eq!(dr.cadence, crate::schedule::Cadence::Hourly);
         assert_eq!(dr.last_run, Some(at), "run state survives the update");
         assert_eq!(dr.last_result, "ok", "run result survives the update");
-        assert_eq!(
-            dr.next_run, None,
-            "a schedule change clears the stale next-run slot"
+        // The stale slot is replaced by a fresh one computed for the new
+        // schedule, so the hourly cadence takes effect immediately.
+        let recomputed = dr.next_run.expect("a schedule change computes a next slot");
+        assert!(recomputed > at);
+        assert!(
+            recomputed <= at + chrono::Duration::hours(1),
+            "the new hourly slot is at most an hour out, got {recomputed}"
         );
-        assert_eq!(recorded_next, Some(at + chrono::Duration::days(1)));
         assert!(
             dr.acknowledged.contains_key("buddy-kek"),
             "acknowledgements survive the update"
+        );
+    }
+
+    #[test]
+    fn manual_runs_are_marked_and_a_later_scheduled_run_clears_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        store
+            .update_dr(DrSettings {
+                enabled: true,
+                buddy_receivers: vec!["https://peer.example".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let at = chrono::Utc::now();
+        store
+            .record_dr_run(
+                at,
+                BTreeMap::from([(
+                    "buddy:https://peer.example".to_string(),
+                    "failed".to_string(),
+                )]),
+                "boom",
+                true,
+            )
+            .unwrap();
+        assert!(store.dr().last_manual, "a manual run is marked as such");
+        assert_eq!(store.dr().last_result, "failed");
+        // A later scheduled run clears the flag.
+        store
+            .record_dr_run(
+                at + chrono::Duration::hours(1),
+                BTreeMap::from([("buddy:https://peer.example".to_string(), "ok".to_string())]),
+                "",
+                false,
+            )
+            .unwrap();
+        assert!(!store.dr().last_manual);
+        assert_eq!(store.dr().last_result, "ok");
+    }
+
+    #[test]
+    fn a_run_completion_cannot_restore_an_old_cadences_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        store
+            .update_dr(DrSettings {
+                enabled: true,
+                buddy_receivers: vec!["https://peer.example".into()],
+                cadence: crate::schedule::Cadence::Weekly,
+                run_at: "Mon 03:30".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Simulate a scheduled run that started under the weekly schedule but
+        // completes after the cadence changed to hourly.
+        let at = chrono::Utc::now();
+        let mut update = store.dr();
+        update.cadence = crate::schedule::Cadence::Hourly;
+        update.run_at = String::new();
+        store.update_dr(update).unwrap();
+        // The in-flight run's completion derives next_run from the *stored*
+        // hourly cadence, so it cannot reinstate the weekly slot.
+        store
+            .record_dr_run(
+                at,
+                BTreeMap::from([("buddy:https://peer.example".to_string(), "ok".to_string())]),
+                "",
+                false,
+            )
+            .unwrap();
+        let next = store.dr().next_run.expect("next slot");
+        assert!(
+            next <= at + chrono::Duration::hours(1) + chrono::Duration::seconds(1),
+            "next slot follows the stored hourly cadence, got {next}"
         );
     }
 

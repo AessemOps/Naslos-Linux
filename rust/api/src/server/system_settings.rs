@@ -123,6 +123,7 @@ fn settings_document(state: &AppState) -> serde_json::Value {
             "lastResult": dr.last_result,
             "lastError": dr.last_error,
             "lastTargets": dr.last_targets,
+            "lastManual": dr.last_manual,
             "nextRun": dr.next_run,
             "escrow": escrow,
             "warnings": crate::dr::warnings(state, &dr),

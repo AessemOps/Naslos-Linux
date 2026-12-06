@@ -1123,6 +1123,18 @@ mod tests {
             !value["dr"]["warnings"].as_array().unwrap().is_empty(),
             "a dangling destination must surface as a warning"
         );
+
+        // Enabling with a dangling destination is a 400 (round 2 item 1): a
+        // schedule must not be savable in a state where every run fails.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"dr":{"enabled":true,"cloudDestinations":["gone"],"buddyReceivers":[],"cadence":"daily","runAt":"03:30","keep":4}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

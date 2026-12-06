@@ -3275,16 +3275,25 @@ follow-up.
   at least one target and every named cloud destination **before** persisting
   anything or reading a Secret, so a rejected request changes nothing; a
   disabled section MUST save with no targets and MUST accept a destination that
-  was deleted (surfaced as a warning, not a save blocker, so it can be cleared).
-  A manual "Back up now" MUST run every target regardless of the schedule slot
-  (a disabled schedule is a clear `409`), reporting the real per-target result
-  so a failed run can be retried. A scheduled run whose run-state write fails
-  MUST back off rather than re-running every target on the next tick. The
-  run MUST retain `keep` copies per target by whole lineages, record the last
-  run status and per-target outcome, and audit every run. Only the health
-  watcher raises the existing `backup_failure` alert event, and only after a
-  consecutive-failure hysteresis threshold, re-arming on the next success; the
-  scheduler MUST NOT send a duplicate alert. A restore path
+  was deleted (surfaced as a warning, not a save blocker, so it can be cleared),
+  but an **enabled** section MUST refuse a target or cloud destination that does
+  not exist so a schedule cannot be saved where every run fails. A manual
+  "Back up now" MUST run every target regardless of the schedule slot (a
+  disabled schedule is a clear `409`), reporting the real per-target result so a
+  failed run can be retried; runs MUST be serialized so a manual run while one
+  is in flight is refused rather than racing the destination's sequence write.
+  A manual run MUST be audited as manual and MUST NOT advance the
+  scheduled-failure hysteresis. A scheduled run whose run-state write fails MUST
+  back off rather than re-running every target on the next tick, and a failed
+  run whose state cannot be recorded MUST still raise one alert (latching the
+  alert state) so it is never silent. The run MUST retain `keep` copies per
+  target by whole lineages, record the last run status and per-target outcome
+  (with `nextRun` derived from the stored cadence so a schedule change during an
+  in-flight run cannot restore the old slot), and audit every run. Only the
+  health watcher raises the existing `backup_failure` alert event for scheduled
+  failures, and only after a consecutive-failure hysteresis threshold, re-arming
+  on the next success; the scheduler MUST NOT send a duplicate alert. A restore
+  path
   MUST list the remote config backups, fetch and unseal one with the node
   identity/KEK, and feed it into the existing config import dry-run/apply flow
   (`POST /api/system/dr/restore`; apply requires `confirm: "apply"`). The
@@ -3305,6 +3314,12 @@ follow-up.
   `dr::tests::a_disabled_section_accepts_no_targets_and_a_dangling_destination`,
   `dr::tests::a_failed_record_backs_off_and_a_success_clears_it`,
   `dr::tests::a_changed_schedule_is_due_again_immediately`,
+  `dr::tests::the_restore_client_uses_the_shared_sequence_dir_so_withholding_is_caught`,
+  `dr::tests::only_one_run_may_hold_the_lock`,
+  `dr::tests::an_unrecordable_failure_alerts_once`,
+  `node_settings::tests::manual_runs_are_marked_and_a_later_scheduled_run_clears_the_flag`,
+  `node_settings::tests::a_run_completion_cannot_restore_an_old_cadences_slot`,
+  `health_watch::tests::a_manual_failure_does_not_count_as_a_scheduled_failure`,
   `alert_policy::tests::config_backup_alerts_only_after_the_threshold_and_rearms_on_success`,
   `node_settings::tests::the_dr_export_omits_runtime_state_and_acknowledgements`,
   `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,

@@ -466,6 +466,13 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
     }
 }
 
+/// Whether the recorded last run is a *scheduled* failure that should advance
+/// the consecutive-failure hysteresis. A manual run never counts, so a user
+/// retry cannot impersonate a scheduled failure (FR-CFG-08).
+fn scheduled_backup_failed(dr: &crate::node_settings::DrSettings) -> bool {
+    dr.last_result == "failed" && !dr.last_manual
+}
+
 /// Evaluate the scheduled config backup latch (FR-CFG-08). A run's outcome is
 /// recorded in the node settings by the DR scheduler; this reads the last run
 /// and raises one alert after the hysteresis threshold, so a single transient
@@ -475,7 +482,10 @@ async fn evaluate_config_backup(state: &AppState) {
     if !dr.enabled || dr.last_run.is_none() {
         return;
     }
-    let failed = dr.last_result == "failed";
+    // A manual "Back up now" is audited as manual and does not count toward the
+    // scheduled failure hysteresis: a user retrying once must not trip the
+    // "scheduled backup failed N times" alert. Only scheduled runs feed it.
+    let failed = scheduled_backup_failed(&dr);
     let previous = state.alert_policy.fired().config_backup;
     let step = config_backup_step(
         failed,
@@ -665,6 +675,27 @@ mod tests {
             quota_bytes: quota,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_manual_failure_does_not_count_as_a_scheduled_failure() {
+        let mut dr = crate::node_settings::DrSettings {
+            enabled: true,
+            last_result: "failed".to_string(),
+            last_manual: true,
+            ..Default::default()
+        };
+        assert!(
+            !super::scheduled_backup_failed(&dr),
+            "a manual failure must not advance the scheduled hysteresis"
+        );
+        dr.last_manual = false;
+        assert!(
+            super::scheduled_backup_failed(&dr),
+            "a scheduled failure counts"
+        );
+        dr.last_result = "ok".to_string();
+        assert!(!super::scheduled_backup_failed(&dr));
     }
 
     #[test]

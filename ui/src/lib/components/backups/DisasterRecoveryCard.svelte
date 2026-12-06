@@ -420,7 +420,20 @@
           </ul>
           {#if restoreError}<p role="alert" class="text-xs text-red-300">{restoreError}</p>{/if}
           {#if restoreReport}
-            <p class="mt-2 text-xs" class:text-red-300={restoreReport.partial} class:text-green-300={!restoreReport.partial}>
+            {@const tone = restoreReport.dryRun
+              ? 'neutral'
+              : restoreReport.partial
+                ? 'error'
+                : restoreReport.applied
+                  ? 'ok'
+                  : 'warn'}
+            <p
+              class="mt-2 text-xs"
+              class:text-green-300={tone === 'ok'}
+              class:text-red-300={tone === 'error'}
+              class:text-amber-300={tone === 'warn'}
+              class:text-gray-400={tone === 'neutral'}
+            >
               {restoreReport.dryRun
                 ? 'Dry run complete'
                 : restoreReport.partial

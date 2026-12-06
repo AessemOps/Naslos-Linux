@@ -97,6 +97,16 @@ fn clear_record_backoff() {
     *record_backoff().lock().unwrap() = None;
 }
 
+/// Serializes DR runs so two overlapping runs (a manual "Back up now" during a
+/// scheduled tick) cannot race the per-destination sequence read-modify-write
+/// and publish two chains at one sequence. `try_lock` makes an overlapping
+/// manual request a clean 409 instead of queuing.
+static RUN_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn run_lock() -> &'static tokio::sync::Mutex<()> {
+    RUN_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// One target of a run: a cloud destination id or a Buddy receiver URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -162,7 +172,7 @@ pub fn is_due(dr: &DrSettings, now: DateTime<Utc>) -> bool {
 /// required only when the schedule is enabled (FR-CFG-08 scopes it to
 /// enabling), so a fresh node can save an empty disabled section and a section
 /// whose cloud destination was deleted can still be disabled or cleared.
-pub fn validate_settings(_state: &AppState, dr: &DrSettings) -> Result<(), String> {
+pub fn validate_settings(state: &AppState, dr: &DrSettings) -> Result<(), String> {
     crate::schedule::parse_run_at(dr.cadence, &dr.run_at)?;
     if dr.keep < 1 {
         return Err("keep must be at least 1".to_string());
@@ -171,9 +181,19 @@ pub fn validate_settings(_state: &AppState, dr: &DrSettings) -> Result<(), Strin
         return Err("keep must be at most 100".to_string());
     }
     if dr.enabled {
-        // Buddy receiver URLs are shape-checked even when the schedule is off,
-        // but an empty target list is only an error once enabled.
-        parse_targets(dr)?;
+        // An enabled schedule needs at least one target and every named cloud
+        // destination to exist, so it cannot be saved in a state where every
+        // run must fail (FR-CFG-08).
+        let targets = parse_targets(dr)?;
+        let cloud = state.cloud.as_ref();
+        for target in &targets {
+            if let Target::Cloud(id) = target {
+                match cloud {
+                    Some(cloud) if cloud.destinations.get(id).is_some() => {}
+                    _ => return Err(format!("cloud destination {id} does not exist")),
+                }
+            }
+        }
     } else {
         // Still reject a malformed URL so a typo cannot be saved silently.
         for url in &dr.buddy_receivers {
@@ -200,7 +220,7 @@ pub fn warnings(state: &AppState, dr: &DrSettings) -> Vec<String> {
         match cloud {
             Some(cloud) if cloud.destinations.get(id).is_some() => {}
             _ => out.push(format!(
-                "cloud destination {id:?} no longer exists; it will be skipped until you remove or recreate it"
+                "cloud destination {id:?} no longer exists; the schedule cannot be enabled and, if it were, every run would fail until you remove or recreate the destination"
             )),
         }
     }
@@ -524,7 +544,11 @@ pub async fn fetch_remote(
             unseal_cloud(&s3, &links, &identity, &chain).await
         }
         Target::Buddy(url) => {
-            let client = crate::buddy::client::Client::new(url, identity.clone());
+            // Set the sequence dir too (like the regular Buddy restore path) so
+            // the anti-withholding check sees this node's last published
+            // sequence and refuses a peer that hides its newest chains.
+            let mut client = crate::buddy::client::Client::new(url, identity.clone());
+            client.sequence_dir = buddy_sequence_dir();
             let sequence = client.restore_sequence(DR_SOURCE, chain).await?;
             if sequence.is_empty() {
                 return Err("no config backup is stored at this receiver".to_string());
@@ -760,7 +784,11 @@ pub async fn run_due(state: &Arc<AppState>, now: DateTime<Utc>) -> BTreeMap<Stri
     if !dr.enabled || in_record_backoff(now) || !is_due(&dr, now) {
         return BTreeMap::new();
     }
-    run_once(state, now, &dr).await
+    // A run already in flight: skip this tick; the next one retries.
+    let Ok(_guard) = run_lock().try_lock() else {
+        return BTreeMap::new();
+    };
+    run_once(state, now, &dr, false).await
 }
 
 /// Run every configured target once, regardless of the schedule slot. Used by
@@ -775,7 +803,13 @@ pub async fn run_manual(
     if !dr.enabled {
         return Err("enable the schedule (or add a target) before running a backup".to_string());
     }
-    Ok(run_once(state, now, &dr).await)
+    // A run already in flight is refused rather than racing its sequence write.
+    let Ok(_guard) = run_lock().try_lock() else {
+        return Err(
+            "a disaster-recovery backup is already running; wait for it to finish".to_string(),
+        );
+    };
+    Ok(run_once(state, now, &dr, true).await)
 }
 
 /// The shared body of a run: seal + push every target and record the outcome.
@@ -785,14 +819,14 @@ async fn run_once(
     state: &Arc<AppState>,
     now: DateTime<Utc>,
     dr: &DrSettings,
+    manual: bool,
 ) -> BTreeMap<String, String> {
     let mut outcomes = BTreeMap::new();
-    let next = crate::schedule::next_run(dr.cadence, &dr.run_at, now);
     let identity = match crate::buddy::keys::load_identity(&identity_path()) {
         Ok(identity) => Arc::new(identity),
         Err(e) => {
             outcomes.insert("identity".to_string(), format!("failed: {e}"));
-            record_run(state, now, next, &outcomes, &e);
+            record_run(state, now, &outcomes, &e, manual).await;
             return outcomes;
         }
     };
@@ -800,7 +834,7 @@ async fn run_once(
         Ok(bytes) => bytes,
         Err(e) => {
             outcomes.insert("export".to_string(), format!("failed: {e}"));
-            record_run(state, now, next, &outcomes, &e);
+            record_run(state, now, &outcomes, &e, manual).await;
             return outcomes;
         }
     };
@@ -808,7 +842,7 @@ async fn run_once(
         Ok(targets) => targets,
         Err(e) => {
             outcomes.insert("targets".to_string(), format!("failed: {e}"));
-            record_run(state, now, next, &outcomes, &e);
+            record_run(state, now, &outcomes, &e, manual).await;
             return outcomes;
         }
     };
@@ -828,18 +862,65 @@ async fn run_once(
         .find(|v| *v != "ok")
         .cloned()
         .unwrap_or_default();
-    record_run(state, now, next, &outcomes, &error);
+    record_run(state, now, &outcomes, &error, manual).await;
     outcomes
+}
+
+/// Raise a one-off `backup_failure` alert for a failed run whose state could
+/// not be persisted. Deduped by latching `config_backup` so a repeated failure
+/// with a broken settings volume pages once, not every tick.
+async fn alert_unrecordable_failure(
+    state: &Arc<AppState>,
+    error: &str,
+    manual: bool,
+) -> Result<(), String> {
+    let previous = state.alert_policy.fired().config_backup;
+    if previous.latched {
+        return Ok(());
+    }
+    let next = crate::alert_policy::ConfigBackupFired {
+        last_run: previous.last_run,
+        failures: previous.failures.saturating_add(1),
+        latched: true,
+    };
+    state.alert_policy.set_config_backup(next)?;
+    let notif = crate::notifications::Notification {
+        title: if manual {
+            "Manual config backup failed"
+        } else {
+            "Scheduled config backup failed"
+        }
+        .to_string(),
+        message: if error.is_empty() {
+            "A disaster-recovery config backup failed and its result could not be saved".to_string()
+        } else {
+            format!(
+                "Disaster-recovery config backup failed and its result could not be saved: {error}"
+            )
+        },
+        severity: crate::notifications::SEVERITY_ERROR.to_string(),
+        tags: vec!["floppy_disk".to_string()],
+    };
+    crate::webhook::deliver_logged(
+        &state.notifications,
+        &state.webhook,
+        &state.smtp,
+        &state.syslog,
+        crate::notifications::EVENT_BACKUP_FAILURE,
+        &notif,
+    )
+    .await;
+    Ok(())
 }
 
 /// Record a run. Returns whether the run state was persisted so the scheduler
 /// can back off when the settings write fails.
-fn record_run(
+async fn record_run(
     state: &Arc<AppState>,
     now: DateTime<Utc>,
-    next: DateTime<Utc>,
     outcomes: &BTreeMap<String, String>,
     error: &str,
+    manual: bool,
 ) -> bool {
     let failed = outcomes.values().any(|v| v != "ok");
     let status_map: BTreeMap<String, String> = outcomes
@@ -853,7 +934,7 @@ fn record_run(
         .collect();
     let recorded = match state
         .node_settings
-        .record_dr_run(now, status_map, error, next)
+        .record_dr_run(now, status_map, error, manual)
     {
         Ok(()) => true,
         Err(e) => {
@@ -861,14 +942,20 @@ fn record_run(
             false
         }
     };
+    let action = if manual {
+        "manual_config_backup"
+    } else {
+        "scheduled_config_backup"
+    };
     let pending = crate::audit::Pending::system(
         "dr",
-        "scheduled_config_backup",
+        action,
         Some(DR_SOURCE.to_string()),
         serde_json::json!({
             "ok": !failed,
             "targets": outcomes,
             "error": error,
+            "manual": manual,
         }),
     );
     let status = if failed { 500 } else { 200 };
@@ -884,6 +971,15 @@ fn record_run(
         clear_record_backoff();
     } else {
         set_record_backoff(now);
+        // The run state did not persist, so `health_watch::evaluate_config_backup`
+        // dedupes on the unchanged `last_run` and will never alert. A failed run
+        // that cannot be recorded must not be silent: raise one direct alert via
+        // the alert-policy latch so it is reported exactly once.
+        if failed {
+            if let Err(e) = alert_unrecordable_failure(state, error, manual).await {
+                tracing::warn!("could not raise the unrecordable-failure alert: {e}");
+            }
+        }
     }
     // Alerting is owned by `health_watch::evaluate_config_backup`, which reads
     // the recorded run and applies the consecutive-failure hysteresis. Sending
@@ -1049,6 +1145,76 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_settings(&state, &dr).is_err());
+
+        // Enabled with a dangling cloud destination is rejected (round 2 item 1):
+        // the schedule must not be savable in a state where every run fails.
+        let dr = DrSettings {
+            enabled: true,
+            cloud_destinations: vec!["gone".into()],
+            ..Default::default()
+        };
+        let err =
+            validate_settings(&state, &dr).expect_err("a dangling destination must be refused");
+        assert!(err.contains("gone"), "{err}");
+    }
+
+    #[test]
+    fn the_restore_client_uses_the_shared_sequence_dir_so_withholding_is_caught() {
+        // The fix wires `buddy_sequence_dir()` onto the restore client so
+        // `last_published_sequence` is non-zero and the anti-withholding check
+        // runs. Prove the helper produces a stable directory and that the
+        // client picks it up (a client with no sequence_dir always reports 0).
+        use crate::buddy::transfer::SequenceAnchor;
+        let dir = buddy_sequence_dir();
+        assert!(!dir.is_empty());
+        let identity = Arc::new(new_identity("dr-seq").expect("identity"));
+
+        let mut without =
+            crate::buddy::client::Client::new("https://peer.example", identity.clone());
+        without.sequence_dir = String::new();
+        assert_eq!(without.last_published_sequence(DR_SOURCE).unwrap(), 0);
+
+        // With a writable dir set, the anchor round-trips, so a receiver serving
+        // an older sequence is refused by validate_restore_sequence. (In
+        // production `fetch_remote` sets this same `buddy_sequence_dir()`.)
+        let tmp = tempfile::tempdir().unwrap();
+        let mut with = crate::buddy::client::Client::new("https://peer.example", identity);
+        with.sequence_dir = tmp.path().display().to_string();
+        with.record_published_sequence(DR_SOURCE, 7).unwrap();
+        assert_eq!(with.last_published_sequence(DR_SOURCE).unwrap(), 7);
+        let sequence = vec![crate::buddy::client::ChainSummary {
+            chain: "a".to_string(),
+            kind: DR_KIND.to_string(),
+            created_at: None,
+            from_snapshot: String::new(),
+            to_snapshot: "config".to_string(),
+            from_guid: String::new(),
+            to_guid: "g1".to_string(),
+            chunks: 1,
+            sequence: 3,
+        }];
+        assert!(
+            crate::buddy::client::validate_restore_sequence(DR_SOURCE, &sequence, 7).is_err(),
+            "a receiver hiding newer chains must be refused"
+        );
+        // `buddy_sequence_dir()` names the same directory the restore path uses.
+        assert!(dir.ends_with("buddy-sequences"), "{dir}");
+    }
+
+    #[tokio::test]
+    async fn only_one_run_may_hold_the_lock() {
+        // The run lock serializes scheduled ticks and manual runs so a second
+        // entry is refused (manual -> 409, scheduled -> skipped) rather than
+        // racing the per-destination sequence write.
+        let guard = run_lock()
+            .try_lock()
+            .expect("the first run acquires the lock");
+        assert!(
+            run_lock().try_lock().is_err(),
+            "a second concurrent run must be refused while one is in flight"
+        );
+        drop(guard);
+        assert!(run_lock().try_lock().is_ok(), "the lock is released");
     }
 
     #[test]
@@ -1067,6 +1233,24 @@ mod tests {
         assert!(!in_record_backoff(now + RECORD_BACKOFF));
         clear_record_backoff();
         assert!(!in_record_backoff(now));
+    }
+
+    #[tokio::test]
+    async fn an_unrecordable_failure_alerts_once() {
+        let state = Arc::new(crate::state::AppState::for_test("test-secret"));
+        assert!(!state.alert_policy.fired().config_backup.latched);
+        alert_unrecordable_failure(&state, "volume full", false)
+            .await
+            .expect("first alert");
+        assert!(
+            state.alert_policy.fired().config_backup.latched,
+            "a failed, unrecordable run latches and alerts"
+        );
+        // A second call is a no-op (deduped), so a broken settings volume does
+        // not page on every tick.
+        alert_unrecordable_failure(&state, "volume full", false)
+            .await
+            .expect("second alert is a no-op");
     }
 
     #[test]

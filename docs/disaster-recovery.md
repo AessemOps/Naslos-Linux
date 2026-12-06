@@ -37,7 +37,8 @@ The schedule and targets are stored in the API-owned node settings
 anything is persisted or any Secret is read, so a rejected save changes nothing.
 A disabled section saves with no targets, and a destination that was deleted is
 kept as a warning (so you can disable the schedule or clear the stale id) rather
-than blocking the save.
+than blocking the save; enabling with a missing target or destination is
+refused, so a schedule cannot be saved in a state where every run fails.
 
 Each run:
 
@@ -55,14 +56,18 @@ only after a consecutive-failure hysteresis threshold (two runs by default),
 re-arming on the next success, so one transient receiver outage does not page the
 operator and there is no duplicate alert. If the run-state write itself fails
 (a read-only or full settings volume), the scheduler backs off instead of
-re-running every target each tick.
+re-running every target each tick, and a failed run that cannot be recorded
+still raises one alert so it is never silent.
 
 "Back up now" runs every target immediately, regardless of the schedule slot
 (a disabled schedule is refused with a clear message), and reports the real
-per-target result so you can retry a failure at once. **Restore** lists the
-remote backups, unseals the one you pick, and feeds it into the same config
-import dry-run / apply flow the JSON upload uses — so you can preview before
-applying. A restore that only applied part of the plan is reported as such.
+per-target result so you can retry a failure at once. Runs are serialized: a
+manual run while one is already in flight is refused. A manual run is audited
+as manual and does not count toward the scheduled-failure hysteresis.
+**Restore** lists the remote backups, unseals the one you pick, and feeds it
+into the same config import dry-run / apply flow the JSON upload uses — so you
+can preview before applying. A restore that only applied part of the plan is
+reported as such.
 
 ## Recovery runbook (end to end)
 
