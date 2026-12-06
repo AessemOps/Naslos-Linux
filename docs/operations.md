@@ -298,10 +298,17 @@ The admin password is only required while the `admin` step is still pending.
   `helm rollback`; an older release without that flag must be upgraded to a
   build that has it. The Helm history description carries the full conflict
   list (`helm -n naslos history naslos --max 2`).
-- **Authelia not ready after an upgrade**: it fatals when `ldaps://` is not
-  listening yet and restarts with container backoff while OpenLDAP initialises.
-  The upgrader now allows ten minutes for that rollout before rolling back; a
-  repeated timeout points at the LDAP pod logs, not Helm.
+- **Authelia not ready after an upgrade**: its startup check fatals when
+  `ldaps://` is not listening yet, which used to restart it with container
+  backoff for one cycle while OpenLDAP initialised. The chart now renders a
+  best-effort `wait-for-ldap` init container (UID 65534, no capabilities,
+  read-only root) that probes `<openldap-service>:636` for up to ~2 min (30 attempts of a 2 s
+  connect timeout plus a 2 s sleep; ~60 s when connects fail fast) before
+  Authelia starts; it exits 0 on timeout so a genuinely-down directory never
+  blocks the portal. If Authelia still restarts after that window, check the
+  LDAP pod logs and the `naslos-openldap` Secret's `authelia-password` (a
+  `LDAP Result Code 49` is a bind mismatch), not Helm. The upgrader allows ten
+  minutes for the rollout before rolling back.
 - **Talos A/B rollback**: Talos boots the previous slot automatically. Confirm
   with `talosctl -n <node> get version`; the operation reports `failed` with
   "rolled back". Fix the cause (image/schematic) before retrying.
@@ -622,12 +629,18 @@ workloads (agent, samba, nfs, terminal) live in **`naslos-privileged`**, while
 | `naslos-nfs` (DaemonSet) | `hostNetwork`, same capability set, hostPaths share-config/datasets | NFS must bind 2049 and hand out the datasets' real UIDs |
 | `naslos-terminal` (Deployment) | `privileged`, hostPaths `/`, `/var/mnt`, `/dev` | the operator's root shell inside `chroot /host`; gated by the API's owner auth (proxy secret + admin) and it never listens on a port itself |
 | `naslos-traefik` | `hostPort` 80/443 | it is the LAN entry point, so it binds the node's ports directly |
-| API `fix-receive-dataset-ownership` init | `runAsUser: 0` | one-shot `chown` of the Buddy receive dataset to the API's uid (65532); the API container itself runs non-root |
 
 Everything else — `naslos-ui` and `naslos-authelia` — runs non-root with
-capabilities dropped and needs no hostPath. `naslos-api` runs
-non-root too, but mounts hostPath volumes for the shares view and the buddy
-receive dataset, which is why its namespace must stay `privileged`. Any future
+capabilities dropped and needs no hostPath. `naslos-api` runs non-root too, but
+mounts hostPath volumes for the shares view and the fixed read-write pools mount
+(`buddy.poolsHostPath` → `/pools`) that Buddy receive writes into; it chowns the
+chosen dataset root through the agent rather than an init container. That hostPath
+is why its namespace must stay `privileged`. The pod carries
+`supplementalGroups: [10000]` so it can traverse `10001:10000` mode-2770 share
+datasets; the read-write pools mount inherits that group, so the API process can
+write every share dataset even though its code only writes under the selected
+receive dataset. That residual is documented in
+[buddy-backup.md](buddy-backup.md) (owner decision). Any future
 change that adds a privileged workload should add it to this table in the same
 change.
 

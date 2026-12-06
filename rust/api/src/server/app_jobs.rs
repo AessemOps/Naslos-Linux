@@ -12,6 +12,19 @@ use std::sync::{Arc, Mutex};
 
 use crate::apps::{ChartPin, InstallRequest, View};
 
+/// The notifier an async job uses to report a terminal failure. It is a plain
+/// closure so the job manager does not depend on `AppState`; the server wires
+/// one that emits the `job_failure` event (FR-ALT-13).
+pub type FailureNotifier = Arc<
+    dyn Fn(
+            String,
+            String,
+            String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// The lifecycle of one app job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -120,6 +133,7 @@ impl AppJob {
 #[derive(Default)]
 pub struct AppJobManager {
     inner: Mutex<JobManagerInner>,
+    notifier: Mutex<Option<FailureNotifier>>,
 }
 
 #[derive(Default)]
@@ -131,6 +145,12 @@ struct JobManagerInner {
 impl AppJobManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wire the terminal-failure notifier (FR-ALT-13). The server sets this
+    /// once at startup with a closure over `AppState`; tests leave it unset.
+    pub fn set_notifier(&self, notifier: FailureNotifier) {
+        *self.notifier.lock().unwrap() = Some(notifier);
     }
 
     /// A running job for an app, whatever its kind (Helm serialises operations
@@ -276,19 +296,21 @@ impl AppJobManager {
         Self::add_locked(&mut inner, job.clone());
         drop(inner);
 
+        let notifier = self.notifier.lock().unwrap().clone();
         let manager_for_task = self.clone();
         let job_for_task = job.clone();
         tokio::spawn(async move {
-            run_job(manager_for_task, job_for_task, manager).await;
+            run_job(manager_for_task, job_for_task, manager, notifier).await;
         });
         Ok(snapshot)
     }
 }
 
 async fn run_job(
-    _manager: Arc<AppJobManager>,
+    _manager_handle: Arc<AppJobManager>,
     job: Arc<AppJob>,
     manager: Option<Arc<crate::apps::Manager>>,
+    notifier: Option<FailureNotifier>,
 ) {
     let progress = {
         let job = job.clone();
@@ -297,11 +319,9 @@ async fn run_job(
     let progress_ref: Option<&crate::apps::ProgressFn> = Some(&progress);
 
     let Some(manager) = manager else {
-        job.finish(
-            JobState::Failed,
-            "app management is not available".into(),
-            None,
-        );
+        let err = "app management is not available".to_string();
+        job.finish(JobState::Failed, err.clone(), None);
+        notify_failure(notifier.as_ref(), &job, &err).await;
         return;
     };
 
@@ -329,8 +349,22 @@ async fn run_job(
 
     match outcome {
         Ok(view) => job.finish(JobState::Succeeded, String::new(), view),
-        Err(e) => job.finish(JobState::Failed, e, None),
+        Err(e) => {
+            job.finish(JobState::Failed, e.clone(), None);
+            notify_failure(notifier.as_ref(), &job, &e).await;
+        }
     }
+}
+
+/// Report a terminal job failure through the wired notifier, if any.
+async fn notify_failure(notifier: Option<&FailureNotifier>, job: &AppJob, error: &str) {
+    let Some(notifier) = notifier else { return };
+    let kind = match job.kind {
+        JobKind::Install => "app install",
+        JobKind::Upgrade => "app upgrade",
+        JobKind::Uninstall => "app uninstall",
+    };
+    notifier(kind.to_string(), job.app.clone(), error.to_string()).await;
 }
 
 /// A short random hex job id.

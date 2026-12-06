@@ -125,11 +125,34 @@ impl Server {
                 post(handlers::pool_log_post).delete(handlers::pool_log_delete),
             )
             .route(
+                "/api/v1/pools/{pool}/replace",
+                post(handlers::pool_replace_post),
+            )
+            .route(
+                "/api/v1/pools/{pool}/offline",
+                post(handlers::pool_offline_post),
+            )
+            .route(
+                "/api/v1/pools/{pool}/online",
+                post(handlers::pool_online_post),
+            )
+            .route(
+                "/api/v1/pools/{pool}/attach",
+                post(handlers::pool_attach_post),
+            )
+            .route(
+                "/api/v1/pools/{pool}/detach",
+                post(handlers::pool_detach_post),
+            )
+            .route(
                 "/api/v1/pools/{pool}",
                 get(handlers::pool_detail_get).delete(handlers::pool_detail_delete),
             )
             .route("/api/v1/system/disk", get(handlers::disk_usage))
             .route("/api/v1/disks/health", get(handlers::disks_health))
+            // Buddy Backup: validate a receive dataset and hand its root to the
+            // API user. Narrow and idempotent; it never creates or destroys.
+            .route("/api/v1/buddy/store", post(handlers::buddy_store_post))
             .route("/api/v1/datasets", get(handlers::datasets_all_get))
             .route(
                 "/api/v1/encryption/status/",
@@ -308,6 +331,11 @@ pub(crate) fn is_destructive_host_mutation(method: &Method, path: &str) -> bool 
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/special"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/spares"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/log"))
+                || (path.starts_with("/api/v1/pools/") && path.ends_with("/replace"))
+                || (path.starts_with("/api/v1/pools/") && path.ends_with("/offline"))
+                || (path.starts_with("/api/v1/pools/") && path.ends_with("/online"))
+                || (path.starts_with("/api/v1/pools/") && path.ends_with("/attach"))
+                || (path.starts_with("/api/v1/pools/") && path.ends_with("/detach"))
         }
         Method::PUT => {
             path == "/api/v1/zvols"
@@ -381,6 +409,11 @@ mod tests {
             (Method::POST, "/api/v1/pools/tank/special"),
             (Method::POST, "/api/v1/pools/tank/log"),
             (Method::DELETE, "/api/v1/pools/tank/log"),
+            (Method::POST, "/api/v1/pools/tank/replace"),
+            (Method::POST, "/api/v1/pools/tank/offline"),
+            (Method::POST, "/api/v1/pools/tank/online"),
+            (Method::POST, "/api/v1/pools/tank/attach"),
+            (Method::POST, "/api/v1/pools/tank/detach"),
             (Method::DELETE, "/api/v1/pools/tank/spares"),
             (Method::DELETE, "/api/v1/pools/tank"),
             (Method::POST, "/api/v1/datasets/tank"),

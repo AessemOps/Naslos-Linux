@@ -17,6 +17,7 @@
   import ScheduleModal from '$lib/components/pools/ScheduleModal.svelte';
   import RotateKeyModal from '$lib/components/pools/RotateKeyModal.svelte';
   import UnlockDatasetModal from '$lib/components/pools/UnlockDatasetModal.svelte';
+  import VdevActionModal from '$lib/components/pools/VdevActionModal.svelte';
   import AsyncState from '$lib/components/AsyncState.svelte';
   import Button from '$lib/components/Button.svelte';
   import ErrorState from '$lib/components/ErrorState.svelte';
@@ -145,6 +146,10 @@
   let scheduleExisting: StorageSchedule | null = null;
   let showAddDriveModal = false;
   let topologyMode: 'expand' | 'spare' | 'special' | 'log' | null = null;
+  type VdevActionKind = 'replace' | 'offline' | 'online' | 'attach' | 'detach';
+  let vdevAction: VdevActionKind | null = null;
+  let vdevActionDevice = '';
+  let vdevActionTarget = '';
   let spareBusy = false;
   let logBusy = false;
 
@@ -200,6 +205,9 @@
     showScheduleModal = false;
     showAddDriveModal = false;
     topologyMode = null;
+    vdevAction = null;
+    vdevActionDevice = '';
+    vdevActionTarget = '';
   }
 
   async function loadHealth(background = false) {
@@ -515,6 +523,14 @@
     }
   }
 
+  // A vdev action button (FR-STO-16). The modal states the consequence and,
+  // for replace/attach/detach, requires the pool name typed before it posts.
+  function openVdevAction(action: string, device: string, vdev: string) {
+    vdevAction = action as VdevActionKind;
+    vdevActionDevice = device;
+    vdevActionTarget = vdev;
+  }
+
   onMount(() => {
     mounted = true;
   });
@@ -597,7 +613,7 @@
     onRetry={() => loadHealth()}
   >
     {#if health}
-      <PoolHealthSummary {health} />
+      <PoolHealthSummary {health} onAction={openVdevAction} />
 
       <PoolDatasetsCard
         {datasets}
@@ -626,6 +642,7 @@
         {poolName}
         busy={logBusy}
         onAdd={() => (topologyMode = 'log')}
+        onAction={openVdevAction}
         on:remove={(e) => removeLog(e.detail.name)}
       />
 
@@ -749,6 +766,21 @@
     onClose={() => (topologyMode = null)}
     onDone={() => {
       topologyMode = null;
+      void loadHealth(true);
+    }}
+  />
+{/if}
+
+{#if vdevAction}
+  <VdevActionModal
+    {poolName}
+    kind={vdevAction}
+    device={vdevActionDevice}
+    vdev={vdevActionTarget}
+    {spares}
+    onClose={() => (vdevAction = null)}
+    onDone={() => {
+      vdevAction = null;
       void loadHealth(true);
     }}
   />

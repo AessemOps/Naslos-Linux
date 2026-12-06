@@ -42,21 +42,25 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   tuning (`ashift=12`, `compression=zstd`, `xattr=sa`, `acltype=posix` —
   OpenZFS's reporting name; `posixacl` is an input alias — `atime=off`), and
   discovery of pools already on disk via `zpool import`.
-- **Grow a pool without rebuilding it.** Widen a RAIDZ vdev by one disk
-  (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
-  replacement only — the extension ships `zed` but starts no ZED service), add
-  a mirrored special (metadata) vdev with a `special_small_blocks` dataset
-  option, and add or remove a separate log (SLOG/ZIL) vdev. A cache (L2ARC)
-  disk is supported at pool creation.
-- **Encryption at rest.** Raw-key ZFS native encryption is created with the
-  dataset: the API generates the 32-byte key into a Secret in `naslos-keys`,
-  and an administrator explicitly unlocks after boot (no auto-unlock).
-  Replication of an encrypted dataset is raw-only (`zfs send -w`), creates the
-  replica, and unlocks it with the copied source key. Shares and apps on a
-  locked dataset are refused on create/edit and skipped on reconcile (with a
-  visible status and a dashboard "N datasets locked" banner), then restored
-  automatically on unlock. Passphrase keys, raw Buddy sends, and in-place
-  conversion are `[OPEN]` (see
+- **Grow or repair a pool without rebuilding it.** Widen a RAIDZ vdev by one
+  disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
+  replacement only — the extension ships `zed` but starts no ZED service),
+  replace a failed disk, take a member offline/online, and attach/detach a
+  mirror leg from the pool page, with live scrub/resilver progress and the pool
+  name typed for destructive actions. Add a mirrored special (metadata) vdev
+  with a `special_small_blocks` dataset option, and add or remove a separate
+  log (SLOG/ZIL) vdev. A cache (L2ARC) disk is supported at pool creation.
+- **Encryption at rest.** ZFS native encryption is created with the dataset,
+  either raw-key (the API generates the 32-byte key into a Secret in
+  `naslos-keys`) or passphrase-keyed (supplied once, never stored, re-entered
+  after every boot); an administrator explicitly unlocks after boot (no
+  auto-unlock). Replication of a raw-key encrypted dataset is raw-only
+  (`zfs send -w`), creates the replica, and unlocks it with the copied source
+  key; a passphrase-keyed source has no key Secret to copy, so it is refused.
+  Shares and apps on a locked dataset are refused on create/edit and skipped on
+  reconcile (with a visible status and a dashboard "N datasets locked" banner),
+  then restored automatically on unlock. Raw Buddy sends and migration tooling
+  are `[OPEN]` (see
   [docs/dataset-encryption.md](docs/dataset-encryption.md)).
 - **Block volumes (zvol).** Create, list, resize, and delete zvols through a
   validated API and agent surface: growth-only resize, in-use refusals, no
@@ -77,6 +81,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   scheduled fan-out to several destinations, and an optional LAN/private
   endpoint allowlist. The bucket never holds plaintext or a dataset key (see
   [docs/cloud-backup.md](docs/cloud-backup.md)).
+- **Buddy backup.** Push encrypted, zero-knowledge backups to another Naslos
+  node. The receive dataset is chosen in the UI and validated through the
+  agent; receive settings are API-owned and survive a web upgrade (see
+  [docs/buddy-backup.md](docs/buddy-backup.md)).
 - **Disk health.** Per-disk SMART (read-only, standby-safe) plus ZFS vdev state
   and error counters, with temperature and wear threshold alerts.
 - **Per-user and per-group quotas.** Limit how much a directory user or group
@@ -155,7 +163,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   embedded store. No bundled metrics stack.
 - **Alerts that reach you.** ntfy push, a generic JSON webhook, SMTP email, and
   RFC 5424 syslog, each with its own event routing and severity floor for
-  backup, ZFS/agent health, and VM events (see
+  backup, ZFS/agent health, VM events, and capacity. Pool-usage thresholds
+  (default 80/90/95 %, editable), dataset-quota near-full and scrub-error alerts
+  fire once per crossing with persisted hysteresis, and every job failure that
+  has no more specific event raises a `job_failure` alert (see
   [docs/notifications.md](docs/notifications.md)).
 - **Config export and import.** Download a versioned, secret-free JSON snapshot
   of shares, snapshot/scrub, Buddy and cloud schedules, cloud destinations

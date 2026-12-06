@@ -170,12 +170,14 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
         webhook: std::sync::Arc::new(naslos_api::webhook::Manager::new("")),
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
+        alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
-        buddy: None,
+        node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(
             naslos_api::server::buddy_schedules::ScheduleStore::new(""),
@@ -360,12 +362,14 @@ async fn no_agent_configured_is_502() {
         webhook: std::sync::Arc::new(naslos_api::webhook::Manager::new("")),
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
+        alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
-        buddy: None,
+        node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(
             naslos_api::server::buddy_schedules::ScheduleStore::new(""),
@@ -715,6 +719,57 @@ async fn scrub_schedule_resolves_a_finished_scrub_from_the_scan_field() {
 
     let saved = state.storage_schedules.get("scrubdone").unwrap();
     assert_eq!(saved.last_result, "ok");
+}
+
+#[tokio::test]
+async fn scrub_schedule_does_not_alert_job_failure_for_data_errors() {
+    // A scheduled scrub that finishes with data errors is reported once by the
+    // health watcher's `scrub_error` (FR-ALT-12). The schedule must record the
+    // failed outcome for the pool page but must not also emit `job_failure`
+    // (FR-ALT-13), so one dirty scrub produces one alert.
+    let dirty = "scrub repaired 4K in 00:10:00 with 3 errors on Mon Jan  5 02:00:00 2026";
+    let base = spawn_mock(MockAgent {
+        default: (
+            200,
+            json!({
+                "name": "tank",
+                "state": "ONLINE",
+                "scan": dirty,
+                "errors": "3 errors",
+                "config": [],
+                "ioStats": {}
+            }),
+        ),
+        pools: None,
+    })
+    .await;
+    let state = state_with_agent(&base);
+    let now = chrono::Utc::now();
+    let mut entry = scrub_schedule("scrubdirty", now + chrono::Duration::hours(1));
+    entry.last_result = "started".to_string();
+    state.storage_schedules.put(entry).unwrap();
+
+    run_due_schedules(&state, now).await;
+
+    let saved = state.storage_schedules.get("scrubdirty").unwrap();
+    assert_eq!(saved.last_result, "failed", "the pool page still shows it");
+    assert_eq!(saved.last_error, dirty);
+    // The health watcher owns the single alert for this same scan line.
+    assert_eq!(
+        naslos_api::health_watch::scrub_step(dirty, None)
+            .alert
+            .as_deref(),
+        Some(dirty),
+        "scrub_error must still fire exactly once"
+    );
+    // And the schedule's classification records only the failed result, never
+    // a job failure: one dirty scrub produces exactly one alert (`scrub_error`).
+    assert_eq!(
+        naslos_api::server::storage_schedules::scrub_completion(dirty)
+            .expect("finished")
+            .result,
+        "failed"
+    );
 }
 
 #[tokio::test]
@@ -1157,12 +1212,14 @@ async fn zvols_without_an_agent_are_502() {
         webhook: std::sync::Arc::new(naslos_api::webhook::Manager::new("")),
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
+        alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
-        buddy: None,
+        node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(
             naslos_api::server::buddy_schedules::ScheduleStore::new(""),

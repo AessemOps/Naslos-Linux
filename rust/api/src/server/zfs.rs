@@ -1214,6 +1214,37 @@ async fn ensure_pool_idle(state: &AppState, pool: &str) -> Result<(), Response> 
     Ok(())
 }
 
+/// Refuse only while a RAIDZ expansion is in progress. A replace is allowed
+/// during a scrub or another resilver: it queues its own resilver and ZFS
+/// supports replacing the second failed disk while the first rebuilds.
+#[allow(clippy::result_large_err)]
+async fn ensure_no_expansion(state: &AppState, pool: &str) -> Result<(), Response> {
+    let client = match agent(state) {
+        Ok(c) => c,
+        Err(resp) => return Err(resp),
+    };
+    let health = match client.pool_health(pool).await {
+        Ok(h) => h,
+        Err(e) => return Err(write_agent_error(&e)),
+    };
+    if let Some(expand) = health.expand.as_ref().filter(|exp| exp.in_progress) {
+        let vdev = if expand.vdev.is_empty() {
+            "a RAIDZ vdev".to_string()
+        } else {
+            expand.vdev.clone()
+        };
+        return Err(json(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": format!(
+                    "a RAIDZ expansion of {vdev} is already in progress on this pool; wait for it to finish before replacing a disk"
+                )
+            }),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default, Deserialize)]
 struct ExpandRaidzBody {
     /// The top-level `raidzN-M` to expand. Empty selects the pool's only RAIDZ
@@ -1448,19 +1479,32 @@ pub async fn pool_special_post(
     }
 }
 
-/// Normalize a log member the caller named into an absolute `/dev` path.
+/// Normalize a member the caller named into an absolute path.
 ///
-/// The health response prints a log member by its label: a bare node (`sdf`)
-/// for a created pool, `/dev/disk/by-id/...` for an imported one. A bare name
-/// is only a single safe component (no `/`, no traversal); anything else must
-/// already be an absolute `/dev/...` path.
+/// The health response prints a member by its label: a bare node (`sdf`) for a
+/// created pool, `/dev/disk/by-id/...` for an imported one, or a file path for
+/// a file-backed drill pool. A bare name is only a single safe component (no
+/// `/`, no traversal) and becomes `/dev/<name>`. An absolute path MUST start
+/// with `/dev/` or `/var/mnt/` (the datasets root the agent and terminal both
+/// see), and MUST NOT contain a `.`/`..` segment or control character. The
+/// agent then re-checks it against the real `zpool status` member, so a caller
+/// can never name an arbitrary path (FR-STO-16). Refusing here gives a 400
+/// before any agent call.
 fn normalize_member_path(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    if raw.starts_with("/dev/") {
-        return Some(raw.to_string());
+    if raw.starts_with("/dev/") || raw.starts_with("/var/mnt/") {
+        let rest = raw
+            .strip_prefix("/dev/")
+            .or_else(|| raw.strip_prefix("/var/mnt/"))?;
+        let safe = !rest.is_empty()
+            && rest
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+            && !raw.chars().any(char::is_control);
+        return if safe { Some(raw.to_string()) } else { None };
     }
     let safe = !raw.contains('/')
         && !raw.contains('\\')
@@ -1474,6 +1518,48 @@ fn normalize_member_path(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Require an absolute `/dev/...` path with no `.`/`..` segment or control
+/// character. Used for a disk being written (replace/attach), where a bare
+/// node is deliberately not accepted.
+fn normalize_dev_path(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if !raw.starts_with("/dev/") {
+        return None;
+    }
+    normalize_member_path(raw)
+}
+
+/// Whether the caller's path names this spare member. `zpool status` may print
+/// a bare node (`sdf`) while the UI sends `/dev/sdf`; compare the final path
+/// component, matching the agent's own spare lookup.
+fn matches_spare_name(caller: &str, printed: &str) -> bool {
+    let caller = caller.trim().trim_end_matches('/');
+    let printed = printed.trim().trim_end_matches('/');
+    caller == printed || caller.rsplit('/').next() == printed.rsplit('/').next()
+}
+
+/// The canonical `/dev/...` path the agent can write for a matched spare.
+///
+/// `zpool status` prints a spare by whatever its label stores: a bare node
+/// (`sdf`) for a created pool or `/dev/...` (often `/dev/disk/by-id/...`) for an
+/// imported one. The agent's replace path only accepts an absolute `/dev` path,
+/// so a bare node is prefixed after confirming it is a safe single component.
+/// The name the agent reported is authoritative and tried first; the caller's
+/// path is only a normalized fallback, never forwarded verbatim.
+fn spare_replace_path(caller: &str, printed: &str) -> Option<String> {
+    let printed = printed.trim();
+    if printed.starts_with("/dev/") {
+        if let Some(path) = normalize_dev_path(printed) {
+            return Some(path);
+        }
+    } else if let Some(path) = normalize_member_path(printed) {
+        if path.starts_with("/dev/") {
+            return Some(path);
+        }
+    }
+    normalize_dev_path(caller.trim())
 }
 
 #[derive(Default, Deserialize)]
@@ -1567,6 +1653,376 @@ pub async fn pool_log_delete(
             json(
                 StatusCode::OK,
                 serde_json::json!({ "status": "log vdev removed", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+// ---- Disk replacement and per-vdev lifecycle (FR-STO-16) ------------------
+
+#[derive(Default, Deserialize)]
+struct ReplaceBody {
+    /// The failed member as `zpool status` prints it (a bare node or a
+    /// `/dev/...` path).
+    #[serde(default)]
+    old: String,
+    /// The replacement whole disk (`/dev/...`); empty replaces in place.
+    #[serde(default)]
+    new: String,
+    /// Must repeat the pool name: replacing a disk rewrites the vdev.
+    #[serde(default)]
+    confirm: String,
+    #[serde(default)]
+    force: bool,
+    /// Disks the operator explicitly accepted erasing (FR-STO-08). Required
+    /// for a replacement disk that already carries a filesystem signature.
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
+}
+
+/// `POST /api/volumes/zfs/{pool}/replace` — replace a failed member (FR-STO-16).
+pub async fn pool_replace_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: ReplaceBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(old) = normalize_member_path(&req.old) else {
+        return bad_request("the failed disk must be a member name or an absolute /dev path");
+    };
+    if req.confirm.trim() != pool {
+        return bad_request("replacing a disk requires confirm=<pool name>");
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let raw_new = req.new.trim();
+    let mut new_disk = String::new();
+    let mut same_pool_spare = false;
+    if !raw_new.is_empty() {
+        // A hot spare of THIS pool is a legitimate replace target even though
+        // `zpool status` lists it as a pool member and it carries a ZFS label.
+        // Resolve it from the agent's own health, never from the client: only a
+        // spare this pool reports may skip the FR-STO-08 add-disk guard.
+        let client = match agent(&state) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        let health = match client.pool_health(&pool).await {
+            Ok(h) => h,
+            Err(e) => return write_agent_error(&e),
+        };
+        if let Some(spare) = health
+            .spares
+            .iter()
+            .find(|spare| matches_spare_name(raw_new, &spare.name))
+        {
+            if !spare.state.eq_ignore_ascii_case("AVAIL") {
+                return bad_request(&format!(
+                    "spare {} is not available (state {}); it cannot replace a failed disk",
+                    spare.name, spare.state
+                ));
+            }
+            // Forward a canonical `/dev/...` path: the agent writes an absolute
+            // device path, but `zpool status` may report the spare as a bare
+            // node. The caller's path is reused only after it normalizes.
+            let Some(path) = spare_replace_path(raw_new, &spare.name) else {
+                return bad_request(&format!("spare {} has no usable /dev path", spare.name));
+            };
+            new_disk = path;
+            same_pool_spare = true;
+        } else {
+            let Some(disk) = normalize_dev_path(raw_new) else {
+                return bad_request(&format!(
+                    "disk {raw_new:?} must be an absolute path under /dev"
+                ));
+            };
+            new_disk = disk;
+        }
+    }
+    // A replacement disk is written, so it must pass the SAME FR-STO-08 guard
+    // as add-vdev: a whole disk the node reported usable, in no active/exported
+    // pool, and no ZFS label. A disk with another filesystem needs the wipe
+    // confirmation. An in-place replace (empty `new`) writes no new disk, and a
+    // resolved same-pool AVAIL spare is exempt (the agent verifies it again).
+    if !new_disk.is_empty() && !same_pool_spare {
+        if let Err(e) = validate_add_disks(
+            &state,
+            "single",
+            std::slice::from_ref(&new_disk),
+            &req.wipe_confirmed,
+        )
+        .await
+        {
+            return bad_request(&e);
+        }
+    }
+    if let Err(resp) = ensure_no_expansion(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client
+        .replace_pool_disk(&pool, &old, &new_disk, req.force)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "started replacement of {} in pool {} with {:?}",
+                logsafe::field(&old),
+                logsafe::field(&pool),
+                logsafe::field(&new_disk)
+            );
+            json(
+                StatusCode::ACCEPTED,
+                serde_json::json!({
+                    "status": "replacement started", "pool": pool,
+                    "old": old, "new": new_disk
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct OfflineBody {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    temporary: bool,
+}
+
+/// `POST /api/volumes/zfs/{pool}/offline` — take a member offline (FR-STO-16).
+pub async fn pool_offline_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: OfflineBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(disk) = normalize_member_path(&req.disk) else {
+        return bad_request("a disk name or an absolute /dev path is required");
+    };
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.offline_pool_disk(&pool, &disk, req.temporary).await {
+        Ok(()) => {
+            tracing::info!(
+                "took {} offline in pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "disk offline", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct OnlineBody {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    expand: bool,
+}
+
+/// `POST /api/volumes/zfs/{pool}/online` — bring a member online (FR-STO-16).
+pub async fn pool_online_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: OnlineBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(disk) = normalize_member_path(&req.disk) else {
+        return bad_request("a disk name or an absolute /dev path is required");
+    };
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.online_pool_disk(&pool, &disk, req.expand).await {
+        Ok(()) => {
+            tracing::info!(
+                "brought {} online in pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "disk online", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct AttachBody {
+    /// The mirror vdev to attach to; a single-disk vdev converts to a mirror.
+    #[serde(default)]
+    vdev: String,
+    #[serde(default)]
+    disk: String,
+    /// Must repeat the pool name: the new disk is written and a resilver starts.
+    #[serde(default)]
+    confirm: String,
+    #[serde(default)]
+    force: bool,
+    /// Disks the operator explicitly accepted erasing (FR-STO-08).
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
+}
+
+/// `POST /api/volumes/zfs/{pool}/attach` — attach a disk to a mirror vdev
+/// (FR-STO-16).
+pub async fn pool_attach_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: AttachBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(disk) = normalize_dev_path(&req.disk) else {
+        return bad_request(&format!(
+            "disk {:?} must be an absolute path under /dev",
+            req.disk.trim()
+        ));
+    };
+    if req.confirm.trim() != pool {
+        return bad_request("attaching a disk to a mirror requires confirm=<pool name>");
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    // The attached disk is written, so it must pass the SAME FR-STO-08 guard as
+    // add-vdev: usable whole disk, no pool, no ZFS label, and a filesystem
+    // signature needs the wipe confirmation.
+    if let Err(e) = validate_add_disks(
+        &state,
+        "single",
+        std::slice::from_ref(&disk),
+        &req.wipe_confirmed,
+    )
+    .await
+    {
+        return bad_request(&e);
+    }
+    if let Err(resp) = ensure_pool_idle(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client
+        .attach_pool_disk(&pool, req.vdev.trim(), &disk, req.force)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "attached {} to {} in pool {}",
+                logsafe::field(&disk),
+                logsafe::field(req.vdev.trim()),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::ACCEPTED,
+                serde_json::json!({
+                    "status": "disk attached", "pool": pool,
+                    "vdev": req.vdev.trim(), "disk": disk
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct DetachBody {
+    #[serde(default)]
+    disk: String,
+    /// Must repeat the pool name: detaching removes a mirror replica.
+    #[serde(default)]
+    confirm: String,
+}
+
+/// `POST /api/volumes/zfs/{pool}/detach` — detach a disk from a mirror
+/// (FR-STO-16).
+pub async fn pool_detach_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: DetachBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(disk) = normalize_member_path(&req.disk) else {
+        return bad_request("a disk name or an absolute /dev path is required");
+    };
+    if req.confirm.trim() != pool {
+        return bad_request("detaching a mirror disk requires confirm=<pool name>");
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    if let Err(resp) = ensure_pool_idle(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.detach_pool_disk(&pool, &disk).await {
+        Ok(()) => {
+            tracing::info!(
+                "detached {} from pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "disk detached", "pool": pool, "disk": disk }),
             )
         }
         Err(e) => write_agent_error(&e),
@@ -3567,6 +4023,85 @@ mod tests {
         );
         assert_eq!(whole_disk_path("/dev/sdc"), None);
         assert_eq!(whole_disk_path("/dev/zd32"), None);
+    }
+
+    #[test]
+    fn member_paths_are_absolute_and_traversal_free() {
+        assert_eq!(normalize_member_path("sdc").as_deref(), Some("/dev/sdc"));
+        assert_eq!(
+            normalize_member_path("/dev/sdc").as_deref(),
+            Some("/dev/sdc")
+        );
+        assert_eq!(
+            normalize_member_path("/dev/disk/by-id/ata-WDC_XYZ").as_deref(),
+            Some("/dev/disk/by-id/ata-WDC_XYZ")
+        );
+        // A file-backed drill vdev under the datasets root is a valid member.
+        assert_eq!(
+            normalize_member_path("/var/mnt/drill/d1.img").as_deref(),
+            Some("/var/mnt/drill/d1.img")
+        );
+        for bad in [
+            "",
+            "..",
+            "../etc/passwd",
+            "/dev/../etc/passwd",
+            "/dev/",
+            "/dev//sdc",
+            "sdc/../sda",
+            "/etc/passwd",
+            "/var/mnt/../etc/passwd",
+            "/var/mnt/",
+            "/var/tmp/drill.img",
+        ] {
+            assert_eq!(normalize_member_path(bad), None, "{bad}");
+        }
+
+        // A disk being written must be an absolute /dev path: a bare node is
+        // not accepted for replace/attach.
+        assert_eq!(normalize_dev_path("/dev/sdc").as_deref(), Some("/dev/sdc"));
+        for bad in ["sdc", "/dev/../etc/passwd", "/etc/passwd", ""] {
+            assert_eq!(normalize_dev_path(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn spare_replace_path_forwards_a_canonical_dev_path() {
+        // `zpool status` printed the spare as a bare node (a pool created from
+        // bare nodes). The caller's `/dev/sdf` and the printed `sdf` both reach
+        // the agent as `/dev/sdf`, never a bare name.
+        assert_eq!(
+            spare_replace_path("/dev/sdf", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        assert_eq!(
+            spare_replace_path("sdf", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        // A by-id spare printed exactly as stored is forwarded unchanged.
+        assert_eq!(
+            spare_replace_path("/dev/disk/by-id/ata-WDC_XYZ", "/dev/disk/by-id/ata-WDC_XYZ")
+                .as_deref(),
+            Some("/dev/disk/by-id/ata-WDC_XYZ")
+        );
+        // A bare printed name is normalized even when the caller only gave the
+        // final component.
+        assert_eq!(
+            spare_replace_path("ata-WDC_XYZ", "/dev/disk/by-id/ata-WDC_XYZ").as_deref(),
+            Some("/dev/disk/by-id/ata-WDC_XYZ")
+        );
+        // A caller path that does not normalize is never forwarded; the printed
+        // name is the fallback.
+        assert_eq!(
+            spare_replace_path("/dev/../etc/passwd", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        // Neither side is a `/dev` path (a file-backed drill vdev) is refused.
+        assert_eq!(
+            spare_replace_path("/var/mnt/drill/d1.img", "/var/mnt/drill/d1.img"),
+            None
+        );
+        assert_eq!(spare_replace_path("../sda", "/dev/../sda"), None);
     }
 
     #[test]

@@ -170,6 +170,27 @@ assert set(chown["securityContext"].get("capabilities", {}).get("add", [])) == {
 }, chown["securityContext"]
 assert chown["securityContext"].get("readOnlyRootFilesystem") is True, chown["securityContext"]
 assert any(m["name"] == "authelia" for m in chown.get("volumeMounts", [])), chown
+# Gotcha #16: Authelia fatals until slapd answers, so a best-effort wait-for-LDAP
+# init container must render with the same non-root/no-capability posture (it
+# runs as nobody, no mounts, a read-only root and RuntimeDefault seccomp), and
+# the command must be a bounded probe that never blocks the portal when LDAP is
+# genuinely down.
+wait = aut_init.get("wait-for-ldap")
+assert wait, "the Authelia wait-for-LDAP init container is missing"
+wait_sc = wait.get("securityContext", {})
+for key, value in {
+    "allowPrivilegeEscalation": False,
+    "readOnlyRootFilesystem": True,
+    "runAsNonRoot": True,
+}.items():
+    assert wait_sc.get(key) is value, (key, wait_sc)
+assert wait_sc.get("capabilities", {}).get("drop") == ["ALL"], wait_sc
+assert wait_sc.get("seccompProfile", {}).get("type") == "RuntimeDefault", wait_sc
+assert wait_sc.get("runAsUser") == 65534, wait_sc
+assert not wait.get("volumeMounts"), wait.get("volumeMounts")
+wait_cmd = " ".join(wait.get("command", []))
+assert "636" in wait_cmd and "exit 0" in wait_cmd, wait_cmd
+assert "naslos-openldap" in wait_cmd, wait_cmd
 aut_ctr = aut_spec["containers"][0]
 aut_sc = aut_ctr.get("securityContext", {})
 for key, value in {
@@ -357,7 +378,8 @@ check_build_integrity() {
   [ -f "$root/.gitleaks-history.toml" ] || ok=0
   grep -q -- '--config .gitleaks-history.toml' "$root/.github/workflows/ci.yml" || ok=0
   grep -q 'privilegedConfirmed' "$root/rust/api/src/server/apps.rs" || ok=0
-  grep -q 'BUDDY_RECEIVE_PATH' "$root/rust/api/src/state.rs" || ok=0
+  grep -q 'build_buddy_receiver(&node_settings)' "$root/rust/api/src/state.rs" || ok=0
+  grep -q 'node_settings::Store::from_env' "$root/rust/api/src/state.rs" || ok=0
   grep -q 'health_watch::run' "$root/rust/api/src/main.rs" || ok=0
   grep -q 'refresh_all().await' "$root/rust/api/src/main.rs" || ok=0
   grep -q 'overlaps_buddy' "$root/rust/api/src/server/dataset_registry.rs" || ok=0
@@ -427,7 +449,17 @@ check_authelia_ldap_secret() {
     ok=0
   fi
   rm -f "$f"
-  [ "$ok" -eq 1 ]
+  [ "$ok" -eq 1 ] || return 1
+  # The Authelia wait-for-LDAP init container is rendered from the subchart's own
+  # values context, so it can only read the host through `global`. The chart
+  # render must refuse a drift between that value and openldap.serviceName,
+  # otherwise Authelia would wait on the wrong Service (gotcha #16 returns).
+  if helm template naslos "$root/charts/naslos" -n naslos \
+    -f "$root/charts/naslos/values.yaml" -f "$root/charts/naslos/values-vm.yaml" \
+    --set openldap.serviceName=drifted-ldap >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
 }
 
 # FR-APP-15 regression guard: the SSO domain list is runtime state. The chart

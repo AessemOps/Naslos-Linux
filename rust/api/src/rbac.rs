@@ -141,6 +141,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("DELETE", "/api/ddns/{id}", ADMIN),
     // System.
     route!("GET", "/api/system/version", ADMIN),
+    route!("GET", "/api/system/settings", ADMIN),
+    route!("PUT", "/api/system/settings", ADMIN),
     route!("GET", "/api/system/config/export", ADMIN),
     route!("POST", "/api/system/config/import", ADMIN),
     route!("GET", "/api/system/updates", ADMIN),
@@ -163,6 +165,11 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/volumes/zfs/{pool}/spares", ADMIN),
     route!("DELETE", "/api/volumes/zfs/{pool}/spares", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/special", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/replace", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/offline", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/online", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/attach", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/detach", ADMIN),
     route!("GET", "/api/volumes/zfs/{pool}", ADMIN),
     route!("DELETE", "/api/volumes/zfs/{pool}", ADMIN),
     // Storage schedules, replication, datasets and zvols.
@@ -259,6 +266,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("PUT", "/api/notifications/syslog", ADMIN),
     route!("DELETE", "/api/notifications/syslog", ADMIN),
     route!("POST", "/api/notifications/syslog/test", ADMIN),
+    route!("GET", "/api/notifications/policy", ADMIN),
+    route!("PUT", "/api/notifications/policy", ADMIN),
     // Host network.
     route!("GET", "/api/network", ADMIN),
     route!("POST", "/api/network/changes", ADMIN),
@@ -470,17 +479,22 @@ fn is_action_verb(segment: &str) -> bool {
     matches!(
         segment,
         "apply"
+            | "attach"
             | "check"
+            | "detach"
             | "disable"
             | "enable"
             | "expand"
             | "force-stop"
             | "import"
+            | "offline"
+            | "online"
             | "password"
             | "prune"
             | "reboot"
             | "reconcile"
             | "refresh"
+            | "replace"
             | "restore"
             | "revert"
             | "run"

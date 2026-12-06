@@ -83,6 +83,23 @@ async fn main() {
         });
     }
 
+    // App lifecycle jobs report a terminal failure as a `job_failure` alert
+    // (FR-ALT-13). Wire the notifier once, over the shared state.
+    {
+        let notify_state = state.clone();
+        state.app_jobs.set_notifier(std::sync::Arc::new(
+            move |kind: String, subject: String, error: String| {
+                let notify_state = notify_state.clone();
+                Box::pin(async move {
+                    notify_state
+                        .notify_job_failure(&kind, &subject, &error)
+                        .await;
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            },
+        ));
+    }
+
     // Dynamic-DNS reconcile loop (port of ddns.Manager.Start).
     if let Some(ddns) = state.ddns.clone() {
         tokio::spawn(async move { ddns.run_loop().await });
@@ -150,6 +167,15 @@ async fn main() {
                 }
             }
         });
+    }
+
+    // Buddy receive is API-owned (D1): revalidate the saved dataset through the
+    // agent and rebuild the receiver with the live mountpoint after a restart.
+    {
+        let buddy_state = state.clone();
+        tokio::spawn(
+            async move { naslos_api::server::buddy::reconcile_startup(buddy_state).await },
+        );
     }
 
     // Scheduled buddy backups: catch-up + interval.

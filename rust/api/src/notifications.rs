@@ -10,6 +10,16 @@ pub const EVENT_DISK_FAILURE: &str = "disk_failure";
 pub const EVENT_BACKUP_FAILURE: &str = "backup_failure";
 pub const EVENT_BACKUP_SUCCESS: &str = "backup_success";
 pub const EVENT_AUDIT: &str = "audit";
+/// A pool crossed a capacity threshold (FR-ALT-10). Severity follows the
+/// threshold: warning, error or critical.
+pub const EVENT_CAPACITY: &str = "capacity";
+/// A dataset quota (or refquota) is near full (FR-ALT-11).
+pub const EVENT_QUOTA: &str = "quota";
+/// A finished scrub reported one or more errors (FR-ALT-12).
+pub const EVENT_SCRUB_ERROR: &str = "scrub_error";
+/// A local replication or app-lifecycle job failed (FR-ALT-13). Buddy and
+/// cloud backup jobs already emit `backup_failure`.
+pub const EVENT_JOB_FAILURE: &str = "job_failure";
 /// The event name used by a channel's manual test action. It is not routable.
 pub const EVENT_TEST: &str = "test";
 
@@ -50,7 +60,14 @@ impl Default for Settings {
             topic: "naslos-alerts".to_string(),
             auth_token: String::new(),
             email: String::new(),
-            enabled_events: vec![EVENT_ZFS_HEALTH.to_string(), EVENT_DISK_FAILURE.to_string()],
+            enabled_events: vec![
+                EVENT_ZFS_HEALTH.to_string(),
+                EVENT_DISK_FAILURE.to_string(),
+                EVENT_CAPACITY.to_string(),
+                EVENT_QUOTA.to_string(),
+                EVENT_SCRUB_ERROR.to_string(),
+                EVENT_JOB_FAILURE.to_string(),
+            ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
         }

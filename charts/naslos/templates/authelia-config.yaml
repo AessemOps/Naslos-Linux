@@ -1,5 +1,19 @@
 {{- if .Values.authelia.enabled }}
 {{- /*
+The Authelia subchart renders pod.initContainers with its own values context, so
+the wait-for-LDAP container reads the LDAP host from `global.naslosOpenldapHost`
+(values.yaml) and the namespace from .Release.Namespace. Fail the render if the
+two hosts drift: a stale global value would make Authelia wait on the wrong
+Service and reintroduce gotcha #16 (crash-loop until the backoff cycle).
+*/}}
+{{- $ldapValues := get .Values "openldap" | default dict }}
+{{- $ldapService := index $ldapValues "serviceName" | default "naslos-openldap" }}
+{{- $globalValues := get .Values "global" | default dict }}
+{{- $ldapHost := index $globalValues "naslosOpenldapHost" | default "" }}
+{{- if ne $ldapHost $ldapService }}
+{{- fail (printf "global.naslosOpenldapHost (%q) must equal openldap.serviceName (%q): the Authelia wait-for-LDAP init container builds the LDAP FQDN from it" $ldapHost $ldapService) }}
+{{- end }}
+{{- /*
 jwt_secret must be stable across upgrades. `randAlphaNum` alone regenerates it on
 every render, which invalidates every session (and rewrites the ConfigMap) on
 each `helm upgrade` (AUDIT-M3). Persist it the same way the proxy secret and the
@@ -195,15 +209,16 @@ data:
           policy: bypass
           resources:
             - "^/api/health$"
-        {{- if .Values.buddy.enabled }}
         # The buddy peer API authenticates with the peers' own Ed25519 keys (a
         # peer cannot complete an interactive login), so it must not enter the
-        # login flow. Only present when the receiver is enabled (SEC-2026-F25).
+        # login flow. The receiver is always rendered and enabled at runtime
+        # from API-owned node settings (D1), so the bypass must always be
+        # present; the API answers 503 until a receive dataset is configured
+        # (SEC-2026-F25).
         - domain: {{ .Values.domain | quote }}
           policy: bypass
           resources:
             - "^/api/buddy/v1/"
-        {{- end }}
         {{- if .Values.mcp.available }}
         # The MCP endpoint authenticates with the operator's bearer tokens
         # (a programmatic client cannot complete an interactive 2FA login),

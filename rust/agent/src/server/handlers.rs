@@ -553,6 +553,239 @@ pub async fn pool_log_delete(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct BuddyStoreRequest {
+    #[serde(default)]
+    dataset: String,
+}
+
+/// `POST /api/v1/buddy/store`: validate a receive dataset and hand its root to
+/// the API user. The API maps the returned relative path onto its fixed
+/// read-write pools mount; no client-supplied host path is ever accepted.
+pub async fn buddy_store_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let req: BuddyStoreRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if req.dataset.trim().is_empty() {
+        return write_error(StatusCode::BAD_REQUEST, "dataset is required");
+    }
+    match zfs.prepare_buddy_store(&req.dataset).await {
+        Ok(store) => {
+            tracing::info!(
+                "prepared Buddy receive dataset {} ({})",
+                store.dataset,
+                store.mountpoint
+            );
+            json_response(StatusCode::OK, &store)
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+// ---- Disk replacement and per-vdev lifecycle (FR-STO-16) ------------------
+
+#[derive(Default, Deserialize)]
+struct ReplaceRequest {
+    #[serde(default)]
+    old: String,
+    #[serde(default)]
+    new: String,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST /api/v1/pools/{pool}/replace` — replace a failed member with a whole
+/// disk (or itself in place). The API enforces the typed pool-name
+/// confirmation; the agent re-checks the member and the new disk guards.
+pub async fn pool_replace_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: ReplaceRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.replace_disk(&pool, &req.old, &req.new, req.force).await {
+        Ok(()) => {
+            tracing::info!(
+                "started replacement of {} in pool {} with {:?}",
+                req.old,
+                pool,
+                req.new
+            );
+            json_response(
+                StatusCode::ACCEPTED,
+                &json!({
+                    "status": "replacement started", "pool": pool,
+                    "old": req.old, "new": req.new
+                }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct OfflineRequest {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    temporary: bool,
+}
+
+/// `POST /api/v1/pools/{pool}/offline` — take a member offline.
+pub async fn pool_offline_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: OfflineRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.offline_disk(&pool, &req.disk, req.temporary).await {
+        Ok(()) => {
+            tracing::info!("took {} offline in pool {}", req.disk, pool);
+            json_response(
+                StatusCode::OK,
+                &json!({ "status": "disk offline", "pool": pool, "disk": req.disk }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct OnlineRequest {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    expand: bool,
+}
+
+/// `POST /api/v1/pools/{pool}/online` — bring a member online.
+pub async fn pool_online_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: OnlineRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.online_disk(&pool, &req.disk, req.expand).await {
+        Ok(()) => {
+            tracing::info!("brought {} online in pool {}", req.disk, pool);
+            json_response(
+                StatusCode::OK,
+                &json!({ "status": "disk online", "pool": pool, "disk": req.disk }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct AttachRequest {
+    #[serde(default)]
+    vdev: String,
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST /api/v1/pools/{pool}/attach` — attach a disk to a mirror vdev.
+pub async fn pool_attach_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: AttachRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs
+        .attach_disk(&pool, &req.vdev, &req.disk, req.force)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!("attached {} to {} in pool {}", req.disk, req.vdev, pool);
+            json_response(
+                StatusCode::ACCEPTED,
+                &json!({
+                    "status": "disk attached", "pool": pool,
+                    "vdev": req.vdev, "disk": req.disk
+                }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct DetachRequest {
+    #[serde(default)]
+    disk: String,
+}
+
+/// `POST /api/v1/pools/{pool}/detach` — detach a disk from a mirror vdev.
+pub async fn pool_detach_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: DetachRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.detach_disk(&pool, &req.disk).await {
+        Ok(()) => {
+            tracing::info!("detached {} from pool {}", req.disk, pool);
+            json_response(
+                StatusCode::OK,
+                &json!({ "status": "disk detached", "pool": pool, "disk": req.disk }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
 // ---- Datasets ------------------------------------------------------------
 pub async fn datasets_all_get(State(state): State<Arc<AppState>>) -> Response {
     let Some(zfs) = state.zfs.as_ref() else {

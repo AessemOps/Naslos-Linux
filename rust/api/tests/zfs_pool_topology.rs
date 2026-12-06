@@ -19,11 +19,13 @@ use tower::ServiceExt;
 const SECRET: &str = "test-proxy-secret";
 
 /// What the fake pool-health route returns. An `expand` block makes the pool
-/// look busy; a scan line with "in progress" makes it look scrubbing.
+/// look busy; a scan line with "in progress" makes it look scrubbing; `spares`
+/// are the `spares` group members the pool reports.
 #[derive(Clone)]
 struct Health {
     expand_in_progress: bool,
     scrubbing: bool,
+    spares: Vec<(&'static str, &'static str)>,
 }
 
 impl Health {
@@ -31,6 +33,7 @@ impl Health {
         Self {
             expand_in_progress: false,
             scrubbing: false,
+            spares: Vec::new(),
         }
     }
 
@@ -40,6 +43,16 @@ impl Health {
         } else {
             "scrub repaired 0B in 00:01:23 with 0 errors on Sun Nov 17 02:00:00 2024"
         };
+        let spares: Vec<Value> = self
+            .spares
+            .iter()
+            .map(|(name, state)| {
+                json!({
+                    "name": name, "state": state,
+                    "read": "0", "write": "0", "cksum": "0"
+                })
+            })
+            .collect();
         let mut body = json!({
             "name": "tank",
             "state": "ONLINE",
@@ -48,6 +61,9 @@ impl Health {
             "config": [],
             "ioStats": {}
         });
+        if !spares.is_empty() {
+            body["spares"] = Value::Array(spares);
+        }
         if self.expand_in_progress {
             body["expand"] = json!({
                 "vdev": "raidz2-0",
@@ -151,6 +167,51 @@ async fn spawn(health: Health) -> Harness {
                     record("log-remove", r.clone(), Some(path), req)
                 }
             }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/replace",
+            post({
+                let r = requests.clone();
+                move |path: Path<String>, req: Request<Body>| {
+                    record("replace", r.clone(), Some(path), req)
+                }
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/offline",
+            post({
+                let r = requests.clone();
+                move |path: Path<String>, req: Request<Body>| {
+                    record("offline", r.clone(), Some(path), req)
+                }
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/online",
+            post({
+                let r = requests.clone();
+                move |path: Path<String>, req: Request<Body>| {
+                    record("online", r.clone(), Some(path), req)
+                }
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/attach",
+            post({
+                let r = requests.clone();
+                move |path: Path<String>, req: Request<Body>| {
+                    record("attach", r.clone(), Some(path), req)
+                }
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/detach",
+            post({
+                let r = requests.clone();
+                move |path: Path<String>, req: Request<Body>| {
+                    record("detach", r.clone(), Some(path), req)
+                }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -168,7 +229,40 @@ fn state(base: &str) -> Arc<AppState> {
     let mut state = AppState::for_test(SECRET);
     state.trusted_cidrs = vec![Cidr::parse("0.0.0.0/0").unwrap()];
     state.agent = Some(Arc::new(agent));
+    state.talos = Some(Arc::new(
+        naslos_api::talos::TalosClient::for_test_discovery(disk_fixture(), signature_fixture()),
+    ));
     Arc::new(state)
+}
+
+/// The disks the node "reported": /dev/sdd and /dev/sde are free and usable,
+/// /dev/sdy is the system disk (must be refused), /dev/sdb is already a pool
+/// member (must be refused even with force). A test names a disk outside this
+/// set to prove the "not a disk this node can use" refusal.
+fn disk_fixture() -> Vec<naslos_api::talos::Disk> {
+    let mut out = Vec::new();
+    for (name, system) in [
+        ("/dev/sdd", false),
+        ("/dev/sde", false),
+        ("/dev/sdy", true),
+        ("/dev/sdb", false),
+    ] {
+        out.push(naslos_api::talos::Disk {
+            device_name: name.to_string(),
+            size: 1_000_000_000_000,
+            system_disk: system,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// A free disk with no signature, plus one carrying an ext4 filesystem that
+/// must need `wipeConfirmed`.
+fn signature_fixture() -> std::collections::HashMap<String, Vec<String>> {
+    let mut map = std::collections::HashMap::new();
+    map.insert("/dev/sde".to_string(), vec!["ext4".to_string()]);
+    map
 }
 
 async fn call(
@@ -242,6 +336,7 @@ async fn raidz_expand_is_refused_while_an_expansion_runs() {
     let h = spawn(Health {
         expand_in_progress: true,
         scrubbing: false,
+        spares: Vec::new(),
     })
     .await;
     let (status, body) = call(
@@ -264,6 +359,7 @@ async fn raidz_expand_is_refused_while_a_scrub_runs() {
     let h = spawn(Health {
         expand_in_progress: false,
         scrubbing: true,
+        spares: Vec::new(),
     })
     .await;
     let (status, body) = call(
@@ -404,6 +500,11 @@ async fn every_topology_route_is_admin_only() {
             ("POST", "/api/volumes/zfs/tank/special"),
             ("POST", "/api/volumes/zfs/tank/log"),
             ("DELETE", "/api/volumes/zfs/tank/log?disk=%2Fdev%2Fsdd"),
+            ("POST", "/api/volumes/zfs/tank/replace"),
+            ("POST", "/api/volumes/zfs/tank/offline"),
+            ("POST", "/api/volumes/zfs/tank/online"),
+            ("POST", "/api/volumes/zfs/tank/attach"),
+            ("POST", "/api/volumes/zfs/tank/detach"),
         ] {
             let req = Request::builder()
                 .method(method)
@@ -463,6 +564,7 @@ async fn log_add_is_refused_while_an_expansion_runs() {
     let h = spawn(Health {
         expand_in_progress: true,
         scrubbing: false,
+        spares: Vec::new(),
     })
     .await;
     let (status, body) = call(
@@ -518,4 +620,461 @@ async fn log_remove_accepts_the_bare_node_the_health_endpoint_printed() {
     let requests = h.requests.lock().unwrap().clone();
     assert!(requests[0].starts_with("log-remove tank"), "{requests:?}");
     assert!(requests[0].contains("/dev/sdf"), "{requests:?}");
+}
+
+// ---- Disk replacement and per-vdev lifecycle (FR-STO-16) ------------------
+
+#[tokio::test]
+async fn replace_requires_the_typed_pool_name() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdd", "confirm": "wrong" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("confirm"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_refuses_a_new_disk_outside_dev() {
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "sdd", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_forwards_member_and_disk_when_valid() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "sdc", "new": "/dev/sdd", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("replace tank"), "{requests:?}");
+    assert!(requests[0].contains("\"old\":\"/dev/sdc\""), "{requests:?}");
+    assert!(requests[0].contains("/dev/sdd"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn replace_is_refused_while_a_raidz_expansion_runs() {
+    // A replace starts its own resilver, so a scrub does not block it, but a
+    // RAIDZ expansion reflows the layout and must finish first.
+    let h = spawn(Health {
+        expand_in_progress: true,
+        scrubbing: false,
+        spares: Vec::new(),
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdd", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_is_allowed_while_a_scrub_runs() {
+    // A scrub does not prevent a replace: ZFS queues the replace's resilver.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: true,
+        spares: Vec::new(),
+    })
+    .await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdd", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("replace tank"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn offline_and_online_forward_the_member() {
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/offline",
+        Some(json!({ "disk": "/dev/sdc" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/online",
+        Some(json!({ "disk": "sdc" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[0].starts_with("offline tank"), "{requests:?}");
+    assert!(requests[1].starts_with("online tank"), "{requests:?}");
+    // A bare node from the health response becomes an absolute /dev path.
+    assert!(requests[1].contains("/dev/sdc"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn offline_requires_a_disk_name() {
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/offline",
+        Some(json!({ "disk": "../etc/passwd" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn attach_requires_the_typed_pool_name_and_a_dev_disk() {
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/attach",
+        Some(json!({ "vdev": "mirror-0", "disk": "/dev/sdd", "confirm": "wrong" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/attach",
+        Some(json!({ "vdev": "mirror-0", "disk": "sdd", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn attach_forwards_a_valid_mirror_target() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/attach",
+        Some(json!({ "vdev": "mirror-0", "disk": "/dev/sdd", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert!(requests[0].starts_with("attach tank"), "{requests:?}");
+    assert!(requests[0].contains("mirror-0"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn detach_requires_the_typed_pool_name() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/detach",
+        Some(json!({ "disk": "/dev/sdc", "confirm": "wrong" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(h.requests.lock().unwrap().is_empty());
+
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/detach",
+        Some(json!({ "disk": "sdc", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let requests = h.requests.lock().unwrap().clone();
+    assert!(requests[0].starts_with("detach tank"), "{requests:?}");
+    assert!(requests[0].contains("/dev/sdc"), "{requests:?}");
+}
+
+// ---- FR-STO-08 disk-selection guard on replace/attach (A) ------------------
+
+#[tokio::test]
+async fn replace_refuses_a_disk_the_node_did_not_report() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdz", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("can use"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_refuses_the_system_disk() {
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdy", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_refuses_a_disk_already_in_a_pool() {
+    let h = spawn(Health::idle()).await;
+    // /dev/sdb is a member of the fake pool "tank".
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdb", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("already belongs"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_accepts_a_same_pool_avail_spare() {
+    // A spare of THIS pool is a legitimate replace target even though it is a
+    // pool member (`list_pools().disks`) and carries a ZFS label: the health
+    // response reports it under `spares`, so the add-disk guard is skipped.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![("/dev/sdf", "AVAIL")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdf", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("replace tank"), "{requests:?}");
+    assert!(requests[0].contains("/dev/sdf"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn replace_forwards_a_dev_path_for_a_bare_node_spare() {
+    // `zpool status` prints the spare by the name its label stores: a pool
+    // created from bare nodes reports `sdf`, not `/dev/sdf`. The agent's
+    // replace path only accepts an absolute `/dev` path, so the API must
+    // canonicalize it rather than forward the bare node.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![("sdf", "AVAIL")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdf", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["new"], "/dev/sdf", "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("replace tank"), "{requests:?}");
+    assert!(requests[0].contains("/dev/sdf"), "{requests:?}");
+    assert!(!requests[0].contains(" sdf"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn replace_forwards_a_by_id_spare_path_unchanged() {
+    // An imported pool records a `/dev/disk/by-id/...` spare; the exact stored
+    // path is a valid `/dev` path and reaches the agent unmodified.
+    let by_id = "/dev/disk/by-id/ata-WDC_XYZ";
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![(by_id, "AVAIL")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": by_id, "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["new"], by_id, "{body}");
+    let requests = h.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].contains(by_id), "{requests:?}");
+}
+
+#[tokio::test]
+async fn replace_refuses_an_in_use_spare() {
+    // An `INUSE` spare is already serving a failed disk and is not a target.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![("/dev/sdf", "INUSE")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdf", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("not available"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_refuses_a_labelled_disk_that_is_not_this_pools_spare() {
+    // A disk carrying a ZFS label is still refused unless the agent's own
+    // health reports it as an AVAIL spare of this pool.
+    let h = spawn(Health {
+        expand_in_progress: false,
+        scrubbing: false,
+        spares: vec![("/dev/sdf", "AVAIL")],
+    })
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        // /dev/sdb is a member of the pool, not its spare.
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sdb", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("already belongs"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replace_requires_wipe_confirmation_for_a_disk_with_a_signature() {
+    let h = spawn(Health::idle()).await;
+    // /dev/sde carries an ext4 signature.
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "/dev/sde", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("confirm the wipe"),
+        "{body}"
+    );
+    assert!(h.requests.lock().unwrap().is_empty());
+
+    // With the explicit confirmation it proceeds.
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({
+            "old": "/dev/sdc", "new": "/dev/sde", "confirm": "tank",
+            "wipeConfirmed": ["/dev/sde"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(h.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn replace_in_place_needs_no_disk_guard() {
+    let h = spawn(Health::idle()).await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/replace",
+        Some(json!({ "old": "/dev/sdc", "new": "", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(h.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn attach_applies_the_disk_selection_guard() {
+    let h = spawn(Health::idle()).await;
+    for disk in ["/dev/sdz", "/dev/sdy", "/dev/sdb"] {
+        let (status, _body) = call(
+            state(&h.base),
+            "POST",
+            "/api/volumes/zfs/tank/attach",
+            Some(json!({ "vdev": "mirror-0", "disk": disk, "confirm": "tank" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{disk}");
+    }
+    assert!(h.requests.lock().unwrap().is_empty());
+
+    // A signature needs the wipe confirmation.
+    let (status, _body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/attach",
+        Some(json!({ "vdev": "mirror-0", "disk": "/dev/sde", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
 }

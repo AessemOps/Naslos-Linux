@@ -513,6 +513,13 @@ impl ZfsClient {
     ) -> ZfsResult<Vec<String>> {
         self.normalize_disk_set(disks, members)
     }
+
+    /// Validate one disk path as an existing whole disk under `/dev`, without
+    /// an ownership check. Used when the disk may legitimately be a member of
+    /// the same pool (a hot spare consumed by `zpool replace`, FR-STO-16).
+    pub(crate) fn validate_whole_disk(&self, disk: &str) -> ZfsResult<String> {
+        normalize_disk_path(&self.host_root, disk)
+    }
 }
 
 /// `[a, b]` as `Vec<String>`.
