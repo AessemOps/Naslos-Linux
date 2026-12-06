@@ -13,11 +13,18 @@ verbatim for history; none of it describes the current deployed state.
 - Audit remediation PRs #148-#154: merged and released long ago (the text described a 0.3.21 node).
 - Authelia wait-for-LDAP: a chart-managed init container since 0.7.79 (PR #332).
 - ldap3 `channel closed` reconnect: shipped in v0.7.61.
+- PWA install support (released in 0.7.72, deployed): manifest,
+  maskable/Apple icons, a same-origin service worker (network-first
+  navigations with `/offline.html`; `/api`, `/authelia`, `/traefik` and `/mcp`
+  are never cached) and an **Install app** action in the sidebar footer.
+
+`.kilo/plans/` links below point at local, gitignored plan files; they do not
+resolve on GitHub.
 
 ## Shipped — UI/UX overhaul (v0.4.1, 2026-11-20, was `feature/ui-ux-overhaul` PR #181)
 
 The audited overhaul from
-[`.kilo/plans/2026-11-20-ui-ux-review-and-overhaul.md`](.kilo/plans/2026-11-20-ui-ux-review-and-overhaul.md)
+[`.kilo/plans/2026-11-20-ui-ux-review-and-overhaul.md`](../../.kilo/plans/2026-11-20-ui-ux-review-and-overhaul.md)
 shipped in **v0.4.1**: a CSS-variable token layer with a
 persisted light/dark theme (pre-paint bootstrap in `app.html`, toggle in the
 sidebar footer and an Appearance card on `/settings`), ~34 hand-adapted Lucide
@@ -420,8 +427,8 @@ retrying or using the browser path worked around it. Worth watching.
   image-refresh cycle re-creates the conflict.
 
 - **Audit 2026-11-11:** the full read-only audit is
-  [`docs/AUDIT-2026-11-11.md`](docs/AUDIT-2026-11-11.md) with the ordered fix
-  plan in [`.kilo/plans/2026-11-11-audit-remediation.md`](.kilo/plans/2026-11-11-audit-remediation.md).
+  [`docs/AUDIT-2026-11-11.md`](../AUDIT-2026-11-11.md) with the ordered fix
+  plan in [`.kilo/plans/2026-11-11-audit-remediation.md`](../../.kilo/plans/2026-11-11-audit-remediation.md).
   Open remediation PRs on the branch series: #148 (Buddy-disabled API crash),
   #149 (share symlinks), #150 (chart hardening), #151 (ZFS import body),
   #152 (SSRF pinning), #153 (apply failures), #154 (disabled accounts), plus

@@ -7,8 +7,8 @@ the pre-cleanup handoff snapshot is
 and the shipped-feature narratives, release notes for 0.7.74 and older and the
 resolved open items pruned on 2026-12-06 are in
 [`docs/archive/ai-handoff-log-2026-12-06.md`](docs/archive/ai-handoff-log-2026-12-06.md).
-The 1.0 plan is
-[`.kilo/plans/1796477603094-prosumer-1-0-readiness-roadmap.md`](.kilo/plans/1796477603094-prosumer-1-0-readiness-roadmap.md).
+The 1.0 plan is the local, gitignored
+`.kilo/plans/1796477603094-prosumer-1-0-readiness-roadmap.md` (not on GitHub).
 Normative requirements are in [`docs/spec.md`](docs/spec.md); build/test/deploy
 rules and conventions are in [`AGENTS.md`](AGENTS.md).
 
