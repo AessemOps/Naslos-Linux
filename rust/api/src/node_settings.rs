@@ -468,7 +468,10 @@ impl Store {
     }
 
     /// Replace the SMART self-test section. Validation runs before anything is
-    /// written, so a bad `runAt` never reaches the file.
+    /// written, so a bad `runAt` never reaches the file. This deliberately does
+    /// NOT bump `generation`: that counter is Buddy's compare-and-set token, and
+    /// changing it would abort the startup Buddy reconcile (`reconcile_startup`)
+    /// for an unrelated schedule save.
     pub fn update_smart_selftests(&self, settings: SmartSelfTestSettings) -> Result<(), String> {
         self.require_loaded()?;
         let settings = settings.normalize()?;
@@ -478,7 +481,6 @@ impl Store {
         candidate.smart_selftests = settings;
         self.save_locked(&candidate)?;
         *current = candidate;
-        self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1014,6 +1016,28 @@ mod tests {
         });
         assert!(!seed_from_helm_if_missing(path.to_str().unwrap(), &later).unwrap());
         assert!(open_store(&dir).buddy().receive_enabled);
+    }
+
+    #[test]
+    fn a_smart_selftest_save_does_not_bump_the_buddy_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.generation();
+        store
+            .update_smart_selftests(SmartSelfTestSettings {
+                enabled: false,
+                short_run_at: "Mon 04:30".into(),
+                long_run_at: "15 05:00".into(),
+                skip_standby: false,
+                skip_during_scrub: true,
+            })
+            .unwrap();
+        assert_eq!(
+            store.generation(),
+            before,
+            "a SMART save must not invalidate the Buddy reconcile token"
+        );
+        assert_eq!(store.smart_selftests().short_run_at, "Mon 04:30");
     }
 
     #[test]

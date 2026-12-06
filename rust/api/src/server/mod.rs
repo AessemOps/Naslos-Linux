@@ -1034,6 +1034,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bad_smart_section_rejects_the_whole_request_before_buddy_is_applied() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+        // The test secret is on, so a valid Buddy disable would persist.
+        state
+            .node_settings
+            .update_buddy(crate::node_settings::BuddySettings {
+                receive_enabled: true,
+                receive_dataset: "tank/naslos-buddy".into(),
+                receive_host_path: "/var/mnt/tank/naslos-buddy".into(),
+                receive_path: "/pools/tank/naslos-buddy".into(),
+            })
+            .unwrap();
+
+        // A valid Buddy section plus an invalid SMART section must 400 and leave
+        // Buddy untouched (all sections validate before any write).
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"buddy":{"receiveEnabled":false,"receiveDataset":""},"smartSelfTests":{"enabled":true,"shortRunAt":"Funday 02:00","longRunAt":"1 03:00"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            state.node_settings.buddy().receive_enabled,
+            "a bad SMART section must not persist the Buddy change"
+        );
+    }
+
+    #[tokio::test]
     async fn request_id_is_echoed_on_public_and_unauthenticated_responses() {
         let state = Arc::new(AppState::for_test("test-secret"));
         let app = build_router(state);

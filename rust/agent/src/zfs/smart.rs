@@ -166,6 +166,14 @@ pub struct SelfTestEntry {
     /// The raw result string for display (e.g. "Completed without error").
     #[serde(default)]
     pub result: String,
+    /// Remaining percentage while a test is in progress, when the device
+    /// reports it on the entry itself (ATA).
+    #[serde(
+        default,
+        rename = "remainingPercent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remaining_percent: Option<u8>,
 }
 
 /// The `smartctl -l selftest -j` view for one disk.
@@ -456,7 +464,17 @@ impl SmartClient {
                 message: "device is in standby; the self-test was skipped".to_string(),
             });
         }
-        if output.status.success() {
+        // smartctl's exit status is a bitmask, not a plain pass/fail: bits 0-2
+        // mean the command itself failed (parse/open/device errors), while bits
+        // 3-7 (8 disk failing, 16/32 attribute thresholds, 64 error log, 128
+        // self-test log errors) are device-condition flags that can be set even
+        // when `-t` accepted the test. Only a command failure is an error.
+        let command_failed = output
+            .status
+            .code()
+            .map(|code| code & 0x07 != 0)
+            .unwrap_or(true);
+        if !command_failed {
             Ok(SelfTestStart {
                 started: true,
                 skipped_standby: false,
@@ -467,8 +485,6 @@ impl SmartClient {
                 },
             })
         } else {
-            // smartctl's exit status is a bitmask; a real failure carries an
-            // error message on stderr, which becomes the caller's reason.
             Err(format!(
                 "starting the {} self-test on {} failed: {}",
                 kind.as_arg(),
@@ -681,23 +697,32 @@ fn normalize_test_kind(raw: &str) -> String {
 }
 
 /// Parse one ATA or NVMe self-test log entry.
+///
+/// ATA entries use `type`/`status`/`lifetime_hours`; NVMe entries use
+/// `self_test_code`/`self_test_result`/`power_on_hours`. Each is a
+/// `{value, string}` object in modern smartctl output, but older output may emit
+/// a bare string or number, so both are accepted.
 fn parse_self_test_entry(value: &Value) -> Option<SelfTestEntry> {
     let kind = value
         .get("type")
+        .or_else(|| value.get("self_test_code"))
         .and_then(|t| t.get("string"))
         .and_then(Value::as_str)
         .or_else(|| value.get("type").and_then(Value::as_str))
         .unwrap_or("");
     let status = value
         .get("status")
+        .or_else(|| value.get("self_test_result"))
         .and_then(|s| s.get("string"))
         .and_then(Value::as_str)
         .or_else(|| value.get("status").and_then(Value::as_str))
         .unwrap_or("");
     let lower_status = status.to_ascii_lowercase();
+    // A running test is not a result; only a terminal status counts.
+    let in_progress = lower_status.contains("in progress");
     // smartctl reports "Completed without error" / "Completed: success" for a
     // pass and "Completed: read failure", "Aborted", "Interrupted" etc. for a
-    // failure. A test that is still running is not a result.
+    // failure.
     let completed = lower_status.contains("completed");
     let clean = lower_status.contains("without error") || lower_status.contains("success");
     let passed = completed
@@ -708,32 +733,37 @@ fn parse_self_test_entry(value: &Value) -> Option<SelfTestEntry> {
         && !lower_status.contains("fatal");
     let hours = value
         .get("lifetime_hours")
+        .or_else(|| value.get("power_on_hours"))
         .or_else(|| value.get("power_on_time"))
-        .and_then(|h| h.get("hours"))
+        .and_then(|h| h.get("hours").or_else(|| h.get("value")))
         .and_then(Value::as_u64)
         .or_else(|| {
             value
                 .get("lifetime_hours")
                 .and_then(Value::as_u64)
+                .or_else(|| value.get("power_on_hours").and_then(Value::as_u64))
                 .or_else(|| value.get("power_on_time").and_then(Value::as_u64))
         });
-    let result = value
+    let remaining = value
         .get("remaining_percent")
         .and_then(Value::as_u64)
-        .map(|p| format!("{}% remaining", p))
+        .and_then(|p| u8::try_from(p).ok());
+    let status_kind = if in_progress {
+        "in progress".to_string()
+    } else if completed {
+        "completed".to_string()
+    } else {
+        lower_status.clone()
+    };
+    let result = remaining
+        .map(|p| format!("{p}% remaining"))
         .unwrap_or_else(|| status.to_string());
     if kind.is_empty() && status.is_empty() {
         return None;
     }
     Some(SelfTestEntry {
         kind: normalize_test_kind(kind),
-        status: if lower_status.contains("in progress") {
-            "in progress".to_string()
-        } else if completed {
-            "completed".to_string()
-        } else {
-            lower_status
-        },
+        status: status_kind,
         passed,
         hours,
         result: if result.is_empty() {
@@ -741,7 +771,42 @@ fn parse_self_test_entry(value: &Value) -> Option<SelfTestEntry> {
         } else {
             result
         },
+        remaining_percent: remaining,
     })
+}
+
+/// Derive the log's in-progress flag and remaining percentage from the parsed
+/// entries, newest first. `standard` is an optional ATA progress block that some
+/// smartctl builds emit; it is used only when no table entry is in progress.
+fn derive_progress(
+    entries: &[SelfTestEntry],
+    standard: Option<(bool, Option<u8>)>,
+) -> (bool, Option<u8>) {
+    for entry in entries {
+        if entry.status == "in progress" {
+            return (true, entry.remaining_percent);
+        }
+    }
+    // smartctl places the running test first; only the first entry can be the
+    // live one, so a stray older "in progress" cannot mask a completed log.
+    standard.unwrap_or((false, None))
+}
+
+/// Extract an optional `{value,string,remaining_percent}` ATA `standard` block.
+fn ata_standard_progress(ata: &Value) -> (bool, Option<u8>) {
+    let Some(standard) = ata.get("standard") else {
+        return (false, None);
+    };
+    let text = standard
+        .get("string")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let remaining = standard
+        .get("remaining_percent")
+        .and_then(Value::as_u64)
+        .and_then(|p| u8::try_from(p).ok());
+    (text.contains("in progress"), remaining)
 }
 
 /// Parse `smartctl -j -l selftest`. Both ATA (`ata_smart_self_test_log`) and
@@ -769,18 +834,26 @@ pub fn parse_self_test_log(stdout: &str) -> SelfTestLog {
         ..Default::default()
     };
 
-    // NVMe: a single progress block plus a table of completed entries.
+    // NVMe: a progress operation plus a table of results.
     if let Some(nvme) = json.get("nvme_self_test_log") {
         if let Some(progress) = nvme.get("current_self_test_operation") {
-            let op = progress
-                .get("string")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            log.in_progress = !op.is_empty() && !op.eq_ignore_ascii_case("none");
-            log.remaining_percent = nvme
-                .get("self_test_remaining_percent")
-                .and_then(Value::as_u64)
-                .and_then(|p| u8::try_from(p).ok());
+            // `value == 0` is "No self-test in progress"; the string for 0 is
+            // non-empty, so compare the numeric code, not the text.
+            let code = progress.get("value").and_then(Value::as_u64).unwrap_or(0);
+            log.in_progress = code != 0;
+            if log.in_progress {
+                log.remaining_percent = nvme
+                    .get("self_test_remaining_percent")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u8::try_from(p).ok())
+                    .or_else(|| {
+                        nvme.get("current_self_test_completion_percent")
+                            .and_then(Value::as_u64)
+                            .and_then(|done| {
+                                u8::try_from(100u64.saturating_sub(done).min(100)).ok()
+                            })
+                    });
+            }
         }
         if let Some(table) = nvme.get("table").and_then(Value::as_array) {
             for entry in table.iter().take(MAX_SELFTEST_ENTRIES) {
@@ -801,20 +874,21 @@ pub fn parse_self_test_log(stdout: &str) -> SelfTestLog {
         return log;
     }
 
-    // ATA: `table` of entries, newest first.
+    // ATA: `table` of entries, newest first; a running test is the newest entry
+    // whose status is "in progress" (and its own `remaining_percent`).
     if let Some(ata) = json.get("ata_smart_self_test_log") {
-        let in_progress = ata.get("in_progress").and_then(Value::as_bool);
-        log.in_progress = in_progress.unwrap_or(false);
-        log.remaining_percent = ata
-            .get("remaining_percent")
-            .and_then(Value::as_u64)
-            .and_then(|p| u8::try_from(p).ok());
         if let Some(table) = ata.get("table").and_then(Value::as_array) {
             for entry in table.iter().take(MAX_SELFTEST_ENTRIES) {
                 if let Some(parsed) = parse_self_test_entry(entry) {
                     log.entries.push(parsed);
                 }
             }
+        }
+        let (in_progress, remaining) =
+            derive_progress(&log.entries, Some(ata_standard_progress(ata)));
+        log.in_progress = in_progress;
+        if in_progress {
+            log.remaining_percent = remaining;
         }
         return log;
     }
@@ -1003,11 +1077,14 @@ mod tests {
 
     // ---- Self-test log parsing and argument validation (FR-DHK-07) ---------
 
+    // Real `smartctl -j -l selftest` output (ATA). The log object has only
+    // `standard` and `table`; a running test is a `table` entry whose status is
+    // "Self-test routine in progress". No top-level `in_progress`.
     const ATA_SELFTEST: &str = r#"{
       "smartctl": {"exit_status": 0, "messages": []},
       "device": {"name": "/dev/sda", "type": "ata"},
       "ata_smart_self_test_log": {
-        "standard": {"value": 2, "string": "Short self-test routine recommended polling time: ( 2) minutes."},
+        "standard": {"value": 2, "string": "Self-test routine recommended polling time: ( 2) minutes."},
         "table": [
           {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 12345},
           {"type": {"value": 2, "string": "Extended offline"}, "status": {"value": 65, "string": "Completed: read failure"}, "lifetime_hours": 12000},
@@ -1016,15 +1093,56 @@ mod tests {
       }
     }"#;
 
-    const NVME_SELFTEST: &str = r#"{
+    // A running ATA test: the newest table entry is "in progress" and carries
+    // its own remaining_percent.
+    const ATA_SELFTEST_RUNNING: &str = r#"{
+      "smartctl": {"exit_status": 0},
+      "device": {"name": "/dev/sda", "type": "ata"},
+      "ata_smart_self_test_log": {
+        "table": [
+          {"type": {"value": 2, "string": "Extended offline"}, "status": {"value": 249, "string": "Self-test routine in progress"}, "remaining_percent": 70, "lifetime_hours": 13000},
+          {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 12900}
+        ]
+      }
+    }"#;
+
+    // NVMe idle: `current_self_test_operation.value == 0` ("No self-test in
+    // progress"), and table entries use self_test_code/self_test_result/
+    // power_on_hours.
+    const NVME_IDLE: &str = r#"{
       "smartctl": {"exit_status": 0},
       "device": {"name": "/dev/nvme0n1", "protocol": "NVMe"},
       "nvme_self_test_log": {
-        "current_self_test_operation": {"value": 0, "string": "Short self-test operation"},
+        "current_self_test_operation": {"value": 0, "string": "No self-test in progress"},
         "self_test_remaining_percent": 60,
         "table": [
-          {"type": {"value": 1, "string": "Short"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 987},
-          {"type": {"value": 2, "string": "Extended"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 900}
+          {"self_test_code": {"value": 1, "string": "Short"}, "self_test_result": {"value": 0, "string": "Completed without error"}, "power_on_hours": 987},
+          {"self_test_code": {"value": 2, "string": "Extended"}, "self_test_result": {"value": 0, "string": "Completed without error"}, "power_on_hours": 900}
+        ]
+      }
+    }"#;
+
+    // NVMe running: value 7 is a long/extended test in progress.
+    const NVME_RUNNING: &str = r#"{
+      "smartctl": {"exit_status": 0},
+      "device": {"name": "/dev/nvme0n1", "protocol": "NVMe"},
+      "nvme_self_test_log": {
+        "current_self_test_operation": {"value": 7, "string": "Extended self-test operation"},
+        "self_test_remaining_percent": 40,
+        "table": [
+          {"self_test_code": {"value": 1, "string": "Short"}, "self_test_result": {"value": 0, "string": "Completed without error"}, "power_on_hours": 987}
+        ]
+      }
+    }"#;
+
+    // NVMe failed: the last extended test completed with a failure.
+    const NVME_FAILED: &str = r#"{
+      "smartctl": {"exit_status": 0},
+      "device": {"name": "/dev/nvme0n1", "protocol": "NVMe"},
+      "nvme_self_test_log": {
+        "current_self_test_operation": {"value": 0, "string": "No self-test in progress"},
+        "table": [
+          {"self_test_code": {"value": 2, "string": "Extended"}, "self_test_result": {"value": 5, "string": "Completed: failed segments"}, "power_on_hours": 1500}
         ]
       }
     }"#;
@@ -1045,15 +1163,89 @@ mod tests {
     }
 
     #[test]
-    fn parses_nvme_self_test_log_and_progress() {
-        let log = parse_self_test_log(NVME_SELFTEST);
+    fn ata_progress_comes_from_an_in_progress_table_entry() {
+        let log = parse_self_test_log(ATA_SELFTEST_RUNNING);
         assert!(log.available);
-        assert!(log.in_progress);
-        assert_eq!(log.remaining_percent, Some(60));
+        assert!(
+            log.in_progress,
+            "an in-progress table entry must set the flag"
+        );
+        assert_eq!(log.remaining_percent, Some(70));
+        assert_eq!(log.entries[0].status, "in progress");
+        assert_eq!(log.entries[0].kind, "long");
+    }
+
+    #[test]
+    fn nvme_idle_is_not_running_and_table_entries_parse() {
+        let log = parse_self_test_log(NVME_IDLE);
+        assert!(log.available);
+        assert!(!log.in_progress, "value 0 is 'No self-test in progress'");
+        assert_eq!(log.remaining_percent, None);
         assert_eq!(log.entries.len(), 2);
         assert_eq!(log.entries[0].kind, "short");
-        assert_eq!(log.entries[1].kind, "long");
+        assert_eq!(log.entries[0].hours, Some(987));
         assert!(log.entries.iter().all(|e| e.passed));
+    }
+
+    #[test]
+    fn nvme_running_reports_progress() {
+        let log = parse_self_test_log(NVME_RUNNING);
+        assert!(log.available);
+        assert!(log.in_progress);
+        assert_eq!(log.remaining_percent, Some(40));
+    }
+
+    #[test]
+    fn nvme_failed_result_is_not_passed() {
+        let log = parse_self_test_log(NVME_FAILED);
+        assert!(log.available);
+        assert!(!log.in_progress);
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].kind, "long");
+        assert!(!log.entries[0].passed);
+        assert_eq!(log.entries[0].status, "completed");
+    }
+
+    #[tokio::test]
+    async fn a_start_on_a_degrading_disk_counts_as_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dev")).unwrap();
+        std::fs::write(dir.path().join("dev").join("sda"), b"").unwrap();
+        let script = dir.path().join("smartctl");
+        // Exit 8 = bit 3 set ("disk failing") but bits 0-2 clear, so the
+        // command succeeded and the test was accepted.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'Please wait 2 minutes for test to complete.'\nexit 8\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let client = SmartClient::new(dir.path(), script, Duration::from_secs(5), 1);
+        let result = client
+            .start_self_test("/dev/sda", SelfTestKind::Short, true)
+            .await
+            .unwrap();
+        assert!(result.started, "bit 3 must count as a started test");
+    }
+
+    #[tokio::test]
+    async fn a_start_with_a_command_error_bit_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dev")).unwrap();
+        std::fs::write(dir.path().join("dev").join("sda"), b"").unwrap();
+        let script = dir.path().join("smartctl");
+        // Exit 1 = bit 0 set (command-line parse error).
+        std::fs::write(&script, "#!/bin/sh\necho 'bad argument'\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let client = SmartClient::new(dir.path(), script, Duration::from_secs(5), 1);
+        assert!(client
+            .start_self_test("/dev/sda", SelfTestKind::Short, true)
+            .await
+            .is_err());
     }
 
     #[test]

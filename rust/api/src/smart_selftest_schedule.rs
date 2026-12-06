@@ -446,6 +446,13 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
     let Some(agent) = state.agent.as_ref() else {
         return;
     };
+    // Fail closed: a corrupt or unwritable store cannot record a start or a
+    // result. Starting tests anyway would re-issue every disk every tick, so
+    // abort the tick and surface the reason once.
+    if let Err(e) = state.smart_selftests.require_loaded() {
+        tracing::warn!("SMART self-test scheduler paused: {e}");
+        return;
+    }
     let settings = state.node_settings.smart_selftests();
 
     // Resolve the disks first; without them there is nothing to test.
@@ -464,7 +471,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
         match agent.self_test_log(&disk.device).await {
             Ok(log) => {
                 if let Some(outcome) = evaluate_pending(&pending, &log, now) {
-                    let _ = state.smart_selftests.update(&disk.device, |entry| {
+                    if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                         let is_long = outcome.kind == "long";
                         if is_long {
                             entry.last_long = Some(outcome.clone());
@@ -472,20 +479,42 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                             entry.last_short = Some(outcome.clone());
                         }
                         entry.pending = None;
-                    });
-                } else if log.in_progress {
-                    // Still running: keep the pending entry.
+                    }) {
+                        tracing::warn!(
+                            "could not record the SMART self-test result for {}: {e}",
+                            disk.device
+                        );
+                    }
                 } else if is_stale(&pending, now) {
-                    let _ = state.smart_selftests.update(&disk.device, |entry| {
+                    // The device never reported a terminal entry; drop the
+                    // pending marker so the schedule can catch up.
+                    if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                         entry.pending = None;
-                    });
+                    }) {
+                        tracing::warn!(
+                            "could not clear the stale SMART self-test on {}: {e}",
+                            disk.device
+                        );
+                    }
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                // A transient log-read failure keeps the pending test; only a
+                // stale pending marker is cleared.
                 if is_stale(&pending, now) {
-                    let _ = state.smart_selftests.update(&disk.device, |entry| {
+                    if let Err(write_error) = state.smart_selftests.update(&disk.device, |entry| {
                         entry.pending = None;
-                    });
+                    }) {
+                        tracing::warn!(
+                            "could not clear the stale SMART self-test on {}: {write_error}",
+                            disk.device
+                        );
+                    }
+                } else {
+                    tracing::debug!(
+                        "could not read the SMART self-test log for {}: {e}",
+                        disk.device
+                    );
                 }
             }
         }
@@ -537,13 +566,22 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
         // Record the pending test *before* the agent call so a crash cannot
         // start the same test twice; `last_*_started` is only set on success so
         // a transient start failure retries next tick rather than losing a week.
-        let _ = state.smart_selftests.update(&disk.device, |entry| {
+        // If the pending marker cannot be persisted, fail closed and do NOT
+        // start the test (otherwise it re-issues every tick on a broken store).
+        if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
             entry.pending = Some(PendingTest {
                 kind: kind.to_string(),
                 started_at: now,
                 start_hours: disk.smart.power_on_hours,
             });
-        });
+        }) {
+            tracing::warn!(
+                "not starting the {} self-test on {}: could not persist the pending marker: {e}",
+                kind,
+                disk.device
+            );
+            continue;
+        }
         let parsed =
             crate::agent::SelfTestKind::parse(kind).unwrap_or(crate::agent::SelfTestKind::Short);
         match agent
@@ -551,13 +589,19 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
             .await
         {
             Ok(result) if result.started => {
-                let _ = state.smart_selftests.update(&disk.device, |entry| {
+                if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                     if kind == "long" {
                         entry.last_long_started = Some(now);
                     } else {
                         entry.last_short_started = Some(now);
                     }
-                });
+                }) {
+                    tracing::warn!(
+                        "started the {} self-test on {} but could not record the start time: {e}",
+                        kind,
+                        disk.device
+                    );
+                }
                 tracing::info!("started {} SMART self-test on {}", kind, disk.device);
             }
             Ok(result) => {
@@ -568,15 +612,25 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                     disk.device,
                     result.message
                 );
-                let _ = state.smart_selftests.update(&disk.device, |entry| {
+                if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                     entry.pending = None;
-                });
+                }) {
+                    tracing::warn!(
+                        "could not clear the pending marker for {}: {e}",
+                        disk.device
+                    );
+                }
             }
             Err(e) => {
                 tracing::warn!("{} self-test on {} failed to start: {e}", kind, disk.device);
-                let _ = state.smart_selftests.update(&disk.device, |entry| {
+                if let Err(write_error) = state.smart_selftests.update(&disk.device, |entry| {
                     entry.pending = None;
-                });
+                }) {
+                    tracing::warn!(
+                        "could not clear the pending marker for {}: {write_error}",
+                        disk.device
+                    );
+                }
             }
         }
     }
@@ -610,22 +664,12 @@ pub fn evaluate_pending(
     log: &crate::agent::SelfTestLog,
     now: DateTime<Utc>,
 ) -> Option<Outcome> {
-    if log.in_progress {
-        return None;
-    }
     if now - pending.started_at < START_GRACE {
         return None;
     }
-    if is_stale(pending, now) {
-        return Some(Outcome {
-            kind: pending.kind.clone(),
-            status: "unknown".to_string(),
-            passed: false,
-            hours: None,
-            result: "the device did not report a completed self-test".to_string(),
-            finished_at: now,
-        });
-    }
+    // Search for a completed/terminal entry BEFORE the stale check: a real
+    // failure first seen after the MAX window (a long test, or a poll gap) must
+    // still finalize and alert, not be discarded as `unknown`.
     let entry = log
         .entries
         .iter()
@@ -645,26 +689,35 @@ pub fn evaluate_pending(
                 None
             }
         });
-    let Some(entry) = entry else {
-        // The log has no entry for this run yet (the device may not have written
-        // it). Keep the test pending; the stale branch above abandons it if the
-        // device never reports.
-        return None;
-    };
-    Some(Outcome {
-        kind: pending.kind.clone(),
-        status: if entry.status == "in progress" {
-            "in progress".to_string()
-        } else if entry.status == "completed" {
-            "completed".to_string()
-        } else {
-            "unknown".to_string()
-        },
-        passed: entry.passed,
-        hours: entry.hours,
-        result: entry.result.clone(),
-        finished_at: now,
-    })
+    // A running entry (or none yet) keeps the test pending; only a terminal
+    // status ends it, so a mid-run poll never clears `pending` prematurely.
+    if let Some(entry) = entry {
+        if entry.status == "in progress" {
+            return None;
+        }
+        if entry.status == "completed" {
+            return Some(Outcome {
+                kind: pending.kind.clone(),
+                status: "completed".to_string(),
+                passed: entry.passed,
+                hours: entry.hours,
+                result: entry.result.clone(),
+                finished_at: now,
+            });
+        }
+    }
+    if is_stale(pending, now) {
+        return Some(Outcome {
+            kind: pending.kind.clone(),
+            status: "unknown".to_string(),
+            passed: false,
+            hours: None,
+            result: "the device did not report a completed self-test".to_string(),
+            finished_at: now,
+        });
+    }
+    // No terminal entry and not yet stale: keep polling.
+    None
 }
 
 /// The hysteresis step for one disk/kind. A completed failure alerts once per
@@ -953,20 +1006,48 @@ mod tests {
     }
 
     #[test]
-    fn an_in_progress_log_keeps_the_test_pending() {
-        use crate::agent::SelfTestLog;
+    fn an_in_progress_entry_keeps_the_test_pending_and_is_not_final() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
         let pending = PendingTest {
             kind: "long".to_string(),
             started_at: utc(2026, 1, 5, 2, 0),
-            start_hours: None,
+            start_hours: Some(100),
         };
-        let log = SelfTestLog {
+        let running = SelfTestLog {
             available: true,
             in_progress: true,
             remaining_percent: Some(40),
+            entries: vec![SelfTestEntry {
+                kind: "long".to_string(),
+                status: "in progress".to_string(),
+                passed: false,
+                hours: Some(101),
+                result: "40% remaining".to_string(),
+            }],
             ..Default::default()
         };
-        assert!(evaluate_pending(&pending, &log, utc(2026, 1, 5, 4, 0)).is_none());
+        // A mid-run poll must NOT return an outcome (which would clear `pending`
+        // and skip the eventual completion).
+        assert!(evaluate_pending(&pending, &running, utc(2026, 1, 5, 4, 0)).is_none());
+
+        // Once the entry is terminal, the result is returned even if the poll
+        // lands after the MAX window (a long test / agent outage).
+        let completed = SelfTestLog {
+            available: true,
+            in_progress: false,
+            entries: vec![SelfTestEntry {
+                kind: "long".to_string(),
+                status: "completed".to_string(),
+                passed: false,
+                hours: Some(140),
+                result: "Completed: read failure".to_string(),
+            }],
+            ..Default::default()
+        };
+        let late = utc(2026, 1, 9, 0, 0); // 4 days later, past LONG_MAX
+        let outcome = evaluate_pending(&pending, &completed, late).expect("a late real result");
+        assert_eq!(outcome.status, "completed");
+        assert!(!outcome.passed);
     }
 
     #[test]

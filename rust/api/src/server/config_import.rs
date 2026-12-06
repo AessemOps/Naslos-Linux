@@ -1737,6 +1737,7 @@ fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Option<Ski
         || record.buddy.receive_dataset != current.receive_dataset;
     // The SMART self-test section is API-owned too; report it as skipped rather
     // than silently applying it (it is a node setting, not a declarative record).
+    // Every field is compared, including the two guards.
     let smart_changed = record
         .smart_selftests
         .as_ref()
@@ -1745,13 +1746,21 @@ fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Option<Ski
             smart.enabled != current.enabled
                 || smart.short_run_at != current.short_run_at
                 || smart.long_run_at != current.long_run_at
+                || smart.skip_standby != current.skip_standby
+                || smart.skip_during_scrub != current.skip_during_scrub
         })
         .unwrap_or(false);
     if !buddy_changed && !smart_changed {
         return None;
     }
+    // Label the report for the section that actually differs.
+    let entry = if buddy_changed {
+        "buddy"
+    } else {
+        "smartSelfTests"
+    };
     Some(SkipReport {
-        entry: "buddy".to_string(),
+        entry: entry.to_string(),
         reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import (the agent validates the receive dataset)"
             .to_string(),
     })

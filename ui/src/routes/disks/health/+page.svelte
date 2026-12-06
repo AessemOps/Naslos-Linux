@@ -92,7 +92,10 @@
   let runningTest: Record<string, string | null> = {};
   let testNotice: Record<string, string> = {};
 
-  // The scheduler settings live in the API-owned node settings store.
+  // The scheduler settings live in the API-owned node settings store. Only the
+  // five editable fields are kept here; the GET also returns per-disk runtime
+  // state that the PUT body must not echo (the request type rejects unknown
+  // fields).
   interface SmartSettings {
     enabled: boolean;
     shortRunAt: string;
@@ -146,7 +149,20 @@
       const res = await fetch('/api/system/settings');
       if (!res.ok) return;
       const body = (await res.json()) as SettingsResponse;
-      smartSettings = body.smartSelfTests ?? null;
+      const section = body.smartSelfTests;
+      if (!section) {
+        smartSettings = null;
+        return;
+      }
+      // Keep only the editable fields; the runtime `disks` array must never be
+      // sent back (the PUT request is deny_unknown_fields).
+      smartSettings = {
+        enabled: section.enabled,
+        shortRunAt: section.shortRunAt,
+        longRunAt: section.longRunAt,
+        skipStandby: section.skipStandby,
+        skipDuringScrub: section.skipDuringScrub
+      };
     } catch {
       // The page still works without the settings panel.
     }
@@ -158,10 +174,18 @@
     settingsError = '';
     settingsSaved = '';
     try {
+      // Send only the writable fields, never the GET's `disks` state.
+      const payload: SmartSettings = {
+        enabled: smartSettings.enabled,
+        shortRunAt: smartSettings.shortRunAt,
+        longRunAt: smartSettings.longRunAt,
+        skipStandby: smartSettings.skipStandby,
+        skipDuringScrub: smartSettings.skipDuringScrub
+      };
       const res = await fetch('/api/system/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ smartSelfTests: smartSettings })
+        body: JSON.stringify({ smartSelfTests: payload })
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -332,8 +356,8 @@
         <div>
           <h2 id="selftest-settings" class="font-bold">Scheduled self-tests</h2>
           <p class="mt-1 text-sm text-gray-400">
-            A short test runs weekly and a long test monthly, both in UTC. Tests never start
-            during a scrub or resilver, and a disk that is asleep is skipped by default.
+            A short test runs weekly and a long test monthly, both in UTC. Tests do not start
+            during a scrub or resilver by default, and a disk that is asleep is skipped by default.
           </p>
         </div>
         <Button variant="secondary" loading={settingsSaving} on:click={saveSettings}>Save</Button>

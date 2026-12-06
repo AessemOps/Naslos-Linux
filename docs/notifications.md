@@ -53,7 +53,10 @@ offers exactly these, and the API only emits these.
 
 The new default `enabledEvents` also includes `capacity`, `quota`, `scrub_error`,
 `job_failure` and `smart_selftest_failed`; an existing settings file keeps its
-saved list until the operator edits it.
+saved list until the operator edits it. On an upgraded node the new
+`smart_selftest_failed` event is therefore not enabled until the operator opens
+**Settings → Notifications**, ticks it in the channel's event picker, and saves
+(the picker lists every event id, so no hand-editing is needed).
 
 ## Capacity and quota alerts
 

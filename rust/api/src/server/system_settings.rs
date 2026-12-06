@@ -108,6 +108,26 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
         Ok(request) => request,
         Err(response) => return response,
     };
+    // Validate/normalize every section BEFORE persisting any, so a 400 on one
+    // section leaves the other unchanged.
+    let smart = match request.smart_selftests {
+        Some(smart) => {
+            let settings = SmartSelfTestSettings {
+                enabled: smart.enabled,
+                short_run_at: smart.short_run_at,
+                long_run_at: smart.long_run_at,
+                skip_standby: smart.skip_standby,
+                skip_during_scrub: smart.skip_during_scrub,
+            };
+            match settings.normalize() {
+                Ok(settings) => Some(settings),
+                Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+            }
+        }
+        None => None,
+    };
+    // Buddy receive needs an agent round-trip, so it is applied after the pure
+    // SMART validation; a bad SMART body never reaches this point.
     if let Some(buddy) = request.buddy {
         if let Err((status, message)) = crate::server::buddy::apply_receive_setting(
             &state,
@@ -120,14 +140,7 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
             return json(status, serde_json::json!({ "error": message }));
         }
     }
-    if let Some(smart) = request.smart_selftests {
-        let settings = SmartSelfTestSettings {
-            enabled: smart.enabled,
-            short_run_at: smart.short_run_at,
-            long_run_at: smart.long_run_at,
-            skip_standby: smart.skip_standby,
-            skip_during_scrub: smart.skip_during_scrub,
-        };
+    if let Some(settings) = smart {
         if let Err(e) = state.node_settings.update_smart_selftests(settings) {
             return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e }));
         }
