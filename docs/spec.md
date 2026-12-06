@@ -3260,6 +3260,40 @@ follow-up.
   `node_settings::tests::a_newer_document_fails_closed_and_is_never_overwritten`,
   `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,
   `server::config_import::tests::an_exported_document_round_trips_through_import`)*
+- **FR-CFG-08** — Scheduled disaster-recovery config backups MUST reuse the
+  secret-free config export (FR-CFG-01..07), seal it and store it on a schedule
+  with retention. The export MUST be sealed with the **cloud key hierarchy**
+  exactly like a cloud backup chunk (a per-chain DEK that the node identity's
+  KEK wraps, so the remote copy is never plaintext at rest) when pushed to an
+  S3-compatible cloud destination, and MAY additionally be pushed to Buddy
+  peers using the existing Buddy sealing and Ed25519 signing; the Buddy
+  zero-knowledge guarantee (FR-BUD-02) MUST stay intact. The schedule and
+  targets MUST live in the API-owned node settings (FR-CFG-07) under a new
+  `dr` section (schema version 2, migrated from v1 on load) and MUST be
+  written only through the admin-only, audited `PUT /api/system/settings`.
+  Enabling the schedule MUST validate the cadence, the `keep` count (1..=100),
+  at least one target and every named cloud destination **before** persisting
+  anything or reading a Secret, so a rejected request changes nothing. The
+  run MUST retain `keep` copies per target by whole lineages, record the last
+  run status and per-target outcome, and audit every run. A failed run MUST
+  raise the existing `backup_failure` alert event only after a consecutive-
+  failure hysteresis threshold, re-arming on the next success. A restore path
+  MUST list the remote config backups, fetch and unseal one with the node
+  identity/KEK, and feed it into the existing config import dry-run/apply flow
+  (`POST /api/system/dr/restore`; apply requires `confirm: "apply"`). The
+  declarative `dr` schedule/targets MUST be exported (FR-CFG-01) but the run
+  status and the escrow checklist acknowledgements MUST NOT be. *(tests:
+  `dr::tests::sealing_round_trip_recovers_the_export_bytes`,
+  `dr::tests::the_stored_chunks_are_not_the_plaintext`,
+  `dr::tests::unsealing_with_a_different_identity_fails`,
+  `dr::tests::targets_are_canonical_and_validated`,
+  `dr::tests::empty_targets_are_rejected`,
+  `dr::tests::schedule_due_computation_is_strictly_in_the_future`,
+  `node_settings::tests::a_v1_document_migrates_to_v2_with_an_empty_dr_section`,
+  `node_settings::tests::dr_writes_persist_and_do_not_touch_the_buddy_generation`,
+  `node_settings::tests::the_dr_export_omits_runtime_state_and_acknowledgements`,
+  `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,
+  `server::tests::dr_settings_and_routes_are_admin_only`)*
 ### 3.16 RBAC roles (`FR-RBAC`)
 
 Naslos adds three privileged roles on top of the authenticated baseline:
