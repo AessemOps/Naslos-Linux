@@ -559,12 +559,7 @@ async fn evaluate_smart_selftests(state: &AppState) {
                 continue;
             };
             let key = format!("{}:{}", disk.device, kind);
-            let previous = state
-                .alert_policy
-                .fired()
-                .smart_selftest
-                .get(&key)
-                .cloned();
+            let previous = state.alert_policy.fired().smart_selftest.get(&key).cloned();
             let step = crate::smart_selftest_schedule::selftest_step(outcome, previous.as_deref());
             if step.stored.as_deref() != previous.as_deref() {
                 if let Err(e) = state

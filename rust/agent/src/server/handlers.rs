@@ -2248,4 +2248,3 @@ pub async fn disks_selftest_get(
         Err(message) => write_error(StatusCode::BAD_REQUEST, message),
     }
 }
-

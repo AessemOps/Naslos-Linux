@@ -120,8 +120,9 @@ pub fn parse_weekly(text: &str) -> Result<(u32, u32, u32), String> {
     let day = days
         .iter()
         .position(|name| name.eq_ignore_ascii_case(&parts[0].to_lowercase()))
-        .ok_or_else(|| "shortRunAt weekday must be one of Mon Tue Wed Thu Fri Sat Sun".to_string())?
-        as u32;
+        .ok_or_else(|| {
+            "shortRunAt weekday must be one of Mon Tue Wed Thu Fri Sat Sun".to_string()
+        })? as u32;
     let (hour, minute) = parse_hhmm(parts[1])
         .ok_or_else(|| "shortRunAt time must be HH:MM in UTC (e.g. Sun 02:00)".to_string())?;
     Ok((day, hour, minute))
@@ -222,7 +223,9 @@ pub fn is_due(last_started: Option<DateTime<Utc>>, occurrence: Option<DateTime<U
 
 /// Whether any pool is mid-scrub or mid-resilver.
 pub fn scrub_or_resilver_running(health: &[crate::agent::PoolHealth]) -> bool {
-    health.iter().any(|pool| scan_running(pool.scan_status.as_ref()))
+    health
+        .iter()
+        .any(|pool| scan_running(pool.scan_status.as_ref()))
 }
 
 fn scan_running(scan: Option<&PoolScan>) -> bool {
@@ -317,10 +320,9 @@ impl Store {
         if self.loaded() {
             Ok(())
         } else {
-            Err(self
-                .load_error()
-                .clone()
-                .unwrap_or_else(|| format!("the SMART self-test store {} is unavailable", self.path)))
+            Err(self.load_error().clone().unwrap_or_else(|| {
+                format!("the SMART self-test store {} is unavailable", self.path)
+            }))
         }
     }
 
@@ -330,7 +332,10 @@ impl Store {
         }
         let data = match std::fs::read(&self.path) {
             Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.loaded.store(true, Ordering::SeqCst);
+                return;
+            }
             Err(e) => {
                 let message = format!("reading the SMART self-test store {}: {e}", self.path);
                 *self.load_error.lock().unwrap() = Some(message);
@@ -345,6 +350,7 @@ impl Store {
                         guard.insert(entry.device.clone(), entry);
                     }
                 }
+                self.loaded.store(true, Ordering::SeqCst);
             }
             Err(e) => {
                 let backup = match crate::shares::backup_corrupt_store(&self.path, &data) {
@@ -535,7 +541,8 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                 entry.last_short_started = Some(now);
             }
         });
-        let parsed = crate::agent::SelfTestKind::parse(kind).unwrap_or(crate::agent::SelfTestKind::Short);
+        let parsed =
+            crate::agent::SelfTestKind::parse(kind).unwrap_or(crate::agent::SelfTestKind::Short);
         match agent
             .start_self_test(&disk.device, parsed, settings.skip_standby)
             .await

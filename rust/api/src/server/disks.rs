@@ -189,17 +189,17 @@ pub async fn disks_selftest_post(State(state): State<Arc<AppState>>, body: Body)
         }
     });
 
-    match agent
-        .start_self_test(&req.device, kind, skip_standby)
-        .await
-    {
+    match agent.start_self_test(&req.device, kind, skip_standby).await {
         Ok(result) => {
             if !result.started {
                 let _ = state.smart_selftests.update(&req.device, |entry| {
                     entry.pending = None;
                 });
             }
-            json(StatusCode::OK, serde_json::to_value(result).unwrap_or_default())
+            json(
+                StatusCode::OK,
+                serde_json::to_value(result).unwrap_or_default(),
+            )
         }
         Err(e) => {
             let _ = state.smart_selftests.update(&req.device, |entry| {

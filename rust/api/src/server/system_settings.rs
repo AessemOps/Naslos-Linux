@@ -29,7 +29,7 @@ struct UpdateRequest {
     // section is left untouched.
     #[serde(default)]
     buddy: Option<BuddyUpdate>,
-    #[serde(default)]
+    #[serde(default, rename = "smartSelfTests")]
     smart_selftests: Option<SmartSelfTestUpdate>,
 }
 

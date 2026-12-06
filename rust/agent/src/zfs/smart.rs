@@ -205,7 +205,6 @@ pub struct SelfTestStart {
 /// short; this only bounds a malformed document).
 const MAX_SELFTEST_ENTRIES: usize = 21;
 
-
 #[derive(Clone)]
 struct CachedReport {
     at: Instant,
@@ -400,7 +399,10 @@ impl SmartClient {
             ));
         }
         if !is_whole_disk(name) {
-            return Err(format!("device {:?} is a partition or virtual device", device));
+            return Err(format!(
+                "device {:?} is a partition or virtual device",
+                device
+            ));
         }
         let host = join_host(&self.host_root, dev);
         if !host.exists() {
@@ -421,7 +423,10 @@ impl SmartClient {
         skip_standby: bool,
     ) -> Result<SelfTestStart, String> {
         if self.bin.as_os_str().is_empty() || !self.bin.exists() {
-            return Err(format!("smartctl is not available at {}", self.bin.display()));
+            return Err(format!(
+                "smartctl is not available at {}",
+                self.bin.display()
+            ));
         }
         let device = self.validate_device(device)?;
         let mut cmd = tokio::process::Command::new(&self.bin);
@@ -476,7 +481,10 @@ impl SmartClient {
     /// Read the self-test log for one whole disk.
     pub async fn self_test_log(&self, device: &str) -> Result<SelfTestLog, String> {
         if self.bin.as_os_str().is_empty() || !self.bin.exists() {
-            return Err(format!("smartctl is not available at {}", self.bin.display()));
+            return Err(format!(
+                "smartctl is not available at {}",
+                self.bin.display()
+            ));
         }
         let device = self.validate_device(device)?;
         let mut cmd = tokio::process::Command::new(&self.bin);
@@ -691,12 +699,12 @@ fn parse_self_test_entry(value: &Value) -> Option<SelfTestEntry> {
     // pass and "Completed: read failure", "Aborted", "Interrupted" etc. for a
     // failure. A test that is still running is not a result.
     let completed = lower_status.contains("completed");
+    let clean = lower_status.contains("without error") || lower_status.contains("success");
     let passed = completed
+        && clean
         && !lower_status.contains("fail")
-        && !lower_status.contains("error")
         && !lower_status.contains("aborted")
         && !lower_status.contains("interrupted")
-        && !lower_status.contains("unknown")
         && !lower_status.contains("fatal");
     let hours = value
         .get("lifetime_hours")
@@ -841,7 +849,9 @@ pub fn smartctl_available(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_smartctl, smartctl_available, SmartClient};
+    use super::{
+        parse_self_test_log, parse_smartctl, smartctl_available, SelfTestKind, SmartClient,
+    };
     use std::time::Duration;
 
     const ATA: &str = r#"{
@@ -989,5 +999,175 @@ mod tests {
         assert!(info.standby);
         assert!(!info.available);
         assert!(info.message.contains("standby"));
+    }
+
+    // ---- Self-test log parsing and argument validation (FR-DHK-07) ---------
+
+    const ATA_SELFTEST: &str = r#"{
+      "smartctl": {"exit_status": 0, "messages": []},
+      "device": {"name": "/dev/sda", "type": "ata"},
+      "ata_smart_self_test_log": {
+        "standard": {"value": 2, "string": "Short self-test routine recommended polling time: ( 2) minutes."},
+        "table": [
+          {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 12345},
+          {"type": {"value": 2, "string": "Extended offline"}, "status": {"value": 65, "string": "Completed: read failure"}, "lifetime_hours": 12000},
+          {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 11000}
+        ]
+      }
+    }"#;
+
+    const NVME_SELFTEST: &str = r#"{
+      "smartctl": {"exit_status": 0},
+      "device": {"name": "/dev/nvme0n1", "protocol": "NVMe"},
+      "nvme_self_test_log": {
+        "current_self_test_operation": {"value": 0, "string": "Short self-test operation"},
+        "self_test_remaining_percent": 60,
+        "table": [
+          {"type": {"value": 1, "string": "Short"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 987},
+          {"type": {"value": 2, "string": "Extended"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 900}
+        ]
+      }
+    }"#;
+
+    #[test]
+    fn parses_ata_self_test_log() {
+        let log = parse_self_test_log(ATA_SELFTEST);
+        assert!(log.available);
+        assert!(!log.in_progress);
+        assert_eq!(log.entries.len(), 3);
+        assert_eq!(log.entries[0].kind, "short");
+        assert!(log.entries[0].passed);
+        assert_eq!(log.entries[0].hours, Some(12345));
+        assert_eq!(log.entries[1].kind, "long");
+        assert!(!log.entries[1].passed);
+        assert_eq!(log.entries[1].status, "completed");
+        assert!(log.entries[1].result.contains("read failure"));
+    }
+
+    #[test]
+    fn parses_nvme_self_test_log_and_progress() {
+        let log = parse_self_test_log(NVME_SELFTEST);
+        assert!(log.available);
+        assert!(log.in_progress);
+        assert_eq!(log.remaining_percent, Some(60));
+        assert_eq!(log.entries.len(), 2);
+        assert_eq!(log.entries[0].kind, "short");
+        assert_eq!(log.entries[1].kind, "long");
+        assert!(log.entries.iter().all(|e| e.passed));
+    }
+
+    #[test]
+    fn a_self_test_log_without_a_device_is_unavailable() {
+        let log = parse_self_test_log(
+            r#"{"smartctl":{"exit_status":2,"messages":[{"string":"open failed","severity":"error"}]}}"#,
+        );
+        assert!(!log.available);
+        assert!(log.message.contains("open failed"));
+    }
+
+    #[test]
+    fn invalid_self_test_json_is_unavailable() {
+        let log = parse_self_test_log("not json");
+        assert!(!log.available);
+        assert_eq!(log.message, "smartctl returned invalid JSON");
+    }
+
+    #[test]
+    fn self_test_kind_is_a_closed_enum() {
+        assert_eq!(SelfTestKind::parse("short"), Some(SelfTestKind::Short));
+        assert_eq!(SelfTestKind::parse("LONG"), Some(SelfTestKind::Long));
+        assert_eq!(SelfTestKind::parse("short; rm -rf /"), None);
+        assert_eq!(SelfTestKind::parse("offline"), None);
+        assert_eq!(SelfTestKind::parse(""), None);
+    }
+
+    #[tokio::test]
+    async fn validate_device_refuses_aliases_traversal_and_partitions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dev")).unwrap();
+        for name in ["sda", "sda1", "nvme0n1", "nvme0n1p1"] {
+            std::fs::write(dir.path().join("dev").join(name), b"").unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("dev/disk/by-id")).unwrap();
+        std::fs::write(dir.path().join("dev/disk/by-id/foo"), b"").unwrap();
+        let client = SmartClient::new(dir.path(), "/bin/true", Duration::from_secs(1), 10);
+
+        assert_eq!(client.validate_device("/dev/sda").unwrap(), "/dev/sda");
+        assert_eq!(
+            client.validate_device("/dev/nvme0n1").unwrap(),
+            "/dev/nvme0n1"
+        );
+        // Partitions, traversal, aliases, non-/dev paths and missing nodes.
+        assert!(client.validate_device("/dev/sda1").is_err());
+        assert!(client.validate_device("/dev/nvme0n1p1").is_err());
+        assert!(client.validate_device("/dev/../etc/passwd").is_err());
+        assert!(client.validate_device("/dev/disk/by-id/foo").is_err());
+        assert!(client.validate_device("/etc/passwd").is_err());
+        assert!(client.validate_device("/dev/sdz").is_err());
+        assert!(client.validate_device("").is_err());
+        assert!(client.validate_device("/dev/sda\n--help").is_err());
+    }
+
+    #[tokio::test]
+    async fn start_self_test_refuses_a_bad_device_before_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("smartctl");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = SmartClient::new(dir.path(), script, Duration::from_secs(5), 1);
+        let err = client
+            .start_self_test("/etc/passwd", SelfTestKind::Short, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("under /dev"));
+    }
+
+    #[tokio::test]
+    async fn start_self_test_skips_a_standby_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dev")).unwrap();
+        std::fs::write(dir.path().join("dev").join("sda"), b"").unwrap();
+        let script = dir.path().join("smartctl");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'Device is in STANDBY mode, exit(2)'\nexit 2\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = SmartClient::new(dir.path(), script, Duration::from_secs(5), 1);
+        let result = client
+            .start_self_test("/dev/sda", SelfTestKind::Short, true)
+            .await
+            .unwrap();
+        assert!(!result.started);
+        assert!(result.skipped_standby);
+    }
+
+    #[tokio::test]
+    async fn start_self_test_passes_the_closed_kind_not_a_user_string() {
+        // A recording script proves the argv is `-j -t <kind> -n standby <dev>`
+        // and that a caller string can never reach smartctl.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dev")).unwrap();
+        std::fs::write(dir.path().join("dev").join("sda"), b"").unwrap();
+        let script = dir.path().join("smartctl");
+        let args_file = dir.path().join("args.txt");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"$@\" > {}\nexit 0\n", args_file.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = SmartClient::new(dir.path(), script, Duration::from_secs(5), 1);
+        let result = client
+            .start_self_test("/dev/sda", SelfTestKind::Long, true)
+            .await
+            .unwrap();
+        assert!(result.started);
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(args.trim(), "-j -t long -n standby /dev/sda");
     }
 }

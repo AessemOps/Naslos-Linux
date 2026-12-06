@@ -48,7 +48,7 @@ pub struct NodeSettings {
     #[serde(default)]
     pub buddy: BuddySettings,
     /// Scheduled SMART self-tests (FR-DHK-07), additive in schema v2.
-    #[serde(default)]
+    #[serde(default, rename = "smartSelfTests")]
     pub smart_selftests: SmartSelfTestSettings,
 }
 
@@ -107,8 +107,16 @@ impl SmartSelfTestSettings {
     /// value is refused rather than silently replaced.
     pub fn normalize(&self) -> Result<Self, String> {
         let mut next = self.clone();
-        next.short_run_at = next.short_run_at.split_whitespace().collect::<Vec<_>>().join(" ");
-        next.long_run_at = next.long_run_at.split_whitespace().collect::<Vec<_>>().join(" ");
+        next.short_run_at = next
+            .short_run_at
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        next.long_run_at = next
+            .long_run_at
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         crate::smart_selftest_schedule::parse_weekly(&next.short_run_at)?;
         crate::smart_selftest_schedule::parse_monthly(&next.long_run_at)?;
         Ok(next)
@@ -141,7 +149,7 @@ pub struct BuddySettings {
 #[serde(rename_all = "camelCase")]
 pub struct Export {
     pub buddy: ExportBuddy,
-    #[serde(default)]
+    #[serde(default, rename = "smartSelfTests")]
     pub smart_selftests: ExportSmartSelfTests,
 }
 
@@ -461,10 +469,7 @@ impl Store {
 
     /// Replace the SMART self-test section. Validation runs before anything is
     /// written, so a bad `runAt` never reaches the file.
-    pub fn update_smart_selftests(
-        &self,
-        settings: SmartSelfTestSettings,
-    ) -> Result<(), String> {
+    pub fn update_smart_selftests(&self, settings: SmartSelfTestSettings) -> Result<(), String> {
         self.require_loaded()?;
         let settings = settings.normalize()?;
         let mut current = self.inner.lock().unwrap();
@@ -783,6 +788,67 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
             .count();
         assert_eq!(backups, 1, "a migrated document must be copied aside");
+    }
+
+    #[test]
+    fn a_v1_document_gains_the_smart_selftest_section_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        // A v1 document (no smartSelfTests) must load with the defaults and be
+        // migrated to v2 with a backup.
+        std::fs::write(
+            &path,
+            br#"{"version": 1, "buddy": {"receiveEnabled": false, "receiveDataset": "", "receiveHostPath": "", "receivePath": ""}}"#,
+        )
+        .unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        let smart = store.smart_selftests();
+        assert!(smart.enabled);
+        assert!(smart.skip_standby);
+        assert_eq!(smart.short_run_at, "Sun 02:00");
+        assert_eq!(smart.long_run_at, "1 03:00");
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert_eq!(rewritten["smartSelfTests"]["shortRunAt"], "Sun 02:00");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 1, "a migrated v1 document must be copied aside");
+    }
+
+    #[test]
+    fn updating_smart_selftests_refuses_a_bad_run_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.smart_selftests();
+        let bad = SmartSelfTestSettings {
+            short_run_at: "Funday 02:00".into(),
+            ..before.clone()
+        };
+        assert!(store.update_smart_selftests(bad).is_err());
+        assert_eq!(
+            store.smart_selftests(),
+            before,
+            "a refused save changes nothing"
+        );
+
+        let good = SmartSelfTestSettings {
+            enabled: false,
+            short_run_at: "Mon 04:30".into(),
+            long_run_at: "15 05:00".into(),
+            skip_standby: false,
+            skip_during_scrub: false,
+        };
+        store.update_smart_selftests(good.clone()).unwrap();
+        assert_eq!(store.smart_selftests(), good);
+        // The exported projection carries the same values.
+        let export = store.get().export();
+        assert_eq!(export.smart_selftests.short_run_at, "Mon 04:30");
+        assert!(!export.smart_selftests.skip_standby);
     }
 
     #[test]

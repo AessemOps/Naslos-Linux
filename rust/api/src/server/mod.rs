@@ -785,6 +785,8 @@ mod tests {
                 axum::http::Method::POST,
                 "/api/shares/mcp-probe/acl/preview".to_string(),
             ),
+            (axum::http::Method::GET, "/api/disks/health".to_string()),
+            (axum::http::Method::POST, "/api/disks/selftest".to_string()),
             (axum::http::Method::GET, "/api/reports".to_string()),
             (
                 axum::http::Method::GET,
@@ -951,6 +953,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn smart_selftest_settings_are_admin_only_validated_and_audited() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        // The GET exposes the scheduler section and defaults.
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::GET,
+                "/api/system/settings",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["smartSelfTests"]["enabled"], true);
+        assert_eq!(value["smartSelfTests"]["skipStandby"], true);
+
+        // A bad runAt is a 400 and changes nothing.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"smartSelfTests":{"enabled":true,"shortRunAt":"Funday 02:00","longRunAt":"1 03:00"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A valid update persists and is echoed back.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"smartSelfTests":{"enabled":false,"shortRunAt":"Mon 04:30","longRunAt":"15 05:00","skipStandby":false,"skipDuringScrub":true}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["smartSelfTests"]["enabled"], false);
+        assert_eq!(value["smartSelfTests"]["shortRunAt"], "Mon 04:30");
+
+        // An unknown field is refused rather than silently dropped.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"smartSelfTests":{"enabled":true,"shortRunAt":"Sun 02:00","longRunAt":"1 03:00"},"surprise":1}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A non-admin is refused by the owner route table.
+        let viewer = signed(
+            Some("test-secret"),
+            "viewer",
+            "naslos_users",
+            axum::http::Method::PUT,
+            "/api/system/settings",
+            false,
+        );
+        let response = app.oneshot(viewer).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

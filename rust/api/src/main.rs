@@ -221,9 +221,9 @@ async fn main() {
     // scrubs or resilvers.
     {
         let scheduler_state = state.clone();
-        tokio::spawn(async move {
-            naslos_api::smart_selftest_schedule::run(scheduler_state).await
-        });
+        tokio::spawn(
+            async move { naslos_api::smart_selftest_schedule::run(scheduler_state).await },
+        );
     }
 
     // Virtual machines (FR-VMT): push the rendered desired state so vmd

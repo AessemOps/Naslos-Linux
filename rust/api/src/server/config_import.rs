@@ -217,7 +217,7 @@ pub struct EnvRecord {
 pub struct NodeSettingsRecord {
     #[serde(default)]
     pub buddy: NodeSettingsBuddyRecord,
-    #[serde(default)]
+    #[serde(default, rename = "smartSelfTests")]
     pub smart_selftests: Option<NodeSettingsSmartSelfTestRecord>,
 }
 
