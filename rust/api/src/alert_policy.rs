@@ -755,6 +755,20 @@ mod tests {
             store.fired().scrub.get("pool:tank").map(String::as_str),
             Some("3 errors")
         );
+        assert!(store
+            .set_smart_selftest(
+                "/dev/sda:short",
+                Some("short self-test failed: read failure")
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .fired()
+                .smart_selftest
+                .get("/dev/sda:short")
+                .map(String::as_str),
+            Some("short self-test failed: read failure")
+        );
         // The reload from an unwritable path yields an empty state, proving the
         // latch lives only in memory (and the caller logged the failed save).
         let reloaded = Store::new(path.to_str().unwrap());
