@@ -27,7 +27,22 @@ fn bad_request(msg: &str) -> Response {
 /// `GET /api/buddy/status`
 pub async fn status(State(state): State<Arc<AppState>>) -> Response {
     let Some(receiver) = state.buddy.current() else {
-        return unavailable();
+        // F1: receive is configured but currently refused (for example a seeded
+        // path under a share). Keep the 503 the peer routes serve, but name the
+        // reason so the operator can fix it instead of guessing.
+        let buddy = state.node_settings.buddy();
+        let reason = crate::server::buddy_refusal::receive_refusal(&state, &buddy);
+        return json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": reason
+                    .clone()
+                    .unwrap_or_else(|| "Buddy Backup is not configured on this instance".to_string()),
+                "configured": buddy.receive_enabled,
+                "receiveDataset": buddy.receive_dataset,
+                "receiveRefusedReason": reason,
+            }),
+        );
     };
     let free = match receiver.store.free_space() {
         Ok(v) => v,

@@ -24,6 +24,10 @@ fn settings_document(state: &AppState) -> serde_json::Value {
     let buddy = state.node_settings.buddy();
     let ups = state.node_settings.ups();
     let status = state.ups.status();
+    // F1: the seeded 0.7.79 receive path sits under a share, so the receiver is
+    // refused and stays 503. Surface the reason so the UI can explain it and
+    // ask for another dataset instead of looking like a broken upgrade.
+    let receive_refusal = crate::server::buddy_refusal::receive_refusal(state, &buddy);
     serde_json::json!({
         "schemaVersion": crate::node_settings::SCHEMA_VERSION,
         "buddy": {
@@ -32,6 +36,7 @@ fn settings_document(state: &AppState) -> serde_json::Value {
             "receivePath": buddy.receive_path,
             "receiveHostPath": buddy.receive_host_path,
             "configured": state.buddy.is_configured(),
+            "receiveRefusedReason": receive_refusal,
             "poolHostRoot": state.node_settings.host_root(),
             "poolsMount": state.node_settings.mount_root(),
         },

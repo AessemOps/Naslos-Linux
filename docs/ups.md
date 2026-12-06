@@ -18,7 +18,9 @@ sidecar and no new privileged pod.
    - `ups_shutdown` — the configured policy fired and the node is powering off.
    Alerts use transition hysteresis: one alert per outage, re-armed only after
    utility power returns.
-3. When the **shutdown policy** is reached, runs a bounded sequence:
+3. A manual **Test connection** or the dashboard card never starts a shutdown:
+   only the poll loop drives the policy machine.
+4. When the **shutdown policy** is reached, runs a bounded sequence:
    1. gracefully stop every running VM through vmd (ACPI powerdown),
    2. after the graceful window, force-stop any VM that survived,
    3. scale every installed app workload to zero,

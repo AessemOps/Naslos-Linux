@@ -3476,6 +3476,17 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
   `mcp_mutations_fail_closed_when_audit_is_degraded`; receiver mutations
   refuse with 503 while the audit log is degraded)*
 
+- **FR-BUD-25** — A configured Buddy receive dataset that overlaps a share or
+  a registered app dataset MUST be refused with a visible reason, not a silent
+  `503`: `GET /api/system/settings` MUST carry `buddy.receiveRefusedReason` and
+  `GET /api/buddy/status` MUST name the same reason while it is refused. The
+  UI MUST show a warning and prompt for another dataset. The settings read MUST
+  NOT mutate anything and MUST stay silent when the share/registry stores did
+  not load (never a false all-clear). *(tests:
+  `the_seeded_share_backed_path_reports_the_refusal_reason`,
+  `a_path_outside_every_share_is_not_refused`,
+  `settings_surface_a_refused_buddy_receive_reason`)*
+
 ### 3.18 UPS power management (`FR-UPS`)
 
 D2: a **network** NUT client only. The API talks to an existing `upsd` over

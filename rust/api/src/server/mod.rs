@@ -10,6 +10,7 @@ pub mod app_jobs;
 pub mod apps;
 pub mod buddy;
 pub mod buddy_owner;
+pub mod buddy_refusal;
 pub mod buddy_restore;
 pub mod buddy_schedules;
 pub mod buddy_send;
@@ -953,6 +954,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn settings_surface_a_refused_buddy_receive_reason() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        // The 0.7.79 seed: a receive host path under a share.
+        state
+            .shares
+            .lock()
+            .unwrap()
+            .create(&crate::shares::CreateShareRequest {
+                name: "media".into(),
+                path: "/var/mnt/tank/media".into(),
+                protocol: crate::shares::Protocol::Smb,
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .node_settings
+            .update_buddy(crate::node_settings::BuddySettings {
+                receive_enabled: true,
+                receive_dataset: String::new(),
+                receive_host_path: "/var/mnt/tank/media/naslos-buddy".into(),
+                receive_path: "/pools/tank/media/naslos-buddy".into(),
+            })
+            .unwrap();
+        let app = build_router(state);
+
+        let get = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::GET,
+            "/api/system/settings",
+            false,
+        );
+        let response = app.oneshot(get).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reason = value["buddy"]["receiveRefusedReason"]
+            .as_str()
+            .expect("a refused seed must report a reason");
+        assert!(reason.contains("media"), "{reason}");
     }
 
     #[tokio::test]
