@@ -3320,6 +3320,7 @@ follow-up.
   `node_settings::tests::manual_runs_are_marked_and_a_later_scheduled_run_clears_the_flag`,
   `node_settings::tests::a_run_completion_cannot_restore_an_old_cadences_slot`,
   `health_watch::tests::a_manual_failure_does_not_count_as_a_scheduled_failure`,
+  `health_watch::tests::a_manual_run_is_neutral_to_the_scheduled_hysteresis`,
   `alert_policy::tests::config_backup_alerts_only_after_the_threshold_and_rearms_on_success`,
   `node_settings::tests::the_dr_export_omits_runtime_state_and_acknowledgements`,
   `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,

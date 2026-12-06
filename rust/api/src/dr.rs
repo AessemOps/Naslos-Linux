@@ -512,6 +512,19 @@ pub async fn list_remote(
     Ok(out)
 }
 
+/// Build the Buddy restore client for a receiver. The `sequence_dir` is set so
+/// the anti-withholding check sees this node's last published sequence and
+/// refuses a peer that hides its newest chains (the same wiring the regular
+/// Buddy restore path uses).
+fn restore_client(
+    url: &str,
+    identity: Arc<crate::buddy::keys::Identity>,
+) -> crate::buddy::client::Client {
+    let mut client = crate::buddy::client::Client::new(url, identity);
+    client.sequence_dir = buddy_sequence_dir();
+    client
+}
+
 /// Fetch + unseal one remote config backup, returning the plaintext document.
 pub async fn fetch_remote(
     state: &AppState,
@@ -544,11 +557,7 @@ pub async fn fetch_remote(
             unseal_cloud(&s3, &links, &identity, &chain).await
         }
         Target::Buddy(url) => {
-            // Set the sequence dir too (like the regular Buddy restore path) so
-            // the anti-withholding check sees this node's last published
-            // sequence and refuses a peer that hides its newest chains.
-            let mut client = crate::buddy::client::Client::new(url, identity.clone());
-            client.sequence_dir = buddy_sequence_dir();
+            let client = restore_client(url, identity.clone());
             let sequence = client.restore_sequence(DR_SOURCE, chain).await?;
             if sequence.is_empty() {
                 return Err("no config backup is stored at this receiver".to_string());
@@ -1174,11 +1183,17 @@ mod tests {
         without.sequence_dir = String::new();
         assert_eq!(without.last_published_sequence(DR_SOURCE).unwrap(), 0);
 
-        // With a writable dir set, the anchor round-trips, so a receiver serving
-        // an older sequence is refused by validate_restore_sequence. (In
-        // production `fetch_remote` sets this same `buddy_sequence_dir()`.)
+        // Exercise the real production helper `fetch_remote` uses. If
+        // `restore_client` stops setting `sequence_dir`, this fails.
+        let with = restore_client("https://peer.example", identity);
+        assert!(
+            !with.sequence_dir.is_empty(),
+            "the restore client must set sequence_dir for the withholding check"
+        );
+        // Point it at a writable dir to round-trip the anchor, then prove a
+        // receiver serving an older sequence is refused.
         let tmp = tempfile::tempdir().unwrap();
-        let mut with = crate::buddy::client::Client::new("https://peer.example", identity);
+        let mut with = with;
         with.sequence_dir = tmp.path().display().to_string();
         with.record_published_sequence(DR_SOURCE, 7).unwrap();
         assert_eq!(with.last_published_sequence(DR_SOURCE).unwrap(), 7);

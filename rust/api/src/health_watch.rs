@@ -473,26 +473,37 @@ fn scheduled_backup_failed(dr: &crate::node_settings::DrSettings) -> bool {
     dr.last_result == "failed" && !dr.last_manual
 }
 
+/// Evaluate the scheduled config-backup latch from a recorded run. Returns
+/// `None` when there is nothing to evaluate (disabled, no run yet, or the last
+/// run was manual), so a manual "Back up now" is entirely neutral: it neither
+/// counts as a failure nor resets the counter / clears a latch. Only a
+/// successful *scheduled* run re-arms.
+fn scheduled_backup_step(
+    dr: &crate::node_settings::DrSettings,
+    previous: &crate::alert_policy::ConfigBackupFired,
+    threshold: u32,
+) -> Option<crate::alert_policy::ConfigBackupStep> {
+    if !dr.enabled || dr.last_run.is_none() || dr.last_manual {
+        return None;
+    }
+    Some(config_backup_step(
+        scheduled_backup_failed(dr),
+        dr.last_run,
+        previous,
+        threshold,
+    ))
+}
+
 /// Evaluate the scheduled config backup latch (FR-CFG-08). A run's outcome is
 /// recorded in the node settings by the DR scheduler; this reads the last run
 /// and raises one alert after the hysteresis threshold, so a single transient
 /// failure (a receiver briefly unreachable) does not page the operator.
 async fn evaluate_config_backup(state: &AppState) {
     let dr = state.node_settings.dr();
-    if !dr.enabled || dr.last_run.is_none() {
-        return;
-    }
-    // A manual "Back up now" is audited as manual and does not count toward the
-    // scheduled failure hysteresis: a user retrying once must not trip the
-    // "scheduled backup failed N times" alert. Only scheduled runs feed it.
-    let failed = scheduled_backup_failed(&dr);
     let previous = state.alert_policy.fired().config_backup;
-    let step = config_backup_step(
-        failed,
-        dr.last_run,
-        &previous,
-        CONFIG_BACKUP_FAILURE_THRESHOLD,
-    );
+    let Some(step) = scheduled_backup_step(&dr, &previous, CONFIG_BACKUP_FAILURE_THRESHOLD) else {
+        return;
+    };
     if step.next != previous {
         if let Err(e) = state.alert_policy.set_config_backup(step.next) {
             tracing::warn!("could not persist the config backup latch: {e}");
@@ -696,6 +707,73 @@ mod tests {
         );
         dr.last_result = "ok".to_string();
         assert!(!super::scheduled_backup_failed(&dr));
+    }
+
+    #[test]
+    fn a_manual_run_is_neutral_to_the_scheduled_hysteresis() {
+        use crate::alert_policy::ConfigBackupFired;
+        use chrono::TimeZone;
+        let run = |h| chrono::Utc.with_ymd_and_hms(2026, 1, 5, h, 0, 0).unwrap();
+        let previous = ConfigBackupFired::default();
+
+        // A manual run (either outcome) yields no step at all: it cannot count
+        // nor reset, and cannot clear a latch.
+        let manual = crate::node_settings::DrSettings {
+            enabled: true,
+            last_result: "failed".to_string(),
+            last_manual: true,
+            last_run: Some(run(1)),
+            ..Default::default()
+        };
+        assert!(super::scheduled_backup_step(&manual, &previous, 2).is_none());
+        let manual_ok = crate::node_settings::DrSettings {
+            last_result: "ok".to_string(),
+            last_manual: true,
+            ..Default::default()
+        };
+        // A latched state is untouched by a manual success too.
+        let latched = ConfigBackupFired {
+            last_run: Some(run(0)),
+            failures: 2,
+            latched: true,
+        };
+        assert!(super::scheduled_backup_step(&manual_ok, &latched, 2).is_none());
+        assert!(latched.latched, "the manual run did not clear the latch");
+
+        // Scheduled fail, manual fail (neutral), scheduled fail: the second
+        // scheduled failure crosses the threshold and alerts, because the
+        // manual run in between neither counted nor reset.
+        let mut state = ConfigBackupFired::default();
+        let s1 = scheduled_step_fail(run(1), &state);
+        assert!(!s1.alert);
+        state = s1.next;
+        // Manual failure: neutral, state unchanged.
+        let manual_fail = crate::node_settings::DrSettings {
+            enabled: true,
+            last_result: "failed".to_string(),
+            last_manual: true,
+            last_run: Some(run(2)),
+            ..Default::default()
+        };
+        assert!(super::scheduled_backup_step(&manual_fail, &state, 2).is_none());
+        // Scheduled failure: now the second scheduled failure -> alert.
+        let s2 = scheduled_step_fail(run(3), &state);
+        assert!(s2.alert, "two scheduled failures across a manual run alert");
+        assert!(s2.next.latched);
+    }
+
+    fn scheduled_step_fail(
+        at: chrono::DateTime<chrono::Utc>,
+        previous: &crate::alert_policy::ConfigBackupFired,
+    ) -> crate::alert_policy::ConfigBackupStep {
+        let dr = crate::node_settings::DrSettings {
+            enabled: true,
+            last_result: "failed".to_string(),
+            last_manual: false,
+            last_run: Some(at),
+            ..Default::default()
+        };
+        super::scheduled_backup_step(&dr, previous, 2).expect("scheduled step")
     }
 
     #[test]
