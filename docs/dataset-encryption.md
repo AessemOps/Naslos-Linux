@@ -314,13 +314,23 @@ therefore treats a locked root as unserviceable:
   config that omits every share whose path is on or beneath a dataset known to
   be encrypted from the last successful read, while shares on known-plain paths
   keep serving. Encryption is a create-time property, so that remembered set
-  cannot be stale in the unsafe direction. If no successful read has ever
-  happened (cold start) every share's lock state is unknown, so every share is
-  omitted. If the reduced push itself fails, the API keeps a pending-apply flag
-  and the periodic tick retries until the node acknowledges the config, so a
-  lock cannot leave a share exported until a restart. App route writes withdraw
+  cannot be stale in the unsafe direction. The set is **unioned** across reads,
+  not replaced: a read that omits a dataset (an unimported pool, a dataset
+  created since the last listing) cannot erase the fail-closed basis, and an
+  entry is pruned only when a successful read shows the dataset still exists
+  and is unencrypted, or the dataset is gone and no share references it. If no
+  successful read has ever happened (cold start) every share's lock state is
+  unknown, so every share is omitted. If the reduced push itself fails, the API
+  keeps a pending-apply flag and the periodic tick retries until the node
+  acknowledges the config, so a lock cannot leave a share exported until a
+  restart. The pending flag is set on *every* failed push, whatever its cause
+  (startup, an explicit apply, a mutation or a lock-state push), not only when
+  a locked flag moves. When a failed read re-renders a fail-closed config that
+  is content-identical to the last config the node acknowledged and nothing is
+  pending, the tick skips the redundant re-push instead of re-applying an
+  unchanged config every interval. App route writes withdraw
   the route for a locked or unknown state, and the API view reports an unknown
-  state as `locked: true` with `lockReason: lockStateUnknown` so it never claims
+  state as `locked: true` with `lockedReason: lockStateUnknown` so it never claims
   a withheld app is served.
 - **Shares**: create/update (`POST`/`PUT /api/shares`) refuse a path on or
   beneath a locked dataset with a message naming the dataset and the Unlock
@@ -351,10 +361,15 @@ therefore treats a locked root as unserviceable:
   not block the response or a later `change-key`/destroy. At most one retry
   chain runs at a time; a trigger that arrives while it is running only sets a
   dirty flag so the chain repeats once more instead of spawning another, so a
-  slow agent cannot multiply the full reconcile once per tick. A lightweight
+  slow agent cannot multiply the full reconcile once per tick. The single-flight
+  slot is released by a Drop guard, so a panicking or aborted coordinator cannot
+  leave it claimed forever and silently block every later trigger. A lightweight
   key-state reconciler runs every 60 s (`ENCRYPTION_RECONCILE_SECONDS`) from
   `main`: it reads the lock state once, re-applies the shares config only when a
   share's locked flag actually changed or a previous push is still pending, and
+  skips a fail-closed re-render whose content already matches the last
+  acknowledged config (so a persistently failing dataset read does not re-apply
+  an unchanged config every tick), and
   withdraws or restores only the app routes whose withheld state changed
   (through `apply_route`). The full startup route
   reconcile (release backfill, Helm discovery, NetworkPolicy pruning, DNS) runs

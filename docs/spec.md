@@ -567,22 +567,34 @@ and `zfs change-key` only rewraps an existing key.
   or app whose state cannot be verified MUST be refused or withdrawn, never
   served, and the API view MUST report that app as `locked: true` with
   `lockedReason: lockStateUnknown` so it does not claim a withheld app is
-  served. A share apply MUST NOT re-publish stale flags from an earlier read: on
+  served.   A share apply MUST NOT re-publish stale flags from an earlier read: on
   a dataset-read failure it MUST fail closed by pushing a config that omits
   every share whose path is on or beneath a dataset known to be encrypted from
   the last successful read (encryption is a create-time property, so that set
   cannot go stale towards serving an encrypted path) and keeps shares on
   known-plain paths serving; when no successful read has ever happened (cold
-  start) it MUST omit every share whose lock state is unknown. A failed push
-  MUST be retried until the node acknowledges the config (a pending-apply flag
-  the periodic tick re-checks), not dropped until a restart. Every route write
+  start) it MUST omit every share whose lock state is unknown. The remembered
+  encrypted set MUST be unioned across reads, not replaced: a read that omits a
+  dataset (an unimported pool, a dataset created since the last listing) MUST
+  NOT erase the fail-closed basis, and an entry is pruned only when a
+  successful read shows the dataset still exists and is unencrypted, or the
+  dataset is gone and no share references it. A failed push MUST be retried
+  until the node acknowledges the config (a pending-apply flag set on *every*
+  failed push whatever its cause — startup, explicit apply, a mutation or a
+  lock-state push — that the periodic tick re-checks), not dropped until a
+  restart. When a failed dataset read re-renders a fail-closed config that is
+  content-identical to the last config the node acknowledged and nothing is
+  pending, the tick MUST skip the redundant re-push rather than re-applying an
+  unchanged config every interval. Every route write
   MUST pass through a single lock check, so an exposure edit cannot recreate a
   route for a locked (or unknown) dataset between reconciles. Reconcile MUST
   bring the share/app back automatically once the dataset is unlocked. A key
   change MUST run one bounded inline consumer apply and hand a failure or
   timeout to a single-flight background retry with backoff (concurrent triggers
   coalesce into at most one running chain plus one more run), releasing the
-  per-root dataset guard before any long work; a periodic key-state reconcile
+  per-root dataset guard before any long work; the single-flight slot MUST be
+  released by a Drop guard so a panicking or aborted coordinator cannot leave
+  it claimed forever. A periodic key-state reconcile
   (default 60 s) MUST be lightweight (re-read the lock state, re-apply the
   shares config only when a share's locked flag changed or a push is still
   pending, and withdraw or restore only the app routes whose lock state changed)
@@ -594,6 +606,10 @@ and `zfs change-key` only rewraps an existing key.
   `server::zfs::tests::retry_bounded_retries_until_success`,
   `server::zfs::tests::bounded_inline_attempt_hands_off_when_it_times_out`,
   `server::zfs::tests::a_failed_shares_push_is_retried_by_the_next_tick`,
+  `server::zfs::tests::a_startup_push_failure_without_a_lock_change_is_retried_by_the_next_tick`,
+  `server::zfs::tests::an_unchanged_fail_closed_config_is_not_re_pushed_every_tick`,
+  `server::zfs::tests::dropping_a_claimed_retry_slot_releases_it`,
+  `server::zfs::tests::a_disarmed_guard_does_not_clear_another_owners_claim`,
   `server::zfs::tests::concurrent_retry_triggers_start_at_most_one_chain`,
   `server::zfs::tests::a_retry_running_while_triggered_coalesces_into_one_more_run`,
   and the locked-path tests
@@ -607,6 +623,8 @@ and `zfs change-key` only rewraps an existing key.
   `shares::tests::locked_state_differs_only_when_a_flag_would_move`,
   `shares::tests::a_failed_read_withdraws_only_shares_under_a_known_encrypted_dataset`,
   `shares::tests::a_cold_start_read_failure_withdraws_every_share`,
+  `shares::tests::a_read_that_omits_a_dataset_keeps_the_fail_closed_basis`,
+  `shares::tests::a_read_prunes_a_remembered_dataset_only_when_it_proves_it_plain_or_gone`,
   `shares::tests::a_failed_push_keeps_the_apply_pending_until_acknowledged`,
   `share_apply_failure::a_first_apply_withdraws_every_share_when_the_dataset_read_fails`,
   `share_apply_failure::a_later_dataset_read_failure_withdraws_shares_under_encrypted_datasets`,
