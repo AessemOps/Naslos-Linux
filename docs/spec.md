@@ -531,7 +531,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   long test monthly per disk by default, with the cadence, an enable switch and
   the standby/scrub guards editable from the UI and persisted in the API-owned
   node-settings store (not Helm). The scheduler MUST NOT start a test while any
-  pool runs a scrub or resilver, MUST NOT overlap a test already in progress on
+  pool runs a scrub or resilver **by default** (the operator MAY disable that
+  guard), MUST NOT overlap a test already in progress on
   that disk, MUST skip a disk in standby by default (an operator MAY override),
   and MUST catch up at most once after a restart rather than firing every missed
   period. The UI MUST show the last short/long result with its time and a
@@ -540,7 +541,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   shared alert hysteresis, and a later passing test MUST clear the latch.
   *(tests: `smart_selftest_schedule::tests::*`,
   `zfs::smart::tests::parses_ata_self_test_log`,
-  `zfs::smart::tests::parses_nvme_self_test_log_and_progress`,
+  `zfs::smart::tests::ata_progress_comes_from_an_in_progress_table_entry`,
+  `zfs::smart::tests::nvme_idle_is_not_running_and_table_entries_parse`,
   `zfs::smart::tests::validate_device_refuses_aliases_traversal_and_partitions`,
   `server::tests::smart_selftest_settings_are_admin_only_validated_and_audited`)*
 

@@ -505,8 +505,9 @@ a **long** test monthly per disk, both editable in the "Scheduled self-tests"
 card at the top of the page. The schedule, the enable switch and the two guards
 are stored in the API-owned node settings, so they survive a web upgrade.
 
-- **Guards.** A test never starts while any pool is scrubbing or resilvering,
-  and never overlaps a test already running on the same disk. A disk in standby
+- **Guards.** By default a test does not start while any pool is scrubbing or
+  resilvering (the `Skip during scrub/resilver` toggle can turn that off), and it
+  never overlaps a test already running on the same disk. A disk in standby
   is skipped by default (`Skip disks in standby`); clear it only if you accept
   spinning a parked drive up.
 - **Catch-up.** After downtime the scheduler runs a missed test once, not once
