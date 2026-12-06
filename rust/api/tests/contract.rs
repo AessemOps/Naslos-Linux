@@ -163,6 +163,43 @@ async fn auth_me_returns_identity_when_ldap_is_configured() {
 }
 
 #[tokio::test]
+async fn account_password_is_baseline_and_needs_identity() {
+    // A plain `naslos_users` member passes the role gate (the route is
+    // baseline, not admin-only) and reaches the handler, which reports that
+    // identity is not configured instead of a 403.
+    let req = with_peer(
+        Request::builder()
+            .method("PUT")
+            .uri("/api/account/password")
+            .header("X-Naslos-Proxy-Secret", SECRET)
+            .header("Remote-User", "someone")
+            .header("Remote-Groups", "naslos_users")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                r#"{"currentPassword":"old","newPassword":"NewPassw0rd"}"#,
+            ))
+            .unwrap(),
+        [127, 0, 0, 1],
+    );
+    let (status, body, _raw) = send(req).await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "baseline users may reach it");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body["error"].as_str().unwrap().contains("Identity/LDAP"));
+
+    // An unauthenticated caller is refused before the handler.
+    let req = with_peer(
+        Request::builder()
+            .method("PUT")
+            .uri("/api/account/password")
+            .body(Body::empty())
+            .unwrap(),
+        [127, 0, 0, 1],
+    );
+    let (status, _b, _r) = send(req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn auth_me_is_503_without_ldap() {
     let (status, body, _r) = send(get(
         "/api/auth/me",

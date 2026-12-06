@@ -225,6 +225,36 @@ enum Op {
     },
 }
 
+/// The LDAP result code for `invalidCredentials`.
+const LDAP_INVALID_CREDENTIALS: u32 = 49;
+
+/// Map a bind result code to the caller's verification outcome. Only
+/// `invalidCredentials` (49) means the password is wrong; every other
+/// non-success code (`busy` 51, `unavailable` 52, `confidentialityRequired`
+/// 13, `unwillingToPerform` 53, …) means the check could not run, so it must
+/// not count against the regulation window (FR-IDN-19).
+fn classify_bind_result(rc: u32, text: &str) -> Result<(), VerifyError> {
+    match rc {
+        0 => Ok(()),
+        LDAP_INVALID_CREDENTIALS => Err(VerifyError::Invalid),
+        other => Err(VerifyError::Unavailable(if text.is_empty() {
+            format!("LDAP bind failed with result code {other}")
+        } else {
+            format!("LDAP bind failed with result code {other}: {text}")
+        })),
+    }
+}
+
+/// Why a caller-password check failed (FR-IDN-19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The bind was rejected: the password is wrong.
+    Invalid,
+    /// The check could not run (LDAP unreachable, invalid uid). This must never
+    /// count as a wrong password against the regulation window.
+    Unavailable(String),
+}
+
 /// LDAP client for identity operations.
 pub struct Client {
     conn: Mutex<Option<Ldap>>,
@@ -386,6 +416,19 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<Ldap, String> {
+        let mut ldap = self.dial().await?;
+        ldap.simple_bind(&self.bind_dn, &self.bind_pass)
+            .await
+            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?
+            .success()
+            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?;
+        Ok(ldap)
+    }
+
+    /// Dial (and drive) a fresh LDAP connection without binding it. Used by the
+    /// caller-password check, which must not share or disturb the service
+    /// account's connection.
+    async fn dial(&self) -> Result<Ldap, String> {
         let mut settings = LdapConnSettings::new().set_conn_timeout(CONNECT_TIMEOUT);
         let url = if let Some(cfg) = &self.tls {
             settings = settings.set_config(cfg.clone());
@@ -393,18 +436,39 @@ impl Client {
         } else {
             format!("ldap://{}", self.addr)
         };
-        let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &url)
+        let (conn, ldap) = LdapConnAsync::with_settings(settings, &url)
             .await
             .map_err(|e| format!("connecting to LDAP {}: {e}", self.addr))?;
         tokio::spawn(async move {
             let _ = conn.drive().await;
         });
-        ldap.simple_bind(&self.bind_dn, &self.bind_pass)
-            .await
-            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?
-            .success()
-            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?;
         Ok(ldap)
+    }
+
+    /// Verify a user's current password by binding as that user (FR-IDN-19).
+    ///
+    /// The bind uses a dedicated connection so a wrong password can never
+    /// affect the service-account connection. Only `invalidCredentials` (49) is
+    /// [`VerifyError::Invalid`]; a server-side result such as `busy`,
+    /// `unavailable`, `confidentialityRequired` or `unwillingToPerform`, or a
+    /// transport failure, is [`VerifyError::Unavailable`] so the caller answers
+    /// `503` instead of counting a wrong password.
+    pub async fn verify_password(&self, uid: &str, password: &str) -> Result<(), VerifyError> {
+        let uid = normalize_uid(uid);
+        validate_identity_name("username", &uid).map_err(VerifyError::Unavailable)?;
+        if password.is_empty() {
+            return Err(VerifyError::Invalid);
+        }
+        let dn = self.person_dn(&uid);
+        let mut ldap = self.dial().await.map_err(VerifyError::Unavailable)?;
+        let bind = ldap
+            .simple_bind(&dn, password)
+            .await
+            .map_err(|e| VerifyError::Unavailable(format!("binding as {dn}: {e}")))?;
+        let rc = bind.rc;
+        let text = bind.text;
+        let _ = ldap.unbind().await;
+        classify_bind_result(rc, &text)
     }
 
     /// Run an operation, reconnecting and retrying once on a connection error.
@@ -719,6 +783,56 @@ mod tests {
         assert!(resolve_bind_pass(None).is_err());
         assert!(resolve_bind_pass(Some("  ")).is_err());
         assert!(resolve_bind_pass(Some("/nonexistent/naslos")).is_err());
+    }
+
+    #[tokio::test]
+    async fn password_verification_rejects_input_before_any_dial() {
+        let cfg = Config {
+            host: "127.0.0.1".into(),
+            port: 1,
+            ..Default::default()
+        };
+        let client = Client::new(&cfg).expect("a plaintext loopback client");
+        // An invalid uid is refused by validation, never dialled.
+        assert!(matches!(
+            client.verify_password("", "password").await,
+            Err(VerifyError::Unavailable(_))
+        ));
+        assert!(matches!(
+            client.verify_password("../etc/passwd", "password").await,
+            Err(VerifyError::Unavailable(_))
+        ));
+        // An empty password is never a valid bind and must not dial either.
+        assert_eq!(
+            client.verify_password("alice", "").await,
+            Err(VerifyError::Invalid)
+        );
+        // An unreachable server is "unavailable", not a wrong password.
+        assert!(matches!(
+            client.verify_password("alice", "password").await,
+            Err(VerifyError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn only_invalid_credentials_is_a_wrong_password() {
+        // Success is not a failure.
+        assert_eq!(classify_bind_result(0, ""), Ok(()));
+        // 49 is the only code that means the password is wrong.
+        assert_eq!(
+            classify_bind_result(49, "invalidCredentials"),
+            Err(VerifyError::Invalid)
+        );
+        // Server-side results that prevented the check from running must not
+        // count as a wrong password.
+        for rc in [13u32, 51, 52, 53, 80] {
+            match classify_bind_result(rc, "server said no") {
+                Err(VerifyError::Unavailable(msg)) => {
+                    assert!(msg.contains(&rc.to_string()), "code missing from {msg:?}");
+                }
+                other => panic!("rc {rc} must be Unavailable, got {other:?}"),
+            }
+        }
     }
 
     #[test]

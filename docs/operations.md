@@ -319,6 +319,85 @@ The admin password is only required while the `admin` step is still pending.
   snapshot from `/var/lib/naslos/backups/etcd-<ts>.db` on the node if the
   control plane does not return. Keep the three newest snapshots.
 
+## Account recovery (administrator lockout)
+
+A lost password and a lost second factor (TOTP/WebAuthn) look the same from the
+sign-in page. Both are recoverable with the installer **recovery ZIP** or an
+admin `talosconfig`; neither needs a reinstall and neither reads application
+records. Get the ZIP from wherever the installer saved it, or use an existing
+admin `talosconfig`.
+
+### 1. Get cluster access
+
+1. Unzip the recovery ZIP on a workstation. It contains `kubeconfig`,
+   `talosconfig`, the machine config and the Talos secrets bundle.
+2. `export KUBECONFIG="$PWD/kubeconfig"` and check
+   `kubectl -n naslos get pods`. If the kubeconfig is missing or expired,
+   regenerate it from the Talos config:
+   ```bash
+   talosctl --talosconfig ./talosconfig -n <node> kubeconfig ./kubeconfig
+   ```
+   `<node>` is the node IP recorded in the ZIP's README/facts, not a public
+   hostname.
+
+### 2. Reset the password from the trusted path
+
+The password route is owner-gated, not sign-in gated: a trusted pod that sends
+the proxy secret and an admin group is enough. This is exactly the path the UI
+uses, so it updates LDAP **and** the Samba NT hash (FR-IDN-09).
+
+```bash
+SECRET=$(kubectl -n naslos get secret naslos-proxy -o jsonpath='{.data.secret}' | base64 -d)
+kubectl -n naslos-privileged exec deploy/naslos-terminal -- \
+  curl -sS -X POST http://naslos-api.naslos.svc.cluster.local:8080/api/users/<uid>/password \
+    -H "X-Naslos-Proxy-Secret: $SECRET" \
+    -H 'Remote-User: <uid>' -H 'Remote-Groups: naslos_admins' \
+    -H 'Content-Type: application/json' \
+    -d '{"password":"<new-password>"}'
+```
+
+`<uid>` is the administrator's username. Diagnose a refusal by the response
+shape, because the layers answer differently:
+
+| Response | Meaning |
+| --- | --- |
+| Plain-text `401 Unauthorized` | The proxy gate refused the request: a stale/missing `X-Naslos-Proxy-Secret`, or the request came from a pod outside `TRAEFIK_CIDR`. This is not a uid problem. |
+| `403` with the body `"Forbidden"` (a JSON string, not an object) | You authenticated but lack the `naslos_admins` group (`Remote-Groups`). |
+| JSON object `{"error": ...}` | The handler ran: a uid that does not exist, a body-validation error, or LDAP being unavailable. |
+
+On success, sign in at `https://<domain>/authelia` with the new
+password; SMB converges within `shares.confCheckInterval`.
+
+### 3. Remove a lost second factor
+
+Deleting the device leaves the password unchanged and lets the next sign-in
+start enrolment again. The Authelia container is distroless, so call the binary
+directly (never a shell); the storage encryption key env is already in the pod.
+
+```bash
+# Lost authenticator app:
+kubectl -n naslos exec naslos-authelia-0 -- authelia storage user totp delete <uid>
+# Lost passkey / security key (all credentials):
+kubectl -n naslos exec naslos-authelia-0 -- authelia storage user webauthn delete <uid> --all
+```
+
+Then sign in with the password and re-enrol TOTP or WebAuthn at
+`https://<domain>/authelia/` (or the **Account** page's link).
+
+### 4. If the API pod itself will not start
+
+The password reset above needs a running API. If it is down:
+1. `kubectl -n naslos rollout status deploy/naslos-api` and
+   `kubectl -n naslos logs deploy/naslos-api` identify the cause (the common
+   ones are an LDAP outage and a failed web upgrade; see "Manual recovery"
+   above).
+2. Restore the previous Helm revision (`helm rollback`), then repeat step 2.
+3. Only if the control plane is gone: restore the newest etcd snapshot before
+   touching applications (see the failed `upgrade-k8s` notes above).
+
+The recovery ZIP also holds the Buddy Backup KEK warning: keep it safe, because
+without `/var/lib/naslos/buddy-identity.json` the backups are unreadable.
+
 ## Network recovery
 
 Settings → Network applies changes with a machine-side `--mode=try` guard

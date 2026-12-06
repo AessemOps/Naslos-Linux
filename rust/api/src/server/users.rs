@@ -610,7 +610,11 @@ pub enum MembershipTarget {
 }
 
 /// Record the NT hash, persist it, and push the account file to the node.
-async fn sync_smb_password(state: &AppState, uid: &str, nt_hash: &str) -> Result<(), String> {
+pub(super) async fn sync_smb_password(
+    state: &AppState,
+    uid: &str,
+    nt_hash: &str,
+) -> Result<(), String> {
     if uid.is_empty() || nt_hash.is_empty() {
         return Err("uid and NT hash are required to sync an SMB account".to_string());
     }

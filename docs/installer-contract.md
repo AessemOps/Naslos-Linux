@@ -218,8 +218,10 @@ show the base32 secret in large type. Run it in pod `naslos-authelia-0`
 **Spike (must be validated live before relying on it):** Authelia 4.38+ changed
 second-factor registration; confirm a CLI-generated device lets the portal
 accept a code without web enrolment. Fallback: drive portal enrolment and read
-the elevated-session one-time code from `/config/notification.txt` (notifier is
-`filesystem`).
+the elevated-session one-time code from `/config/notification.txt` when no SMTP
+relay is configured. With a relay configured through the API's alert channel the
+notifier is `smtp` and the code is emailed instead (FR-IDN-22), so the recovery
+path must also handle a mail-delivered code.
 
 ## 5. Progress protocol
 

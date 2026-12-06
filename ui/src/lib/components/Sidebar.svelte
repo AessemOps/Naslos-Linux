@@ -31,6 +31,7 @@
       label: 'Overview',
       items: [
         { name: 'Dashboard', path: '/', icon: 'dashboard' },
+        { name: 'Account', path: '/account', icon: 'user' },
         { name: 'Notifications', path: '/notifications', icon: 'bell' }
       ]
     },

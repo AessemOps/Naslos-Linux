@@ -31,7 +31,9 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
 - **Apps that route themselves.** Install from a git-backed catalog and the app
   gets a Traefik route, TLS, optional Authelia auth, and its own namespace.
 - **Boring to operate.** A desktop installer, resumable install state, config
-  export/import, web upgrades with rollback, and a documented recovery path.
+  export/import, web upgrades with rollback, and documented recovery paths,
+  including [recovering a locked-out administrator](docs/operations.md#account-recovery-administrator-lockout)
+  from the installer recovery ZIP.
 
 ## What you get
 
@@ -109,7 +111,11 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   an input alias; OpenZFS reports `posix`), enforce the
   service-account lockout guard, and are audited (see [docs/acl.md](docs/acl.md)).
 - **Single sign-on.** Authelia over OpenLDAP with 2FA for `naslos_admins`, and
-  Samba password sync so the same account works on the web and on the network
+  Samba password sync so the same account works on the web and on the network.
+  Every user can change their own password from **Account** (current password
+  verified, per-uid backoff, audited) and enrol TOTP/WebAuthn there. When the
+  Notifications SMTP relay is configured, Authelia's enrolment e-mail uses it;
+  otherwise the filesystem notifier remains the fallback
   (see [docs/identity-sso.md](docs/identity-sso.md)).
 - **Roles and audit.** Roles are derived per request from trusted SSO groups
   (read-only < operator < admin, `naslos_users` baseline) by one per-route

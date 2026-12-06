@@ -654,11 +654,17 @@ loop).** In order, least destructive first:
    LDAP: its logs show `LDAP Result Code 49` when the bind password and the
    `naslos-openldap` Secret's `service-password` disagree. Fix by aligning the
    Secret (never by committing a literal).
-3. **Reset the second factor from the DB.** Stop Authelia
-   (`kubectl -n naslos scale statefulset/naslos-authelia --replicas=0`), then either
-   restore `/config/db.sqlite3` from a backup on the PVC, or delete the affected
-   rows in `totp_devices` / `webauthn_devices` with `sqlite3` in a throwaway pod
-   that mounts the same PVC. Scale back up and enrol again at first login.
+3. **Reset the second factor.** The password and both factors are recoverable
+   from the installer recovery ZIP or a `talosconfig` without manual SQL edits:
+   see [operations.md](operations.md#account-recovery-administrator-lockout)
+   for the exact commands (`authelia storage user totp delete`,
+   `authelia storage user webauthn delete`, and the audited admin password
+   reset). Only if that path is unavailable, scale Authelia down
+   (`kubectl -n naslos scale statefulset/naslos-authelia --replicas=0`) and
+   either restore `/config/db.sqlite3` from a backup on the PVC, or delete the
+   affected rows in `totp_devices` / `webauthn_devices` with `sqlite3` in a
+   throwaway pod that mounts the same PVC. Scale back up and enrol again at
+   first login.
 4. **Last resort: `helm -n naslos rollback naslos`** (or `git revert` + `make
    install-vm`). The Authelia PVC, pools and the shares/buddy/notifications PVCs
    are not part of the rollback, so nothing is lost; the proxy posture is simply

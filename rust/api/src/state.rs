@@ -56,6 +56,8 @@ pub struct AppState {
     pub samba_users: std::sync::Mutex<crate::shares::SambaUserStore>,
     /// The LDAP identity client (S3a). Absent when LDAP config is unusable.
     pub identity: Option<Arc<crate::identity::Client>>,
+    /// Per-uid regulation for self-service password changes (FR-IDN-20).
+    pub account_guard: crate::server::account::Guard,
     /// Validated external-directory configuration (FR-EXT phase 1). Disabled
     /// unless `EXTERNAL_DIRECTORY_ENABLED=true`; it does not participate in
     /// request-time authentication yet.
@@ -285,6 +287,7 @@ impl AppState {
                     None
                 }
             },
+            account_guard: crate::server::account::Guard::default(),
             external_directory: match crate::directory::Store::from_env() {
                 Ok(store) => store,
                 Err(e) => {
@@ -360,6 +363,7 @@ impl AppState {
             shares: std::sync::Mutex::new(crate::shares::Manager::new("", "/var/mnt")),
             samba_users: std::sync::Mutex::new(crate::shares::SambaUserStore::new("")),
             identity: None,
+            account_guard: crate::server::account::Guard::default(),
             external_directory: crate::directory::Store::disabled(),
             charts: None,
             catalog: Arc::new(CatalogHolder::new()),

@@ -180,18 +180,27 @@ in the page).
   a JSON/plain API 401 or a policy `403` still shows as an error (FR-IDN-18).
 - Password policy: ≥8 chars ≤72, upper + lower + number required.
 - Authelia's own password reset is disabled; resets happen in the Naslos UI → LDAP.
+- **Self-service account.** `/account` is reachable by every authenticated user
+  (the `naslos_users` baseline). It changes only the caller's own password:
+  the uid comes from `Remote-User`, the current password is verified with an
+  LDAP bind as the user, and the same LDAP + Samba path as the admin change is
+  used (FR-IDN-19). Three failures in two minutes ban the uid for five minutes
+  (`429`, FR-IDN-20); every attempt is in the audit log. The page links to the
+  Authelia portal for TOTP/WebAuthn registration.
 - **Elevated session / identity verification.** Registering or removing a second
   factor is a credential-management action, so Authelia requires an elevated
-  session whose one-time code is delivered by the notifier. There is no mail
-  relay on the appliance, so the notifier is `filesystem`
-  (`/config/notification.txt`, 0600 on the Authelia volume) and the code has a
-  1 h lifespan. Set the account's `mail` attribute first (Authelia addresses the
-  code to it) — `admin` uses `admin@naslos.local`. During the one-time
-  enrolment, read the code with
-  `kubectl -n naslos exec daemonset/naslos-authelia -- cat /config/notification.txt`.
-  `skip_second_factor: true` means that once an operator has a second factor,
-  later credential changes only need that factor, not another code. Configure
-  `notifier.smtp` instead if a relay exists.
+  session whose one-time code is delivered by the notifier. When the SMTP alert
+  channel (Notifications → SMTP) is configured, the API renders the Authelia
+  notifier from it and the code is emailed (FR-IDN-22). With no SMTP relay the
+  filesystem notifier stays the fallback and the code is written to
+  `/config/notification.txt` (0600 on the Authelia volume); read it with
+  `kubectl -n naslos exec statefulset/naslos-authelia -- cat /config/notification.txt`
+  (or `pod/naslos-authelia-0`). Set the account's `mail` attribute first —
+  Authelia addresses the code to it, and `admin` uses `admin@naslos.local`. The
+  code has a 1 h lifespan. `skip_second_factor: true` means that once an
+  operator has a second factor, later credential changes only need that factor,
+  not another code. Authelia's own password reset stays disabled: FR-IDN-17
+  keeps its bind read-only, so self-service changes go through `/account`.
 
 ## TLS
 

@@ -190,6 +190,7 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
             naslos_api::server::replication::ReplicationJobManager::new(),
         ),
         identity: None,
+        account_guard: Default::default(),
         external_directory: naslos_api::directory::Store::disabled(),
         system: naslos_api::system::Config::default(),
         updates: None,
@@ -382,6 +383,7 @@ async fn no_agent_configured_is_502() {
             naslos_api::server::replication::ReplicationJobManager::new(),
         ),
         identity: None,
+        account_guard: Default::default(),
         external_directory: naslos_api::directory::Store::disabled(),
         system: naslos_api::system::Config::default(),
         updates: None,
@@ -1226,6 +1228,7 @@ async fn zvols_without_an_agent_are_502() {
         ),
         cloud: Some(std::sync::Arc::new(naslos_api::cloud::Cloud::for_test())),
         identity: None,
+        account_guard: Default::default(),
         external_directory: naslos_api::directory::Store::disabled(),
         storage_schedules: std::sync::Arc::new(
             naslos_api::server::storage_schedules::StorageScheduleStore::new(""),

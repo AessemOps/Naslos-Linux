@@ -488,6 +488,11 @@ spec:
             # `naslos` release, as ingress.authelia.serviceName already assumes.
             - name: AUTHELIA_SSO_CONFIGMAP
               value: "naslos-authelia-sso"
+            # API-rendered Authelia notifier fragment (FR-IDN-22). The chart
+            # seeds the Secret with the filesystem fallback; the API replaces it
+            # from the SMTP alert channel and restarts the pod.
+            - name: AUTHELIA_NOTIFIER_SECRET
+              value: "naslos-authelia-notifier"
             - name: AUTHELIA_POD
               value: "naslos-authelia-0"
             - name: AUTHELIA_NAMESPACE

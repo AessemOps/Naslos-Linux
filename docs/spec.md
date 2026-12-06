@@ -1256,6 +1256,65 @@ never by name: the agent runs only
   redirect MUST be suppressed while already on the portal and for a short
   cooldown so it cannot loop, and genuine API `401`/`403` responses MUST remain
   errors. *(tests: `ui/tests/session.spec.ts`)*
+- **FR-IDN-19** — `PUT /api/account/password` MUST change only the caller's
+  password and MUST be reachable by the authenticated baseline
+  (`naslos_users`), not admin-only. The body is
+  `{currentPassword, newPassword}` and MUST NOT accept a uid. The current
+  password MUST be verified by an LDAP bind as that user before the write, and
+  a successful change MUST update both LDAP and the Samba NT hash through the
+  same path as the admin password change (`FR-IDN-09`). Only the LDAP
+  `invalidCredentials` (49) bind result means a wrong password; any other
+  non-success result (for example `busy`, `unavailable`,
+  `confidentialityRequired`, `unwillingToPerform`) or a transport failure MUST
+  answer `503` without counting as a failed attempt. The route is an unsafe
+  `PUT`, so the existing audit middleware records every attempt and its
+  outcome. **[IMPLEMENTED]** *(tests:
+  `user_routes_are_baseline_and_owner_routes_are_admin`,
+  `account_password_is_baseline_and_needs_identity`,
+  `password_verification_rejects_input_before_any_dial`,
+  `only_invalid_credentials_is_a_wrong_password`,
+  `the_body_cannot_name_a_target_uid`,
+  `three_failures_ban_and_a_success_clears`)*
+- **FR-IDN-20** — Password-change brute force MUST be regulated per uid in the
+  style of Authelia: 3 failed current-password checks inside 2 minutes ban
+  further attempts for 5 minutes, answering `429` with `Retry-After`; a
+  success clears the counter. The ban check and the attempt it guards MUST be
+  serialised per uid, so a parallel burst cannot exceed the retry budget.
+  Every failed attempt remains in the audit log
+  (FR-AUD-03). **[IMPLEMENTED]** *(tests:
+  `three_failures_ban_and_a_success_clears`,
+  `failures_outside_the_window_do_not_accumulate`,
+  `a_parallel_burst_cannot_exceed_max_retries_binds`)*
+- **FR-IDN-21** — The `/account` UI page MUST show the caller's account, the
+  password-change form and a link to Authelia's TOTP/WebAuthn registration
+  portal. The link MUST NOT be admin-gated. **[IMPLEMENTED]** *(test:
+  `ui/tests/account.spec.ts`)*
+- **FR-IDN-22** — The Authelia notifier MUST be derived from the API-owned
+  SMTP alert-channel settings (the same relay configured under Notifications),
+  so 2FA enrolment/elevated-session mail is delivered by email. The chart MUST
+  seed a filesystem notifier that remains the fallback whenever SMTP is not
+  configured or unusable. The API MUST render the notifier into its own
+  Secret and restart Authelia only when the fragment changes; concurrent
+  reconciles MUST be serialised so a save that races a delete leaves the
+  latest state, never a removed relay; the wiring MUST
+  be declarative and MUST survive a web upgrade without new installer
+  override keys (`upgrade::overrides::KEYS` stays 8). Authelia MUST see exactly
+  one notifier provider; the SMTP variant keeps `disable_startup_check` on so
+  a relay outage cannot crash-loop authentication. Authelia's built-in password
+  reset stays disabled: `FR-IDN-17` forbids the Authelia bind from writing
+  passwords, so self-service changes use the verified `/account` path above.
+  **[IMPLEMENTED]** *(tests: `no_smtp_keeps_the_filesystem_fallback`,
+  `an_enabled_but_incomplete_channel_falls_back_safely`,
+  `starttls_maps_to_the_submission_scheme`,
+  `implicit_tls_and_plaintext_use_the_right_scheme_and_switches`,
+  `the_fragment_always_has_one_provider`,
+  `a_superseded_fragment_is_never_written`,
+  `a_later_change_wins_even_while_a_write_is_in_flight`)*
+- **FR-IDN-23** — An administrator lockout (lost password and/or lost second
+  factor) MUST be recoverable from the installer recovery ZIP or an admin
+  `talosconfig` without reinstalling the node. The exact steps MUST be
+  documented in `docs/operations.md` and linked from the README.
+  **[IMPLEMENTED — documented runbook]**
 
 ### 3.2.1 External directory (`FR-EXT`)
 
@@ -3444,6 +3503,7 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
 | `/api/users/{uid}` | GET, PUT, DELETE | Detail / update fields and group membership / delete |
 | `/api/users/{uid}/password` | POST | Change password (updates Samba hash too) |
 | `/api/users/{uid}/enable` `/disable` | POST | `shadowExpire` toggling |
+| `/api/account/password` | PUT | Caller changes only their own password (uid from `Remote-User`; current password verified; FR-IDN-19/20) |
 | `/api/groups` | GET, POST | List (array) / create (description optional) |
 | `/api/groups/{cn}` | GET, PUT, DELETE | Detail / update members / delete |
 | `/api/catalog` | GET | Available apps |
@@ -3644,6 +3704,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `network.spec.ts` — hub navigation | The Settings → Network card reaches `/settings/network` |
 | `mcp.spec.ts` — MCP settings | FR-MCP-01/02/03/07 (disabled-by-default view, token create/reveal-once/revoke flow, scope choice, recent-calls table; leaves the endpoint disabled and no tokens behind) |
 | `session.spec.ts` — expiry challenge (mocked) | FR-IDN-18 (an HTML 401 and a followed redirect to the portal both navigate to `/authelia/?rd=<current page>`; a genuine JSON 401 keeps the page and renders the API error) |
+| `account.spec.ts` — self-service account | FR-IDN-21 (identity, password form, the 2FA portal link, and a client-side mismatch that never calls the API; FR-IDN-19/20 need a live LDAP drill) |
 
 Share serving, the account mirror and group access involve the node, so they
 are additionally verified against the live VM (not by Playwright):
@@ -3662,6 +3723,11 @@ are additionally verified against the live VM (not by Playwright):
 | `naslos-samba` logs each share path with its backing mount | FR-SHR-01 |
 | `avahi-browse -rt _smb._tcp` lists the server at the LAN address | FR-SHR-08 |
 | `netbios name` in `smb.conf` equals the advertised discovery name | FR-SHR-10 |
+| Change the password from **Account** as a `naslos_users` member, then SMB login with the new one | FR-IDN-19 (uid from `Remote-User`; LDAP and the Samba NT hash both change) |
+| Three wrong current passwords → `429` + `Retry-After`; a correct one clears the ban | FR-IDN-20 |
+| Configure the Notifications SMTP relay, enrol a TOTP device, and receive the elevated-session code by email | FR-IDN-22 (`smtp` notifier; the filesystem code path is no longer used) |
+| Remove the SMTP relay, enrol a second account, and read the code from `/config/notification.txt` | FR-IDN-22 (filesystem fallback stays safe) |
+| Lock an admin out (clear the password + second factor) and recover from the recovery ZIP per `docs/operations.md` | FR-IDN-23 |
 
 Rust tests cover the parts that need no node: `rust/api/src/identity.rs`
 (NT-hash known vectors against OpenSSL-computed values);

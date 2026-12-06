@@ -95,6 +95,9 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/auth/me", BASELINE),
     route!("GET", "/api/dashboard", BASELINE),
     route!("GET", "/api/metrics", BASELINE),
+    // Self-service account: the caller changes only their own password, so the
+    // route is reachable by the authenticated baseline (FR-IDN-19).
+    route!("PUT", "/api/account/password", BASELINE),
     route!("GET", "/api/reports", ADMIN),
     route!("GET", "/api/reports/series", ADMIN),
     // App catalog and installed apps. Literal routes before `{name}`.
@@ -594,6 +597,11 @@ mod tests {
     fn user_routes_are_baseline_and_owner_routes_are_admin() {
         assert_eq!(minimum_role(&Method::GET, "/api/auth/me"), Role::Baseline);
         assert_eq!(minimum_role(&Method::GET, "/api/dashboard"), Role::Baseline);
+        assert_eq!(
+            minimum_role(&Method::PUT, "/api/account/password"),
+            Role::Baseline,
+            "every naslos_users member must reach their own account password route"
+        );
         assert_eq!(minimum_role(&Method::GET, "/api/shares/team"), Role::Admin);
         assert_eq!(minimum_role(&Method::POST, "/api/shares"), Role::Admin);
     }

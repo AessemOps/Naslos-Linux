@@ -1,0 +1,31 @@
+{{- if .Values.authelia.enabled }}
+{{- /*
+Authelia notifier fragment (FR-IDN-22). The API owns the SMTP relay settings in
+its own state volume, so the chart can only seed the safe filesystem fallback.
+The API replaces this Secret's `notifier.yml` from the SMTP alert channel and
+restarts Authelia.
+
+The object is rendered on every upgrade so Helm never considers it removed. When
+an API-written value already exists it is preserved byte-for-byte (`lookup`;
+empty during `helm template`), so a web upgrade does not clobber it and Helm sees
+no diff. Authelia merges this file as an extra configuration source, so it must
+always parse as valid YAML.
+*/}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace "naslos-authelia-notifier" }}
+{{- $fallback := "notifier:\n  disable_startup_check: false\n  filesystem:\n    filename: /config/notification.txt\n" }}
+{{- $encoded := $fallback | b64enc }}
+{{- if and $existing $existing.data (hasKey $existing.data "notifier.yml") }}
+{{- $encoded = get $existing.data "notifier.yml" }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: naslos-authelia-notifier
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: naslos
+    app.kubernetes.io/component: authelia
+type: Opaque
+data:
+  notifier.yml: {{ $encoded }}
+{{- end }}

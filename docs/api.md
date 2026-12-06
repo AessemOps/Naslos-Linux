@@ -91,6 +91,22 @@ degraded log refuses every later unsafe request until repaired.
   SSO session (an existing session lasts until its normal expiry/inactivity limit).
 - An empty `groups` array is returned on success (never `null`) to prevent UI freezes.
 
+### Account (self-service)
+
+| Method | Path | Description |
+| --- | --- | --- |
+| PUT | `/api/account/password` | Change the caller's own password: `{currentPassword, newPassword}`. The uid is taken from `Remote-User`; a `uid` in the body is ignored. Verifies the current password with an LDAP bind as the user, then updates LDAP + the Samba NT hash (FR-IDN-19). Reachable by `naslos_users` (baseline), audited as an unsafe `PUT`. |
+
+**Errors:** `400` for a missing field or a wrong current password (the latter
+also counts toward the per-uid regulation), `429` with `Retry-After` after 3
+failures inside 2 minutes (banned for 5 minutes; FR-IDN-20; the ban check and
+the attempt it guards are serialised per uid, so a parallel burst cannot exceed
+the retry budget), `503` when LDAP is
+not configured, unreachable, or answers a bind result other than
+`invalidCredentials` (49) — a `503` is never counted as a failed attempt.
+Every attempt, including failures, appears in
+the audit log through the normal middleware.
+
 ### Groups
 
 | Method | Path | Description |
@@ -575,6 +591,12 @@ migration snapshot, and datasets created after it are not removed.
 | PUT | `/api/notifications/policy` | Update the alert policy. Thresholds MUST be strictly ascending and within 1–100, and `rearmMarginPercent` MUST be below both `poolWarningPercent` and `quotaPercent`; a bad value or an explicit `null` for a required number is `400` and is not persisted. A store/IO failure after validation is `500`. Omitted fields keep their stored value |
 | GET | `/api/metrics` | Full `SystemMetrics` object |
 | GET | `/api/dashboard` | Dashboard-formatted subset (home screen) |
+
+The saved SMTP channel is also the source for Authelia's notifier
+(FR-IDN-22): after a successful `PUT`/`DELETE` the API renders the notifier
+fragment and restarts Authelia only if it changed. With SMTP disabled the
+filesystem notifier remains the fallback. Nothing about this is a Helm value, so
+it survives a web upgrade; the alert channel itself is unchanged.
 
 `SystemMetrics.cpu` carries `usagePercent`, `cores`, `loadAvg1/5/15`, `model`,
 `temperatureC` (nullable) and `perCore[]` (`core`, `usagePercent`, optional
