@@ -65,6 +65,18 @@ def check_ref(ref, where):
                 errors.append(
                     f"{where}: naslos image tag {tag} != appVersion {expected} ({ref})"
                 )
+        elif "naslos-" in ref:
+            # Digest-only pin with no tag (e.g. openldap's single full
+            # reference): it cannot be compared to appVersion, but a pin that
+            # names a different release must not slip through. The release pack
+            # verifies the digest against the images it built; here we only
+            # refuse an obviously stale versioned digest, so a hand edit that
+            # leaves an old pin is caught before the tag is pushed. The digest
+            # itself carries no version, so this is a best-effort text check.
+            errors.append(
+                f"{where}: naslos image {ref} is digest-pinned without a tag; "
+                "use repository:tag@sha256:... so the release guard can check the version"
+            )
         return
     name = ref.rsplit("/", 1)[-1]
     if ":" not in name:

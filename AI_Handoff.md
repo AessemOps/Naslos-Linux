@@ -210,7 +210,7 @@ retrying or using the browser path worked around it. Worth watching.
   probe's invalid `insecureSkipTLSVerify`, and moved the Buddy store to
   `/var/mnt/ssd-storage/naslos-buddy`.
 - **Release notes since 0.3.7:**
-  - `0.7.78` (2026-12-06) — **P0 of the 1.0 roadmap.** API-owned node settings
+  - `0.7.79` (2026-12-06) — **P0 of the 1.0 roadmap.** API-owned node settings
     (FR-BUD-22/23/24, FR-CFG-07; D1): Buddy receive is enabled and its dataset
     chosen from the UI (`GET|PUT /api/system/settings`), the chart always
     renders the capability, the settings live in
@@ -774,14 +774,14 @@ sh scripts/audit.sh
     that has been image-refreshed once will fail its next update until the fix
     ships.
 
-20. **Node toggles belong in the API, not Helm** (0.7.78 onwards; the trigger
+20. **Node toggles belong in the API, not Helm** (0.7.79 onwards; the trigger
     was found 2026-11-22). The web upgrader rebuilds Helm from only the eight
     installer keys (`rust/api/src/upgrade/overrides.rs`) with `--reset-values`
     from the pack's `values-installer.yaml`, so *any* other Helm value is reset
     by a UI upgrade. The 0.7.0 UI upgrade reset `buddy.enabled` to `false` and
     dropped `buddy.receiveHostPath` (Playwright caught it as a Buddy 503); 0.7.6
     repeated it and also applied the installer Traefik values (gotcha #21).
-    Since 0.7.78, settings that must survive an upgrade live in
+    Since 0.7.79, settings that must survive an upgrade live in
     `/var/lib/naslos/node-settings.json` (`GET|PUT /api/system/settings`), not
     in Helm: the chart always renders the capability and the API enables it at
     runtime. Buddy receive is the first tenant — on the first upgrade from an
