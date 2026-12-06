@@ -27,13 +27,14 @@
 //! `zfs set mountpoint` is not turned into a non-existent name.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The only schema version this code writes.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const DEFAULT_FILE: &str = "/var/lib/naslos/node-settings.json";
 const DEFAULT_POOL_HOST_ROOT: &str = "/var/mnt";
@@ -47,6 +48,119 @@ pub struct NodeSettings {
     pub version: u32,
     #[serde(default)]
     pub buddy: BuddySettings,
+    /// Scheduled disaster-recovery config backups (`FR-CFG-08`).
+    #[serde(default)]
+    pub dr: DrSettings,
+}
+
+/// The fixed logical backup source name for a scheduled config export. It is a
+/// separate Buddy/cloud source so the small config document never mixes with a
+/// dataset's ZFS stream and retention is independent.
+pub const DR_SOURCE: &str = "naslos-dr-config";
+
+fn default_dr_keep() -> usize {
+    7
+}
+
+fn default_dr_run_at() -> String {
+    "03:30".to_string()
+}
+
+/// Scheduled disaster-recovery config backups.
+///
+/// The schedule and its targets are declarative and survive a web upgrade. The
+/// `last*` fields are run state and are **not** part of the config export
+/// projection ([`ExportDr`]); the checklist "acknowledged" map is per-item UI
+/// state persisted here so it survives a browser reset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DrSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Cloud destination ids (`/api/cloud/destinations`).
+    #[serde(default)]
+    pub cloud_destinations: Vec<String>,
+    /// Buddy receiver base URLs.
+    #[serde(default)]
+    pub buddy_receivers: Vec<String>,
+    #[serde(default)]
+    pub cadence: crate::schedule::Cadence,
+    #[serde(default = "default_dr_run_at")]
+    pub run_at: String,
+    /// How many copies to retain per target (whole lineages/chains).
+    #[serde(default = "default_dr_keep")]
+    pub keep: usize,
+    /// Escrow checklist acknowledgements: item id → RFC 3339 timestamp.
+    #[serde(default)]
+    pub acknowledged: BTreeMap<String, String>,
+    #[serde(default, rename = "lastRun", skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(
+        default,
+        rename = "lastResult",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub last_result: String,
+    #[serde(
+        default,
+        rename = "lastError",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub last_error: String,
+    /// Per-target outcome of the last run (`ok` or `failed`).
+    #[serde(
+        default,
+        rename = "lastTargets",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub last_targets: BTreeMap<String, String>,
+    #[serde(default, rename = "nextRun", skip_serializing_if = "Option::is_none")]
+    pub next_run: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Default for DrSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cloud_destinations: Vec::new(),
+            buddy_receivers: Vec::new(),
+            cadence: crate::schedule::Cadence::Daily,
+            run_at: default_dr_run_at(),
+            keep: default_dr_keep(),
+            acknowledged: BTreeMap::new(),
+            last_run: None,
+            last_result: String::new(),
+            last_error: String::new(),
+            last_targets: BTreeMap::new(),
+            next_run: None,
+        }
+    }
+}
+
+impl DrSettings {
+    /// The canonical target list: trimmed, de-duplicated and sorted, so a
+    /// reordered save is a no-op and retention keys are stable.
+    pub fn targets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .cloud_destinations
+            .iter()
+            .map(|id| format!("cloud:{}", id.trim()))
+            .chain(
+                self.buddy_receivers
+                    .iter()
+                    .map(|url| format!("buddy:{}", url.trim())),
+            )
+            .filter(|target| !target.ends_with(':'))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn is_empty_targets(&self) -> bool {
+        self.cloud_destinations.iter().all(|v| v.trim().is_empty())
+            && self.buddy_receivers.iter().all(|v| v.trim().is_empty())
+    }
 }
 
 /// Buddy Backup receive-side settings.
@@ -75,6 +189,7 @@ pub struct BuddySettings {
 #[serde(rename_all = "camelCase")]
 pub struct Export {
     pub buddy: ExportBuddy,
+    pub dr: ExportDr,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,12 +199,34 @@ pub struct ExportBuddy {
     pub receive_dataset: String,
 }
 
+/// The declarative DR schedule and targets. Runtime status and the escrow
+/// acknowledgement map are deliberately omitted: they are not configuration a
+/// fresh node should inherit, and the acknowledgement is browser-owner state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportDr {
+    pub enabled: bool,
+    pub cadence: crate::schedule::Cadence,
+    pub run_at: String,
+    pub keep: usize,
+    pub cloud_destinations: Vec<String>,
+    pub buddy_receivers: Vec<String>,
+}
+
 impl NodeSettings {
     pub fn export(&self) -> Export {
         Export {
             buddy: ExportBuddy {
                 receive_enabled: self.buddy.receive_enabled,
                 receive_dataset: self.buddy.receive_dataset.clone(),
+            },
+            dr: ExportDr {
+                enabled: self.dr.enabled,
+                cadence: self.dr.cadence,
+                run_at: self.dr.run_at.clone(),
+                keep: self.dr.keep,
+                cloud_destinations: self.dr.cloud_destinations.clone(),
+                buddy_receivers: self.dr.buddy_receivers.clone(),
             },
         }
     }
@@ -142,6 +279,7 @@ impl Seed {
         NodeSettings {
             version: SCHEMA_VERSION,
             buddy,
+            dr: DrSettings::default(),
         }
     }
 }
@@ -327,6 +465,76 @@ impl Store {
         self.inner.lock().unwrap().buddy.clone()
     }
 
+    pub fn dr(&self) -> DrSettings {
+        self.inner.lock().unwrap().dr.clone()
+    }
+
+    /// Replace the DR section, leaving Buddy untouched. Trims and normalizes
+    /// the target lists so a reordered save is not a semantic change.
+    pub fn update_dr(&self, mut dr: DrSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        dr.run_at = dr.run_at.trim().to_string();
+        dr.cloud_destinations = normalize_list(&dr.cloud_destinations);
+        dr.buddy_receivers = normalize_list(&dr.buddy_receivers);
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.dr = dr;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
+    /// Record the outcome of one DR run, leaving the schedule/targets intact.
+    pub fn record_dr_run(
+        &self,
+        at: chrono::DateTime<chrono::Utc>,
+        targets: BTreeMap<String, String>,
+        error: &str,
+        next: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        self.require_loaded()?;
+        let failed = targets.values().any(|v| v != "ok");
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.dr.last_run = Some(at);
+        candidate.dr.next_run = Some(next);
+        candidate.dr.last_result = if failed { "failed" } else { "ok" }.to_string();
+        candidate.dr.last_error = if failed {
+            error.to_string()
+        } else {
+            String::new()
+        };
+        candidate.dr.last_targets = targets;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
+    /// Mark one escrow-checklist item acknowledged (or clear it).
+    pub fn set_dr_acknowledged(&self, item: &str, acknowledged: bool) -> Result<(), String> {
+        self.require_loaded()?;
+        let item = item.trim();
+        if item.is_empty() {
+            return Err("checklist item is required".to_string());
+        }
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        if acknowledged {
+            candidate
+                .dr
+                .acknowledged
+                .insert(item.to_string(), chrono::Utc::now().to_rfc3339());
+        } else {
+            candidate.dr.acknowledged.remove(item);
+        }
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
     /// The current write generation, for compare-and-set writers.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
@@ -466,6 +674,18 @@ impl Store {
 /// listing is the source of truth, and a mountpoint can be custom. A seed that
 /// has only a host mountpoint therefore stays enabled with an empty
 /// `receiveDataset` until the startup reconciler resolves it.
+/// A de-duplicated, sorted, trimmed target list.
+fn normalize_list(values: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = values
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn normalize(buddy: &mut BuddySettings, host_root: &str, mount_root: &str) {
     buddy.receive_dataset = buddy.receive_dataset.trim().to_string();
     buddy.receive_host_path = buddy.receive_host_path.trim().to_string();
@@ -542,7 +762,7 @@ fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
     let migrated = match version {
         0 if has_buddy => value,
         0 => migrate_v0(value),
-        1 => value,
+        1 | 2 => value,
         other => return Err(format!("unsupported schema version {other}")),
     };
     let mut settings: NodeSettings =
