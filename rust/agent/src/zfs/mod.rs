@@ -21,7 +21,10 @@ pub use devices::validate_pool_name;
 pub use runner::{
     join_host, DirectRunner, RealRunner, Runner, DEFAULT_DIRECT_TIMEOUT, RECURSIVE_ACL_TIMEOUT,
 };
-pub use smart::{DiskHealth, DiskHealthReport, SmartClient, SmartInfo};
+pub use smart::{
+    DiskHealth, DiskHealthReport, SelfTestEntry, SelfTestKind, SelfTestLog, SelfTestStart,
+    SmartClient, SmartInfo,
+};
 pub use types::{
     BuddyStore, Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice,
     PoolExpand, PoolHealth, PoolIOStats, PoolScan, SendStreamOptions, SnapshotInfo,

@@ -154,6 +154,7 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route("/api/reports/series", get(reports::reports_series_get))
         .route("/api/disks", get(disks::disks_get))
         .route("/api/disks/health", get(disks::disks_health_get))
+        .route("/api/disks/selftest", post(disks::disks_selftest_post))
         .route("/api/disks/recommend", post(disks::disks_recommend))
         .route(
             "/api/volumes/zfs",

@@ -1,0 +1,971 @@
+//! Scheduled SMART self-tests (FR-DHK-07).
+//!
+//! A short test runs weekly and a long test monthly, both editable from the
+//! API-owned node settings store (D1). The scheduler never starts a test while
+//! a pool is scrubbing or resilvering, never overlaps a test on the same disk,
+//! and catches up at most one missed occurrence after a restart (it runs when a
+//! scheduled time has passed since the last start, so a long downtime does not
+//! burst every missed week into one tick).
+//!
+//! Tests run on the device and report later, so "in progress" is bookkeeping:
+//! starting a test records a [`PendingTest`], and a later tick reads the agent's
+//! self-test log to record the result. The outcome is shown in Disk Health and
+//! a completed failure is alerted once by the health watcher through the shared
+//! alert-policy latches ([`crate::alert_policy::Store`]).
+//!
+//! Everything that decides *whether* to start is pure and unit-tested without
+//! an agent: cadence due math, the scrub/resilver block, the standby skip and
+//! the per-disk no-overlap rule.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::agent::{Pool, PoolScan};
+use crate::node_settings::SmartSelfTestSettings;
+use crate::state::AppState;
+
+/// After a start, a poll within this window is treated as "still starting"
+/// rather than a stale completed log entry. The real interval is minutes, so
+/// this only guards a pathological immediate poll.
+pub const START_GRACE: ChronoDuration = ChronoDuration::minutes(3);
+/// A short self-test should finish within an hour; a long test can take most of
+/// a day. A pending test older than this is abandoned (not alerted) so a disk
+/// that never reports cannot block its schedule forever.
+pub const SHORT_MAX: ChronoDuration = ChronoDuration::hours(2);
+pub const LONG_MAX: ChronoDuration = ChronoDuration::hours(48);
+
+/// One completed (or attempted) self-test outcome.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outcome {
+    /// `"short"` or `"long"`.
+    pub kind: String,
+    /// `"completed"`, `"in progress"` or `"unknown"` (a timed-out start).
+    pub status: String,
+    /// `true` only for a completed, non-failing test.
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<u64>,
+    /// The device's own result text, for display.
+    #[serde(default)]
+    pub result: String,
+    pub finished_at: DateTime<Utc>,
+}
+
+/// A test the scheduler has started and not yet seen finish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTest {
+    /// `"short"` or `"long"`.
+    pub kind: String,
+    pub started_at: DateTime<Utc>,
+}
+
+/// Per-disk scheduler state: what was last started and the last result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskState {
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_short_started: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_long_started: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_short: Option<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_long: Option<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingTest>,
+}
+
+impl DiskState {
+    fn new(device: &str) -> Self {
+        Self {
+            device: device.to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Why a disk was or was not started this tick. A pure decision, so the rules
+/// are unit-tested without an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartDecision {
+    /// Start a short test.
+    Short,
+    /// Start a long test.
+    Long,
+    /// A test is already pending on this disk (no overlap).
+    SkipPending,
+    /// A pool is scrubbing or resilvering.
+    SkipScrub,
+    /// The disk is asleep and `skipStandby` is set.
+    SkipStandby,
+    /// No test is due.
+    NotDue,
+}
+
+/// Parse a weekly `"Day HH:MM"` value into `(weekday_index, hour, minute)` where
+/// weekday 0 is Monday. UTC, matching the shared scheduler conventions.
+pub fn parse_weekly(text: &str) -> Result<(u32, u32, u32), String> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err("shortRunAt must be \"Day HH:MM\" in UTC (e.g. Sun 02:00)".to_string());
+    }
+    let days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let day = days
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(&parts[0].to_lowercase()))
+        .ok_or_else(|| "shortRunAt weekday must be one of Mon Tue Wed Thu Fri Sat Sun".to_string())?
+        as u32;
+    let (hour, minute) = parse_hhmm(parts[1])
+        .ok_or_else(|| "shortRunAt time must be HH:MM in UTC (e.g. Sun 02:00)".to_string())?;
+    Ok((day, hour, minute))
+}
+
+/// Parse a monthly `"Day HH:MM"` value into `(day_of_month, hour, minute)`.
+pub fn parse_monthly(text: &str) -> Result<(u32, u32, u32), String> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err("longRunAt must be \"Day HH:MM\" in UTC (e.g. 1 03:00)".to_string());
+    }
+    let day: u32 = parts[0]
+        .parse()
+        .map_err(|_| "longRunAt day must be a number from 1 to 28".to_string())?;
+    if !(1..=28).contains(&day) {
+        return Err("longRunAt day must be a number from 1 to 28".to_string());
+    }
+    let (hour, minute) = parse_hhmm(parts[1])
+        .ok_or_else(|| "longRunAt time must be HH:MM in UTC (e.g. 1 03:00)".to_string())?;
+    Ok((day, hour, minute))
+}
+
+fn parse_hhmm(text: &str) -> Option<(u32, u32)> {
+    if text.len() != 5 {
+        return None;
+    }
+    let (h, m) = text.split_once(':')?;
+    let hour: u32 = h.parse().ok()?;
+    let minute: u32 = m.parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some((hour, minute))
+}
+
+/// The most recent weekly occurrence at or before `now`, or `None` when the
+/// value does not parse (the scheduler skips rather than guessing).
+pub fn last_weekly_occurrence(run_at: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (weekday, hour, minute) = parse_weekly(run_at).ok()?;
+    let today = now.date_naive();
+    // 0 = Monday in `Weekday::num_days_from_monday`.
+    let today_index = today.weekday().num_days_from_monday();
+    let mut delta = (today_index as i64 - weekday as i64).rem_euclid(7);
+    let mut candidate = at(today, hour, minute);
+    if candidate > now && delta == 0 {
+        // Today's slot is later today; step back a week.
+        delta = 7;
+    }
+    if delta > 0 {
+        candidate = at(today - ChronoDuration::days(delta), hour, minute);
+    }
+    if candidate <= now {
+        Some(candidate)
+    } else {
+        // `at` clamped to `now` above can only shadow a broken date; fall back.
+        Some(candidate - ChronoDuration::days(7))
+    }
+}
+
+/// The most recent monthly occurrence at or before `now`.
+pub fn last_monthly_occurrence(run_at: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (day, hour, minute) = parse_monthly(run_at).ok()?;
+    let this_month = date_in_month(now.year(), now.month(), day, hour, minute)?;
+    if this_month <= now {
+        return Some(this_month);
+    }
+    let (year, month) = if now.month() == 1 {
+        (now.year() - 1, 12)
+    } else {
+        (now.year(), now.month() - 1)
+    };
+    date_in_month(year, month, day, hour, minute)
+}
+
+fn at(date: NaiveDate, hour: u32, minute: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, 0)
+        .single()
+        .unwrap_or_else(Utc::now)
+}
+
+fn date_in_month(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> Option<DateTime<Utc>> {
+    // `day` is capped at 28 by validation, so every month has it.
+    Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
+        .single()
+}
+
+/// Whether a scheduled occurrence has passed since `last_started` (or ever, for
+/// a never-run disk). This is the catch-up rule: only the most recent missed
+/// occurrence counts, so a long downtime runs the test once, not once per missed
+/// period.
+pub fn is_due(last_started: Option<DateTime<Utc>>, occurrence: Option<DateTime<Utc>>) -> bool {
+    match (occurrence, last_started) {
+        (Some(when), Some(last)) => when > last,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// Whether any pool is mid-scrub or mid-resilver.
+pub fn scrub_or_resilver_running(health: &[crate::agent::PoolHealth]) -> bool {
+    health.iter().any(|pool| scan_running(pool.scan_status.as_ref()))
+}
+
+fn scan_running(scan: Option<&PoolScan>) -> bool {
+    scan.map(|s| {
+        s.in_progress
+            && (s.function.eq_ignore_ascii_case("scrub")
+                || s.function.eq_ignore_ascii_case("resilver"))
+    })
+    .unwrap_or(false)
+}
+
+/// The pure start decision for one disk.
+///
+/// Order matters: a pending test wins over everything (no overlap), then a
+/// running scrub/resilver blocks a new test, then standby with `skipStandby`,
+/// then the due cadence (long before short, so a long test is not immediately
+/// shadowed by a short one).
+pub fn decide_start(
+    pending: Option<&PendingTest>,
+    scrub_running: bool,
+    standby: bool,
+    settings: &SmartSelfTestSettings,
+    long_due: bool,
+    short_due: bool,
+    now: DateTime<Utc>,
+) -> StartDecision {
+    if let Some(pending) = pending {
+        let limit = if pending.kind == "long" {
+            LONG_MAX
+        } else {
+            SHORT_MAX
+        };
+        if now - pending.started_at < limit {
+            return StartDecision::SkipPending;
+        }
+        // A stale pending entry is abandoned but not a failure; fall through so
+        // the schedule can catch up.
+    }
+    if scrub_running && settings.skip_during_scrub {
+        return StartDecision::SkipScrub;
+    }
+    if standby && settings.skip_standby {
+        return StartDecision::SkipStandby;
+    }
+    if long_due {
+        return StartDecision::Long;
+    }
+    if short_due {
+        return StartDecision::Short;
+    }
+    StartDecision::NotDue
+}
+
+/// The in-memory + persisted scheduler state. Persist-then-swap like every other
+/// store; a corrupt file is copied aside and mutations are refused.
+pub struct Store {
+    path: String,
+    entries: Mutex<BTreeMap<String, DiskState>>,
+    loaded: AtomicBool,
+    load_error: Mutex<Option<String>>,
+}
+
+impl Store {
+    /// `path` may be empty for an in-memory store (tests).
+    pub fn new(path: &str) -> Self {
+        let store = Self {
+            path: path.to_string(),
+            entries: Mutex::new(BTreeMap::new()),
+            loaded: AtomicBool::new(path.is_empty()),
+            load_error: Mutex::new(None),
+        };
+        store.load();
+        store
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(
+            &std::env::var("SMART_SELFTEST_STATE")
+                .unwrap_or_else(|_| "/var/lib/naslos/smart-selftest.json".to_string()),
+        )
+    }
+
+    pub fn loaded(&self) -> bool {
+        self.loaded.load(Ordering::SeqCst)
+    }
+
+    pub fn load_error(&self) -> Option<String> {
+        self.load_error.lock().unwrap().clone()
+    }
+
+    pub fn require_loaded(&self) -> Result<(), String> {
+        if self.loaded() {
+            Ok(())
+        } else {
+            Err(self
+                .load_error()
+                .clone()
+                .unwrap_or_else(|| format!("the SMART self-test store {} is unavailable", self.path)))
+        }
+    }
+
+    fn load(&self) {
+        if self.path.is_empty() {
+            return;
+        }
+        let data = match std::fs::read(&self.path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                let message = format!("reading the SMART self-test store {}: {e}", self.path);
+                *self.load_error.lock().unwrap() = Some(message);
+                return;
+            }
+        };
+        match serde_json::from_slice::<Vec<DiskState>>(&data) {
+            Ok(list) => {
+                let mut guard = self.entries.lock().unwrap();
+                for entry in list {
+                    if !entry.device.is_empty() {
+                        guard.insert(entry.device.clone(), entry);
+                    }
+                }
+            }
+            Err(e) => {
+                let backup = match crate::shares::backup_corrupt_store(&self.path, &data) {
+                    Ok(path) => format!(" (backup saved to {})", path.display()),
+                    Err(backup_error) => format!(" ({backup_error})"),
+                };
+                let message = format!(
+                    "the SMART self-test store {} is corrupt: {e}{backup}; results will not be recorded until it is repaired",
+                    self.path
+                );
+                *self.load_error.lock().unwrap() = Some(message);
+            }
+        }
+    }
+
+    pub fn list(&self) -> Vec<DiskState> {
+        self.entries.lock().unwrap().values().cloned().collect()
+    }
+
+    pub fn get(&self, device: &str) -> Option<DiskState> {
+        self.entries.lock().unwrap().get(device).cloned()
+    }
+
+    /// Replace one disk's state atomically.
+    pub fn put(&self, state: DiskState) -> Result<(), String> {
+        self.require_loaded()?;
+        let mut guard = self.entries.lock().unwrap();
+        let mut candidate = guard.clone();
+        candidate.insert(state.device.clone(), state);
+        self.persist(&candidate)?;
+        *guard = candidate;
+        Ok(())
+    }
+
+    /// Read-modify-write one disk, creating it when absent.
+    pub fn update<F>(&self, device: &str, change: F) -> Result<DiskState, String>
+    where
+        F: FnOnce(&mut DiskState),
+    {
+        self.require_loaded()?;
+        let mut guard = self.entries.lock().unwrap();
+        let mut candidate = guard.clone();
+        let entry = candidate
+            .entry(device.to_string())
+            .or_insert_with(|| DiskState::new(device));
+        change(entry);
+        let updated = entry.clone();
+        self.persist(&candidate)?;
+        *guard = candidate;
+        Ok(updated)
+    }
+
+    fn persist(&self, guard: &BTreeMap<String, DiskState>) -> Result<(), String> {
+        if self.path.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<&DiskState> = guard.values().collect();
+        let mut data = serde_json::to_vec_pretty(&list)
+            .map_err(|e| format!("encoding the SMART self-test store {}: {e}", self.path))?;
+        data.push(b'\n');
+        crate::chartsrepo::write_atomic(&self.path, &data, 0o600, 0o750)
+    }
+}
+
+/// The scheduler interval (a self-test is a slow, low-frequency action).
+fn interval_seconds() -> u64 {
+    std::env::var("SMART_SELFTEST_INTERVAL_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(900)
+}
+
+/// Run the scheduler forever (catch-up on the first tick, then on an interval).
+pub async fn run(state: Arc<AppState>) {
+    let interval = std::time::Duration::from_secs(interval_seconds());
+    let mut ticker = tokio::time::interval(interval);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        tick_once(&state, Utc::now()).await;
+    }
+}
+
+/// One scheduler tick. Public for the tests and the startup catch-up.
+pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
+    let Some(agent) = state.agent.as_ref() else {
+        return;
+    };
+    let settings = state.node_settings.smart_selftests();
+
+    // Resolve the disks first; without them there is nothing to test.
+    let Ok(report) = agent.disk_health().await else {
+        return;
+    };
+
+    // Finish or time out any pending test before deciding new starts.
+    for disk in &report.disks {
+        let Some(existing) = state.smart_selftests.get(&disk.device) else {
+            continue;
+        };
+        let Some(pending) = existing.pending.clone() else {
+            continue;
+        };
+        match agent.self_test_log(&disk.device).await {
+            Ok(log) => {
+                if let Some(outcome) = evaluate_pending(&pending, &log, now) {
+                    let _ = state.smart_selftests.update(&disk.device, |entry| {
+                        let is_long = outcome.kind == "long";
+                        if is_long {
+                            entry.last_long = Some(outcome.clone());
+                        } else {
+                            entry.last_short = Some(outcome.clone());
+                        }
+                        entry.pending = None;
+                    });
+                } else if log.in_progress {
+                    // Still running: keep the pending entry.
+                } else if is_stale(&pending, now) {
+                    let _ = state.smart_selftests.update(&disk.device, |entry| {
+                        entry.pending = None;
+                    });
+                }
+            }
+            Err(_) => {
+                if is_stale(&pending, now) {
+                    let _ = state.smart_selftests.update(&disk.device, |entry| {
+                        entry.pending = None;
+                    });
+                }
+            }
+        }
+    }
+
+    if !settings.enabled {
+        return;
+    }
+
+    // The scrub/resilver block is global: never start a test while any pool is
+    // scanning. Read it only when a pool exists.
+    let scrub_running = if settings.skip_during_scrub {
+        match agent.list_pools().await {
+            Ok(pools) => scrub_running_from_pools(agent, &pools).await,
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
+    for disk in &report.disks {
+        let state_for_disk = state.smart_selftests.get(&disk.device).unwrap_or_default();
+        let long_due = is_due(
+            state_for_disk.last_long_started,
+            last_monthly_occurrence(&settings.long_run_at, now),
+        );
+        let short_due = is_due(
+            state_for_disk.last_short_started,
+            last_weekly_occurrence(&settings.short_run_at, now),
+        );
+        let decision = decide_start(
+            state_for_disk.pending.as_ref(),
+            scrub_running,
+            disk.smart.standby,
+            &settings,
+            long_due,
+            short_due,
+            now,
+        );
+        let kind = match decision {
+            StartDecision::Short => "short",
+            StartDecision::Long => "long",
+            _ => continue,
+        };
+        if !disk.smart.available && !disk.smart.standby {
+            // A disk without SMART cannot run a test; skip quietly.
+            continue;
+        }
+        // Record the start *before* the agent call so a crash cannot start the
+        // same test twice from the same due occurrence.
+        let _ = state.smart_selftests.update(&disk.device, |entry| {
+            entry.pending = Some(PendingTest {
+                kind: kind.to_string(),
+                started_at: now,
+            });
+            if kind == "long" {
+                entry.last_long_started = Some(now);
+            } else {
+                entry.last_short_started = Some(now);
+            }
+        });
+        let parsed = crate::agent::SelfTestKind::parse(kind).unwrap_or(crate::agent::SelfTestKind::Short);
+        match agent
+            .start_self_test(&disk.device, parsed, settings.skip_standby)
+            .await
+        {
+            Ok(result) if result.started => {
+                tracing::info!("started {} SMART self-test on {}", kind, disk.device);
+            }
+            Ok(result) => {
+                // The device went to standby between the scan and the start.
+                tracing::info!(
+                    "{} self-test on {} not started: {}",
+                    kind,
+                    disk.device,
+                    result.message
+                );
+                let _ = state.smart_selftests.update(&disk.device, |entry| {
+                    entry.pending = None;
+                });
+            }
+            Err(e) => {
+                tracing::warn!("{} self-test on {} failed to start: {e}", kind, disk.device);
+                let _ = state.smart_selftests.update(&disk.device, |entry| {
+                    entry.pending = None;
+                });
+            }
+        }
+    }
+}
+
+async fn scrub_running_from_pools(agent: &crate::agent::Client, pools: &[Pool]) -> bool {
+    let mut healths = Vec::with_capacity(pools.len());
+    for pool in pools {
+        if let Ok(health) = agent.pool_health(&pool.name).await {
+            healths.push(health);
+        }
+    }
+    scrub_or_resilver_running(&healths)
+}
+
+/// Whether a pending test has outlived its expected window.
+pub fn is_stale(pending: &PendingTest, now: DateTime<Utc>) -> bool {
+    let limit = if pending.kind == "long" {
+        LONG_MAX
+    } else {
+        SHORT_MAX
+    };
+    now - pending.started_at >= limit
+}
+
+/// Evaluate a pending test against its self-test log. Returns `Some(outcome)`
+/// when the test has finished (or a start produced no usable log and the grace
+/// has elapsed), `None` while it is still running or within the start grace.
+pub fn evaluate_pending(
+    pending: &PendingTest,
+    log: &crate::agent::SelfTestLog,
+    now: DateTime<Utc>,
+) -> Option<Outcome> {
+    if log.in_progress {
+        return None;
+    }
+    if now - pending.started_at < START_GRACE {
+        return None;
+    }
+    if is_stale(pending, now) {
+        return Some(Outcome {
+            kind: pending.kind.clone(),
+            status: "unknown".to_string(),
+            passed: false,
+            hours: None,
+            result: "the device did not report a completed self-test".to_string(),
+            finished_at: now,
+        });
+    }
+    let entry = log
+        .entries
+        .iter()
+        .find(|entry| entry.kind == pending.kind)
+        .or_else(|| log.entries.first());
+    Some(match entry {
+        Some(entry) => Outcome {
+            kind: pending.kind.clone(),
+            status: if entry.status == "in progress" {
+                "in progress".to_string()
+            } else if entry.status == "completed" {
+                "completed".to_string()
+            } else {
+                "unknown".to_string()
+            },
+            passed: entry.passed,
+            hours: entry.hours,
+            result: entry.result.clone(),
+            finished_at: now,
+        },
+        None => Outcome {
+            kind: pending.kind.clone(),
+            status: "unknown".to_string(),
+            passed: false,
+            hours: None,
+            result: log.message.clone(),
+            finished_at: now,
+        },
+    })
+}
+
+/// The hysteresis step for one disk/kind. A completed failure alerts once per
+/// distinct detail; a later pass clears the latch. A non-completed outcome
+/// (in progress / unknown / timed out) neither alerts nor clears a real failure
+/// latch, so a transient log read cannot mask a known failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfTestStep {
+    pub alert: Option<String>,
+    pub stored: Option<String>,
+}
+
+pub fn selftest_step(outcome: &Outcome, previous: Option<&str>) -> SelfTestStep {
+    if outcome.status != "completed" {
+        return SelfTestStep {
+            alert: None,
+            stored: previous.map(str::to_string),
+        };
+    }
+    if outcome.passed {
+        return SelfTestStep {
+            alert: None,
+            stored: None,
+        };
+    }
+    let detail = format!(
+        "{} self-test failed: {}",
+        outcome.kind,
+        if outcome.result.trim().is_empty() {
+            "no detail reported"
+        } else {
+            outcome.result.trim()
+        }
+    );
+    let alert = (previous != Some(detail.as_str())).then(|| detail.clone());
+    SelfTestStep {
+        alert,
+        stored: Some(detail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, min, 0).single().unwrap()
+    }
+
+    fn settings() -> SmartSelfTestSettings {
+        SmartSelfTestSettings::default()
+    }
+
+    #[test]
+    fn weekly_occurrence_is_the_most_recent_slot() {
+        // 2026-01-05 is a Monday; the default short slot is Sunday 02:00 UTC.
+        let now = utc(2026, 1, 5, 10, 0);
+        let when = last_weekly_occurrence("Sun 02:00", now).unwrap();
+        assert_eq!(when, utc(2026, 1, 4, 2, 0));
+        // Before the slot on the scheduled day, it is last week's slot.
+        let early = utc(2026, 1, 4, 1, 0);
+        let when = last_weekly_occurrence("Sun 02:00", early).unwrap();
+        assert_eq!(when, utc(2025, 12, 28, 2, 0));
+    }
+
+    #[test]
+    fn monthly_occurrence_rolls_back_a_month() {
+        let now = utc(2026, 3, 1, 1, 0); // before the 1st 03:00 slot
+        let when = last_monthly_occurrence("1 03:00", now).unwrap();
+        assert_eq!(when, utc(2026, 2, 1, 3, 0));
+        let now = utc(2026, 3, 2, 4, 0);
+        let when = last_monthly_occurrence("1 03:00", now).unwrap();
+        assert_eq!(when, utc(2026, 3, 1, 3, 0));
+    }
+
+    #[test]
+    fn parse_rejects_bad_values() {
+        assert!(parse_weekly("Funday 02:00").is_err());
+        assert!(parse_weekly("Mon 2:00").is_err());
+        assert!(parse_monthly("0 03:00").is_err());
+        assert!(parse_monthly("32 03:00").is_err());
+        assert!(parse_monthly("1 24:00").is_err());
+        assert_eq!(parse_weekly("Sun 02:00").unwrap(), (6, 2, 0));
+    }
+
+    #[test]
+    fn due_runs_once_per_missed_period_not_per_missed_week() {
+        let occurrence = utc(2026, 1, 4, 2, 0);
+        // Never started: due.
+        assert!(is_due(None, Some(occurrence)));
+        // Started after the most recent occurrence: not due, even after a long
+        // downtime (the next occurrence has not arrived).
+        assert!(!is_due(Some(utc(2026, 1, 4, 2, 5)), Some(occurrence)));
+        // Started before the most recent occurrence: due exactly once.
+        assert!(is_due(Some(utc(2025, 12, 28, 2, 0)), Some(occurrence)));
+        assert!(!is_due(Some(utc(2026, 1, 4, 2, 0)), None));
+    }
+
+    #[test]
+    fn pending_blocks_a_second_start() {
+        let pending = PendingTest {
+            kind: "short".to_string(),
+            started_at: utc(2026, 1, 5, 10, 0),
+        };
+        let decision = decide_start(
+            Some(&pending),
+            false,
+            false,
+            &settings(),
+            true,
+            true,
+            utc(2026, 1, 5, 10, 30),
+        );
+        assert_eq!(decision, StartDecision::SkipPending);
+    }
+
+    #[test]
+    fn a_stale_pending_entry_does_not_block_forever() {
+        let pending = PendingTest {
+            kind: "short".to_string(),
+            started_at: utc(2026, 1, 1, 0, 0),
+        };
+        let decision = decide_start(
+            Some(&pending),
+            false,
+            false,
+            &settings(),
+            false,
+            true,
+            utc(2026, 1, 5, 10, 0),
+        );
+        assert_eq!(decision, StartDecision::Short);
+    }
+
+    #[test]
+    fn scrub_or_resilver_blocks_a_start() {
+        let decision = decide_start(
+            None,
+            true,
+            false,
+            &settings(),
+            false,
+            true,
+            utc(2026, 1, 5, 10, 0),
+        );
+        assert_eq!(decision, StartDecision::SkipScrub);
+        // With the guard disabled, the test proceeds.
+        let mut s = settings();
+        s.skip_during_scrub = false;
+        let decision = decide_start(None, true, false, &s, false, true, utc(2026, 1, 5, 10, 0));
+        assert_eq!(decision, StartDecision::Short);
+    }
+
+    #[test]
+    fn standby_is_skipped_by_default() {
+        let decision = decide_start(
+            None,
+            false,
+            true,
+            &settings(),
+            false,
+            true,
+            utc(2026, 1, 5, 10, 0),
+        );
+        assert_eq!(decision, StartDecision::SkipStandby);
+        let mut s = settings();
+        s.skip_standby = false;
+        let decision = decide_start(None, false, true, &s, false, true, utc(2026, 1, 5, 10, 0));
+        assert_eq!(decision, StartDecision::Short);
+    }
+
+    #[test]
+    fn long_wins_over_short_when_both_are_due() {
+        let decision = decide_start(
+            None,
+            false,
+            false,
+            &settings(),
+            true,
+            true,
+            utc(2026, 1, 5, 10, 0),
+        );
+        assert_eq!(decision, StartDecision::Long);
+    }
+
+    #[test]
+    fn only_a_scrub_or_resilver_in_progress_blocks() {
+        let running = crate::agent::PoolHealth {
+            scan_status: Some(PoolScan {
+                function: "scrub".to_string(),
+                in_progress: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(scrub_or_resilver_running(&[running]));
+        let finished = crate::agent::PoolHealth {
+            scan_status: Some(PoolScan {
+                function: "scrub".to_string(),
+                in_progress: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!scrub_or_resilver_running(&[finished]));
+        let resilver = crate::agent::PoolHealth {
+            scan_status: Some(PoolScan {
+                function: "resilver".to_string(),
+                in_progress: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(scrub_or_resilver_running(&[resilver]));
+    }
+
+    #[test]
+    fn a_failed_completed_test_alerts_once_then_clears_on_pass() {
+        let failed = Outcome {
+            kind: "short".to_string(),
+            status: "completed".to_string(),
+            passed: false,
+            hours: Some(100),
+            result: "Completed: read failure".to_string(),
+            finished_at: utc(2026, 1, 5, 3, 0),
+        };
+        let first = selftest_step(&failed, None);
+        assert!(first.alert.is_some());
+        // Same detail again: latched, no second alert.
+        let again = selftest_step(&failed, first.stored.as_deref());
+        assert!(again.alert.is_none());
+        let passed = Outcome {
+            passed: true,
+            status: "completed".to_string(),
+            result: "Completed without error".to_string(),
+            ..failed.clone()
+        };
+        let cleared = selftest_step(&passed, again.stored.as_deref());
+        assert!(cleared.alert.is_none());
+        assert!(cleared.stored.is_none());
+    }
+
+    #[test]
+    fn an_in_progress_or_unknown_outcome_does_not_clear_a_failure_latch() {
+        let unknown = Outcome {
+            kind: "long".to_string(),
+            status: "unknown".to_string(),
+            passed: false,
+            result: "timed out".to_string(),
+            finished_at: utc(2026, 1, 5, 3, 0),
+            ..Default::default()
+        };
+        let step = selftest_step(&unknown, Some("earlier failure"));
+        assert!(step.alert.is_none());
+        assert_eq!(step.stored.as_deref(), Some("earlier failure"));
+    }
+
+    #[test]
+    fn a_completed_log_entry_is_read_after_the_start_grace() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let pending = PendingTest {
+            kind: "short".to_string(),
+            started_at: utc(2026, 1, 5, 2, 0),
+        };
+        let log = SelfTestLog {
+            available: true,
+            entries: vec![SelfTestEntry {
+                kind: "short".to_string(),
+                status: "completed".to_string(),
+                passed: true,
+                hours: Some(42),
+                result: "Completed without error".to_string(),
+            }],
+            ..Default::default()
+        };
+        // Within the grace window: not read yet.
+        assert!(evaluate_pending(&pending, &log, utc(2026, 1, 5, 2, 1)).is_none());
+        let outcome = evaluate_pending(&pending, &log, utc(2026, 1, 5, 2, 10)).unwrap();
+        assert_eq!(outcome.kind, "short");
+        assert!(outcome.passed);
+        assert_eq!(outcome.hours, Some(42));
+    }
+
+    #[test]
+    fn an_in_progress_log_keeps_the_test_pending() {
+        use crate::agent::SelfTestLog;
+        let pending = PendingTest {
+            kind: "long".to_string(),
+            started_at: utc(2026, 1, 5, 2, 0),
+        };
+        let log = SelfTestLog {
+            available: true,
+            in_progress: true,
+            remaining_percent: Some(40),
+            ..Default::default()
+        };
+        assert!(evaluate_pending(&pending, &log, utc(2026, 1, 5, 4, 0)).is_none());
+    }
+
+    #[test]
+    fn store_round_trips_and_refuses_a_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smart.json");
+        let store = Store::new(path.to_str().unwrap());
+        assert!(store.loaded());
+        store
+            .update("/dev/sda", |entry| {
+                entry.last_short_started = Some(utc(2026, 1, 4, 2, 0));
+                entry.pending = Some(PendingTest {
+                    kind: "short".to_string(),
+                    started_at: utc(2026, 1, 4, 2, 0),
+                });
+            })
+            .unwrap();
+        let reloaded = Store::new(path.to_str().unwrap());
+        assert_eq!(reloaded.get("/dev/sda").unwrap().device, "/dev/sda");
+        assert!(reloaded.get("/dev/sda").unwrap().pending.is_some());
+
+        std::fs::write(&path, b"{not json").unwrap();
+        let corrupt = Store::new(path.to_str().unwrap());
+        assert!(!corrupt.loaded());
+        assert!(corrupt.update("/dev/sdb", |_| {}).is_err());
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+}

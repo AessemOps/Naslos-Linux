@@ -217,6 +217,8 @@ pub struct EnvRecord {
 pub struct NodeSettingsRecord {
     #[serde(default)]
     pub buddy: NodeSettingsBuddyRecord,
+    #[serde(default)]
+    pub smart_selftests: Option<NodeSettingsSmartSelfTestRecord>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -226,6 +228,21 @@ pub struct NodeSettingsBuddyRecord {
     pub receive_enabled: bool,
     #[serde(default)]
     pub receive_dataset: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsSmartSelfTestRecord {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub short_run_at: String,
+    #[serde(default)]
+    pub long_run_at: String,
+    #[serde(default)]
+    pub skip_standby: bool,
+    #[serde(default)]
+    pub skip_during_scrub: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1716,9 +1733,21 @@ fn plan_domains(
 fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Option<SkipReport> {
     let record = document.node_settings.as_ref()?;
     let current = state.node_settings.buddy();
-    if record.buddy.receive_enabled == current.receive_enabled
-        && record.buddy.receive_dataset == current.receive_dataset
-    {
+    let buddy_changed = record.buddy.receive_enabled != current.receive_enabled
+        || record.buddy.receive_dataset != current.receive_dataset;
+    // The SMART self-test section is API-owned too; report it as skipped rather
+    // than silently applying it (it is a node setting, not a declarative record).
+    let smart_changed = record
+        .smart_selftests
+        .as_ref()
+        .map(|smart| {
+            let current = state.node_settings.smart_selftests();
+            smart.enabled != current.enabled
+                || smart.short_run_at != current.short_run_at
+                || smart.long_run_at != current.long_run_at
+        })
+        .unwrap_or(false);
+    if !buddy_changed && !smart_changed {
         return None;
     }
     Some(SkipReport {

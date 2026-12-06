@@ -179,6 +179,10 @@ pub struct FiredState {
     /// detail re-alerts; a clean scrub clears it.
     #[serde(default)]
     pub scrub: BTreeMap<String, String>,
+    /// The last alerted SMART self-test failure detail, per `<device>:<kind>`
+    /// key (FR-DHK-07). A new failed result re-alerts; a pass clears it.
+    #[serde(default)]
+    pub smart_selftest: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -293,6 +297,21 @@ impl Store {
             }
             None => {
                 doc.state.scrub.remove(key);
+            }
+        })
+    }
+
+    /// Record the last alerted SMART self-test failure detail for a disk/kind
+    /// (FR-DHK-07). `None` clears the latch after a passing test.
+    pub fn set_smart_selftest(&self, key: &str, detail: Option<&str>) -> Result<(), String> {
+        self.mutate(|doc| match detail {
+            Some(detail) => {
+                doc.state
+                    .smart_selftest
+                    .insert(key.to_string(), detail.to_string());
+            }
+            None => {
+                doc.state.smart_selftest.remove(key);
             }
         })
     }

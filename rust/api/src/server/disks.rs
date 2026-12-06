@@ -98,6 +98,121 @@ struct RecommendBody {
     disks: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelfTestBody {
+    device: String,
+    /// `"short"` or `"long"`.
+    kind: String,
+    /// Whether a run-now test should leave a sleeping disk asleep. Defaults to
+    /// the persisted node setting when absent.
+    #[serde(default)]
+    skip_standby: Option<bool>,
+}
+
+/// `POST /api/disks/selftest` — run a SMART self-test now (FR-DHK-07).
+///
+/// This bypasses the cadence but not the safety checks: a disk mid-test is
+/// refused, and a scrub/resilver block (from the node setting) is enforced. The
+/// device path is validated by the agent; this handler only checks it is a
+/// string it can pass through.
+pub async fn disks_selftest_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    use crate::agent::SelfTestKind;
+
+    let req: SelfTestBody = match super::zfs::read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(kind) = SelfTestKind::parse(&req.kind) else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "kind must be \"short\" or \"long\"" }),
+        );
+    };
+    let Some(agent) = state.agent.as_ref() else {
+        return json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "the agent is unavailable" }),
+        );
+    };
+    let settings = state.node_settings.smart_selftests();
+    let skip_standby = req.skip_standby.unwrap_or(settings.skip_standby);
+
+    // No overlap: refuse when this disk already has a pending test.
+    if let Some(existing) = state.smart_selftests.get(&req.device) {
+        if let Some(pending) = existing.pending {
+            if !crate::smart_selftest_schedule::is_stale(&pending, chrono::Utc::now()) {
+                return json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": format!(
+                            "a {} self-test is already running on {}",
+                            pending.kind, req.device
+                        )
+                    }),
+                );
+            }
+        }
+    }
+
+    // No test while a pool is scrubbing/resilvering (unless the operator turned
+    // the guard off), matching the scheduler.
+    if settings.skip_during_scrub {
+        if let Ok(pools) = agent.list_pools().await {
+            let mut healths = Vec::with_capacity(pools.len());
+            for pool in &pools {
+                if let Ok(health) = agent.pool_health(&pool.name).await {
+                    healths.push(health);
+                }
+            }
+            if crate::smart_selftest_schedule::scrub_or_resilver_running(&healths) {
+                return json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": "a scrub or resilver is running; a self-test would compete for the disks"
+                    }),
+                );
+            }
+        }
+    }
+
+    let now = chrono::Utc::now();
+    let _ = state.smart_selftests.update(&req.device, |entry| {
+        entry.pending = Some(crate::smart_selftest_schedule::PendingTest {
+            kind: kind.as_str().to_string(),
+            started_at: now,
+        });
+        if kind == SelfTestKind::Long {
+            entry.last_long_started = Some(now);
+        } else {
+            entry.last_short_started = Some(now);
+        }
+    });
+
+    match agent
+        .start_self_test(&req.device, kind, skip_standby)
+        .await
+    {
+        Ok(result) => {
+            if !result.started {
+                let _ = state.smart_selftests.update(&req.device, |entry| {
+                    entry.pending = None;
+                });
+            }
+            json(StatusCode::OK, serde_json::to_value(result).unwrap_or_default())
+        }
+        Err(e) => {
+            let _ = state.smart_selftests.update(&req.device, |entry| {
+                entry.pending = None;
+            });
+            json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": e.message }),
+            )
+        }
+    }
+}
+
 /// `POST /api/disks/recommend` — a topology recommendation for the selection.
 pub async fn disks_recommend(State(state): State<Arc<AppState>>, body: Body) -> Response {
     let req: RecommendBody = match super::zfs::read_json(body).await {
@@ -179,6 +294,10 @@ struct DiskHealthEntry {
     smart: SmartInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     zfs: Option<ZfsDiskHealth>,
+    /// Scheduled SMART self-test state (FR-DHK-07): last results and a running
+    /// test. Absent when the scheduler has never touched this disk.
+    #[serde(rename = "selfTest", skip_serializing_if = "Option::is_none")]
+    self_test: Option<crate::smart_selftest_schedule::DiskState>,
 }
 
 #[derive(Serialize)]
@@ -274,6 +393,7 @@ pub async fn disks_health_get(State(state): State<Arc<AppState>>) -> Response {
                 in_pool: None,
                 smart: unavailable_smart("SMART data was not reported by the agent"),
                 zfs: None,
+                self_test: None,
             };
             (d.device_name, entry)
         })
@@ -294,10 +414,16 @@ pub async fn disks_health_get(State(state): State<Arc<AppState>>) -> Response {
                 in_pool: None,
                 smart: unavailable_smart("SMART data was not reported by the agent"),
                 zfs: None,
+                self_test: None,
             });
         entry.in_pool = disk.zfs.as_ref().map(|z| z.pool.clone());
         entry.smart = disk.smart;
         entry.zfs = disk.zfs;
+    }
+
+    // Attach the scheduled self-test state (results, running test) per disk.
+    for entry in entries.values_mut() {
+        entry.self_test = state.smart_selftests.get(&entry.device);
     }
 
     // The agent's per-disk ZFS map is the primary source. Only when a
