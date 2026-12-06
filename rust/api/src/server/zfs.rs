@@ -595,6 +595,42 @@ fn try_start_consumer_retry(
         .is_ok()
 }
 
+/// Releases the single-flight retry slot when the coordinator unwinds.
+///
+/// The coordinator normally clears `running` before it exits, but a panic or an
+/// aborted task would otherwise leave the slot claimed forever, so later
+/// triggers would silently no-op while the log still claims a retry is running.
+/// The guard is disarmed whenever the slot is handed off or already released, so
+/// it never clears a claim another coordinator owns.
+struct ConsumerRetryGuard<'a> {
+    running: &'a std::sync::atomic::AtomicBool,
+    armed: bool,
+}
+
+impl<'a> ConsumerRetryGuard<'a> {
+    fn new(running: &'a std::sync::atomic::AtomicBool) -> Self {
+        Self {
+            running,
+            armed: true,
+        }
+    }
+
+    /// Stop the guard from releasing the slot, because it has been handed off
+    /// (a new coordinator owns it) or already released.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConsumerRetryGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// The single-flight coordinator: run `attempt` once, then exit, unless a
 /// trigger set the dirty flag while it ran; in that case run once more. The
 /// release/re-check after clearing `running` closes the race where a trigger
@@ -608,6 +644,7 @@ async fn run_consumer_retry_single_flight<F, Fut>(
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     use std::sync::atomic::Ordering;
+    let mut guard = ConsumerRetryGuard::new(running);
     loop {
         dirty.store(false, Ordering::SeqCst);
         if let Err(e) = attempt().await {
@@ -619,6 +656,7 @@ async fn run_consumer_retry_single_flight<F, Fut>(
         // last store must be picked up by exactly one coordinator.
         running.store(false, Ordering::SeqCst);
         if !dirty.swap(false, Ordering::SeqCst) {
+            guard.disarm();
             break;
         }
         if running
@@ -626,6 +664,7 @@ async fn run_consumer_retry_single_flight<F, Fut>(
             .is_err()
         {
             // Another spawner owns the slot and will run the retry.
+            guard.disarm();
             break;
         }
     }
@@ -3264,6 +3303,47 @@ mod tests {
         // The initial run plus exactly one coalesced run; never one per trigger.
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(!running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_claimed_retry_slot_releases_it() {
+        // A panic or abort skips the normal release, so the guard's Drop must
+        // clear the slot; otherwise later triggers silently no-op forever.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let running = AtomicBool::new(false);
+        assert!(try_start_consumer_retry(&running, &AtomicBool::new(false)));
+        assert!(running.load(Ordering::SeqCst));
+        {
+            let _guard = ConsumerRetryGuard::new(&running);
+            // Unwind path: no explicit release.
+        }
+        assert!(
+            !running.load(Ordering::SeqCst),
+            "an unwinding coordinator must release the slot"
+        );
+        // The slot is claimable again.
+        assert!(try_start_consumer_retry(&running, &AtomicBool::new(false)));
+    }
+
+    #[tokio::test]
+    async fn a_disarmed_guard_does_not_clear_another_owners_claim() {
+        // The normal exit releases the slot, then a separate trigger may claim
+        // it; the disarmed guard must not clear that new claim on drop.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let running = AtomicBool::new(false);
+        let dirty = AtomicBool::new(false);
+        assert!(try_start_consumer_retry(&running, &dirty));
+        {
+            let mut guard = ConsumerRetryGuard::new(&running);
+            running.store(false, Ordering::SeqCst);
+            guard.disarm();
+            // Another trigger claims the released slot while the guard lives.
+            assert!(try_start_consumer_retry(&running, &dirty));
+        }
+        assert!(
+            running.load(Ordering::SeqCst),
+            "a disarmed guard must leave another owner's claim intact"
+        );
     }
 
     #[tokio::test]
