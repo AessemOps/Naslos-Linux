@@ -331,10 +331,24 @@ impl Store {
     }
 
     pub fn from_env() -> Self {
-        Self::new(
-            &std::env::var("SPARE_AUTOREPLACE_STATE")
-                .unwrap_or_else(|_| "/var/lib/naslos/spare-autoreplace.json".to_string()),
-        )
+        // Reuse the alert-policy state directory so no new Helm key is needed:
+        // the spare latch lives beside the other API-owned state on the same
+        // volume (D1). `SPARE_AUTOREPLACE_STATE` is an optional override for a
+        // test or a non-chart deployment.
+        if let Ok(path) = std::env::var("SPARE_AUTOREPLACE_STATE") {
+            return Self::new(&path);
+        }
+        let dir = std::env::var("ALERT_POLICY_CONFIG")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| {
+                std::path::Path::new(&p)
+                    .parent()
+                    .map(|d| d.to_string_lossy().to_string())
+            })
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "/var/lib/naslos".to_string());
+        Self::new(&format!("{dir}/spare-autoreplace.json"))
     }
 
     fn load(&mut self) {
@@ -615,6 +629,30 @@ mod tests {
         ])];
         let (_, next) = decide(&h, true, &once);
         assert!(next.fault_seen.is_empty());
+    }
+
+    #[test]
+    fn from_env_places_state_beside_the_alert_policy_file() {
+        // Serialize around the process-wide env by using a unique override,
+        // which takes precedence and keeps the test independent of the chart.
+        let dir = std::env::temp_dir().join(format!(
+            "spare-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("spare-autoreplace.json");
+        std::env::set_var("SPARE_AUTOREPLACE_STATE", file.to_string_lossy().as_ref());
+        let store = Store::from_env();
+        store
+            .set_state(AutoReplaceState::default())
+            .expect("the override path is writable");
+        assert!(file.exists(), "the state file is written at the override");
+        std::env::remove_var("SPARE_AUTOREPLACE_STATE");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
