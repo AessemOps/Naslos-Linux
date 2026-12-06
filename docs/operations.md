@@ -548,7 +548,7 @@ A pool created by this release is written `naslos:spare-autoreplace=on` at
 create. Change it from the pool page toggle or with the API:
 
 ```bash
-# read / set the per-pool opt-in (admin, audited)
+# read / set the per-pool opt-in (admin; the PUT is audited)
 GET /api/volumes/zfs/<pool>/spare-autoreplace
 PUT /api/volumes/zfs/<pool>/spare-autoreplace  {"enabled": true}
 ```
