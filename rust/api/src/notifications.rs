@@ -55,6 +55,25 @@ pub struct IntroducedEvent {
 /// a new default-on event ships; `#339` (smart self-test) adds its own entry
 /// when it merges after this branch, with no other change needed.
 pub const INTRODUCED_EVENTS: &[IntroducedEvent] = &[
+    // All six UPS events are new in 0.7.81; a 0.7.80 install must gain every
+    // one, not just the two the first draft listed, or the on-battery,
+    // low-battery, shutdown and comms-lost alerts would never fire.
+    IntroducedEvent {
+        id: EVENT_UPS_ON_BATTERY,
+        release: "0.7.81",
+    },
+    IntroducedEvent {
+        id: EVENT_UPS_LOW_BATTERY,
+        release: "0.7.81",
+    },
+    IntroducedEvent {
+        id: EVENT_UPS_SHUTDOWN,
+        release: "0.7.81",
+    },
+    IntroducedEvent {
+        id: EVENT_UPS_COMMS_LOST,
+        release: "0.7.81",
+    },
     IntroducedEvent {
         id: EVENT_UPS_POWER_RESTORED,
         release: "0.7.81",
@@ -671,7 +690,18 @@ mod tests {
         let mut enabled = manager.get_settings().enabled_events;
         enabled.sort();
         assert!(enabled.contains(&"disk_failure".to_string()));
-        // Every introduced event was appended and recorded.
+        // Every introduced event was appended and recorded. Assert all six UPS
+        // ids explicitly so a partial list (the round-2 bug) fails this test.
+        for id in [
+            EVENT_UPS_ON_BATTERY,
+            EVENT_UPS_LOW_BATTERY,
+            EVENT_UPS_SHUTDOWN,
+            EVENT_UPS_COMMS_LOST,
+            EVENT_UPS_POWER_RESTORED,
+            EVENT_UPS_SHUTDOWN_FAILED,
+        ] {
+            assert!(enabled.contains(&id.to_string()), "missing {id}");
+        }
         for event in INTRODUCED_EVENTS {
             assert!(
                 enabled.contains(&event.id.to_string()),
