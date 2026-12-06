@@ -67,6 +67,7 @@ impl Default for Settings {
                 EVENT_QUOTA.to_string(),
                 EVENT_SCRUB_ERROR.to_string(),
                 EVENT_JOB_FAILURE.to_string(),
+                EVENT_BACKUP_FAILURE.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,

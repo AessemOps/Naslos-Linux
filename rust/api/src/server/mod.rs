@@ -141,6 +141,20 @@ fn owner_routes() -> Router<Arc<AppState>> {
             "/api/system/config/import",
             post(config_import::import_config),
         )
+        // Disaster-recovery config backups (FR-CFG-08).
+        .route(
+            "/api/system/dr/backup",
+            post(system_settings::dr_backup_now),
+        )
+        .route(
+            "/api/system/dr/backups",
+            get(system_settings::dr_backups_get),
+        )
+        .route(
+            "/api/system/dr/restore",
+            post(system_settings::dr_restore_post),
+        )
+        .route("/api/system/dr/ack", put(system_settings::dr_ack_put))
         .route("/api/system/updates", get(system::updates_get))
         .route("/api/system/updates/check", post(system::updates_check))
         .route("/api/system/reboot", post(system::reboot_post))
@@ -699,6 +713,19 @@ mod tests {
                 axum::http::Method::POST,
                 "/api/system/config/import".to_string(),
             ),
+            (
+                axum::http::Method::POST,
+                "/api/system/dr/backup".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/system/dr/backups".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/system/dr/restore".to_string(),
+            ),
+            (axum::http::Method::PUT, "/api/system/dr/ack".to_string()),
             (axum::http::Method::GET, "/api/mcp".to_string()),
             (axum::http::Method::PUT, "/api/mcp".to_string()),
             (axum::http::Method::POST, "/api/mcp/tokens".to_string()),
@@ -950,6 +977,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn dr_settings_and_routes_are_admin_only() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state);
+
+        // A full schedule with a Buddy receiver validates without a cloud
+        // destination (there is none in the test state).
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"dr":{"enabled":true,"cloudDestinations":[],"buddyReceivers":["https://peer.example"],"cadence":"daily","runAt":"03:30","keep":4}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["dr"]["enabled"], true);
+        assert_eq!(value["dr"]["keep"], 4);
+        assert!(value["dr"]["escrow"].as_array().unwrap().len() >= 4);
+
+        // A rejected request changes nothing: keep=0 is a 400 and the stored
+        // value stays 4.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"dr":{"enabled":true,"cloudDestinations":[],"buddyReceivers":["https://peer.example"],"cadence":"daily","runAt":"03:30","keep":0}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::GET,
+                "/api/system/settings",
+                false,
+            ))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["dr"]["keep"], 4, "a 400 must not persist");
+
+        // Every DR route is admin-only and the mutating ones reject a body
+        // without JSON.
+        for (method, uri) in [
+            (axum::http::Method::POST, "/api/system/dr/backup"),
+            (axum::http::Method::GET, "/api/system/dr/backups"),
+            (axum::http::Method::POST, "/api/system/dr/restore"),
+            (axum::http::Method::PUT, "/api/system/dr/ack"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(signed(
+                    Some("test-secret"),
+                    "viewer",
+                    "naslos_users",
+                    method.clone(),
+                    uri,
+                    false,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must be admin-only"
+            );
+        }
+
+        // An unknown escrow item is rejected.
+        let response = app
+            .oneshot(json_put(
+                "/api/system/dr/ack",
+                r#"{"item":"not-a-real-item","acknowledged":true}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

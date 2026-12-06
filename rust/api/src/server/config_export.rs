@@ -1036,6 +1036,21 @@ mod tests {
         assert_eq!(value["nodeSettings"]["buddy"]["receiveEnabled"], false);
         assert_eq!(value["nodeSettings"]["buddy"]["receiveDataset"], "");
 
+        assert_allowed(
+            "node settings dr",
+            &value["nodeSettings"]["dr"],
+            &[
+                "enabled",
+                "cadence",
+                "runAt",
+                "keep",
+                "cloudDestinations",
+                "buddyReceivers",
+            ],
+        );
+        assert_eq!(value["nodeSettings"]["dr"]["enabled"], false);
+        assert_eq!(value["nodeSettings"]["dr"]["keep"], 7);
+
         assert_eq!(value["shares"][0]["name"], "media");
         assert_eq!(value["shares"][0]["protocol"], "smb");
         assert_eq!(value["shares"][0]["shadowCopies"], true);

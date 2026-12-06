@@ -53,6 +53,7 @@ impl Default for Settings {
                 crate::notifications::EVENT_QUOTA.to_string(),
                 crate::notifications::EVENT_SCRUB_ERROR.to_string(),
                 crate::notifications::EVENT_JOB_FAILURE.to_string(),
+                crate::notifications::EVENT_BACKUP_FAILURE.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,

@@ -7,11 +7,12 @@
 
 use crate::agent::{Dataset, DiskHealthReport, Pool, SmartInfo};
 use crate::alert_policy::{
-    capacity_step, quota_step, scrub_error_detail, CapacityLevel, FiredState, Policy,
+    capacity_step, config_backup_step, quota_step, scrub_error_detail, CapacityLevel, FiredState,
+    Policy, CONFIG_BACKUP_FAILURE_THRESHOLD,
 };
 use crate::notifications::{
-    Notification, EVENT_CAPACITY, EVENT_DISK_FAILURE, EVENT_QUOTA, EVENT_SCRUB_ERROR,
-    EVENT_ZFS_HEALTH, SEVERITY_CRITICAL, SEVERITY_ERROR, SEVERITY_WARNING,
+    Notification, EVENT_BACKUP_FAILURE, EVENT_CAPACITY, EVENT_DISK_FAILURE, EVENT_QUOTA,
+    EVENT_SCRUB_ERROR, EVENT_ZFS_HEALTH, SEVERITY_CRITICAL, SEVERITY_ERROR, SEVERITY_WARNING,
 };
 use crate::state::AppState;
 use std::collections::HashSet;
@@ -392,6 +393,7 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
             evaluate_quotas(state).await;
         }
     }
+    evaluate_config_backup(state).await;
 
     if !disk_health_enabled() {
         unhealthy.retain(|key| !key.starts_with("disk:"));
@@ -459,6 +461,48 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
             )
             .await;
         }
+    }
+}
+
+/// Evaluate the scheduled config backup latch (FR-CFG-08). A run's outcome is
+/// recorded in the node settings by the DR scheduler; this reads the last run
+/// and raises one alert after the hysteresis threshold, so a single transient
+/// failure (a receiver briefly unreachable) does not page the operator.
+async fn evaluate_config_backup(state: &AppState) {
+    let dr = state.node_settings.dr();
+    if !dr.enabled || dr.last_run.is_none() {
+        return;
+    }
+    let failed = dr.last_result == "failed";
+    let previous = state.alert_policy.fired().config_backup;
+    let step = config_backup_step(
+        failed,
+        dr.last_run,
+        &previous,
+        CONFIG_BACKUP_FAILURE_THRESHOLD,
+    );
+    if step.next != previous {
+        if let Err(e) = state.alert_policy.set_config_backup(step.next) {
+            tracing::warn!("could not persist the config backup latch: {e}");
+        }
+    }
+    if step.alert {
+        send(
+            state,
+            EVENT_BACKUP_FAILURE,
+            "Scheduled config backup failing",
+            &format!(
+                "The scheduled disaster-recovery config backup has failed {} consecutive times.{}",
+                CONFIG_BACKUP_FAILURE_THRESHOLD,
+                if dr.last_error.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Last error: {}", dr.last_error)
+                }
+            ),
+            SEVERITY_ERROR,
+        )
+        .await;
     }
 }
 

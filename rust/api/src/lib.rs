@@ -25,6 +25,7 @@ pub mod datasets;
 pub mod ddns;
 pub mod directory;
 pub mod dnsrecords;
+pub mod dr;
 pub mod health_watch;
 pub mod helm;
 pub mod identity;

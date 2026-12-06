@@ -914,6 +914,93 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_document_migrates_to_v2_with_an_empty_dr_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        std::fs::write(
+            &path,
+            br#"{"version":1,"buddy":{"receiveEnabled":true,"receiveDataset":"tank/b","receiveHostPath":"/var/mnt/tank/b","receivePath":"/pools/tank/b"}}"#,
+        )
+        .unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        assert_eq!(store.get().version, SCHEMA_VERSION);
+        assert!(store.buddy().receive_enabled, "v1 Buddy state is preserved");
+        let dr = store.dr();
+        assert!(!dr.enabled);
+        assert!(dr.targets().is_empty());
+        assert!(dr.acknowledged.is_empty());
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert!(rewritten["dr"].is_object(), "v2 writes the dr section");
+    }
+
+    #[test]
+    fn dr_writes_persist_and_do_not_touch_the_buddy_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.generation();
+        store
+            .update_dr(DrSettings {
+                enabled: true,
+                cloud_destinations: vec![" d1 ".into(), "d1".into()],
+                buddy_receivers: vec!["https://peer.example/".into()],
+                keep: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store.generation(),
+            before,
+            "the DR section must not bump Buddy's compare-and-set token"
+        );
+        let dr = store.dr();
+        assert_eq!(dr.cloud_destinations, vec!["d1".to_string()]);
+        assert_eq!(dr.keep, 3);
+        assert_eq!(
+            dr.targets(),
+            vec![
+                "buddy:https://peer.example/".to_string(),
+                "cloud:d1".to_string()
+            ]
+        );
+
+        store.set_dr_acknowledged("buddy-kek", true).unwrap();
+        assert!(store.dr().acknowledged.contains_key("buddy-kek"));
+        store.set_dr_acknowledged("buddy-kek", false).unwrap();
+        assert!(!store.dr().acknowledged.contains_key("buddy-kek"));
+        assert_eq!(store.generation(), before);
+    }
+
+    #[test]
+    fn the_dr_export_omits_runtime_state_and_acknowledgements() {
+        let mut settings = NodeSettings {
+            dr: DrSettings {
+                enabled: true,
+                cloud_destinations: vec!["d1".into()],
+                buddy_receivers: vec!["https://peer.example".into()],
+                keep: 5,
+                last_result: "failed".into(),
+                last_error: "boom".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings
+            .dr
+            .acknowledged
+            .insert("buddy-kek".into(), "now".into());
+        let export = settings.export();
+        assert!(export.dr.enabled);
+        assert_eq!(export.dr.keep, 5);
+        let json = serde_json::to_string(&export).unwrap();
+        assert!(!json.contains("acknowledged"));
+        assert!(!json.contains("lastResult"));
+        assert!(!json.contains("boom"));
+    }
+
+    #[test]
     fn a_newer_document_fails_closed_and_is_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node-settings.json");

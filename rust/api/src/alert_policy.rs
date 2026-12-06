@@ -179,6 +179,75 @@ pub struct FiredState {
     /// detail re-alerts; a clean scrub clears it.
     #[serde(default)]
     pub scrub: BTreeMap<String, String>,
+    /// Scheduled disaster-recovery config backup failure latch (FR-CFG-08).
+    #[serde(default)]
+    pub config_backup: ConfigBackupFired,
+}
+
+/// The hysteresis state for the scheduled config backup: a failure alerts only
+/// after `CONFIG_BACKUP_FAILURE_THRESHOLD` consecutive failed runs, and a
+/// success resets it. `last_run` de-duplicates an evaluation within one
+/// scheduler tick so a single failed run does not multiply its alert.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConfigBackupFired {
+    #[serde(default, rename = "lastRun")]
+    pub last_run: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default)]
+    pub latched: bool,
+}
+
+/// Consecutive failed runs before the config backup alerts. The default run is
+/// daily, so this is a two-day silence budget before the operator is paged.
+pub const CONFIG_BACKUP_FAILURE_THRESHOLD: u32 = 2;
+
+/// The outcome of evaluating one scheduled config backup run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigBackupStep {
+    /// Whether to alert this tick (crossed the threshold from below).
+    pub alert: bool,
+    /// The state to persist.
+    pub next: ConfigBackupFired,
+}
+
+/// Evaluate a scheduled config backup result with hysteresis.
+///
+/// `failed` is the run's outcome, `last_run` identifies the run (so a repeated
+/// evaluation of the same run is a no-op) and `threshold` is the consecutive
+/// failure count that raises the alert. A success re-arms immediately.
+pub fn config_backup_step(
+    failed: bool,
+    last_run: Option<chrono::DateTime<chrono::Utc>>,
+    previous: &ConfigBackupFired,
+    threshold: u32,
+) -> ConfigBackupStep {
+    if last_run.is_some() && last_run == previous.last_run {
+        return ConfigBackupStep {
+            alert: false,
+            next: previous.clone(),
+        };
+    }
+    if !failed {
+        return ConfigBackupStep {
+            alert: false,
+            next: ConfigBackupFired {
+                last_run,
+                failures: 0,
+                latched: false,
+            },
+        };
+    }
+    let failures = previous.failures.saturating_add(1);
+    let alert = !previous.latched && failures >= threshold;
+    ConfigBackupStep {
+        alert,
+        next: ConfigBackupFired {
+            last_run,
+            failures,
+            latched: previous.latched || alert,
+        },
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -282,6 +351,13 @@ impl Store {
             } else {
                 doc.state.quota.remove(key);
             }
+        })
+    }
+
+    /// Replace the scheduled config backup failure latch.
+    pub fn set_config_backup(&self, next: ConfigBackupFired) -> Result<(), String> {
+        self.mutate(|doc| {
+            doc.state.config_backup = next;
         })
     }
 

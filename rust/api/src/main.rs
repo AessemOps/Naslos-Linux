@@ -207,6 +207,12 @@ async fn main() {
         );
     }
 
+    // Scheduled disaster-recovery config backups (FR-CFG-08): catch-up + interval.
+    {
+        let dr_state = state.clone();
+        tokio::spawn(async move { naslos_api::dr::run_scheduler(dr_state).await });
+    }
+
     // Scheduled storage maintenance (FR-STO-10/11): periodic snapshots with
     // retention and per-pool scrubs. Catch-up runs once at startup.
     {

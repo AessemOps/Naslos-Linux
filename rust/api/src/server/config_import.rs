@@ -217,6 +217,28 @@ pub struct EnvRecord {
 pub struct NodeSettingsRecord {
     #[serde(default)]
     pub buddy: NodeSettingsBuddyRecord,
+    /// Additive since DR config backup (FR-CFG-08). Accepted so an export
+    /// round-trips; the schedule is API-owned and applied via
+    /// `PUT /api/system/settings`.
+    #[serde(default)]
+    pub dr: Option<NodeSettingsDrRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsDrRecord {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cadence: Option<Cadence>,
+    #[serde(default)]
+    pub run_at: Option<String>,
+    #[serde(default)]
+    pub keep: Option<usize>,
+    #[serde(default)]
+    pub cloud_destinations: Vec<String>,
+    #[serde(default)]
+    pub buddy_receivers: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -241,9 +263,9 @@ pub struct DatasetRecord {
 #[serde(rename_all = "camelCase")]
 pub struct ImportQuery {
     #[serde(default)]
-    apply: Option<String>,
+    pub apply: Option<String>,
     #[serde(default)]
-    confirm: String,
+    pub confirm: String,
 }
 
 #[derive(Debug, Clone)]
@@ -427,14 +449,6 @@ pub async fn import_config(
     Query(query): Query<ImportQuery>,
     body: Body,
 ) -> Response {
-    let apply = match parse_apply(query.apply.as_deref()) {
-        Ok(apply) => apply,
-        Err(e) => return bad_request(&e),
-    };
-    if apply && query.confirm.trim() != APPLY_CONFIRM {
-        return bad_request("apply requires the explicit confirmation confirm=apply");
-    }
-
     let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -448,7 +462,22 @@ pub async fn import_config(
             );
         }
     };
-    let document: ImportDocument = match serde_json::from_slice(&bytes) {
+    import_bytes(&state, &query, &bytes).await
+}
+
+/// The body of [`import_config`], shared with the disaster-recovery restore
+/// route so an unsealed remote config backup goes through the same dry-run /
+/// apply flow the UI and CLI use.
+pub async fn import_bytes(state: &Arc<AppState>, query: &ImportQuery, bytes: &[u8]) -> Response {
+    let apply = match parse_apply(query.apply.as_deref()) {
+        Ok(apply) => apply,
+        Err(e) => return bad_request(&e),
+    };
+    if apply && query.confirm.trim() != APPLY_CONFIRM {
+        return bad_request("apply requires the explicit confirmation confirm=apply");
+    }
+
+    let document: ImportDocument = match serde_json::from_slice(bytes) {
         Ok(document) => document,
         Err(e) => {
             return bad_request(&format!("invalid config import document: {e}"));
@@ -458,7 +487,7 @@ pub async fn import_config(
         return bad_request(&e);
     }
 
-    let mut plan = match build_plan(&state, &document).await {
+    let mut plan = match build_plan(state, &document).await {
         Ok(plan) => plan,
         Err(errors) => {
             return json(
@@ -471,7 +500,7 @@ pub async fn import_config(
         }
     };
     if apply {
-        apply_plan(&state, &mut plan).await;
+        apply_plan(state, &mut plan).await;
         tracing::info!(
             created = plan_created(&plan),
             updated = plan_updated(&plan),
@@ -1716,14 +1745,23 @@ fn plan_domains(
 fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Option<SkipReport> {
     let record = document.node_settings.as_ref()?;
     let current = state.node_settings.buddy();
-    if record.buddy.receive_enabled == current.receive_enabled
-        && record.buddy.receive_dataset == current.receive_dataset
-    {
+    let buddy_differs = record.buddy.receive_enabled != current.receive_enabled
+        || record.buddy.receive_dataset != current.receive_dataset;
+    let dr = state.node_settings.dr();
+    let dr_differs = record.dr.as_ref().is_some_and(|record| {
+        (record.cadence.is_some() && record.cadence != Some(dr.cadence))
+            || (record.run_at.as_deref().is_some_and(|at| at != dr.run_at))
+            || (record.keep.is_some_and(|keep| keep != dr.keep))
+            || (record.enabled != dr.enabled)
+            || (record.cloud_destinations != dr.cloud_destinations)
+            || (record.buddy_receivers != dr.buddy_receivers)
+    });
+    if !buddy_differs && !dr_differs {
         return None;
     }
     Some(SkipReport {
-        entry: "buddy".to_string(),
-        reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import (the agent validates the receive dataset)"
+        entry: "nodeSettings".to_string(),
+        reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import (the agent validates the receive dataset and DR targets)"
             .to_string(),
     })
 }
