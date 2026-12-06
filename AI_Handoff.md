@@ -117,20 +117,38 @@ retrying or using the browser path worked around it. Worth watching.
 ## Production instance (2026-12-04)
 
 - **Hardware:** the production NAS is the bare-metal node `talos-zgr-9yg` at
-  `192.168.1.38` (Talos v1.14.6, Kubernetes v1.37.0, control-plane Ready). The
+  `192.168.1.38` (Talos v1.14.7, Kubernetes v1.37.0, control-plane Ready). The
   old `192.168.1.117` VM is powered off. The recovery bundle imported into
   `bootstrap/vm/` points at `.38`; the `vm` names (`bootstrap/vm/*`,
   `values-vm.yaml`, `install-vm`, `deploy-vm.sh`) are historical paths for the
   single node, not a VM.
-- **Deployed release:** Helm `naslos` chart **`naslos-0.7.76`**, revision 86
-  (2026-12-04, `make install-vm VM_IP=<node-ip>` from `master`), every image
-  digest-pinned by `values-vm.yaml` (api `1feb7a97…`, ui `58022818…`, agent
-  `03d9d32b…`, vmd `ad0506bf…`, samba `dd7999e6…`, nfs `3bd98494…`, terminal
-  `45ad923d…`, openldap `1f8b3495…`), every `naslos`/`naslos-privileged` pod
-  Running. The node itself is still Talos **v1.14.6**; the 0.7.77 release
-  pins **v1.14.7** and the operator applies that through the System page
-  upgrade after the deploy. Revision 85 ran 0.7.74.
-- **Live drills (2026-11-29):**
+- **Deployed release:** Helm `naslos` chart **`naslos-0.7.80`**, revision 89
+  (2026-12-06, `make install-vm VM_IP=<node-ip>` from `master`), every image
+  digest-pinned by `values-vm.yaml` (api `a7d6a231…`, ui `603eb699…`, agent
+  `11c4fe48…`, vmd `bc85cbfa…`, samba `3eac93db…`, nfs `5973abe2…`, terminal
+  `c52b7500…`, openldap `29b83dbd…`), every `naslos`/`naslos-privileged` pod
+  Running. The node runs Talos **v1.14.7**. Revision 88 ran 0.7.79, 87 ran
+  0.7.77, 86 ran 0.7.76.
+- **Live drills (2026-12-06, 0.7.79/0.7.80 — the 1.0 P0 wave):**
+
+  | Drill | Result |
+  | --- | --- |
+  | Node settings (FR-BUD-22/23/24, D1): `GET`/`PUT /api/system/settings`, seed from the pre-upgrade release, a restart re-resolves the receiver, a live send succeeds | PASS: the upgrade seeded `receiveHostPath` from revision 87's `buddy.*`; `PUT` of a valid dataset brought the receiver up (`/api/buddy/status` 200) and a manual send reached `succeeded`; a restart auto-reconciled from `node-settings.json`; a share-backed dataset got `409` |
+  | Disk replace / per-vdev lifecycle (FR-STO-16) on a throwaway file-backed mirror | PASS: `offline`→`online` 200 with a live resilver parsed from `zpool status`; `zpool replace` correctly refused a file vdev as a new disk (`/dev` guard) and a healthy leg without `-f`; the API surfaced each refusal rather than forcing |
+  | Locked-dataset preflight (FR-ENC-09): create a share on a locked encrypted dataset, lock a live share, unlock | PASS: create refused with the lock message, the share rendered `locked` and was dropped from `/etc/naslos/shares/smb.conf`, `GET /api/metrics` listed it in `zfs.lockedDatasets` (the banner source), and unlock re-added `[LockedDrill]` automatically within 15 s |
+  | Capacity/quota alerts with hysteresis (FR-ALT-10..13): a dataset at 96 % of a 100 K quota | PASS: `alert-policy.json` latched `dataset:Data/naslos-quota-drill: true` and did not re-alert |
+  | Self-service account (FR-IDN-19..23): a throwaway user changes its own password, then wrong guesses | PASS: `PUT /api/account/password` 200 with the correct current password (LDAP + SMB synced); 3 wrong guesses then `429` |
+  | Full Playwright on 0.7.80 | **135 passed / 2 failed / 29 skipped** (4.6 min); the 2 failures are the self-send specs that need `NASLOS_RECEIVER_URL` (the API pod cannot resolve `naslos.local`) — both pass with `NASLOS_RECEIVER_URL=http://naslos-api.naslos.svc:8080` (9/9 backups specs) |
+  | UI drill fix | a failed `/api/datasets` load blanked the whole Backups page, hiding the fail-closed Receive settings card; fixed and shipped in 0.7.80 |
+
+  **Upgrade finding for the next session:** the 0.7.79 seed copied revision
+  87's `receiveHostPath` (`/var/mnt/ssd-storage/naslos-buddy`), but that mount
+  is under the `AppsFiles` share, so the new FR-ENC-09/`buddy_store_conflict`
+  isolation rule refuses it and the reconciler leaves receive off (503) until an
+  admin picks another dataset. The capture is correct (the old Helm path was
+  share-backed); the operator just has to re-pick once. Consider warning in the
+  UI when a seeded path is share-backed instead of silently 503-ing.
+- **Earlier live drills (2026-11-29):**
 
   | Drill | Result |
   | --- | --- |
@@ -464,7 +482,7 @@ retrying or using the browser path worked around it. Worth watching.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Update check:** current deployed `0.7.76`; `0.7.77` is the latest release (and targets Talos v1.14.7).
+- **Update check:** current deployed `0.7.80`; `0.7.80` is the latest release.
 
 ### Open items
 
