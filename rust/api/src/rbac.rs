@@ -266,6 +266,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("PUT", "/api/notifications/syslog", ADMIN),
     route!("DELETE", "/api/notifications/syslog", ADMIN),
     route!("POST", "/api/notifications/syslog/test", ADMIN),
+    route!("GET", "/api/notifications/policy", ADMIN),
+    route!("PUT", "/api/notifications/policy", ADMIN),
     // Host network.
     route!("GET", "/api/network", ADMIN),
     route!("POST", "/api/network/changes", ADMIN),

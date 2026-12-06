@@ -160,7 +160,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   embedded store. No bundled metrics stack.
 - **Alerts that reach you.** ntfy push, a generic JSON webhook, SMTP email, and
   RFC 5424 syslog, each with its own event routing and severity floor for
-  backup, ZFS/agent health, and VM events (see
+  backup, ZFS/agent health, VM events, and capacity. Pool-usage thresholds
+  (default 80/90/95 %, editable), dataset-quota near-full and scrub-error alerts
+  fire once per crossing with persisted hysteresis, and every job failure that
+  has no more specific event raises a `job_failure` alert (see
   [docs/notifications.md](docs/notifications.md)).
 - **Config export and import.** Download a versioned, secret-free JSON snapshot
   of shares, snapshot/scrub, Buddy and cloud schedules, cloud destinations

@@ -211,7 +211,7 @@ are in-memory (a restart abandons a running job; the app record and
 | POST | `/api/volumes/zfs/{name}/detach` | Detach a disk from a mirror (`zpool detach`; FR-STO-16): `{disk, confirm}`. Only a member of a top-level mirror is accepted; detaching the last usable leg is a `400`; `confirm` MUST equal the pool name. `409` while a scrub/resilver/expansion runs |
 | POST | `/api/volumes/zfs/{name}/scrub` | Start a scrub now (`202`). `409` while `zpool status` reports a scrub or resilver in progress (FR-STO-11) |
 | GET/POST/DELETE | `/api/storage/schedules` | Periodic snapshot and scrub schedules (`{id, kind, target, cadence, runAt, keep, recursive, enabled}`; `?id=` deletes). Only one enabled snapshot schedule may cover a dataset tree (recursive overlap is refused; legacy duplicates are disabled on load), and an update that omits `enabled` keeps the stored value. Snapshot runs create `naslos-YYYY-MM-DD_HH-MM-SS` (UTC) and record `user:naslos:schedule=<schedule>`; a failed property write removes the just-created snapshot(s). Retention prunes only snapshots carrying that property (plus legacy `naslos-auto-<schedule>-…` names for one release), never user snapshots; scrub runs are daily/weekly and report the scan result (FR-STO-10/11) |
-| GET | `/api/datasets` | Every dataset with used/avail/refer/mountpoint plus `encryption` (`off` or the cipher), `keystatus` (`none`, `unavailable`/locked, `available`/unlocked) and `encryptionRoot` and `keyFormat` (`raw` or `passphrase`) (FR-ENC-04/05) |
+| GET | `/api/datasets` | Every dataset with used/avail/refer/mountpoint plus exact `usedBytes` and `referencedBytes`, and `quotaBytes`/`refquotaBytes` when set (FR-ALT-11), plus `encryption` (`off` or the cipher), `keystatus` (`none`, `unavailable`/locked, `available`/unlocked) and `encryptionRoot` and `keyFormat` (`raw` or `passphrase`) (FR-ENC-04/05) |
 | GET | `/api/datasets/registry` | List operator-registered datasets apps may mount (`{name, hostPath, shared, warningAcknowledged, createdAt}`) |
 | POST | `/api/datasets/registry` | Register a dataset `{name, hostPath, shared, warningAcknowledged?}`. The path must be a mounted ZFS dataset below `/var/mnt`, must not overlap the Buddy store, and a `shared` dataset requires `warningAcknowledged:true` (400 otherwise) |
 | DELETE | `/api/datasets/registry/{name}` | Unregister a dataset; existing app claims are untouched |
@@ -550,6 +550,8 @@ migration snapshot, and datasets created after it are not removed.
 | POST | `/api/notifications/smtp/test` | Send a test email (`400` disabled, `502` delivery failure; errors carry no host or credentials) |
 | GET/PUT/DELETE | `/api/notifications/syslog` | Syslog channel settings / update / reset (`400` for a bad protocol, facility or non-routable target) |
 | POST | `/api/notifications/syslog/test` | Send a test RFC 5424 message (`400` disabled, `502` delivery failure) |
+| GET | `/api/notifications/policy` | Capacity/quota alert policy: `enabled`, `poolWarningPercent`, `poolCriticalPercent`, `poolEmergencyPercent`, `quotaPercent`, `rearmMarginPercent` (FR-ALT-10/11) |
+| PUT | `/api/notifications/policy` | Update the alert policy. Thresholds MUST be strictly ascending and within 1–100, and `rearmMarginPercent` MUST be below both `poolWarningPercent` and `quotaPercent`; a bad value or an explicit `null` for a required number is `400` and is not persisted. A store/IO failure after validation is `500`. Omitted fields keep their stored value |
 | GET | `/api/metrics` | Full `SystemMetrics` object |
 | GET | `/api/dashboard` | Dashboard-formatted subset (home screen) |
 
@@ -1045,6 +1047,7 @@ rule, client configuration).
 | `ALERT_WEBHOOK_CONFIG` | `/var/lib/naslos/webhook.json` | Generic webhook alert channel settings (`FR-ALT`, mode `0600`; may hold a bearer token) |
 | `ALERT_SMTP_CONFIG` | `/var/lib/naslos/smtp.json` | SMTP/email alert channel settings (`FR-ALT-07`, mode `0600`; may hold the write-only password) |
 | `ALERT_SYSLOG_CONFIG` | `/var/lib/naslos/syslog.json` | Syslog forwarding settings (`FR-ALT-09`; no credentials) |
+| `ALERT_POLICY_CONFIG` | `/var/lib/naslos/alert-policy.json` | Capacity/quota alert policy and its persisted fired state (`FR-ALT-10/11/12`; mode `0600`) |
 | `STORAGE_SCHEDULES` | `/var/lib/naslos/storage-schedules.json` | Snapshot and scrub schedules plus their last/next-run state (`FR-STO-10/11`) |
 | `DDNS_PROVIDERS_DIR` | — | Override directory for provider `*.yaml` files |
 | `DDNS_IP_SOURCE` / `DDNS_IPV6_SOURCE` | `https://api.ipify.org` / `https://api6.ipify.org` | Public-IP detection URLs |

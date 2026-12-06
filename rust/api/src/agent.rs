@@ -115,8 +115,12 @@ pub struct Dataset {
     pub refer: String,
     #[serde(default)]
     pub mountpoint: String,
-    #[serde(default)]
+    #[serde(default, rename = "usedBytes")]
     pub used_bytes: i64,
+    /// Exact dataset `refer` bytes: this dataset's own space, excluding
+    /// snapshots and children. A `refquota` applies to this value (FR-ALT-11).
+    #[serde(default, rename = "referencedBytes")]
+    pub referenced_bytes: i64,
     #[serde(default)]
     pub mounted: bool,
     /// `zfs get encryption`: `off` for an unencrypted dataset, else the cipher.
@@ -139,6 +143,21 @@ pub struct Dataset {
     /// mixed ACL tree is visible (FR-ACL-08).
     #[serde(default)]
     pub acltype: String,
+    /// Exact dataset `quota` in bytes when one is set. `None` means no quota
+    /// (FR-ALT-12). Absent from older agents, which never quota-alert.
+    #[serde(
+        default,
+        rename = "quotaBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quota_bytes: Option<u64>,
+    /// Exact dataset `refquota` in bytes when one is set (FR-ALT-12).
+    #[serde(
+        default,
+        rename = "refquotaBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refquota_bytes: Option<u64>,
 }
 
 /// A validated Buddy receive dataset (`POST /api/v1/buddy/store`):
@@ -1467,6 +1486,45 @@ mod tests {
         // The pattern substitutes the namespace.
         let url = DEFAULT_BASE_URL_PATTERN.replace("{}", "naslos");
         assert_eq!(url, "https://naslos-agent.naslos.svc.cluster.local:9090");
+    }
+
+    /// A real agent dataset payload uses camelCase wire names
+    /// (`usedBytes`, `referencedBytes`, `quotaBytes`, `refquotaBytes`). A
+    /// missing rename leaves `used_bytes` at 0 and makes the quota alerting
+    /// inert, so decode an actual sample and assert every field.
+    #[test]
+    fn a_real_agent_dataset_payload_decodes() {
+        let payload = r#"{
+            "name": "tank/media",
+            "used": "1.5G",
+            "avail": "9.0G",
+            "refer": "512M",
+            "mountpoint": "/var/mnt/tank/media",
+            "usedBytes": 1610612736,
+            "referencedBytes": 536870912,
+            "mounted": true,
+            "encryption": "-",
+            "keystatus": "none",
+            "encryptionRoot": "",
+            "keyFormat": "",
+            "guid": "12345678901234567890",
+            "acltype": "posix",
+            "quotaBytes": 2147483648,
+            "refquotaBytes": 1073741824
+        }"#;
+        let ds: Dataset = serde_json::from_str(payload).expect("the agent payload must decode");
+        assert_eq!(ds.name, "tank/media");
+        assert_eq!(
+            ds.used_bytes, 1_610_612_736,
+            "usedBytes must map to used_bytes"
+        );
+        assert_eq!(
+            ds.referenced_bytes, 536_870_912,
+            "referencedBytes must map to referenced_bytes"
+        );
+        assert_eq!(ds.quota_bytes, Some(2_147_483_648));
+        assert_eq!(ds.refquota_bytes, Some(1_073_741_824));
+        assert!(ds.mounted);
     }
 
     /// A pool whose member list could not be read carries `disks:null`; that

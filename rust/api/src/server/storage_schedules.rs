@@ -276,11 +276,19 @@ pub fn scrub_in_progress(scan: &str) -> bool {
 }
 
 /// A finished scrub's outcome, from `zpool status`'s scan line. `None` while a
-/// scrub is still running, has never run, or the pool is only resilvering.
+/// scrub is still running, was cancelled or paused, or the pool is only
+/// resilvering. Only a completed `scrub repaired`/`scrub finished` outcome is
+/// `Some`; a cancelled/paused scan did not finish and is not an error outcome.
 pub fn scrub_finished(scan: &str) -> Option<Result<String, String>> {
     let scan = scan.trim();
     let lower = scan.to_ascii_lowercase();
     if scrub_in_progress(scan) {
+        return None;
+    }
+    if lower.starts_with("scrub canceled")
+        || lower.starts_with("scrub cancelled")
+        || lower.starts_with("scrub paused")
+    {
         return None;
     }
     if !(lower.starts_with("scrub ")
@@ -849,7 +857,47 @@ fn bad_request(msg: &str) -> Response {
     json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": msg }))
 }
 
+/// What a finished scrub means for its *schedule*.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrubCompletion {
+    /// The `last_result` to record (`ok` or `failed`).
+    pub result: &'static str,
+    /// The `last_error` detail (empty for a clean scrub).
+    pub detail: String,
+}
+
+/// Classify a finished scrub's scan line for the schedule record.
+///
+/// `None` while the scrub is still running, was cancelled/paused, or never ran.
+/// A clean scrub records `ok`; a scrub that completed with data errors records
+/// `failed` with the scan line as the detail. A finished scrub is never a
+/// `job_failure`: the health watcher alerts its data errors once as
+/// `scrub_error` (FR-ALT-12), and `job_failure` (FR-ALT-13) is reserved for a
+/// scrub that could not start (an agent/command error), which
+/// `run_scrub_schedule` sends straight to `fail_storage_schedule`.
+pub fn scrub_completion(scan: &str) -> Option<ScrubCompletion> {
+    match scrub_finished(scan) {
+        Some(Ok(_)) => Some(ScrubCompletion {
+            result: "ok",
+            detail: String::new(),
+        }),
+        Some(Err(detail)) => Some(ScrubCompletion {
+            result: "failed",
+            detail,
+        }),
+        None => None,
+    }
+}
+
 /// Record finished scrub outcomes for schedules whose scrub was started.
+///
+/// A finished scrub that reports data errors is *not* a job failure: the health
+/// watcher owns the `scrub_error` alert for that scan line (FR-ALT-12), so
+/// emitting a `job_failure` here too would alert twice for one dirty scrub
+/// (FR-ALT-13 reserves `job_failure` for failures with no more specific event).
+/// The schedule therefore only records the failed result with `record_result`,
+/// which never notifies. A scrub that could not start (agent/command error)
+/// goes through `fail_storage_schedule` and emits `job_failure`.
 async fn refresh_scrub_results(state: &AppState) {
     let Some(client) = state.agent.clone() else {
         return;
@@ -861,12 +909,10 @@ async fn refresh_scrub_results(state: &AppState) {
         let Ok(health) = client.pool_health(&entry.target).await else {
             continue;
         };
-        match scrub_finished(&health.scan) {
-            Some(Ok(_)) => state.storage_schedules.record_result(&entry.id, "ok", ""),
-            Some(Err(detail)) => state
+        if let Some(completion) = scrub_completion(&health.scan) {
+            state
                 .storage_schedules
-                .record_result(&entry.id, "failed", &detail),
-            None => {}
+                .record_result(&entry.id, completion.result, &completion.detail);
         }
     }
 }
@@ -993,9 +1039,7 @@ async fn run_snapshot_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
                 .storage_schedules
                 .record_failure_keep_next(&entry.id, &e.to_string());
         } else {
-            state
-                .storage_schedules
-                .record_result(&entry.id, "failed", &e.to_string());
+            state.fail_storage_schedule(entry, &e.to_string()).await;
         }
         return;
     }
@@ -1017,9 +1061,7 @@ async fn run_snapshot_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
             )),
         }
         tracing::warn!("storage scheduler: {}", message);
-        state
-            .storage_schedules
-            .record_result(&entry.id, "failed", &message);
+        state.fail_storage_schedule(entry, &message).await;
         return;
     }
 
@@ -1102,11 +1144,9 @@ async fn run_scrub_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
                     .storage_schedules
                     .record_failure_keep_next(&entry.id, &format!("reading pool status: {e}"));
             } else {
-                state.storage_schedules.record_result(
-                    &entry.id,
-                    "failed",
-                    &format!("reading pool status: {e}"),
-                );
+                state
+                    .fail_storage_schedule(entry, &format!("reading pool status: {e}"))
+                    .await;
             }
             return;
         }
@@ -1134,9 +1174,7 @@ async fn run_scrub_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
         Err(e) if retryable_agent_error(&e) => state
             .storage_schedules
             .record_failure_keep_next(&entry.id, &e.to_string()),
-        Err(e) => state
-            .storage_schedules
-            .record_result(&entry.id, "failed", &e.to_string()),
+        Err(e) => state.fail_storage_schedule(entry, &e.to_string()).await,
     }
 }
 
@@ -1509,5 +1547,32 @@ mod tests {
             Some(Err(_))
         ));
         assert_eq!(scrub_finished("none requested"), None);
+    }
+
+    #[test]
+    fn a_finished_dirty_scrub_records_failed_without_a_job_failure() {
+        // A completed scrub with data errors records `failed` for the schedule
+        // page, but the health watcher's `scrub_error` event owns the single
+        // alert, so the schedule does not emit a job_failure.
+        let dirty = "scrub repaired 4K in 00:10:00 with 3 errors on Mon Jan  5 02:00:00 2026";
+        let completion = scrub_completion(dirty).expect("a finished scrub");
+        assert_eq!(completion.result, "failed");
+        assert_eq!(completion.detail, dirty);
+
+        // A clean scrub is `ok`.
+        let clean = "scrub repaired 0B in 00:01:23 with 0 errors on Sun Jan  4 02:00:00 2026";
+        let completion = scrub_completion(clean).expect("a finished scrub");
+        assert_eq!(completion.result, "ok");
+        assert!(completion.detail.is_empty());
+
+        // Cancelled/paused/running scrubs are not completions at all.
+        assert!(scrub_completion("scrub canceled on Sun Jan  4 01:00:00 2026").is_none());
+        assert!(scrub_completion("scrub paused at 12.5% done").is_none());
+        assert!(scrub_completion("scrub in progress since Sun Jan  4 01:00:00 2026").is_none());
+        assert!(scrub_completion("none requested").is_none());
+
+        // The data error stays visible to the health watcher (it owns the one
+        // `scrub_error` alert), and the schedule only records the result.
+        assert!(scrub_finished(dirty).expect("finished").is_err());
     }
 }

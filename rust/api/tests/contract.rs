@@ -2603,3 +2603,118 @@ async fn config_import_refuses_newer_schemas_unknown_fields_and_credentials() {
     assert!(response["details"].to_string().contains("adminPassword"));
     assert!(!raw.contains("must-not-pass"), "{raw}");
 }
+
+#[tokio::test]
+async fn alert_policy_round_trips_and_rejects_bad_thresholds() {
+    let st = state();
+    let get_policy = |path: &str| get(path, true, Some("admin"), Some("naslos_admins"));
+
+    // The defaults are the documented 80/90/95 ladder.
+    let (status, body, _r) = send_state(st.clone(), get_policy("/api/notifications/policy")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["category"], "alerts");
+    assert_eq!(body["poolWarningPercent"], 80);
+    assert_eq!(body["poolCriticalPercent"], 90);
+    assert_eq!(body["poolEmergencyPercent"], 95);
+    assert_eq!(body["quotaPercent"], 90);
+
+    // A valid save is accepted and reflected.
+    let mut req = Request::builder()
+        .method("PUT")
+        .uri("/api/notifications/policy")
+        .header("X-Naslos-Proxy-Secret", SECRET)
+        .header("Remote-User", "admin")
+        .header("Remote-Groups", "naslos_admins")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "poolWarningPercent": 70,
+                "poolCriticalPercent": 85,
+                "poolEmergencyPercent": 92,
+                "quotaPercent": 88,
+                "rearmMarginPercent": 4
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let (status, body, _r) = send_state(st.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body, _r) = send_state(st.clone(), get_policy("/api/notifications/policy")).await;
+    assert_eq!(body["poolWarningPercent"], 70);
+    assert_eq!(body["quotaPercent"], 88);
+
+    // Non-ascending thresholds are a client error and do not persist.
+    let mut req = Request::builder()
+        .method("PUT")
+        .uri("/api/notifications/policy")
+        .header("X-Naslos-Proxy-Secret", SECRET)
+        .header("Remote-User", "admin")
+        .header("Remote-Groups", "naslos_admins")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "poolWarningPercent": 95, "poolEmergencyPercent": 90 }).to_string(),
+        ))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let (status, body, _r) = send_state(st.clone(), req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (_, body, _r) = send_state(st, get_policy("/api/notifications/policy")).await;
+    assert_eq!(
+        body["poolWarningPercent"], 70,
+        "the bad save must not persist"
+    );
+}
+
+fn policy_put(body: &str) -> Request<Body> {
+    let mut req = Request::builder()
+        .method("PUT")
+        .uri("/api/notifications/policy")
+        .header("X-Naslos-Proxy-Secret", SECRET)
+        .header("Remote-User", "admin")
+        .header("Remote-Groups", "naslos_admins")
+        .header("Content-Type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    req
+}
+
+#[tokio::test]
+async fn alert_policy_rejects_null_and_maps_store_failures_to_500() {
+    // An explicit `null` for a required threshold is a client error, not a
+    // silent "keep the stored value".
+    let st = state();
+    let (status, body, _r) = send_state(st.clone(), policy_put(r#"{"quotaPercent":null}"#)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A margin at/above the lowest threshold/quota is refused (a latch could
+    // never re-arm).
+    let (status, body, _r) = send_state(
+        st.clone(),
+        policy_put(
+            r#"{"poolWarningPercent":1,"poolCriticalPercent":2,"poolEmergencyPercent":3,"quotaPercent":90,"rearmMarginPercent":5}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A store/IO failure after a valid payload is a server error, not a 400.
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let path = blocked.join("alert-policy.json");
+    let mut io_state = AppState::for_test(SECRET);
+    io_state.alert_policy = Arc::new(naslos_api::alert_policy::Store::new(path.to_str().unwrap()));
+    let (status, body, _r) = send_state(
+        Arc::new(io_state),
+        policy_put(
+            r#"{"poolWarningPercent":70,"poolCriticalPercent":85,"poolEmergencyPercent":92,"quotaPercent":88,"rearmMarginPercent":4}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}

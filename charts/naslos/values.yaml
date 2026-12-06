@@ -153,6 +153,10 @@ api:
   # Syslog forwarding settings (udp/tcp/tls, target, facility, routed events,
   # severity floor); no credentials are stored.
   syslogFile: /var/lib/naslos/syslog.json
+  # Capacity/quota alert policy (FR-ALT-10/11/12): the editable pool thresholds,
+  # the quota near-full percentage, the re-arm margin and the persisted fired
+  # state, so a restart does not re-alert. Shares the state volume above.
+  alertPolicyFile: /var/lib/naslos/alert-policy.json
   # Day-2 host network changes (Settings → Network, FR-NET): the pending change
   # record and the previous-config snapshot this API needs to revert. Lives on
   # the same state volume as the other config files.

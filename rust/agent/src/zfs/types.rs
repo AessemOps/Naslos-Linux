@@ -40,6 +40,12 @@ pub struct Dataset {
     /// nothing (AV-8).
     #[serde(rename = "usedBytes")]
     pub used_bytes: i64,
+    /// Exact `refer` bytes (`zfs list -p`): the dataset's own referenced
+    /// space, excluding snapshots and children. A `refquota` applies to this
+    /// value rather than the snapshot-inclusive `used`, so quota alerting
+    /// compares against it (FR-ALT-11).
+    #[serde(default, rename = "referencedBytes")]
+    pub referenced_bytes: i64,
     /// Whether the dataset is mounted in *this* process's mount namespace.
     pub mounted: bool,
     /// `zfs get encryption`: `off` for an unencrypted dataset, else the cipher.
@@ -64,6 +70,23 @@ pub struct Dataset {
     /// mixed ACL tree visible (FR-ACL-08).
     #[serde(default)]
     pub acltype: String,
+    /// Exact dataset `quota` in bytes, when one is set (`zfs list -p`).
+    /// `None` means no quota; used to raise a near-full quota alert
+    /// (FR-ALT-12). Always `None` for a listing that does not read it.
+    #[serde(
+        default,
+        rename = "quotaBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quota_bytes: Option<u64>,
+    /// Exact dataset `refquota` in bytes, when one is set (`zfs list -p`).
+    /// `None` means no refquota (FR-ALT-12).
+    #[serde(
+        default,
+        rename = "refquotaBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refquota_bytes: Option<u64>,
 }
 
 /// A prepared Buddy Backup receive dataset (`POST /api/v1/buddy/store`).

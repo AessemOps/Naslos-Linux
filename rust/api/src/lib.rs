@@ -6,6 +6,7 @@
 //! handlers return a documented 501.
 
 pub mod agent;
+pub mod alert_policy;
 mod alert_transport;
 pub mod app_env;
 pub mod app_usage;

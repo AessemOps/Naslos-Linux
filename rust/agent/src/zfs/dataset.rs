@@ -348,7 +348,7 @@ impl ZfsClient {
                     "-H",
                     "-p",
                     "-o",
-                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype",
+                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype,quota,refquota",
                     "-t",
                     "filesystem",
                     "-r",
@@ -376,6 +376,7 @@ impl ZfsClient {
                 name: fields[0].to_string(),
                 used: human_bytes(used_bytes),
                 used_bytes,
+                referenced_bytes: refer_bytes,
                 avail: human_bytes(avail_bytes),
                 refer: human_bytes(refer_bytes),
                 mountpoint: fields[4].to_string(),
@@ -398,6 +399,8 @@ impl ZfsClient {
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
+                quota_bytes: parse_optional_bytes(fields.get(12).copied()),
+                refquota_bytes: parse_optional_bytes(fields.get(13).copied()),
             });
         }
         Ok(datasets)
@@ -440,6 +443,10 @@ impl ZfsClient {
                 refer: fields[3].to_string(),
                 mountpoint: fields[4].to_string(),
                 used_bytes: 0,
+                // `datasets()` prints human sizes (no `-p`), so the exact
+                // referenced bytes are not read here either (FR-ALT-11 uses
+                // `all_datasets()`).
+                referenced_bytes: 0,
                 mounted: fields.len() > 5 && fields[5] == "yes",
                 encryption: fields.get(6).copied().unwrap_or_default().to_string(),
                 keystatus: normalise_keystatus(fields.get(7).copied().unwrap_or_default()),
@@ -459,6 +466,10 @@ impl ZfsClient {
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
+                // `datasets()` prints human sizes (no `-p`), so an exact quota
+                // is not read here; FR-ALT-12 uses `all_datasets()`.
+                quota_bytes: None,
+                refquota_bytes: None,
             });
         }
         Ok(datasets)
@@ -1064,6 +1075,17 @@ pub(crate) fn normalise_encryption_root(value: &str) -> String {
     }
 }
 
+/// Parse an exact-byte `zfs list -p` property value. `none`, `-`, an empty
+/// field and an unparseable number all mean "no value" (`None`), so a missing
+/// quota never becomes a zero-byte alert.
+pub(crate) fn parse_optional_bytes(value: Option<&str>) -> Option<u64> {
+    let value = value?.trim();
+    if value.is_empty() || value == "-" || value == "none" || value == "0" {
+        return None;
+    }
+    value.parse::<u64>().ok().filter(|n| *n > 0)
+}
+
 /// The stale-mount "dataset is busy" signature that a forced unmount can clear.
 pub fn is_busy_error(out: &str) -> bool {
     let lower = out.to_ascii_lowercase();
@@ -1079,6 +1101,17 @@ pub(crate) fn strings(items: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_bytes_parse_none_and_exact_values() {
+        assert_eq!(parse_optional_bytes(Some("1073741824")), Some(1 << 30));
+        assert_eq!(parse_optional_bytes(Some("0")), None);
+        assert_eq!(parse_optional_bytes(Some("-")), None);
+        assert_eq!(parse_optional_bytes(Some("none")), None);
+        assert_eq!(parse_optional_bytes(Some("")), None);
+        assert_eq!(parse_optional_bytes(Some("abc")), None);
+        assert_eq!(parse_optional_bytes(None), None);
+    }
 
     #[test]
     fn special_small_blocks_must_be_a_power_of_two() {

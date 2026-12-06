@@ -94,6 +94,8 @@ pub struct AppState {
     pub smtp: Arc<crate::smtp::Manager>,
     /// The syslog alert channel (FR-ALT-09).
     pub syslog: Arc<crate::syslog::Manager>,
+    /// Capacity/quota alert policy and its persisted fired state (FR-ALT-10/11/12).
+    pub alert_policy: Arc<crate::alert_policy::Store>,
     /// The day-2 host network change manager (FR-NET).
     pub network: Arc<crate::network::Manager>,
     /// The operator-registered datasets an app may mount (D3/F1).
@@ -146,6 +148,45 @@ impl CatalogHolder {
 }
 
 impl AppState {
+    /// Emit a `job_failure` alert (FR-ALT-13) for a job that has no dedicated
+    /// event. Buddy and cloud backups keep their more specific
+    /// `backup_failure` event; everything else routes here.
+    pub async fn notify_job_failure(&self, kind: &str, subject: &str, error: &str) {
+        let notif = crate::notifications::Notification {
+            title: format!("{kind} failed: {subject}"),
+            message: format!("The {kind} for {subject} failed: {error}"),
+            severity: crate::notifications::SEVERITY_ERROR.to_string(),
+            tags: vec!["warning".to_string()],
+        };
+        crate::webhook::deliver_logged(
+            &self.notifications,
+            &self.webhook,
+            &self.smtp,
+            &self.syslog,
+            crate::notifications::EVENT_JOB_FAILURE,
+            &notif,
+        )
+        .await;
+    }
+
+    /// Record a storage-schedule failure and alert once (FR-ALT-13). Only a
+    /// terminal failure alerts: the retryable agent-down window is owned by the
+    /// health watcher's agent-unreachable alert, so a transient outage does not
+    /// spam a job_failure per tick.
+    pub async fn fail_storage_schedule(
+        &self,
+        entry: &crate::server::storage_schedules::StorageSchedule,
+        error: &str,
+    ) {
+        self.storage_schedules
+            .record_result(&entry.id, "failed", error);
+        let what = match entry.kind {
+            crate::server::storage_schedules::ScheduleKind::Snapshot => "scheduled snapshot",
+            crate::server::storage_schedules::ScheduleKind::Scrub => "scheduled scrub",
+        };
+        self.notify_job_failure(what, &entry.target, error).await;
+    }
+
     /// Build from the process env, fail-closed like the Go server.
     pub fn from_env() -> Result<Self, String> {
         let proxy_secret = std::env::var("PROXY_SHARED_SECRET").unwrap_or_default();
@@ -270,6 +311,7 @@ impl AppState {
             webhook: Arc::new(crate::webhook::Manager::from_env()),
             smtp: Arc::new(crate::smtp::Manager::from_env()),
             syslog: Arc::new(crate::syslog::Manager::from_env()),
+            alert_policy: Arc::new(crate::alert_policy::Store::from_env()),
             network,
             datasets_registry,
             node_settings: node_settings.clone(),
@@ -334,6 +376,7 @@ impl AppState {
             webhook: Arc::new(crate::webhook::Manager::new("")),
             smtp: Arc::new(crate::smtp::Manager::new("")),
             syslog: Arc::new(crate::syslog::Manager::new("")),
+            alert_policy: Arc::new(crate::alert_policy::Store::new("")),
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
             node_settings: Arc::new(crate::node_settings::Store::new("")),

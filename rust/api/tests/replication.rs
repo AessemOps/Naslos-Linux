@@ -300,6 +300,7 @@ fn state_with_agent_and_kube(
         webhook: std::sync::Arc::new(naslos_api::webhook::Manager::new("")),
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
+        alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             Arc::new(naslos_api::network::UnavailableNode),

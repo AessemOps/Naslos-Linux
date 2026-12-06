@@ -554,6 +554,11 @@ spec:
               value: {{ .Values.api.smtpFile | default "/var/lib/naslos/smtp.json" | quote }}
             - name: ALERT_SYSLOG_CONFIG
               value: {{ .Values.api.syslogFile | default "/var/lib/naslos/syslog.json" | quote }}
+            # Capacity/quota alert policy and its persisted fired state
+            # (FR-ALT-10/11/12): thresholds, re-arm margin and the latched
+            # fired state on the same state volume.
+            - name: ALERT_POLICY_CONFIG
+              value: {{ .Values.api.alertPolicyFile | default "/var/lib/naslos/alert-policy.json" | quote }}
             # MCP endpoint state (FR-MCP): the enabled flag and the SHA-256
             # token hashes live beside the other state files. The endpoint
             # itself stays off until an admin enables it in Settings.
