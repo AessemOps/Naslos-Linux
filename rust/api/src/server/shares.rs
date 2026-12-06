@@ -454,6 +454,7 @@ async fn apply_shares_config_locked(
         .agent
         .clone()
         .ok_or_else(|| "agent client not configured".to_string())?;
+    let mut read_failed = false;
     match datasets {
         Some(datasets) => {
             state
@@ -485,6 +486,7 @@ async fn apply_shares_config_locked(
                 }
             }
             Err(e) => {
+                read_failed = true;
                 let locked = state
                     .shares
                     .lock()
@@ -524,11 +526,35 @@ async fn apply_shares_config_locked(
         revision: bundle.revision.clone(),
         share_count: bundle.share_count,
     };
+
+    // A failed dataset read re-renders the same fail-closed config every tick.
+    // When that content is byte-for-byte the config the node already
+    // acknowledged (and nothing is pending), skip the redundant push so a
+    // persistently failing agent read does not re-apply an unchanged config
+    // every 60 s (FR-ENC-09).
+    let fingerprint = config_fingerprint(&req);
+    if read_failed {
+        let already = state
+            .shares
+            .lock()
+            .unwrap()
+            .applied_status_for(&fingerprint)
+            .cloned();
+        if let Some(status) = already {
+            return Ok(status);
+        }
+    }
+
     match client.apply_shares_config(&req).await {
         Ok(status) => {
             // The node acknowledged the rendered config, so the locked flags
-            // (and any fail-closed withdrawal) now match what it serves.
-            state.shares.lock().unwrap().mark_applied();
+            // (and any fail-closed withdrawal) now match what it serves, and a
+            // later identical fail-closed render can skip a re-push.
+            state
+                .shares
+                .lock()
+                .unwrap()
+                .record_applied(fingerprint, status.clone());
             Ok(status)
         }
         Err(e) => {
@@ -545,6 +571,29 @@ async fn apply_shares_config_locked(
             Err(e.to_string())
         }
     }
+}
+
+/// A stable content fingerprint of the pushed config, excluding the revision
+/// (which changes on every render). A failed-read tick that re-renders the same
+/// fail-closed config produces the same fingerprint, so an unchanged re-push
+/// can be skipped (FR-ENC-09).
+fn config_fingerprint(req: &SharesConfigRequest) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [
+        &req.samba_conf,
+        &req.ganesha_conf,
+        &req.samba_users,
+        &req.nss_passwd,
+        &req.nss_group,
+        &req.nss_shadow,
+    ] {
+        h.update(part.as_bytes());
+        h.update(b"\0");
+    }
+    h.update(req.share_count.to_le_bytes());
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Reduce a member reference (DN or plain uid) to a bare uid.

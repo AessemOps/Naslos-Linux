@@ -193,6 +193,12 @@ pub struct Manager {
     /// Set when a locked flag changed but the node has not yet acknowledged a
     /// push with the new config. The periodic tick retries until it clears.
     needs_apply: bool,
+    /// The fingerprint of the last config the node acknowledged, and the status
+    /// it returned. A failed read withdraws shares and re-renders the same
+    /// fail-closed config every tick; this lets that path skip an unchanged
+    /// re-push (FR-ENC-09).
+    last_applied_fingerprint: Option<String>,
+    last_applied_status: Option<crate::agent::SharesConfigStatus>,
 }
 
 /// Save a copy of an unparsable store before refusing to touch it.
@@ -248,6 +254,8 @@ impl Manager {
             apply_seq: 0,
             encrypted_mountpoints: None,
             needs_apply: false,
+            last_applied_fingerprint: None,
+            last_applied_status: None,
         };
         m.load();
         m
@@ -560,6 +568,32 @@ impl Manager {
     /// Clear the dirty flag after the node acknowledged the rendered config.
     pub fn mark_applied(&mut self) {
         self.needs_apply = false;
+    }
+
+    /// Record a config the node acknowledged, so a later fail-closed re-render
+    /// that produces the exact same content can skip an unchanged re-push
+    /// (FR-ENC-09). Also clears the pending-apply flag.
+    pub fn record_applied(
+        &mut self,
+        fingerprint: String,
+        status: crate::agent::SharesConfigStatus,
+    ) {
+        self.needs_apply = false;
+        self.last_applied_fingerprint = Some(fingerprint);
+        self.last_applied_status = Some(status);
+    }
+
+    /// The status the node returned for the last config it acknowledged, when
+    /// that config is content-identical to `fingerprint`. `None` when nothing
+    /// was applied yet or the content differs.
+    pub fn applied_status_for(
+        &self,
+        fingerprint: &str,
+    ) -> Option<&crate::agent::SharesConfigStatus> {
+        if self.needs_apply || self.last_applied_fingerprint.as_deref() != Some(fingerprint) {
+            return None;
+        }
+        self.last_applied_status.as_ref()
     }
 
     /// Record that the node did not acknowledge a rendered config, whatever the

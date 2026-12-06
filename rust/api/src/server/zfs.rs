@@ -3086,6 +3086,47 @@ mod tests {
         .await
     }
 
+    /// A fake agent whose dataset read always fails and whose config apply
+    /// succeeds, counting every push.
+    async fn unreadable_datasets_agent() -> (String, Arc<Mutex<usize>>) {
+        use axum::response::IntoResponse;
+        use axum::routing::{get, put};
+        use tokio::net::TcpListener;
+        let calls = Arc::new(Mutex::new(0usize));
+        let counter = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/datasets",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "datasets unavailable",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/v1/shares/config",
+                put(move || {
+                    let counter = counter.clone();
+                    async move {
+                        *counter.lock().unwrap() += 1;
+                        axum::Json(serde_json::json!({
+                            "applied": true, "revision": "r1",
+                            "sambaConfPath": "/var/lib/naslos/smb.conf",
+                            "ganeshaConfPath": "/var/lib/naslos/ganesha.conf",
+                            "smbShareCount": 0, "nfsExportCount": 0
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), calls)
+    }
+
     /// A fake agent serving `datasets` from `GET /api/v1/datasets` whose config
     /// apply fails `fail_first` times before succeeding.
     async fn apply_agent_with_datasets(
@@ -3181,6 +3222,53 @@ mod tests {
             "a failed push must be retried by the next tick"
         );
         assert!(!state.shares.lock().unwrap().needs_apply());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_fail_closed_config_is_not_re_pushed_every_tick() {
+        // With a dataset read that keeps failing, the tick re-renders the same
+        // fail-closed config. Once the node acknowledged that exact config, a
+        // later tick must skip the unchanged re-push instead of re-applying it
+        // every 60 s (FR-ENC-09).
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("shares.json");
+        std::fs::write(
+            &store,
+            serde_json::to_vec(&serde_json::json!([
+                { "name": "plain", "path": "/var/mnt/tank/plain", "protocol": "smb", "enabled": true }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (base, calls) = unreadable_datasets_agent().await;
+
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.shares = Mutex::new(crate::shares::Manager::new(
+            store.to_str().unwrap(),
+            "/var/mnt",
+        ));
+        state.samba_users = Mutex::new(crate::shares::SambaUserStore::new(""));
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&base, "token", "").unwrap(),
+        ));
+        let state = Arc::new(state);
+
+        // The first tick cannot read the datasets, withdraws every share (cold
+        // start) and pushes the reduced config.
+        assert!(key_state_tick_once(&state).await.is_ok());
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!state.shares.lock().unwrap().needs_apply());
+
+        // The read still fails, but the rendered config is unchanged and was
+        // acknowledged, so the tick must not push it again.
+        assert!(key_state_tick_once(&state).await.is_ok());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "an unchanged acknowledged fail-closed config must not be re-pushed"
+        );
+        assert!(key_state_tick_once(&state).await.is_ok());
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[tokio::test]
