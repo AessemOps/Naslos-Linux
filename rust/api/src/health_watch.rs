@@ -11,7 +11,8 @@ use crate::alert_policy::{
 };
 use crate::notifications::{
     Notification, EVENT_CAPACITY, EVENT_DISK_FAILURE, EVENT_QUOTA, EVENT_SCRUB_ERROR,
-    EVENT_ZFS_HEALTH, SEVERITY_CRITICAL, SEVERITY_ERROR, SEVERITY_WARNING,
+    EVENT_SMART_SELFTEST_FAILED, EVENT_ZFS_HEALTH, SEVERITY_CRITICAL, SEVERITY_ERROR,
+    SEVERITY_WARNING,
 };
 use crate::state::AppState;
 use std::collections::HashSet;
@@ -390,6 +391,7 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
             evaluate_capacity(state, &pools).await;
             evaluate_scrubs(state, &pools).await;
             evaluate_quotas(state).await;
+            evaluate_smart_selftests(state).await;
         }
     }
 
@@ -536,6 +538,50 @@ async fn evaluate_scrubs(state: &AppState, pools: &[Pool]) {
                 SEVERITY_ERROR,
             )
             .await;
+        }
+    }
+}
+
+/// Evaluate a finished SMART self-test result and alert once per failed detail
+/// (FR-DHK-07). The scheduler records the outcome; this reads those outcomes
+/// from the self-test store and applies the shared hysteresis, so a completed
+/// failure alerts exactly once and a later pass clears the latch.
+async fn evaluate_smart_selftests(state: &AppState) {
+    if !state.alert_policy.policy().enabled {
+        return;
+    }
+    for disk in state.smart_selftests.list() {
+        for (kind, outcome) in [
+            ("short", disk.last_short.as_ref()),
+            ("long", disk.last_long.as_ref()),
+        ] {
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            let key = format!("{}:{}", disk.device, kind);
+            let previous = state.alert_policy.fired().smart_selftest.get(&key).cloned();
+            let step = crate::smart_selftest_schedule::selftest_step(outcome, previous.as_deref());
+            if step.stored.as_deref() != previous.as_deref() {
+                if let Err(e) = state
+                    .alert_policy
+                    .set_smart_selftest(&key, step.stored.as_deref())
+                {
+                    tracing::warn!("could not persist the SMART self-test latch for {key}: {e}");
+                }
+            }
+            if let Some(detail) = step.alert {
+                send(
+                    state,
+                    EVENT_SMART_SELFTEST_FAILED,
+                    &format!("SMART {} self-test failed on {}", kind, disk.device),
+                    &format!(
+                        "The {} SMART self-test on {} reported a failure ({}). Back up the data and plan a disk replacement; check `smartctl -a {}`.",
+                        kind, disk.device, detail, disk.device
+                    ),
+                    SEVERITY_ERROR,
+                )
+                .await;
+            }
         }
     }
 }

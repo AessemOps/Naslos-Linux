@@ -104,6 +104,8 @@ pub struct AppState {
     pub datasets_registry: Arc<crate::datasets::Registry>,
     /// API-owned node settings (D1): toggles that survive a web upgrade.
     pub node_settings: Arc<crate::node_settings::Store>,
+    /// Scheduled SMART self-tests (FR-DHK-07): per-disk start/result state.
+    pub smart_selftests: Arc<crate::smart_selftest_schedule::Store>,
     /// The buddy receiver manager (S6e). Present on every install; `None` in
     /// the manager means receive is not configured and peers get 503.
     pub buddy: Arc<crate::server::buddy::BuddyManager>,
@@ -320,6 +322,7 @@ impl AppState {
             network,
             datasets_registry,
             node_settings: node_settings.clone(),
+            smart_selftests: Arc::new(crate::smart_selftest_schedule::Store::from_env()),
             buddy: build_buddy_receiver(&node_settings),
             buddy_jobs: Arc::new(crate::server::buddy_send::BuddyJobManager::new()),
             buddy_schedules: {
@@ -386,6 +389,7 @@ impl AppState {
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
             node_settings: Arc::new(crate::node_settings::Store::new("")),
+            smart_selftests: Arc::new(crate::smart_selftest_schedule::Store::new("")),
             buddy: Arc::new(crate::server::buddy::BuddyManager::new(None)),
             buddy_jobs: Arc::new(crate::server::buddy_send::BuddyJobManager::new()),
             buddy_schedules: Arc::new(crate::server::buddy_schedules::ScheduleStore::new("")),

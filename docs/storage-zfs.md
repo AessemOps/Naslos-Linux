@@ -259,10 +259,12 @@ per-pool Import action.
 
 `GET /api/disks/health` merges the Talos disk inventory with per-disk SMART
 health from the privileged agent and the vdev state/error counters from
-`zpool status`. SMART is read-only and standby-safe; a virtio/USB/RAID disk
-without SMART is reported as unavailable while its ZFS state stays visible.
-See [operations.md](operations.md#disk-health) for thresholds and replacement
-guidance.
+`zpool status`. SMART health reads are read-only and standby-safe; a
+virtio/USB/RAID disk without SMART is reported as unavailable while its ZFS
+state stays visible. Scheduled short/long self-tests run per disk through the
+agent and their last results are shown here (FR-DHK-07).
+See [operations.md](operations.md#disk-health) for thresholds, self-test
+scheduling and replacement guidance.
 
 ## Datasets & snapshots
 

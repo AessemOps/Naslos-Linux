@@ -204,7 +204,8 @@ are in-memory (a restart abandons a running job; the app record and
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/api/disks` | Discovered disks from Talos (`talosctl get discoveredvolumes`) |
-| GET | `/api/disks/health` | Per-disk SMART + ZFS health: Talos inventory merged with the agent's `smartctl` and `zpool status` data. `smartctlAvailable:false` is a normal 200 (virtio/USB/RAID); see FR-DHK |
+| GET | `/api/disks/health` | Per-disk SMART + ZFS health: Talos inventory merged with the agent's `smartctl` and `zpool status` data. `smartctlAvailable:false` is a normal 200 (virtio/USB/RAID); each disk may carry a `selfTest` block (last short/long result, running test) after the scheduler runs; see FR-DHK |
+| POST | `/api/disks/selftest` | Run a SMART short/long self-test now: `{device, kind}`. Refused (`409`) when the disk already has a pending test or a scrub/resilver is running (per the node setting); the agent validates the device path (FR-DHK-07) |
 | POST | `/api/disks/recommend` | `{disks:[...]}` → `VolumeAdvisor` topology recommendation |
 | GET | `/api/volumes/zfs` | List ZFS pools via `naslos-agent` (`agent.ListPools`). Each pool carries `fragmentation_percent` when ZFS reports it (FR-RPT-05); the field is absent otherwise, never a synthesized zero |
 | POST | `/api/volumes/zfs` | Create pool `{name, topology, disks, options, wipeConfirmed}` via `naslos-agent` (validated: ZFS-safe name, non-empty disks, known topology; a disk with an existing filesystem needs `wipeConfirmed`, a `zfs_member` disk is refused). `encryption`/`keyformat`/`keylocation` are refused before any disk is wiped; a follow-up property failure returns `201 {partial:true, warnings, repair}` with the pool left in place |
@@ -563,8 +564,8 @@ migration snapshot, and datasets created after it are not removed.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Audited |
-| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset. The agent validates it (exists, mounted, unencrypted) and the API writes only under that dataset; a registered app dataset or a share path is refused with `409` naming the owner. The candidate mountpoint is reserved in the dataset registry before the agent chowns it, so a concurrent registration cannot land on it (released on failure). Audited |
+| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Also returns `smartSelfTests` (scheduler switch, `shortRunAt`/`longRunAt`, standby/scrub guards, per-disk last results). Audited |
+| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset, and/or update `smartSelfTests`. Buddy: the agent validates the dataset (exists, mounted, unencrypted) and the API writes only under that dataset; a registered app dataset or a share path is refused with `409` naming the owner. The candidate mountpoint is reserved in the dataset registry before the agent chowns it, so a concurrent registration cannot land on it (released on failure). Self-test: a bad `shortRunAt`/`longRunAt` is a `400` and nothing is written. Audited |
 | GET | `/api/buddy/status` | Owner view: free space, peers, stored backups (503 until a receive dataset is configured) |
 | GET, POST, DELETE | `/api/buddy/peers` | List / authorize / revoke peer keys (authenticated session required) |
 | GET, POST | `/api/buddy/identity` | This instance's public key / create it (`replace` to overwrite) |
@@ -1016,6 +1017,8 @@ rule, client configuration).
 | POST | `/api/v1/pools` | Create pool `{name, topology, disks, options}` |
 | GET | `/api/v1/pools/{name}` | Structured health data (device tree, IO stats, scan, errors) |
 | GET | `/api/v1/disks/health` | Per-whole-disk SMART (read-only, `-n standby`) + ZFS vdev state/errors. Requires the agent bearer token; SMART unavailable is a 200 with `smartctlAvailable:false` |
+| POST | `/api/v1/disks/selftest` | Start a SMART self-test: `{device, kind:"short"\|"long", skipStandby?}`. The device is validated as an existing whole disk and the kind is a closed enum; a standby disk with `skipStandby` returns `{started:false, skippedStandby:true}` (FR-DHK-07) |
+| GET | `/api/v1/disks/selftest?device=<path>` | Read the self-test log (`smartctl -l selftest -j`): `{available, inProgress, remainingPercent?, entries:[{kind,status,passed,hours?,result}], message}` (FR-DHK-07) |
 | DELETE | `/api/v1/pools/{name}` | Destroy pool; the agent requires `confirm=<name>` |
 | GET | `/api/v1/pools/import` | List pools available for import (`zpool import` dry-run) |
 | POST | `/api/v1/pools/import` | Import pool(s): `{"name":"tank"}` or `{"all":true}`; `force:true` requires `confirm` equal to the name (or `all`). Always `zpool import -N`, then remap + mount |
@@ -1152,6 +1155,15 @@ Disk-health controls:
 | `DISK_HEALTH_ENABLED` | `true` | Emit per-disk SMART/ZFS notifications (the page still works when false) |
 | `DISK_HEALTH_TEMPERATURE_C` | `55` | Warning threshold for a disk temperature above this value |
 | `DISK_HEALTH_WEAR_PERCENT` | `80` | Warning threshold for wear at/above this percentage |
+
+Self-test scheduler (API): the weekly/monthly cadence and guards are edited from
+Disk Health and stored in the API-owned node settings, not an env var. The
+scheduler's own knobs are:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SMART_SELFTEST_STATE` | `/var/lib/naslos/smart-selftest.json` | Per-disk scheduler state (last results, running test) |
+| `SMART_SELFTEST_INTERVAL_SECONDS` | `900` | How often the scheduler checks for a due test |
 
 Agent-side SMART controls:
 

@@ -46,6 +46,7 @@ pub mod schedule;
 pub mod semver;
 pub mod server;
 pub mod shares;
+pub mod smart_selftest_schedule;
 pub mod smtp;
 pub mod state;
 pub mod syslog;

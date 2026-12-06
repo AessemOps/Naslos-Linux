@@ -216,6 +216,16 @@ async fn main() {
         });
     }
 
+    // Scheduled SMART self-tests (FR-DHK-07): weekly short, monthly long. It
+    // catches up at most one missed occurrence and never runs while a pool
+    // scrubs or resilvers.
+    {
+        let scheduler_state = state.clone();
+        tokio::spawn(
+            async move { naslos_api::smart_selftest_schedule::run(scheduler_state).await },
+        );
+    }
+
     // Virtual machines (FR-VMT): push the rendered desired state so vmd
     // reconciles after any restart. The boot push marks autostart VMs
     // desired-running (pod restart = VM restart for autostart-marked VMs,

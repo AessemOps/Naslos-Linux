@@ -426,6 +426,73 @@ pub struct DiskHealthReport {
     pub disks: Vec<DiskHealth>,
 }
 
+/// The fixed SMART self-test kinds (FR-DHK-07). A closed enum so the API and
+/// the agent agree and no caller string reaches `smartctl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SelfTestKind {
+    Short,
+    Long,
+}
+
+impl SelfTestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SelfTestKind::Short => "short",
+            SelfTestKind::Long => "long",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "short" => Some(SelfTestKind::Short),
+            "long" => Some(SelfTestKind::Long),
+            _ => None,
+        }
+    }
+}
+
+/// One self-test log entry (mirrors the agent's `SelfTestEntry`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfTestEntry {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub hours: Option<u64>,
+    #[serde(default)]
+    pub result: String,
+}
+
+/// The agent's `GET /api/v1/disks/selftest` payload.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SelfTestLog {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default, rename = "inProgress")]
+    pub in_progress: bool,
+    #[serde(default, rename = "remainingPercent")]
+    pub remaining_percent: Option<u8>,
+    #[serde(default)]
+    pub entries: Vec<SelfTestEntry>,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// The agent's `POST /api/v1/disks/selftest` acknowledgement.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SelfTestStart {
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default, rename = "skippedStandby")]
+    pub skipped_standby: bool,
+    #[serde(default)]
+    pub message: String,
+}
+
 /// The desired share configuration pushed to the node.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SharesConfigRequest {
@@ -728,6 +795,32 @@ impl Client {
     /// error when the agent itself is unreachable or degraded.
     pub async fn disk_health(&self) -> Result<DiskHealthReport, AgentError> {
         self.do_json(self.request(reqwest::Method::GET, "/api/v1/disks/health"))
+            .await
+    }
+
+    /// Start a SMART short/long self-test on a whole disk (FR-DHK-07). The agent
+    /// validates the device path and refuses anything but a closed kind.
+    pub async fn start_self_test(
+        &self,
+        device: &str,
+        kind: SelfTestKind,
+        skip_standby: bool,
+    ) -> Result<SelfTestStart, AgentError> {
+        self.do_json(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/disks/selftest")
+                .json(&serde_json::json!({
+                    "device": device,
+                    "kind": kind.as_str(),
+                    "skipStandby": skip_standby,
+                })),
+        )
+        .await
+    }
+
+    /// Read the SMART self-test log for one whole disk.
+    pub async fn self_test_log(&self, device: &str) -> Result<SelfTestLog, AgentError> {
+        let path = format!("/api/v1/disks/selftest?device={device}");
+        self.do_json(self.request(reqwest::Method::GET, &path))
             .await
     }
 
