@@ -104,6 +104,8 @@ pub struct AppState {
     pub datasets_registry: Arc<crate::datasets::Registry>,
     /// API-owned node settings (D1): toggles that survive a web upgrade.
     pub node_settings: Arc<crate::node_settings::Store>,
+    /// Network NUT client runtime (FR-UPS): the poll/supervisor state.
+    pub ups: Arc<crate::ups::Runtime>,
     /// The buddy receiver manager (S6e). Present on every install; `None` in
     /// the manager means receive is not configured and peers get 503.
     pub buddy: Arc<crate::server::buddy::BuddyManager>,
@@ -320,6 +322,17 @@ impl AppState {
             network,
             datasets_registry,
             node_settings: node_settings.clone(),
+            ups: Arc::new({
+                // Persist the in-progress shutdown record next to the other
+                // API data, so a restart mid-outage can still restore exactly
+                // what the sequence changed.
+                let record_path = std::env::var("UPS_SHUTDOWN_RECORD")
+                    .unwrap_or_else(|_| "/var/lib/naslos/ups-shutdown.json".to_string());
+                let runtime =
+                    crate::ups::Runtime::new_with_record_path(node_settings.ups(), &record_path);
+                runtime.sync_settings(node_settings.ups());
+                runtime
+            }),
             buddy: build_buddy_receiver(&node_settings),
             buddy_jobs: Arc::new(crate::server::buddy_send::BuddyJobManager::new()),
             buddy_schedules: {
@@ -386,6 +399,9 @@ impl AppState {
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
             node_settings: Arc::new(crate::node_settings::Store::new("")),
+            ups: Arc::new(crate::ups::Runtime::new(
+                crate::node_settings::UpsSettings::default(),
+            )),
             buddy: Arc::new(crate::server::buddy::BuddyManager::new(None)),
             buddy_jobs: Arc::new(crate::server::buddy_send::BuddyJobManager::new()),
             buddy_schedules: Arc::new(crate::server::buddy_schedules::ScheduleStore::new("")),

@@ -477,6 +477,27 @@ bytes), and clears one.
   `zfs userspace -Hp -n -o type,name,used,quota <dataset>` should show the id
   with the quota in bytes.
 
+## UPS power management
+
+The optional network NUT client watches an external UPS and shuts the node down
+gracefully before the battery runs out (FR-UPS, [ups.md](ups.md)). It is off
+until an admin enables it on the **UPS** settings panel and sets
+`networkPolicy.upsCIDR` so the API pod may reach the UPS host on TCP 3493.
+
+- **On battery / low battery / comms lost** each alert once per outage through
+  every enabled channel; they re-arm only after utility power returns.
+- **Shutdown policy:** either a battery-percent floor or a continuous
+  on-battery duration. When reached, the node gracefully stops VMs, force-stops
+  survivors after the bounded window, scales app workloads down, flushes host
+  writes and powers off through Talos. It never exports a pool.
+- **Power returns early:** if utility power comes back while the sequence is
+  still stopping VMs, it is cancelled and the stopped VMs are restarted.
+- **Egress resets on a web upgrade:** `networkPolicy.upsCIDR` is operator
+  chart config, not an installer key, so keep it in the operator's profile to
+  retain UPS egress across upgrades (see [deployment.md](deployment.md)).
+- **Credentials** are write-only and live in the `naslos-ups-credentials`
+  Secret; they are never in the settings JSON or the config export.
+
 ## Disk health
 
 **Disks → Disk Health** (`/disks/health`) shows every whole disk with its SMART

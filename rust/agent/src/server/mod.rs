@@ -149,6 +149,9 @@ impl Server {
                 get(handlers::pool_detail_get).delete(handlers::pool_detail_delete),
             )
             .route("/api/v1/system/disk", get(handlers::disk_usage))
+            // Flush the host filesystems before a UPS power-off (FR-UPS-04).
+            // `sync` never exports a pool; Talos owns the pool lifecycle.
+            .route("/api/v1/system/sync", post(handlers::system_sync))
             .route("/api/v1/disks/health", get(handlers::disks_health))
             // Buddy Backup: validate a receive dataset and hand its root to the
             // API user. Narrow and idempotent; it never creates or destroys.

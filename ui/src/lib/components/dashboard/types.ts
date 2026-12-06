@@ -55,6 +55,23 @@ export interface LockedDataset {
   encryptionRoot: string;
 }
 
+/** Secret-free UPS status for the dashboard card (FR-UPS-02). */
+export interface UpsStatus {
+  enabled: boolean;
+  configured: boolean;
+  connected: boolean;
+  upsName: string;
+  status: string;
+  batteryPercent?: number | null;
+  runtimeSeconds?: number | null;
+  onBattery: boolean;
+  lowBattery: boolean;
+  phase: 'disabled' | 'online' | 'on-battery' | 'shutting-down' | string;
+  shuttingDown: boolean;
+  lastError: string;
+  updatedAt: number;
+}
+
 export interface DashboardData {
   cpu?: CpuInfo;
   memory?: MemoryInfo;

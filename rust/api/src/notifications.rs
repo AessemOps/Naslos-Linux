@@ -20,8 +20,78 @@ pub const EVENT_SCRUB_ERROR: &str = "scrub_error";
 /// A local replication or app-lifecycle job failed (FR-ALT-13). Buddy and
 /// cloud backup jobs already emit `backup_failure`.
 pub const EVENT_JOB_FAILURE: &str = "job_failure";
+/// The UPS switched to battery power (FR-UPS-03).
+pub const EVENT_UPS_ON_BATTERY: &str = "ups_on_battery";
+/// The UPS reports a low battery (FR-UPS-03).
+pub const EVENT_UPS_LOW_BATTERY: &str = "ups_low_battery";
+/// The configured shutdown policy fired and the node is powering off
+/// (FR-UPS-04).
+pub const EVENT_UPS_SHUTDOWN: &str = "ups_shutdown";
+/// The NUT server stopped answering during an outage (FR-UPS-03).
+pub const EVENT_UPS_COMMS_LOST: &str = "ups_comms_lost";
+/// Utility power returned and a shutdown sequence was cancelled (FR-UPS-04).
+pub const EVENT_UPS_POWER_RESTORED: &str = "ups_power_restored";
+/// The Talos power-off failed; the API retries with backoff (FR-UPS-04).
+pub const EVENT_UPS_SHUTDOWN_FAILED: &str = "ups_shutdown_failed";
 /// The event name used by a channel's manual test action. It is not routable.
 pub const EVENT_TEST: &str = "test";
+
+/// The current notification-settings schema version. A bump runs the load-time
+/// event migration (see [`INTRODUCED_EVENTS`]).
+pub const SETTINGS_VERSION: u32 = 1;
+
+/// An event id introduced after channels were first persisted. An upgraded
+/// install loads its saved `enabledEvents` verbatim and matches events exactly,
+/// so a new default-on event would never fire until an operator noticed and
+/// subscribed. The load-time migration appends each introduced event once and
+/// records that it was offered, so a later opt-out sticks forever.
+pub struct IntroducedEvent {
+    pub id: &'static str,
+    /// The release that introduced the event, for the record only.
+    pub release: &'static str,
+}
+
+/// Every event id added since channels were first persisted. Add one entry when
+/// a new default-on event ships; `#339` (smart self-test) adds its own entry
+/// when it merges after this branch, with no other change needed.
+pub const INTRODUCED_EVENTS: &[IntroducedEvent] = &[
+    IntroducedEvent {
+        id: EVENT_UPS_POWER_RESTORED,
+        release: "0.7.81",
+    },
+    IntroducedEvent {
+        id: EVENT_UPS_SHUTDOWN_FAILED,
+        release: "0.7.81",
+    },
+];
+
+/// The ids every freshly-defaulted channel starts with.
+pub fn default_offered_events() -> Vec<String> {
+    INTRODUCED_EVENTS
+        .iter()
+        .map(|event| event.id.to_string())
+        .collect()
+}
+
+/// Append newly-introduced events to a persisted channel exactly once.
+///
+/// `applied` is the recorded set of introduced ids already offered; an id in it
+/// is never re-added (an operator's opt-out sticks). Returns whether anything
+/// changed, so the caller can persist the migrated document.
+pub fn migrate_event_defaults(enabled: &mut Vec<String>, applied: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    for event in INTRODUCED_EVENTS {
+        if applied.iter().any(|id| id == event.id) {
+            continue;
+        }
+        if !enabled.iter().any(|id| id == event.id) {
+            enabled.push(event.id.to_string());
+        }
+        applied.push(event.id.to_string());
+        changed = true;
+    }
+    changed
+}
 
 /// The notification severity level.
 pub type Severity = String;
@@ -50,6 +120,13 @@ pub struct Settings {
     /// acceptable even though the bearer token would travel unencrypted.
     #[serde(rename = "allowInsecureHttp", default)]
     pub allow_insecure_http: bool,
+    /// Notification-settings schema version (see [`SETTINGS_VERSION`]).
+    #[serde(default)]
+    pub version: u32,
+    /// Introduced event ids already offered to this channel. A later opt-out is
+    /// permanent because the id stays recorded here.
+    #[serde(rename = "eventDefaultsApplied", default)]
+    pub event_defaults_applied: Vec<String>,
 }
 
 impl Default for Settings {
@@ -67,9 +144,17 @@ impl Default for Settings {
                 EVENT_QUOTA.to_string(),
                 EVENT_SCRUB_ERROR.to_string(),
                 EVENT_JOB_FAILURE.to_string(),
+                EVENT_UPS_ON_BATTERY.to_string(),
+                EVENT_UPS_LOW_BATTERY.to_string(),
+                EVENT_UPS_SHUTDOWN.to_string(),
+                EVENT_UPS_COMMS_LOST.to_string(),
+                EVENT_UPS_POWER_RESTORED.to_string(),
+                EVENT_UPS_SHUTDOWN_FAILED.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
+            version: SETTINGS_VERSION,
+            event_defaults_applied: default_offered_events(),
         }
     }
 }
@@ -119,7 +204,19 @@ impl Manager {
         let Ok(data) = std::fs::read(&self.config_path) else {
             return;
         };
-        if let Ok(settings) = serde_json::from_slice::<Settings>(&data) {
+        if let Ok(mut settings) = serde_json::from_slice::<Settings>(&data) {
+            // A pre-migration document has no `version` (0). Offer newly-added
+            // default events once and persist so the record sticks.
+            let changed = migrate_event_defaults(
+                &mut settings.enabled_events,
+                &mut settings.event_defaults_applied,
+            ) || settings.version != SETTINGS_VERSION;
+            settings.version = SETTINGS_VERSION;
+            if changed {
+                if let Err(e) = self.save(&settings) {
+                    tracing::warn!("could not persist the migrated notification events: {e}");
+                }
+            }
             *self.settings.lock().unwrap() = settings;
         }
     }
@@ -152,6 +249,10 @@ impl Manager {
         };
         settings.server_url = settings.server_url.trim().to_string();
         settings.topic = settings.topic.trim().to_string();
+        // Server-owned migration state: never taken from a request body.
+        settings.version = SETTINGS_VERSION;
+        settings.event_defaults_applied =
+            self.settings.lock().unwrap().event_defaults_applied.clone();
         if settings.min_severity.trim().is_empty() {
             settings.min_severity = SEVERITY_WARNING.to_string();
         }
@@ -553,6 +654,63 @@ mod tests {
         // Some("") clears it.
         m.update_settings(s, Some("")).unwrap();
         assert_eq!(m.get_settings().auth_token, "");
+    }
+
+    #[test]
+    fn a_pre_migration_document_offers_new_default_events_once() {
+        // A 0.7.80 document: no version, no `eventDefaultsApplied`, and an
+        // operator's old list without the UPS ids.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        std::fs::write(
+            &path,
+            br#"{"enabled":true,"serverUrl":"https://ntfy.example","topic":"t","enabledEvents":["disk_failure"],"minSeverity":"warning"}"#,
+        )
+        .unwrap();
+        let manager = Manager::new(path.to_str().unwrap());
+        let mut enabled = manager.get_settings().enabled_events;
+        enabled.sort();
+        assert!(enabled.contains(&"disk_failure".to_string()));
+        // Every introduced event was appended and recorded.
+        for event in INTRODUCED_EVENTS {
+            assert!(
+                enabled.contains(&event.id.to_string()),
+                "missing {}",
+                event.id
+            );
+        }
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], SETTINGS_VERSION);
+        assert!(saved["eventDefaultsApplied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == EVENT_UPS_POWER_RESTORED));
+
+        // An operator now opts out; the recorded id stops a re-add even after
+        // a reload.
+        let mut settings = manager.get_settings();
+        settings
+            .enabled_events
+            .retain(|e| e != EVENT_UPS_POWER_RESTORED);
+        manager.update_settings(settings, Some("")).unwrap();
+        let reloaded = Manager::new(path.to_str().unwrap());
+        assert!(!reloaded
+            .get_settings()
+            .enabled_events
+            .iter()
+            .any(|e| e == EVENT_UPS_POWER_RESTORED));
+    }
+
+    #[test]
+    fn a_migrated_document_is_not_changed_again() {
+        let mut enabled = vec!["disk_failure".to_string()];
+        let mut applied = Vec::new();
+        assert!(migrate_event_defaults(&mut enabled, &mut applied));
+        let before = (enabled.clone(), applied.clone());
+        assert!(!migrate_event_defaults(&mut enabled, &mut applied));
+        assert_eq!((enabled, applied), before);
     }
 
     #[tokio::test]

@@ -89,6 +89,13 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   [docs/buddy-backup.md](docs/buddy-backup.md)).
 - **Disk health.** Per-disk SMART (read-only, standby-safe) plus ZFS vdev state
   and error counters, with temperature and wear threshold alerts.
+- **UPS power management.** A network NUT client watches an external UPS over
+  TCP 3493 and shuts the node down gracefully — stop VMs, scale apps down,
+  flush and power off through Talos — on a battery-percent or on-battery-time
+  policy, with on-battery/low-battery/comms-lost alerts and a cancel when power
+  returns. There is no USB handling and no privileged pod; the UPS host is an
+  API-owned setting and egress is opt-in with `networkPolicy.upsCIDR` (see
+  [docs/ups.md](docs/ups.md)).
 - **Per-user and per-group quotas.** Limit how much a directory user or group
   can store in a dataset from the pool page, listing per-id usage and setting or
   clearing a quota. Talos has no NSS/LDAP, so quotas are stored and read by
