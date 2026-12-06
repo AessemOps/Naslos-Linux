@@ -167,14 +167,31 @@ pub async fn execute(state: &Arc<AppState>, action: Action) {
                 "battery",
             );
         }
-        Action::AlertShutdownCancelled => {
+        Action::AlertShutdownCancelled(reason) => {
             // A triggered shutdown was stopped: this one must be delivered by
-            // default, so it has its own event at warning severity.
+            // default, so it has its own event at warning severity. The text
+            // names the actual cause (power return, an admin cancel, or the
+            // client being disabled) so it never claims power came back when
+            // it did not.
+            let (title, body) = match reason {
+                crate::ups::CancelReason::PowerRestored => (
+                    "UPS shutdown cancelled",
+                    "Utility power returned before the node powered off; the shutdown was cancelled and workloads were restored.",
+                ),
+                crate::ups::CancelReason::Manual => (
+                    "UPS shutdown cancelled by operator",
+                    "An administrator cancelled the shutdown before the node powered off; workloads were restored.",
+                ),
+                crate::ups::CancelReason::Disabled => (
+                    "UPS shutdown cancelled",
+                    "The UPS client was disabled before the node powered off; the shutdown was cancelled and workloads were restored.",
+                ),
+            };
             spawn_alert(
                 state,
                 EVENT_UPS_POWER_RESTORED,
-                "UPS shutdown cancelled",
-                "Utility power returned before the node powered off; the shutdown was cancelled and workloads were restored.".to_string(),
+                title,
+                body.to_string(),
                 SEVERITY_WARNING,
                 "battery",
             );
@@ -305,7 +322,10 @@ async fn scale_down_apps(state: &Arc<AppState>) {
             });
         }
     }
-    state.ups.remember_scaled_apps(scaled);
+    // Merge into the existing record: after a restart the workloads are
+    // already at zero, so this run reads no positive counts and must not erase
+    // the prior counts the previous process captured.
+    state.ups.merge_scaled_apps(scaled);
     state.ups.persist_record("scale-down-apps");
 }
 

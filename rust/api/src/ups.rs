@@ -342,6 +342,17 @@ pub enum ShutdownStage {
     Done,
 }
 
+/// Why a live shutdown was cancelled, so the notice can say the right thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// Utility power returned before the shutdown point.
+    PowerRestored,
+    /// An admin pressed Cancel (`POST /api/system/ups/cancel`).
+    Manual,
+    /// The client was disabled or its target cleared.
+    Disabled,
+}
+
 /// An observable side effect the poll loop performs. Returning actions keeps
 /// the timing rules pure and testable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,8 +368,8 @@ pub enum Action {
     /// Utility power returned before any shutdown was triggered (ordinary
     /// outage recovery).
     AlertPowerRestored,
-    /// A live shutdown sequence was cancelled because power returned.
-    AlertShutdownCancelled,
+    /// A live shutdown sequence was cancelled; the reason selects the text.
+    AlertShutdownCancelled(CancelReason),
     /// Undo a partial graceful stop after a cancel.
     CancelShutdown,
     /// Re-enable the app workloads a cancel found scaled down.
@@ -507,6 +518,9 @@ pub struct Machine {
     on_battery_alerted: bool,
     low_battery_alerted: bool,
     comms_lost_alerted: bool,
+    /// Set by an explicit abort: the policy stays disarmed until the UPS
+    /// reports a positive `OL`, so a misfire cancel is not immediately redone.
+    trigger_suppressed: bool,
     sequence: Option<ShutdownSequence>,
 }
 
@@ -524,6 +538,7 @@ impl Machine {
             on_battery_alerted: false,
             low_battery_alerted: false,
             comms_lost_alerted: false,
+            trigger_suppressed: false,
             sequence: None,
         }
     }
@@ -551,7 +566,7 @@ impl Machine {
             // Disabling (or clearing the target) is an explicit stop: abort a
             // live sequence and restore what it changed, rather than freezing
             // a half-shutdown the runtime would never finish.
-            let actions = self.abort();
+            let actions = self.abort(CancelReason::Disabled);
             self.phase = Phase::Disabled;
             self.clear_outage_latches();
             return actions;
@@ -559,6 +574,8 @@ impl Machine {
         if !was_ready && self.sequence.is_none() {
             self.phase = Phase::Online;
         }
+        // A changed policy is explicit operator intent: re-arm the trigger.
+        self.trigger_suppressed = false;
         Vec::new()
     }
 
@@ -602,8 +619,9 @@ impl Machine {
                         }
                         self.phase = Phase::Online;
                         self.clear_outage_latches();
+                        self.trigger_suppressed = false;
                         actions.push(Action::CancelShutdown);
-                        actions.push(Action::AlertShutdownCancelled);
+                        actions.push(Action::AlertShutdownCancelled(CancelReason::PowerRestored));
                         self.sequence = None;
                         return actions;
                     }
@@ -644,6 +662,8 @@ impl Machine {
                 }
                 self.phase = Phase::Online;
                 self.clear_outage_latches();
+                // A positive `OL` re-arms the policy after an abort.
+                self.trigger_suppressed = false;
             }
             return actions;
         }
@@ -661,7 +681,7 @@ impl Machine {
             self.low_battery_alerted = true;
             actions.push(Action::AlertLowBattery);
         }
-        if self.trigger_reached(reading, now) {
+        if !self.trigger_suppressed && self.trigger_reached(reading, now) {
             self.phase = Phase::ShuttingDown;
             actions.push(Action::AlertShutdownInitiated);
             self.sequence = Some(ShutdownSequence::start(
@@ -679,10 +699,14 @@ impl Machine {
         actions
     }
 
-    /// Abort a live sequence (an admin disabled the client or pressed Cancel).
-    /// Returns the actions needed to undo its partial work, or empty when no
-    /// sequence is running. This never leaves a frozen half-shutdown.
-    pub fn abort(&mut self) -> Vec<Action> {
+    /// Abort a live sequence (an admin pressed Cancel, or the client was
+    /// disabled). Returns the actions needed to undo its partial work, or empty
+    /// when no sequence is running. This never leaves a frozen half-shutdown.
+    ///
+    /// The trigger is latched off until the UPS reports a positive `OL` again:
+    /// a cancel must not be undone one poll later while the battery is still
+    /// below the threshold.
+    pub fn abort(&mut self, reason: CancelReason) -> Vec<Action> {
         let Some(sequence) = self.sequence.take() else {
             return Vec::new();
         };
@@ -691,12 +715,13 @@ impl Machine {
             actions.push(Action::RestoreApps);
         }
         actions.push(Action::CancelShutdown);
-        actions.push(Action::AlertShutdownCancelled);
+        actions.push(Action::AlertShutdownCancelled(reason));
         self.phase = if self.settings.poll_ready() {
             Phase::Online
         } else {
             Phase::Disabled
         };
+        self.trigger_suppressed = true;
         self.clear_outage_latches();
         actions
     }
@@ -917,7 +942,8 @@ impl Runtime {
         status.configured = settings.poll_ready();
         status.ups_name = settings.ups_name.clone();
         status.phase = machine.phase().as_str().to_string();
-        status.shutting_down = machine.shutting_down();
+        // A persisted restore record from a previous process keeps this true.
+        status.shutting_down = machine.shutting_down() || self.has_pending_restore();
         actions
     }
 
@@ -925,13 +951,13 @@ impl Runtime {
     /// restore actions, empty when nothing was running.
     pub fn cancel(&self) -> Vec<Action> {
         let mut machine = self.machine.lock().unwrap();
-        let mut actions = machine.abort();
+        let mut actions = machine.abort(CancelReason::Manual);
         // A record from a previous process has no live machine: synthesize the
         // restore so a cancel still brings the workloads back.
         if actions.is_empty() && self.has_pending_restore() {
             actions.push(Action::RestoreApps);
             actions.push(Action::CancelShutdown);
-            actions.push(Action::AlertShutdownCancelled);
+            actions.push(Action::AlertShutdownCancelled(CancelReason::Manual));
         }
         let mut status = self.status.lock().unwrap();
         status.phase = machine.phase().as_str().to_string();
@@ -950,7 +976,13 @@ impl Runtime {
         let mut machine = self.machine.lock().unwrap();
         let actions = machine.tick(reading, vms_running, now);
         let phase = machine.phase().as_str().to_string();
-        let shutting_down = machine.shutting_down();
+        // Must agree with `Runtime::shutting_down()`: a live sequence or an
+        // outstanding persisted restore record both count, so the Cancel
+        // affordance does not vanish after the first tick post-restart.
+        let shutting_down = machine.shutting_down() || {
+            !self.stopped_vms.lock().unwrap().is_empty()
+                || !self.scaled_apps.lock().unwrap().is_empty()
+        };
         let mut status = self.status.lock().unwrap();
         status.phase = phase;
         status.shutting_down = shutting_down;
@@ -1004,6 +1036,33 @@ impl Runtime {
 
     pub fn remember_scaled_apps(&self, workloads: Vec<ScaledWorkload>) {
         *self.scaled_apps.lock().unwrap() = workloads;
+    }
+
+    /// Merge freshly-scaled workloads into the record without ever overwriting
+    /// a previously-recorded prior count or recording a zero. After a restart
+    /// mid-outage the apps are already at zero, so the new read yields no
+    /// positive counts and the earlier record must survive.
+    pub fn merge_scaled_apps(&self, workloads: Vec<ScaledWorkload>) {
+        let mut current = self.scaled_apps.lock().unwrap();
+        for workload in workloads {
+            if workload.replicas == 0 {
+                continue;
+            }
+            match current.iter_mut().find(|existing| {
+                existing.namespace == workload.namespace
+                    && existing.kind == workload.kind
+                    && existing.name == workload.name
+            }) {
+                Some(existing) => {
+                    // Keep the original prior count; never lower it to a later
+                    // (already-scaled-down) read.
+                    if existing.replicas == 0 {
+                        existing.replicas = workload.replicas;
+                    }
+                }
+                None => current.push(workload),
+            }
+        }
     }
 
     pub fn take_scaled_apps(&self) -> Vec<ScaledWorkload> {
@@ -1121,7 +1180,9 @@ mod tests {
         // Utility power returns during the graceful window.
         let actions = machine.tick(Some(&reading("OL", Some(40))), 1, 20);
         assert!(actions.contains(&Action::CancelShutdown));
-        assert!(actions.contains(&Action::AlertShutdownCancelled));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, Action::AlertShutdownCancelled(_))));
         // No app scale-down ran, so no restore is queued.
         assert!(!actions.contains(&Action::RestoreApps), "{actions:?}");
         assert_eq!(machine.phase(), Phase::Online);
@@ -1218,7 +1279,9 @@ mod tests {
         let actions = machine.tick(Some(&reading("OL", Some(50))), 0, 20);
         assert!(actions.contains(&Action::CancelShutdown), "{actions:?}");
         assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
-        assert!(actions.contains(&Action::AlertShutdownCancelled));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, Action::AlertShutdownCancelled(_))));
     }
 
     #[test]
@@ -1291,7 +1354,7 @@ mod tests {
         // apps (it would start a deliberately-zero app or shrink a scaled one).
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 1, 0);
-        let actions = machine.abort();
+        let actions = machine.abort(CancelReason::Manual);
         assert!(actions.contains(&Action::CancelShutdown));
         assert!(!actions.contains(&Action::RestoreApps), "{actions:?}");
         assert!(machine.sequence().is_none());
@@ -1300,7 +1363,7 @@ mod tests {
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 0, 0);
         machine.tick(Some(&reading("OB", Some(9))), 0, 1); // -> ScaleDownApps
-        let actions = machine.abort();
+        let actions = machine.abort(CancelReason::Manual);
         assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
     }
 
@@ -1318,7 +1381,9 @@ mod tests {
         let actions = machine.tick(Some(&reading("OL", Some(50))), 0, 4);
         assert!(actions.contains(&Action::CancelShutdown), "{actions:?}");
         assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
-        assert!(actions.contains(&Action::AlertShutdownCancelled));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, Action::AlertShutdownCancelled(_))));
     }
 
     #[test]
@@ -1404,6 +1469,80 @@ mod tests {
             .await
             .expect_err("a line break in the name must be refused");
         assert!(error.0.contains("control"), "{error}");
+    }
+
+    #[test]
+    fn a_manual_cancel_suppresses_the_trigger_until_power_returns() {
+        let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
+        machine.tick(Some(&reading("OB", Some(10))), 0, 0);
+        assert!(machine.sequence().is_some());
+        let actions = machine.abort(CancelReason::Manual);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, Action::AlertShutdownCancelled(CancelReason::Manual))));
+        // Still on battery below the floor: the next poll must NOT restart the
+        // shutdown, or a cancel would buy a single poll.
+        let next = machine.tick(Some(&reading("OB", Some(10))), 0, 15);
+        assert!(!next.contains(&Action::AlertShutdownInitiated), "{next:?}");
+        assert!(machine.sequence().is_none());
+        // Utility power returns: the policy re-arms...
+        machine.tick(Some(&reading("OL", Some(60))), 0, 30);
+        // ...so a fresh outage below the floor triggers again.
+        let retrigger = machine.tick(Some(&reading("OB", Some(10))), 0, 45);
+        assert!(
+            retrigger.contains(&Action::AlertShutdownInitiated),
+            "{retrigger:?}"
+        );
+    }
+
+    #[test]
+    fn a_merge_never_overwrites_a_recorded_prior_count_with_zero() {
+        let runtime = Runtime::new(settings(ShutdownTrigger::BatteryPercent));
+        runtime.remember_scaled_apps(vec![ScaledWorkload {
+            namespace: "ns".into(),
+            kind: "deployment".into(),
+            name: "photos".into(),
+            replicas: 3,
+        }]);
+        // A restart re-run reads zero (already scaled) and must not erase 3.
+        runtime.merge_scaled_apps(vec![ScaledWorkload {
+            namespace: "ns".into(),
+            kind: "deployment".into(),
+            name: "photos".into(),
+            replicas: 0,
+        }]);
+        // A brand-new workload is added.
+        runtime.merge_scaled_apps(vec![ScaledWorkload {
+            namespace: "ns".into(),
+            kind: "statefulset".into(),
+            name: "db".into(),
+            replicas: 2,
+        }]);
+        let apps = runtime.take_scaled_apps();
+        assert_eq!(apps.len(), 2);
+        let photos = apps.iter().find(|a| a.name == "photos").unwrap();
+        assert_eq!(photos.replicas, 3, "the prior count must survive");
+        assert_eq!(apps.iter().find(|a| a.name == "db").unwrap().replicas, 2);
+    }
+
+    #[test]
+    fn shutting_down_stays_visible_after_a_tick_with_a_persisted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ups-shutdown.json");
+        let runtime = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        runtime.remember_stopped_vms(vec!["vm-a".into()]);
+        runtime.persist_record("graceful-vms");
+        let restarted = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        // The first tick must not hide an outstanding restore record.
+        restarted.tick(Some(&reading("OL", Some(90))), 0, 10);
+        assert!(restarted.shutting_down());
+        assert!(restarted.status().shutting_down);
     }
 
     #[test]

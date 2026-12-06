@@ -45,7 +45,10 @@ sidecar and no new privileged pod.
    so no path leaves a frozen half-shutdown. The exact set of stopped VMs and
    scaled app workloads (with their prior replica counts) is persisted to
    `/var/lib/naslos/ups-shutdown.json` (`UPS_SHUTDOWN_RECORD` overrides), so a
-   restart mid-outage can still restore precisely those workloads.
+   restart mid-outage can still restore precisely those workloads. After an
+   explicit cancel or disable, the shutdown policy is **disarmed until the UPS
+   reports line power (`OL`) again**, so a cancel is not undone one poll later
+   while the battery is still below the threshold; a policy change re-arms it.
 
 ## Configuration
 

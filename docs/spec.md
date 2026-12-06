@@ -3548,7 +3548,10 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   cancel and restore precisely those workloads. Only a positive `OL` (with no
   `OB`) counts as power restored. An admin MUST be able to abort a live sequence (`POST
   /api/system/ups/cancel`, admin + audited) and disabling the client MUST abort
-  it too, so no path leaves a frozen half-shutdown. Ordinary outage recovery
+  it too, so no path leaves a frozen half-shutdown. After an explicit cancel or
+  disable the policy MUST stay disarmed until the UPS reports a positive `OL`
+  again (a changed policy re-arms it), so a cancel is not undone on the next
+  poll while the battery is still below the threshold. Ordinary outage recovery
   (no shutdown triggered) MUST NOT claim a cancellation. A failed Talos
   power-off MUST be retried with backoff and alerted, not latched. *(tests:
   `seconds_on_battery_trigger_uses_elapsed_time`,
@@ -3557,6 +3560,9 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   `all_vms_stopping_early_skips_the_force_stop`,
   `a_cancel_after_the_app_scale_down_restores_the_apps`,
   `a_talos_stage_cancel_is_still_possible`,
+  `a_manual_cancel_suppresses_the_trigger_until_power_returns`,
+  `shutting_down_stays_visible_after_a_tick_with_a_persisted_record`,
+  `a_merge_never_overwrites_a_recorded_prior_count_with_zero`,
   `an_explicit_abort_restores_apps_only_when_scale_down_ran`,
   `an_ambiguous_status_does_not_cancel_a_shutdown`,
   `a_failed_talos_power_off_retries_and_stays_cancellable`,
