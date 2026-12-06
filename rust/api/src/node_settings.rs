@@ -471,15 +471,34 @@ impl Store {
 
     /// Replace the DR section, leaving Buddy untouched. Trims and normalizes
     /// the target lists so a reordered save is not a semantic change.
-    pub fn update_dr(&self, mut dr: DrSettings) -> Result<(), String> {
+    /// Apply the client-writable schedule/target fields of `update` onto the
+    /// current section **inside the lock**, leaving run state (`lastRun`,
+    /// `nextRun`, `lastResult`, ...) and the escrow acknowledgements alone. A
+    /// caller's stale snapshot therefore cannot revert a concurrent
+    /// `record_dr_run`/`set_dr_acknowledged`. When the cadence or run-at
+    /// changes, `nextRun` is recomputed so a new schedule takes effect at once.
+    pub fn update_dr(&self, update: DrSettings) -> Result<(), String> {
         self.require_loaded()?;
-        dr.run_at = dr.run_at.trim().to_string();
-        dr.cloud_destinations = normalize_list(&dr.cloud_destinations);
-        dr.buddy_receivers = normalize_list(&dr.buddy_receivers);
+        let run_at = update.run_at.trim().to_string();
+        let cloud_destinations = normalize_list(&update.cloud_destinations);
+        let buddy_receivers = normalize_list(&update.buddy_receivers);
         let mut current = self.inner.lock().unwrap();
         let mut candidate = current.clone();
         candidate.version = SCHEMA_VERSION;
-        candidate.dr = dr;
+        let schedule_changed =
+            candidate.dr.cadence != update.cadence || candidate.dr.run_at != run_at;
+        candidate.dr.enabled = update.enabled;
+        candidate.dr.cloud_destinations = cloud_destinations;
+        candidate.dr.buddy_receivers = buddy_receivers;
+        candidate.dr.cadence = update.cadence;
+        candidate.dr.run_at = run_at;
+        candidate.dr.keep = update.keep;
+        if schedule_changed {
+            // A recorded run's slot may no longer match the new cadence; clear
+            // it so the next tick recomputes from `is_due` rather than waiting
+            // for a stale (possibly week-away) slot.
+            candidate.dr.next_run = None;
+        }
         self.save_locked(&candidate)?;
         *current = candidate;
         Ok(())
@@ -971,6 +990,58 @@ mod tests {
         store.set_dr_acknowledged("buddy-kek", false).unwrap();
         assert!(!store.dr().acknowledged.contains_key("buddy-kek"));
         assert_eq!(store.generation(), before);
+    }
+
+    #[test]
+    fn updating_the_dr_schedule_merges_fields_and_recomputes_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        store
+            .update_dr(DrSettings {
+                enabled: true,
+                cloud_destinations: vec!["d1".into()],
+                cadence: crate::schedule::Cadence::Daily,
+                run_at: "03:30".into(),
+                keep: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        // A run records state the update must not revert.
+        let at = chrono::Utc::now();
+        store
+            .record_dr_run(
+                at,
+                BTreeMap::from([("cloud:d1".to_string(), "ok".to_string())]),
+                "",
+                at + chrono::Duration::days(1),
+            )
+            .unwrap();
+        store.set_dr_acknowledged("buddy-kek", true).unwrap();
+        let recorded_next = store.dr().next_run;
+
+        // The client sends a stale snapshot (its next_run is old/empty) with a
+        // changed cadence. The merge must keep the run state, update the
+        // schedule, and clear next_run so the new schedule takes effect.
+        let mut update = store.dr();
+        update.cadence = crate::schedule::Cadence::Hourly;
+        update.run_at = String::new();
+        update.next_run = None; // stale
+        update.last_result = String::new(); // stale, must be ignored
+        store.update_dr(update).unwrap();
+
+        let dr = store.dr();
+        assert_eq!(dr.cadence, crate::schedule::Cadence::Hourly);
+        assert_eq!(dr.last_run, Some(at), "run state survives the update");
+        assert_eq!(dr.last_result, "ok", "run result survives the update");
+        assert_eq!(
+            dr.next_run, None,
+            "a schedule change clears the stale next-run slot"
+        );
+        assert_eq!(recorded_next, Some(at + chrono::Duration::days(1)));
+        assert!(
+            dr.acknowledged.contains_key("buddy-kek"),
+            "acknowledgements survive the update"
+        );
     }
 
     #[test]

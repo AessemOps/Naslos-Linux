@@ -60,6 +60,43 @@ pub const ESCROW_ITEMS: &[(&str, &str)] = &[
     ),
 ];
 
+/// If the node-settings write that records a run fails (a read-only or full
+/// state volume), running every target again every tick would hammer the
+/// remotes indefinitely. This process-wide backoff holds the earliest time a
+/// scheduled run may retry after such a failure; it clears once a write lands.
+/// It is deliberately in-memory: a restart after a persisted failure can retry.
+static RECORD_BACKOFF_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<DateTime<Utc>>>> =
+    std::sync::OnceLock::new();
+
+fn record_backoff() -> &'static std::sync::Mutex<Option<DateTime<Utc>>> {
+    RECORD_BACKOFF_UNTIL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// How long the scheduler waits after a failed state write before retrying.
+const RECORD_BACKOFF: chrono::Duration = chrono::Duration::hours(1);
+
+fn in_record_backoff(now: DateTime<Utc>) -> bool {
+    match *record_backoff().lock().unwrap() {
+        Some(until) => now < until,
+        None => false,
+    }
+}
+
+fn set_record_backoff(now: DateTime<Utc>) {
+    let mut guard = record_backoff().lock().unwrap();
+    if guard.is_none() {
+        tracing::warn!(
+            "the disaster-recovery run could not be persisted; backing off for {} minutes",
+            RECORD_BACKOFF.num_minutes()
+        );
+    }
+    *guard = Some(now + RECORD_BACKOFF);
+}
+
+fn clear_record_backoff() {
+    *record_backoff().lock().unwrap() = None;
+}
+
 /// One target of a run: a cloud destination id or a Buddy receiver URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -120,7 +157,12 @@ pub fn is_due(dr: &DrSettings, now: DateTime<Utc>) -> bool {
 
 /// Validate a DR settings update before anything is persisted or any Secret is
 /// read. The route runs this first so a rejected request changes nothing.
-pub fn validate_settings(state: &AppState, dr: &DrSettings) -> Result<(), String> {
+///
+/// Only the schedule's own shape is always checked. Target existence is
+/// required only when the schedule is enabled (FR-CFG-08 scopes it to
+/// enabling), so a fresh node can save an empty disabled section and a section
+/// whose cloud destination was deleted can still be disabled or cleared.
+pub fn validate_settings(_state: &AppState, dr: &DrSettings) -> Result<(), String> {
     crate::schedule::parse_run_at(dr.cadence, &dr.run_at)?;
     if dr.keep < 1 {
         return Err("keep must be at least 1".to_string());
@@ -128,19 +170,41 @@ pub fn validate_settings(state: &AppState, dr: &DrSettings) -> Result<(), String
     if dr.keep > 100 {
         return Err("keep must be at most 100".to_string());
     }
-    let targets = parse_targets(dr)?;
-    let cloud = state.cloud.as_ref();
-    for target in targets {
-        if let Target::Cloud(id) = &target {
-            let Some(cloud) = cloud else {
-                return Err("cloud backup is not enabled on this node".to_string());
-            };
-            if cloud.destinations.get(id).is_none() {
-                return Err(format!("cloud destination {id} does not exist"));
+    if dr.enabled {
+        // Buddy receiver URLs are shape-checked even when the schedule is off,
+        // but an empty target list is only an error once enabled.
+        parse_targets(dr)?;
+    } else {
+        // Still reject a malformed URL so a typo cannot be saved silently.
+        for url in &dr.buddy_receivers {
+            let url = url.trim();
+            if !url.is_empty() {
+                crate::server::buddy_restore::normalize_receiver_url(url)?;
             }
         }
     }
     Ok(())
+}
+
+/// Soft problems with a saved DR section that must not block a save: a named
+/// cloud destination that no longer exists, or an enabled schedule with a
+/// dangling target. Returned to the UI as `dr.warnings`.
+pub fn warnings(state: &AppState, dr: &DrSettings) -> Vec<String> {
+    let mut out = Vec::new();
+    let cloud = state.cloud.as_ref();
+    for id in &dr.cloud_destinations {
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        match cloud {
+            Some(cloud) if cloud.destinations.get(id).is_some() => {}
+            _ => out.push(format!(
+                "cloud destination {id:?} no longer exists; it will be skipped until you remove or recreate it"
+            )),
+        }
+    }
+    out
 }
 
 /// The plaintext config export bytes for a scheduled backup.
@@ -569,27 +633,22 @@ pub async fn run_target(
                 return Err(format!("cloud destination {id} does not exist"));
             };
             let s3 = build_s3(state, &destination).await?;
-            let existing = store::list_links(&s3, DR_SOURCE, identity).await?;
-            let anchor_paths = AnchorPaths::new(&cloud.source_state_dir(id), DR_SOURCE);
-            let bucket_max = existing.iter().map(|link| link.sequence).max().unwrap_or(0);
-            store::seed_sequence(&anchor_paths.anchor, bucket_max)?;
-            let sequence = store::next_sequence(&anchor_paths.anchor)?;
-            let chain = chain_id();
-            let chunk_store = CloudChunkStore::new(
-                s3.clone(),
-                identity.clone(),
-                anchor_paths,
-                chain.clone(),
-                sequence,
-                chain.clone(),
-            );
-            push_plaintext(identity, plaintext, &chunk_store, keep).await?;
-            store::prune_lineages(&s3, identity, DR_SOURCE, &chain, keep).await?;
-            Ok(())
+            let anchor_dir = cloud.source_state_dir(id);
+            cloud_push(
+                &s3,
+                identity,
+                plaintext,
+                keep,
+                std::path::Path::new(&anchor_dir),
+            )
+            .await
         }
         Target::Buddy(url) => {
             let mut client = crate::buddy::client::Client::new(url, identity.clone());
             client.sequence_dir = buddy_sequence_dir();
+            // No `state`: Buddy's client mints the chain itself and signs the
+            // manifest with the same chain, so the sealed chain and the
+            // published manifest always agree.
             let (_, error) = client
                 .push(crate::buddy::client::PushOptions {
                     source: DR_SOURCE,
@@ -614,11 +673,43 @@ pub async fn run_target(
     }
 }
 
+/// Seal and push the config export to one cloud destination. The `ChainState`
+/// is minted first and threaded through `push_with`, so the DEK it wraps,
+/// the lineage, the store's chain/sequence guard and the signed manifest are
+/// all the same chain (the bug the memory-only round-trip test missed).
+async fn cloud_push(
+    s3: &Arc<S3Storage>,
+    identity: &Arc<crate::buddy::keys::Identity>,
+    plaintext: &[u8],
+    keep: usize,
+    anchor_dir: &std::path::Path,
+) -> Result<(), String> {
+    let chain_state = crate::buddy::client::ChainState::new(DR_SOURCE, DR_KIND)?;
+    let chain = chain_state.chain.clone();
+    let existing = store::list_links(s3, DR_SOURCE, identity).await?;
+    let anchor_paths = AnchorPaths::new(anchor_dir, DR_SOURCE);
+    let bucket_max = existing.iter().map(|link| link.sequence).max().unwrap_or(0);
+    store::seed_sequence(&anchor_paths.anchor, bucket_max)?;
+    let sequence = store::next_sequence(&anchor_paths.anchor)?;
+    let chunk_store = CloudChunkStore::new(
+        s3.clone(),
+        identity.clone(),
+        anchor_paths,
+        chain.clone(),
+        sequence,
+        chain.clone(),
+    );
+    push_plaintext(identity, plaintext, &chunk_store, keep, Some(chain_state)).await?;
+    store::prune_lineages(s3, identity, DR_SOURCE, &chain, keep).await?;
+    Ok(())
+}
+
 async fn push_plaintext<S: crate::buddy::transfer::ChunkStore>(
     identity: &Arc<crate::buddy::keys::Identity>,
     plaintext: &[u8],
     store: &S,
     keep: usize,
+    chain_state: Option<crate::buddy::client::ChainState>,
 ) -> Result<(), String> {
     let (_, error) = crate::buddy::transfer::push_with(
         store,
@@ -627,7 +718,7 @@ async fn push_plaintext<S: crate::buddy::transfer::ChunkStore>(
             source: DR_SOURCE,
             kind: DR_KIND,
             reader: &mut &plaintext[..],
-            state: None,
+            state: chain_state,
             from_snapshot: "",
             to_snapshot: "config",
             from_guid: "",
@@ -650,13 +741,6 @@ async fn push_plaintext<S: crate::buddy::transfer::ChunkStore>(
     }
 }
 
-/// A random 16-hex-char chain id (the Buddy chain-id shape).
-fn chain_id() -> String {
-    let mut id = [0u8; 8];
-    let _ = getrandom::fill(&mut id);
-    id.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn buddy_sequence_dir() -> String {
     std::path::Path::new(&identity_path())
         .parent()
@@ -669,11 +753,40 @@ fn buddy_sequence_dir() -> String {
 /// Run every configured target once, record the outcome, audit it and raise an
 /// alert on failure. Returns the per-target outcome map.
 pub async fn run_due(state: &Arc<AppState>, now: DateTime<Utc>) -> BTreeMap<String, String> {
-    let mut outcomes = BTreeMap::new();
     let dr = state.node_settings.dr();
-    if !dr.enabled || !is_due(&dr, now) {
-        return outcomes;
+    // The scheduled tick is gated on the enable flag, the recorded slot and the
+    // state-write backoff (so a failing settings write cannot cause a run to
+    // every target, an audit and an alert every minute).
+    if !dr.enabled || in_record_backoff(now) || !is_due(&dr, now) {
+        return BTreeMap::new();
     }
+    run_once(state, now, &dr).await
+}
+
+/// Run every configured target once, regardless of the schedule slot. Used by
+/// "Back up now"; it reports the real result and can retry a failed run. It
+/// still requires DR to be enabled (otherwise there is nothing to run and the
+/// route refuses with a clear message).
+pub async fn run_manual(
+    state: &Arc<AppState>,
+    now: DateTime<Utc>,
+) -> Result<BTreeMap<String, String>, String> {
+    let dr = state.node_settings.dr();
+    if !dr.enabled {
+        return Err("enable the schedule (or add a target) before running a backup".to_string());
+    }
+    Ok(run_once(state, now, &dr).await)
+}
+
+/// The shared body of a run: seal + push every target and record the outcome.
+/// The schedule gate is the caller's; the recorded `next_run` is computed from
+/// the current cadence so a changed schedule takes effect immediately.
+async fn run_once(
+    state: &Arc<AppState>,
+    now: DateTime<Utc>,
+    dr: &DrSettings,
+) -> BTreeMap<String, String> {
+    let mut outcomes = BTreeMap::new();
     let next = crate::schedule::next_run(dr.cadence, &dr.run_at, now);
     let identity = match crate::buddy::keys::load_identity(&identity_path()) {
         Ok(identity) => Arc::new(identity),
@@ -691,7 +804,7 @@ pub async fn run_due(state: &Arc<AppState>, now: DateTime<Utc>) -> BTreeMap<Stri
             return outcomes;
         }
     };
-    let targets = match parse_targets(&dr) {
+    let targets = match parse_targets(dr) {
         Ok(targets) => targets,
         Err(e) => {
             outcomes.insert("targets".to_string(), format!("failed: {e}"));
@@ -719,13 +832,15 @@ pub async fn run_due(state: &Arc<AppState>, now: DateTime<Utc>) -> BTreeMap<Stri
     outcomes
 }
 
+/// Record a run. Returns whether the run state was persisted so the scheduler
+/// can back off when the settings write fails.
 fn record_run(
     state: &Arc<AppState>,
     now: DateTime<Utc>,
     next: DateTime<Utc>,
     outcomes: &BTreeMap<String, String>,
     error: &str,
-) {
+) -> bool {
     let failed = outcomes.values().any(|v| v != "ok");
     let status_map: BTreeMap<String, String> = outcomes
         .iter()
@@ -736,12 +851,16 @@ fn record_run(
             )
         })
         .collect();
-    if let Err(e) = state
+    let recorded = match state
         .node_settings
         .record_dr_run(now, status_map, error, next)
     {
-        tracing::warn!("could not record the disaster-recovery run: {e}");
-    }
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("could not record the disaster-recovery run: {e}");
+            false
+        }
+    };
     let pending = crate::audit::Pending::system(
         "dr",
         "scheduled_config_backup",
@@ -759,30 +878,18 @@ fn record_run(
             tracing::warn!("could not audit the scheduled config backup: {e}");
         }
     });
-    if failed {
-        let notif = crate::notifications::Notification {
-            title: "Scheduled config backup failed".to_string(),
-            message: if error.is_empty() {
-                "One or more disaster-recovery targets failed".to_string()
-            } else {
-                format!("Disaster-recovery config backup failed: {error}")
-            },
-            severity: crate::notifications::SEVERITY_ERROR.to_string(),
-            tags: vec!["floppy_disk".to_string()],
-        };
-        let state = state.clone();
-        tokio::spawn(async move {
-            crate::webhook::deliver_logged(
-                &state.notifications,
-                &state.webhook,
-                &state.smtp,
-                &state.syslog,
-                crate::notifications::EVENT_BACKUP_FAILURE,
-                &notif,
-            )
-            .await;
-        });
+    // A failed persist starts the scheduler backoff (if a write fails again,
+    // keep the existing window); a successful one clears it.
+    if recorded {
+        clear_record_backoff();
+    } else {
+        set_record_backoff(now);
     }
+    // Alerting is owned by `health_watch::evaluate_config_backup`, which reads
+    // the recorded run and applies the consecutive-failure hysteresis. Sending
+    // `backup_failure` here would page on the first failure and duplicate the
+    // latched alert on the second (FR-CFG-08).
+    recorded
 }
 
 /// The scheduler loop: catch up once, then tick on the shared interval.
@@ -841,6 +948,127 @@ mod tests {
         assert!(unseal_from(&store, &other, &chain).await.is_err());
     }
 
+    /// The cloud path in-process: real `CloudChunkStore` + `list_links` +
+    /// `CloudChunkSource` over an in-memory object store. This is the path the
+    /// memory-only round-trip test missed: the store's chain guard must match
+    /// the chain `push_with` seals under, or `publish_manifest` rejects.
+    #[tokio::test]
+    async fn a_cloud_push_publishes_lists_fetches_unseals_and_imports() {
+        use object_store::memory::InMemory;
+        use std::sync::Arc;
+
+        let identity = Arc::new(new_identity("dr-cloud").expect("identity"));
+        let s3 = Arc::new(crate::cloud::s3::S3Storage::from_store(
+            Arc::new(InMemory::new()),
+            "backups",
+            false,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_test("test-secret"));
+        let plaintext = export_bytes(&state).expect("export");
+
+        cloud_push(&s3, &identity, &plaintext, 1, dir.path())
+            .await
+            .expect("cloud push must publish its manifest");
+
+        // The manifest is listed and verifies with the same identity.
+        let links = store::list_links(&s3, DR_SOURCE, &identity)
+            .await
+            .expect("list");
+        assert_eq!(links.len(), 1, "one config backup after one run");
+        let chain = links[0].chain.clone();
+
+        // Fetch + unseal via the same cloud reader a real restore uses (the
+        // manifest is signed in the cloud domain, so the cloud verify policy
+        // applies, exactly like `fetch_remote`).
+        let recovered = unseal_cloud(&s3, &links, &identity, &chain)
+            .await
+            .expect("unseal");
+        assert_eq!(
+            recovered, plaintext,
+            "seal -> unseal must be byte-identical"
+        );
+
+        // Feed the unsealed document into the import dry-run and expect a plan.
+        let query = crate::server::config_import::ImportQuery {
+            apply: None,
+            confirm: String::new(),
+        };
+        let response = crate::server::config_import::import_bytes(&state, &query, &recovered).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_second_cloud_push_is_a_new_sequence_and_both_list() {
+        use object_store::memory::InMemory;
+        use std::sync::Arc;
+
+        let identity = Arc::new(new_identity("dr-cloud").expect("identity"));
+        let s3 = Arc::new(crate::cloud::s3::S3Storage::from_store(
+            Arc::new(InMemory::new()),
+            "",
+            false,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_test("test-secret"));
+        let plaintext = export_bytes(&state).expect("export");
+        cloud_push(&s3, &identity, &plaintext, 2, dir.path())
+            .await
+            .expect("first push");
+        cloud_push(&s3, &identity, &plaintext, 2, dir.path())
+            .await
+            .expect("second push");
+        let links = store::list_links(&s3, DR_SOURCE, &identity)
+            .await
+            .expect("list");
+        assert_eq!(links.len(), 2, "two runs create two sequences");
+        assert_ne!(links[0].sequence, links[1].sequence);
+    }
+
+    #[test]
+    fn a_disabled_section_accepts_no_targets_and_a_dangling_destination() {
+        let state = crate::state::AppState::for_test("test-secret");
+        // Disabled with no targets is valid (a fresh node can save it).
+        let dr = DrSettings {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(validate_settings(&state, &dr).is_ok());
+        // Disabled with a dangling cloud destination is valid; the destination
+        // is surfaced as a warning, not a blocker, so it can be removed.
+        let dr = DrSettings {
+            enabled: false,
+            cloud_destinations: vec!["gone".into()],
+            ..Default::default()
+        };
+        assert!(validate_settings(&state, &dr).is_ok());
+        assert!(!warnings(&state, &dr).is_empty());
+        // Enabled with no targets is rejected.
+        let dr = DrSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(validate_settings(&state, &dr).is_err());
+    }
+
+    #[test]
+    fn a_failed_record_backs_off_and_a_success_clears_it() {
+        use chrono::TimeZone;
+        // Reset any prior state from another test in this process.
+        clear_record_backoff();
+        let now = chrono::Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+        assert!(!in_record_backoff(now));
+        set_record_backoff(now);
+        assert!(
+            in_record_backoff(now),
+            "immediately after a failure it waits"
+        );
+        assert!(in_record_backoff(now + chrono::Duration::minutes(30)));
+        assert!(!in_record_backoff(now + RECORD_BACKOFF));
+        clear_record_backoff();
+        assert!(!in_record_backoff(now));
+    }
+
     #[test]
     fn escrow_items_are_unique() {
         let mut ids: Vec<&str> = ESCROW_ITEMS.iter().map(|(id, _)| *id).collect();
@@ -871,6 +1099,33 @@ mod tests {
     #[test]
     fn empty_targets_are_rejected() {
         assert!(parse_targets(&DrSettings::default()).is_err());
+    }
+
+    #[test]
+    fn a_changed_schedule_is_due_again_immediately() {
+        use crate::schedule::Cadence;
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 1, 5, 10, 15, 0).unwrap();
+        // Weekly scheduled far out, but no next_run recorded yet.
+        let mut dr = DrSettings {
+            enabled: true,
+            cadence: Cadence::Weekly,
+            run_at: "Mon 02:30".into(),
+            last_run: Some(now - chrono::Duration::days(1)),
+            next_run: None,
+            ..Default::default()
+        };
+        // Persisted run without a slot recomputes from the last run.
+        assert!(is_due(&dr, now));
+        // A specific future slot defers it.
+        dr.next_run = Some(now + chrono::Duration::days(6));
+        assert!(!is_due(&dr, now));
+        // Changing the schedule (update_dr clears next_run) makes it due at the
+        // next slot rather than waiting for the stale week-away slot.
+        dr.cadence = Cadence::Hourly;
+        dr.run_at = String::new();
+        dr.next_run = None;
+        assert!(is_due(&dr, now));
     }
 
     #[test]

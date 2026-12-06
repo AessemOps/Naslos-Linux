@@ -35,6 +35,9 @@ The schedule and targets are stored in the API-owned node settings
 (`dr` section, schema v2). Enabling validates the cadence, the `keep` range
 (1..=100), at least one target and every named cloud destination **before**
 anything is persisted or any Secret is read, so a rejected save changes nothing.
+A disabled section saves with no targets, and a destination that was deleted is
+kept as a warning (so you can disable the schedule or clear the stale id) rather
+than blocking the save.
 
 Each run:
 
@@ -47,13 +50,19 @@ Each run:
 4. keeps `keep` copies per target by whole lineages;
 5. records the last run status and per-target outcome, and **audits** the run.
 
-A failed run raises the existing `backup_failure` alert event only after a
-consecutive-failure hysteresis threshold (two runs by default), re-arming on the
-next success, so one transient receiver outage does not page the operator.
+Only the health watcher raises the existing `backup_failure` alert event, and
+only after a consecutive-failure hysteresis threshold (two runs by default),
+re-arming on the next success, so one transient receiver outage does not page the
+operator and there is no duplicate alert. If the run-state write itself fails
+(a read-only or full settings volume), the scheduler backs off instead of
+re-running every target each tick.
 
-"Back up now" runs every target immediately. **Restore** lists the remote
-backups, unseals the one you pick, and feeds it into the same config import
-dry-run / apply flow the JSON upload uses — so you can preview before applying.
+"Back up now" runs every target immediately, regardless of the schedule slot
+(a disabled schedule is refused with a clear message), and reports the real
+per-target result so you can retry a failure at once. **Restore** lists the
+remote backups, unseals the one you pick, and feeds it into the same config
+import dry-run / apply flow the JSON upload uses — so you can preview before
+applying. A restore that only applied part of the plan is reported as such.
 
 ## Recovery runbook (end to end)
 

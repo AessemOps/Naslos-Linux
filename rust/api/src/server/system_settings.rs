@@ -125,6 +125,7 @@ fn settings_document(state: &AppState) -> serde_json::Value {
             "lastTargets": dr.last_targets,
             "nextRun": dr.next_run,
             "escrow": escrow,
+            "warnings": crate::dr::warnings(state, &dr),
         }
     })
 }
@@ -213,22 +214,40 @@ pub async fn dr_backup_now(State(state): State<Arc<AppState>>) -> Response {
             serde_json::json!({ "error": e }),
         );
     }
-    let dr = state.node_settings.dr();
-    if let Err(e) = crate::dr::validate_settings(&state, &dr) {
-        return json(StatusCode::CONFLICT, serde_json::json!({ "error": e }));
-    }
     let now = chrono::Utc::now();
-    let outcomes = crate::dr::run_due(&state, now).await;
+    // Manual runs bypass the schedule slot; a disabled schedule is a clear 409.
+    let outcomes = match crate::dr::run_manual(&state, now).await {
+        Ok(outcomes) => outcomes,
+        Err(e) => return json(StatusCode::CONFLICT, serde_json::json!({ "error": e })),
+    };
     let failed = outcomes.values().any(|v| v != "ok");
     let status = if failed {
         StatusCode::BAD_GATEWAY
     } else {
         StatusCode::OK
     };
+    let failing: Vec<&String> = outcomes
+        .iter()
+        .filter(|(_, v)| *v != "ok")
+        .map(|(k, _)| k)
+        .collect();
+    let error = if failed {
+        format!(
+            "failed targets: {}",
+            failing
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        String::new()
+    };
     json(
         status,
         serde_json::json!({
             "result": if failed { "failed" } else { "ok" },
+            "error": error,
             "targets": outcomes,
             "settings": settings_document(&state)["dr"],
         }),

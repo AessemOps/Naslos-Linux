@@ -1061,6 +1061,7 @@ mod tests {
 
         // An unknown escrow item is rejected.
         let response = app
+            .clone()
             .oneshot(json_put(
                 "/api/system/dr/ack",
                 r#"{"item":"not-a-real-item","acknowledged":true}"#,
@@ -1068,6 +1069,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A disabled section with no targets saves fine (fresh node).
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"dr":{"enabled":false,"cloudDestinations":[],"buddyReceivers":[],"cadence":"daily","runAt":"03:30","keep":4}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // "Back up now" while disabled is a clear 409, not a silent success.
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::POST,
+                "/api/system/dr/backup",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("enable"));
+
+        // A dangling cloud destination is a warning, not a save blocker; the
+        // disabled section still saves so the operator can clear it.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"dr":{"enabled":false,"cloudDestinations":["gone"],"buddyReceivers":[],"cadence":"daily","runAt":"03:30","keep":4}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !value["dr"]["warnings"].as_array().unwrap().is_empty(),
+            "a dangling destination must surface as a warning"
+        );
     }
 
     #[tokio::test]

@@ -612,6 +612,49 @@ mod tests {
     }
 
     #[test]
+    fn config_backup_alerts_only_after_the_threshold_and_rearms_on_success() {
+        use chrono::TimeZone;
+        let run = |h| chrono::Utc.with_ymd_and_hms(2026, 1, 5, h, 0, 0).unwrap();
+        let mut state = ConfigBackupFired::default();
+
+        // First failure: record, but do not alert (below the 2 threshold).
+        let step = config_backup_step(true, Some(run(1)), &state, 2);
+        assert!(!step.alert, "the first failure must not alert");
+        assert_eq!(step.next.failures, 1);
+        assert!(!step.next.latched);
+        state = step.next;
+
+        // Re-evaluating the same run is a no-op even if it is a failure.
+        let step = config_backup_step(true, Some(run(1)), &state, 2);
+        assert!(!step.alert);
+        assert_eq!(step.next, state);
+        state = step.next;
+
+        // Second consecutive failure crosses the threshold: alert once.
+        let step = config_backup_step(true, Some(run(2)), &state, 2);
+        assert!(step.alert, "the second consecutive failure alerts");
+        assert!(step.next.latched);
+        state = step.next;
+
+        // A third failure stays latched: no duplicate.
+        let step = config_backup_step(true, Some(run(3)), &state, 2);
+        assert!(!step.alert, "a latched failure does not re-alert");
+        state = step.next;
+
+        // A success re-arms.
+        let step = config_backup_step(false, Some(run(4)), &state, 2);
+        assert!(!step.alert);
+        assert_eq!(step.next.failures, 0);
+        assert!(!step.next.latched);
+        state = step.next;
+
+        // A failure after re-arming counts again from zero.
+        let step = config_backup_step(true, Some(run(5)), &state, 2);
+        assert!(!step.alert);
+        assert_eq!(step.next.failures, 1);
+    }
+
+    #[test]
     fn capacity_alerts_once_at_the_highest_crossed_threshold() {
         let limits = [80, 90, 95];
         // Below every threshold: nothing.

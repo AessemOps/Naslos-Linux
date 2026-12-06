@@ -3273,11 +3273,18 @@ follow-up.
   written only through the admin-only, audited `PUT /api/system/settings`.
   Enabling the schedule MUST validate the cadence, the `keep` count (1..=100),
   at least one target and every named cloud destination **before** persisting
-  anything or reading a Secret, so a rejected request changes nothing. The
+  anything or reading a Secret, so a rejected request changes nothing; a
+  disabled section MUST save with no targets and MUST accept a destination that
+  was deleted (surfaced as a warning, not a save blocker, so it can be cleared).
+  A manual "Back up now" MUST run every target regardless of the schedule slot
+  (a disabled schedule is a clear `409`), reporting the real per-target result
+  so a failed run can be retried. A scheduled run whose run-state write fails
+  MUST back off rather than re-running every target on the next tick. The
   run MUST retain `keep` copies per target by whole lineages, record the last
-  run status and per-target outcome, and audit every run. A failed run MUST
-  raise the existing `backup_failure` alert event only after a consecutive-
-  failure hysteresis threshold, re-arming on the next success. A restore path
+  run status and per-target outcome, and audit every run. Only the health
+  watcher raises the existing `backup_failure` alert event, and only after a
+  consecutive-failure hysteresis threshold, re-arming on the next success; the
+  scheduler MUST NOT send a duplicate alert. A restore path
   MUST list the remote config backups, fetch and unseal one with the node
   identity/KEK, and feed it into the existing config import dry-run/apply flow
   (`POST /api/system/dr/restore`; apply requires `confirm: "apply"`). The
@@ -3292,6 +3299,13 @@ follow-up.
   `dr::tests::schedule_due_computation_is_strictly_in_the_future`,
   `node_settings::tests::a_v1_document_migrates_to_v2_with_an_empty_dr_section`,
   `node_settings::tests::dr_writes_persist_and_do_not_touch_the_buddy_generation`,
+  `node_settings::tests::updating_the_dr_schedule_merges_fields_and_recomputes_next_run`,
+  `dr::tests::a_cloud_push_publishes_lists_fetches_unseals_and_imports`,
+  `dr::tests::a_second_cloud_push_is_a_new_sequence_and_both_list`,
+  `dr::tests::a_disabled_section_accepts_no_targets_and_a_dangling_destination`,
+  `dr::tests::a_failed_record_backs_off_and_a_success_clears_it`,
+  `dr::tests::a_changed_schedule_is_due_again_immediately`,
+  `alert_policy::tests::config_backup_alerts_only_after_the_threshold_and_rearms_on_success`,
   `node_settings::tests::the_dr_export_omits_runtime_state_and_acknowledgements`,
   `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,
   `server::tests::dr_settings_and_routes_are_admin_only`)*

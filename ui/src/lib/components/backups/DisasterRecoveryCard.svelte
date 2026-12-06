@@ -25,6 +25,7 @@
     lastTargets?: Record<string, string>;
     nextRun?: string | null;
     escrow: EscrowItem[];
+    warnings?: string[];
   }
 
   interface SettingsResponse {
@@ -48,6 +49,8 @@
 
   interface ImportReport {
     dryRun?: boolean;
+    applied?: boolean;
+    partial?: boolean;
     sections?: Record<string, unknown>;
     totals?: Record<string, number>;
   }
@@ -149,18 +152,47 @@
     }
   }
 
+  interface BackupNowResponse {
+    result?: string;
+    error?: string;
+    targets?: Record<string, string>;
+    settings?: DrSettings;
+  }
+
+  // A failed target makes the route answer 502 with a body that still carries
+  // the per-target map and refreshed settings; read it rather than letting
+  // api() collapse it into a string.
   async function backupNow() {
     running = true;
     runError = '';
     runResult = '';
     try {
-      const res = await api<{ result: string; targets: Record<string, string>; settings: DrSettings }>(
-        '/api/system/dr/backup',
-        { method: 'POST' }
-      );
-      runResult = res.result === 'ok' ? 'Backup completed to every target.' : 'One or more targets failed.';
-      lastOutcome = res.targets;
-      settings = res.settings;
+      const res = await fetch('/api/system/dr/backup', { method: 'POST' });
+      let body: BackupNowResponse | null = null;
+      try {
+        body = (await res.json()) as BackupNowResponse;
+      } catch {
+        body = null;
+      }
+      if (body?.targets) {
+        lastOutcome = body.targets;
+        if (body.settings) settings = body.settings;
+      }
+      const failed = (body?.result ?? (res.ok ? 'ok' : 'failed')) !== 'ok';
+      if (res.ok && !failed) {
+        runResult = 'Backup completed to every target.';
+      } else if (failed) {
+        const failing = Object.entries(body?.targets ?? {})
+          .filter(([, outcome]) => outcome !== 'ok')
+          .map(([target]) => target);
+        runError = body?.error
+          ? `Backup failed — ${body.error}`
+          : failing.length > 0
+            ? `Backup failed for: ${failing.join(', ')}`
+            : 'Running a backup failed.';
+      } else {
+        runError = body?.error || `Running a backup failed (HTTP ${res.status}).`;
+      }
     } catch (e) {
       runError = message(e, 'Running a backup failed.');
     } finally {
@@ -316,6 +348,9 @@
         </div>
         {#if saved}<p class="text-xs text-green-300">{saved}</p>{/if}
         {#if saveError}<p role="alert" class="text-xs text-red-300">{saveError}</p>{/if}
+        {#each settings?.warnings ?? [] as warning (warning)}
+          <p class="text-xs text-amber-300">{warning}</p>
+        {/each}
         {#if runResult}<p class="text-xs text-green-300">{runResult}</p>{/if}
         {#if runError}<p role="alert" class="text-xs text-red-300">{runError}</p>{/if}
       </div>
@@ -385,9 +420,14 @@
           </ul>
           {#if restoreError}<p role="alert" class="text-xs text-red-300">{restoreError}</p>{/if}
           {#if restoreReport}
-            <p class="mt-2 text-xs text-green-300">
-              {restoreReport.dryRun ? 'Dry run complete' : 'Config applied'} — review the
-              import report below.
+            <p class="mt-2 text-xs" class:text-red-300={restoreReport.partial} class:text-green-300={!restoreReport.partial}>
+              {restoreReport.dryRun
+                ? 'Dry run complete'
+                : restoreReport.partial
+                  ? 'Config applied with failures'
+                  : restoreReport.applied
+                    ? 'Config applied'
+                    : 'Import did not apply'} — review the import report below.
             </p>
             <pre class="mt-1 max-h-48 overflow-auto rounded bg-black/30 p-2 text-[11px]">{JSON.stringify(
               restoreReport,
