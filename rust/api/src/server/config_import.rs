@@ -716,6 +716,7 @@ async fn plan_shares(
             audit,
             created_at: None,
             enabled: record.enabled,
+            locked: false,
         };
         if let Err(e) = shares::validate_share_fields(&candidate) {
             // One invalid record must not abort the whole restore: skip this

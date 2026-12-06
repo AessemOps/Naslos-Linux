@@ -57,7 +57,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   auto-unlock). Replication of a raw-key encrypted dataset is raw-only
   (`zfs send -w`), creates the replica, and unlocks it with the copied source
   key; a passphrase-keyed source has no key Secret to copy, so it is refused.
-  Raw Buddy sends and migration tooling are `[OPEN]` (see
+  Shares and apps on a locked dataset are refused on create/edit and skipped on
+  reconcile (with a visible status and a dashboard "N datasets locked" banner),
+  then restored automatically on unlock. Raw Buddy sends and migration tooling
+  are `[OPEN]` (see
   [docs/dataset-encryption.md](docs/dataset-encryption.md)).
 - **Block volumes (zvol).** Create, list, resize, and delete zvols through a
   validated API and agent surface: growth-only resize, in-use refusals, no

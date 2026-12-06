@@ -647,11 +647,92 @@ and `zfs change-key` only rewraps an existing key.
   destroyed with it and the data is unrecoverable without a backup); after a
   successful destroy the API MUST delete the key Secret(s), and MUST bind that
   deletion to the encryption roots/GUIDs it verified before the destroy. Key
-  deletion MUST be presented as irreversible. **[OPEN]** for consumers: a share
-  or app mount whose path is inside a locked encrypted dataset MUST be refused
-  rather than served empty or served from the parent dataset. Verified by
+  deletion MUST be presented as irreversible. A locked encrypted dataset (one
+  whose key is not loaded, so it has no mountpoint) MUST NOT be served: a share
+  or app whose path is on, or beneath, a locked encrypted dataset MUST be
+  refused on create/edit and skipped on reconcile rather than served empty or
+  served from the parent dataset, and the skip MUST be visible in the API/UI
+  (a share `locked` flag, an app `locked`/`lockedDatasets` status, and a
+  dashboard "N datasets locked" banner linking to the unlock flow). Path
+  matching MUST be component-boundary aware (`/var/mnt/tank/a` is not beneath
+  `/var/mnt/tank/ab`) and MUST pick the most specific (deepest) dataset when
+  encryption roots are nested, then evaluate that dataset's lock state (an
+  unlocked nested encryption root is readable and MUST NOT be refused because
+  an ancestor is locked). The check MUST fail closed: when the encryption
+  state is unknown (the agent is unavailable or a dataset read fails) a share
+  or app whose state cannot be verified MUST be refused or withdrawn, never
+  served, and the API view MUST report that app as `locked: true` with
+  `lockedReason: lockStateUnknown` so it does not claim a withheld app is
+  served.   A share apply MUST NOT re-publish stale flags from an earlier read: on
+  a dataset-read failure it MUST fail closed by pushing a config that omits
+  every share whose path is on or beneath a dataset known to be encrypted from
+  the last successful read (encryption is a create-time property, so that set
+  cannot go stale towards serving an encrypted path) and keeps shares on
+  known-plain paths serving; when no successful read has ever happened (cold
+  start) it MUST omit every share whose lock state is unknown. The remembered
+  encrypted set MUST be unioned across reads, not replaced: a read that omits a
+  dataset (an unimported pool, a dataset created since the last listing) MUST
+  NOT erase the fail-closed basis, and an entry is pruned only when a
+  successful read shows the dataset still exists and is unencrypted, or the
+  dataset is gone and no share references it. A failed push MUST be retried
+  until the node acknowledges the config (a pending-apply flag set on *every*
+  failed push whatever its cause — startup, explicit apply, a mutation or a
+  lock-state push — that the periodic tick re-checks), not dropped until a
+  restart. When a failed dataset read re-renders a fail-closed config that is
+  content-identical to the last config the node acknowledged and nothing is
+  pending, the tick MUST skip the redundant re-push rather than re-applying an
+  unchanged config every interval. Every route write
+  MUST pass through a single lock check, so an exposure edit cannot recreate a
+  route for a locked (or unknown) dataset between reconciles. Reconcile MUST
+  bring the share/app back automatically once the dataset is unlocked. A key
+  change MUST run one bounded inline consumer apply and hand a failure or
+  timeout to a single-flight background retry with backoff (concurrent triggers
+  coalesce into at most one running chain plus one more run), releasing the
+  per-root dataset guard before any long work; the single-flight slot MUST be
+  released by a Drop guard so a panicking or aborted coordinator cannot leave
+  it claimed forever. A periodic key-state reconcile
+  (default 60 s) MUST be lightweight (re-read the lock state, re-apply the
+  shares config only when a share's locked flag changed or a push is still
+  pending, and withdraw or restore only the app routes whose lock state changed)
+  so a failed post-lock/unlock re-apply cannot leave a locked dataset exported
+  until a restart without re-running the full startup reconcile. The transient
+  share `locked` flag MUST NOT be persisted. Verified by
   `datasets_delete` (confirm + GUID verification + post-destroy Secret
-  deletion) and `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`.
+  deletion), `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`,
+  `server::zfs::tests::retry_bounded_retries_until_success`,
+  `server::zfs::tests::bounded_inline_attempt_hands_off_when_it_times_out`,
+  `server::zfs::tests::a_failed_shares_push_is_retried_by_the_next_tick`,
+  `server::zfs::tests::a_startup_push_failure_without_a_lock_change_is_retried_by_the_next_tick`,
+  `server::zfs::tests::an_unchanged_fail_closed_config_is_not_re_pushed_every_tick`,
+  `server::zfs::tests::dropping_a_claimed_retry_slot_releases_it`,
+  `server::zfs::tests::a_disarmed_guard_does_not_clear_another_owners_claim`,
+  `server::zfs::tests::concurrent_retry_triggers_start_at_most_one_chain`,
+  `server::zfs::tests::a_retry_running_while_triggered_coalesces_into_one_more_run`,
+  and the locked-path tests
+  `dataset_encryption::tests::a_locked_dataset_matches_its_mountpoint_and_descendants_only`,
+  `dataset_encryption::tests::a_nested_encryption_root_wins_over_its_parent`,
+  `dataset_encryption::tests::an_unlocked_nested_root_is_not_shadowed_by_its_locked_parent`,
+  `dataset_encryption::tests::a_locked_dataset_without_a_mountpoint_uses_the_platform_convention`,
+  `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`,
+  `shares::tests::a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`,
+  `shares::tests::the_transient_locked_flag_is_never_persisted`,
+  `shares::tests::locked_state_differs_only_when_a_flag_would_move`,
+  `shares::tests::a_failed_read_withdraws_only_shares_under_a_known_encrypted_dataset`,
+  `shares::tests::a_cold_start_read_failure_withdraws_every_share`,
+  `shares::tests::a_read_that_omits_a_dataset_keeps_the_fail_closed_basis`,
+  `shares::tests::a_read_prunes_a_remembered_dataset_only_when_it_proves_it_plain_or_gone`,
+  `shares::tests::a_failed_push_keeps_the_apply_pending_until_acknowledged`,
+  `share_apply_failure::a_first_apply_withdraws_every_share_when_the_dataset_read_fails`,
+  `share_apply_failure::a_later_dataset_read_failure_withdraws_shares_under_encrypted_datasets`,
+  `share_apply_failure::a_cold_start_read_failure_withdraws_every_share`,
+  `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused`,
+  `apps::dataset_layout_tests::an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not`,
+  `apps::dataset_layout_tests::attachment_preflight_fails_closed_when_the_agent_is_unavailable`,
+  `apps::route_lock_tests::apply_route_fails_closed_when_the_state_is_unknown`,
+  `apps::route_lock_tests::an_unknown_lock_state_is_reported_as_locked_in_the_view`,
+  `apps::route_lock_tests::the_key_state_tick_only_writes_routes_whose_state_changed`
+  and
+  `apps::route_lock_tests::the_key_state_tick_withdraws_when_the_state_is_unknown`.
 - **FR-ENC-10** — Key lifecycle: the owner MUST be able to rotate an
   encryption root's key with `zfs change-key` (raw→passphrase and back) through
   `POST /api/datasets/change-key`. A raw target key is minted by the API into
@@ -3672,11 +3753,14 @@ there is no live cloud drill in CI):
 | `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`, `secret_material_is_never_exported` | FR-CFG-01/03 (cloud sections and no credential/Secret-name export) |
 
 Dataset encryption is verified by the pure planners, key-custody tests and
-the agent's command/keyfile tests (FR-ENC-05/08/09-consumers/10 remain
-`[OPEN]`; their tests ship with the implementation):
+the agent's command/keyfile tests (FR-ENC-05/08/10 remain `[OPEN]`; their tests
+ship with the implementation):
 
 | Test | Verifies |
 | --- | --- |
+| `dataset_encryption::tests::a_locked_dataset_matches_its_mountpoint_and_descendants_only`, `a_nested_encryption_root_wins_over_its_parent`, `a_locked_dataset_without_a_mountpoint_uses_the_platform_convention`, `locked_datasets_lists_only_locked_encrypted_roots`, `a_path_outside_any_dataset_is_never_locked` (`naslos_api::dataset_encryption`) | FR-ENC-09 (component-boundary locked-path detection, deepest nested root, empty-mountpoint fallback, banner list) |
+| `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`, `a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`, `a_locked_share_is_not_counted_as_applied`, `a_failed_read_withdraws_only_shares_under_a_known_encrypted_dataset`, `a_cold_start_read_failure_withdraws_every_share`, `a_failed_push_keeps_the_apply_pending_until_acknowledged` (`naslos_api::shares`), `share_apply_failure::a_later_dataset_read_failure_withdraws_shares_under_encrypted_datasets` | FR-ENC-09 (share reconcile skips a locked/…-beneath path in both renderers, prefix sibling is unaffected, unlock restores it; a read failure withdraws shares under a known-encrypted dataset, cold start withdraws all, and a failed push stays pending until acknowledged) |
+| `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused`, `an_attachment_on_an_unlocked_or_plain_dataset_is_allowed`, `an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not` (`naslos_api::apps`) | FR-ENC-09 (app attach preflight refuses a locked path, allows unlocked/plain, boundary-aware) |
 | `naslos_agent::zfs::encryption::tests::planner_matches_shared_fixture`, `naslos_api::dataset_encryption::tests::planner_matches_shared_fixture` | FR-ENC-01/02 (algorithm and key-format allow-list, `keylocation` refusal, `copies=3`, `encryption=off` consistency; the shared fixture is the API/agent parity oracle) |
 | `naslos_api::server::zfs::tests::encryption_options_accept_raw_keys_and_refuse_passphrases`, `naslos_agent::zfs::encryption::tests::raw_key_creation_is_accepted_and_passphrase_is_refused` | FR-ENC-02/05 (raw is implemented, passphrase is refused with `[OPEN]`) |
 | `key_material_is_never_a_dataset_option` (both crates) | FR-ENC-02/03 (a `key`/`passphrase` field is rejected and its value is not echoed) |

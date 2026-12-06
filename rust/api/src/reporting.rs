@@ -1689,6 +1689,7 @@ mod tests {
                     health: "ONLINE".into(),
                     fragmentation_percent: Some(17.0),
                 }]),
+                ..Default::default()
             },
             ..Default::default()
         }

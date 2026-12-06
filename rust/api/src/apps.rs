@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use futures::{stream, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::app_env::{self, EnvMeta, EnvVar};
@@ -347,6 +347,24 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// An app's encrypted-dataset lock status for the API view (FR-ENC-09). An
+/// unknown state is `locked` with a `lockStateUnknown` reason so the view
+/// agrees with the withdrawn route.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AppLockStatus {
+    locked: bool,
+    /// The locked datasets backing the app; empty when the state is unknown.
+    datasets: Vec<String>,
+    /// A machine-readable reason when no specific dataset can be named.
+    reason: String,
+}
+
+impl AppLockStatus {
+    fn unlocked() -> Self {
+        Self::default()
+    }
+}
+
 /// A record enriched with live release status for API responses.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct View {
@@ -392,6 +410,28 @@ pub struct View {
     /// for its tag (a new upstream image was released).
     #[serde(default, rename = "imageUpdateAvailable")]
     pub image_update_available: bool,
+    /// The app's attached dataset is on a locked encrypted dataset, so its
+    /// route is withheld and it is not served (FR-ENC-09). Cleared on the next
+    /// reconcile after the dataset is unlocked.
+    #[serde(default, rename = "locked", skip_serializing_if = "is_false")]
+    pub locked: bool,
+    /// Why the app is locked when the encryption state could not be read
+    /// (`lockStateUnknown`), so the UI can say the route was withdrawn without
+    /// blaming a specific dataset (FR-ENC-09). Empty when the reason is known
+    /// from `lockedDatasets`.
+    #[serde(
+        default,
+        rename = "lockedReason",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub locked_reason: String,
+    /// The locked encrypted datasets backing this app's attachments.
+    #[serde(
+        default,
+        rename = "lockedDatasets",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub locked_datasets: Vec<String>,
     /// Short digest the running pod pulled; empty when no image drift is known.
     #[serde(
         default,
@@ -773,6 +813,9 @@ pub struct Config {
     pub pool_provisioner_image: String,
     /// App CNAME maintenance (FR-DNS-09); absent when DNS is unavailable.
     pub app_dns: Option<Arc<dyn AppDns>>,
+    /// The agent client, used to read dataset encryption state so a path on a
+    /// locked dataset is never mounted (FR-ENC-09).
+    pub agent: Option<Arc<crate::agent::Client>>,
 }
 
 /// A chart copied for one install/upgrade job. Dropping it removes the
@@ -823,6 +866,17 @@ pub struct Manager {
     datasets: Option<Arc<crate::datasets::Registry>>,
     pool_provisioner_image: String,
     app_dns: Option<Arc<dyn AppDns>>,
+    /// Agent client for dataset encryption state (FR-ENC-09 preflight).
+    agent: Option<Arc<crate::agent::Client>>,
+    /// Apps whose attached datasets are on a locked encrypted dataset, so their
+    /// route is skipped and the UI shows why (FR-ENC-09). Recomputed on every
+    /// reconcile; clearing it (after an unlock) restores the app.
+    locked_apps: Mutex<HashMap<String, Vec<String>>>,
+    /// Apps whose route is currently withdrawn because of a locked or unknown
+    /// lock state. The lightweight key-state reconcile compares against this so
+    /// it only re-writes the routes whose state changed, instead of running the
+    /// whole startup reconcile (FR-ENC-09).
+    withheld_apps: Mutex<HashSet<String>>,
     /// CPU/RAM/network cache for the Installed tab (`GET /api/apps/usage`).
     usage: crate::app_usage::UsageCollector,
     /// Registry tag→digest resolver, cached for `IMAGE_CHECK_TTL`.
@@ -1096,6 +1150,9 @@ impl Manager {
             datasets: cfg.datasets,
             pool_provisioner_image: cfg.pool_provisioner_image,
             app_dns: cfg.app_dns,
+            agent: cfg.agent,
+            locked_apps: Mutex::new(HashMap::new()),
+            withheld_apps: Mutex::new(HashSet::new()),
             usage: crate::app_usage::UsageCollector::default(),
             image_digests: crate::images::ImageDigestCache::from_env(),
             image_drift: Mutex::new(HashMap::new()),
@@ -1777,7 +1834,16 @@ impl Manager {
             return Err(format!("recording the install: {e}"));
         }
         self.clear_image_drift(&req.name);
-        self.apply_route(&rec, &req.base_domain).await;
+        let datasets = self.datasets_snapshot().await;
+        if let Err(e) = self
+            .apply_route(&rec, &req.base_domain, datasets.as_deref())
+            .await
+        {
+            // Routing is best-effort at install time; the record is already
+            // stored and the periodic reconcile retries. Surface the failure on
+            // the app rather than failing the whole install.
+            tracing::warn!("app {:?}: applying the route after install: {e}", rec.name);
+        }
         self.reconcile_app_dns(&rec).await;
         self.view(&rec.name).await
     }
@@ -2141,7 +2207,18 @@ impl Manager {
                 current.updated_at = Some(Utc::now());
                 current.last_error.clear();
             })?;
-        self.apply_route(&updated, &base_domain).await;
+        // The route write honours the encrypted-dataset lock (FR-ENC-09), so a
+        // locked app with an exposure edit keeps its route withdrawn.
+        let datasets = self.datasets_snapshot().await;
+        if let Err(e) = self
+            .apply_route(&updated, &base_domain, datasets.as_deref())
+            .await
+        {
+            tracing::warn!(
+                "app {:?}: applying the route after an exposure edit: {e}",
+                updated.name
+            );
+        }
         self.reconcile_app_dns(&updated).await;
         self.view(name).await
     }
@@ -2291,6 +2368,15 @@ impl Manager {
             if let Some(e) = first_err {
                 return Err(e);
             }
+        }
+        // One dataset read for the whole listing, then mark each app whose
+        // attachment is on a locked encrypted dataset (FR-ENC-09).
+        let datasets = self.datasets_snapshot().await;
+        for view in &mut views {
+            let status = self.lock_status_for(&view.record, datasets.as_deref());
+            view.locked = status.locked;
+            view.locked_datasets = status.datasets;
+            view.locked_reason = status.reason;
         }
         views.sort_by(|a, b| a.record.name.cmp(&b.record.name));
         Ok(views)
@@ -2531,20 +2617,17 @@ impl Manager {
             return Ok(());
         };
         let sso = self.sso_domains();
+        // Read the encryption state once: an app whose attached dataset is
+        // locked (or whose state is unknown) has its route withheld
+        // (FR-ENC-09). A reconcile after the dataset is unlocked clears the
+        // lock and re-applies the route, so the app returns automatically.
+        let datasets = self.datasets_snapshot().await;
         let mut errs = Vec::new();
         for rec in self.store.list() {
             if rec.orphaned {
                 continue;
             }
-            let base = if rec.base_domain.is_empty() {
-                self.base_domain.clone()
-            } else {
-                rec.base_domain.clone()
-            };
-            if let Err(e) = router
-                .apply(&rec, &self.target_namespace(&rec), &base, &sso)
-                .await
-            {
+            if let Err(e) = self.apply_route(&rec, "", datasets.as_deref()).await {
                 errs.push(format!("app {:?}: {e}", rec.name));
             }
         }
@@ -2562,10 +2645,51 @@ impl Manager {
         }
     }
 
-    async fn apply_route(&self, rec: &Record, base_domain: &str) {
+    /// Apply the exposure layer for `rec`, honouring the encrypted-dataset lock
+    /// (FR-ENC-09). This is the single chokepoint every route write passes
+    /// through, so an exposure edit cannot resurrect a route for a locked
+    /// dataset between reconciles.
+    ///
+    /// When the app is locked, or its lock state is unknown (agent unavailable
+    /// or the read failed), the route and egress policy are withdrawn and no
+    /// apply happens. `datasets` is the snapshot the caller already read;
+    /// `None` means the state is unknown.
+    async fn apply_route(
+        &self,
+        rec: &Record,
+        base_domain: &str,
+        datasets: Option<&[crate::agent::Dataset]>,
+    ) -> Result<(), String> {
         let Some(router) = &self.router else {
-            return;
+            return Ok(());
         };
+        let namespace = self.target_namespace(rec);
+        // Fail closed: an unknown lock state withholds the route just like a
+        // locked dataset, so an app is never served over a possibly-empty
+        // mountpoint. The reconcile loop clears the withheld route once the
+        // agent reports the dataset unlocked.
+        let locked = match self.lock_state_for(rec, datasets) {
+            Some(locked) if locked.is_empty() => None,
+            Some(locked) => Some(locked),
+            None => Some(vec!["unknown (agent unavailable)".to_string()]),
+        };
+        if let Some(locked) = locked {
+            router.delete(&namespace, &rec.name).await.map_err(|e| {
+                format!(
+                    "withdrawing the route for locked dataset(s) {}: {e}",
+                    locked.join(", ")
+                )
+            })?;
+            if let Ok(mut set) = self.withheld_apps.lock() {
+                set.insert(rec.name.clone());
+            }
+            tracing::warn!(
+                "app {:?}: route withheld because dataset(s) {} are locked or unknown",
+                rec.name,
+                locked.join(", ")
+            );
+            return Ok(());
+        }
         let base = if base_domain.is_empty() {
             if rec.base_domain.is_empty() {
                 self.base_domain.clone()
@@ -2575,11 +2699,61 @@ impl Manager {
         } else {
             base_domain.to_string()
         };
-        if let Err(e) = router
-            .apply(rec, &self.target_namespace(rec), &base, &self.sso_domains())
+        router
+            .apply(rec, &namespace, &base, &self.sso_domains())
             .await
-        {
-            let _ = self.store.update(&rec.name, |r| r.last_error = e.clone());
+            .inspect_err(|e| {
+                let _ = self.store.update(&rec.name, |r| r.last_error = e.clone());
+            })
+            .inspect(|_| {
+                if let Ok(mut set) = self.withheld_apps.lock() {
+                    set.remove(&rec.name);
+                }
+            })
+    }
+
+    /// The lightweight key-state reconcile for the periodic tick (FR-ENC-09).
+    ///
+    /// Unlike [`reconcile_routes`], this does NOT run the startup routine
+    /// (release backfill, Helm discovery, NetworkPolicy pruning, DNS). It works
+    /// off the dataset snapshot the caller already read and then withdraws or
+    /// restores only the app routes whose withheld state changed, through the
+    /// single [`apply_route`] chokepoint.
+    ///
+    /// `datasets` is `None` when the encryption state is unknown; every routed
+    /// app that is not already withheld is then withdrawn (fail closed).
+    pub async fn reconcile_key_state(
+        &self,
+        datasets: Option<&[crate::agent::Dataset]>,
+    ) -> Result<(), String> {
+        let Some(_router) = &self.router else {
+            return Ok(());
+        };
+        let mut errs = Vec::new();
+        for rec in self.store.list() {
+            if rec.orphaned {
+                continue;
+            }
+            let should_withhold = match self.lock_state_for(&rec, datasets) {
+                Some(locked) => !locked.is_empty(),
+                None => true,
+            };
+            let is_withheld = self
+                .withheld_apps
+                .lock()
+                .map(|set| set.contains(&rec.name))
+                .unwrap_or(false);
+            if should_withhold == is_withheld {
+                continue;
+            }
+            if let Err(e) = self.apply_route(&rec, "", datasets).await {
+                errs.push(format!("app {:?}: {e}", rec.name));
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
         }
     }
 
@@ -2766,6 +2940,18 @@ impl Manager {
                 .ok_or_else(|| format!("dataset {name:?} is not registered"))?;
             records.push(record);
         }
+        // Refuse to attach a dataset whose host path is on a locked encrypted
+        // dataset (FR-ENC-09): the mount would be an empty directory and every
+        // write would vanish when the key is later loaded. Fail closed when the
+        // encryption state cannot be read, including when no agent client is
+        // configured: skipping the check would attach the dataset unchecked.
+        let datasets = match &self.agent {
+            Some(client) => Some(client.list_datasets().await.map_err(|e| {
+                format!("cannot verify dataset encryption state before attaching datasets: {e}")
+            })?),
+            None => None,
+        };
+        require_unlocked_attachments(datasets.as_deref(), &records)?;
         // Reserve each dataset before creating a claim. The reservation is
         // persisted, so two concurrent installs cannot both claim a private
         // dataset. Only newly attached entries are detached on failure.
@@ -3217,7 +3403,19 @@ impl Manager {
             catalog_app.as_ref(),
             drift.as_ref(),
         );
+        let datasets = self.datasets_snapshot().await;
+        let status = self.lock_status_for(&rec, datasets.as_deref());
+        view.locked = status.locked;
+        view.locked_datasets = status.datasets;
+        view.locked_reason = status.reason;
         Ok(view)
+    }
+
+    /// The agent's dataset list, or `None` when the agent is unavailable. Used
+    /// to evaluate locked-dataset state (FR-ENC-09).
+    async fn datasets_snapshot(&self) -> Option<Vec<crate::agent::Dataset>> {
+        let client = self.agent.clone()?;
+        client.list_datasets().await.ok()
     }
 
     fn image_drift_for(&self, name: &str) -> Option<crate::images::ImageDrift> {
@@ -3225,6 +3423,100 @@ impl Manager {
             .lock()
             .ok()
             .and_then(|drift| drift.get(name).cloned())
+    }
+
+    /// The lock status shown in the API view. An unknown state is reported as
+    /// locked with the `lockStateUnknown` reason, matching the withdrawn route
+    /// so `GET /api/apps` never claims a withheld app is being served
+    /// (FR-ENC-09).
+    fn lock_status_for(
+        &self,
+        rec: &Record,
+        datasets: Option<&[crate::agent::Dataset]>,
+    ) -> AppLockStatus {
+        match self.lock_state_for(rec, datasets) {
+            Some(locked) if locked.is_empty() => AppLockStatus::unlocked(),
+            Some(locked) => AppLockStatus {
+                locked: true,
+                datasets: locked,
+                reason: String::new(),
+            },
+            None => AppLockStatus {
+                locked: true,
+                datasets: Vec::new(),
+                reason: "lockStateUnknown".to_string(),
+            },
+        }
+    }
+
+    /// The locked datasets backing `rec`, or `None` when the encryption state
+    /// is unknown (agent unavailable or the read failed) and no last-known
+    /// locked result is cached. An unknown state must be treated as locked by
+    /// every route write: serving an app over a possibly-empty mountpoint is
+    /// never acceptable (FR-ENC-09).
+    ///
+    /// A successful read replaces the cache: an empty list means the app is
+    /// known-unlocked, a non-empty list is remembered so a later agent error
+    /// keeps the app withheld rather than silently restoring it.
+    fn lock_state_for(
+        &self,
+        rec: &Record,
+        datasets: Option<&[crate::agent::Dataset]>,
+    ) -> Option<Vec<String>> {
+        if rec.datasets.is_empty() {
+            return Some(Vec::new());
+        }
+        let Some(datasets) = datasets else {
+            // Unknown: reuse the last known locked result, or stay unknown so
+            // the caller withdraws the route (fail closed).
+            return self
+                .locked_apps
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&rec.name).cloned());
+        };
+        let Some(registry) = &self.datasets else {
+            return Some(Vec::new());
+        };
+        let mut locked: Vec<String> = Vec::new();
+        for name in &rec.datasets {
+            let Some(record) = registry.get(name) else {
+                continue;
+            };
+            if let Some(dataset) =
+                crate::dataset_encryption::locked_dataset_for_path(&record.host_path, datasets)
+            {
+                if !locked.iter().any(|existing| existing == &dataset.name) {
+                    locked.push(dataset.name.clone());
+                }
+            }
+        }
+        locked.sort();
+        if let Ok(mut map) = self.locked_apps.lock() {
+            if locked.is_empty() {
+                map.remove(&rec.name);
+            } else {
+                map.insert(rec.name.clone(), locked.clone());
+            }
+        }
+        Some(locked)
+    }
+
+    /// The apps (with the locked datasets backing them) whose attached dataset
+    /// is locked, in name order. Used by the reconcile loop and the dashboard
+    /// banner (FR-ENC-09).
+    pub fn locked_app_names(&self) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = self
+            .locked_apps
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .map(|(name, datasets)| (name.clone(), datasets.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Manual "Check now": forget cached registry lookups first, then rebuild
@@ -4630,6 +4922,44 @@ fn upgrade_merged_values(
 /// Build the Helm values for a dataset selection: one entry per dataset plus
 /// the legacy single-claim keys (baseline) or the first host path (privileged)
 /// so older chart releases keep working.
+/// The first selected dataset whose host path is on (or beneath) a locked
+/// encrypted dataset, with the locked dataset's name (FR-ENC-09).
+fn locked_attachment(
+    records: &[crate::datasets::ManagedDataset],
+    datasets: &[crate::agent::Dataset],
+) -> Option<(String, String)> {
+    records.iter().find_map(|record| {
+        crate::dataset_encryption::locked_dataset_for_path(&record.host_path, datasets)
+            .map(|locked| (record.name.clone(), locked.name.clone()))
+    })
+}
+
+/// The refusal message for attaching a dataset on a locked encrypted dataset.
+fn locked_attachment_message(dataset: &str, locked: &str) -> String {
+    format!(
+        "dataset {dataset:?} is on encrypted dataset {locked} which is locked. Unlock it (Encryption → Unlock) before attaching it to an app"
+    )
+}
+
+/// Refuse attachments whose host path is on a locked encrypted dataset
+/// (FR-ENC-09). `datasets` is `None` when the agent client is unavailable, so
+/// the encryption state is unknown: fail closed rather than attach unchecked.
+fn require_unlocked_attachments(
+    datasets: Option<&[crate::agent::Dataset]>,
+    records: &[crate::datasets::ManagedDataset],
+) -> Result<(), String> {
+    let Some(datasets) = datasets else {
+        return Err(
+            "cannot verify dataset encryption state before attaching datasets: the agent client is not configured"
+                .to_string(),
+        );
+    };
+    if let Some((name, locked)) = locked_attachment(records, datasets) {
+        return Err(locked_attachment_message(&name, &locked));
+    }
+    Ok(())
+}
+
 pub fn dataset_helm_values(
     app: &str,
     privileged: bool,
@@ -6389,7 +6719,8 @@ mod host_uniqueness_tests {
 #[cfg(test)]
 mod dataset_layout_tests {
     use super::{
-        chart_tree_mentions_datasets, claim_name, dataset_helm_values, normalize_dataset_names,
+        chart_tree_mentions_datasets, claim_name, dataset_helm_values, locked_attachment,
+        locked_attachment_message, normalize_dataset_names, require_unlocked_attachments,
         strip_dataset_values,
     };
     use crate::datasets::{ManagedDataset, Registry};
@@ -6511,6 +6842,112 @@ mod dataset_layout_tests {
         )
         .unwrap();
         assert!(!chart_tree_mentions_datasets(legacy.path()));
+    }
+
+    fn locked_dataset(name: &str, mountpoint: &str) -> crate::agent::Dataset {
+        crate::agent::Dataset {
+            name: name.into(),
+            mountpoint: mountpoint.into(),
+            encryption: "aes-256-gcm".into(),
+            keystatus: "unavailable".into(),
+            encryption_root: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_attachment_on_a_locked_dataset_is_refused() {
+        let locked = locked_dataset("tank/media", "/var/mnt/tank/media");
+        let records = vec![ManagedDataset {
+            name: "media".into(),
+            host_path: "/var/mnt/tank/media".into(),
+            shared: false,
+            warning_acknowledged: false,
+            created_at: None,
+            attached_to: Vec::new(),
+        }];
+        let found = locked_attachment(&records, std::slice::from_ref(&locked));
+        assert_eq!(found, Some(("media".to_string(), "tank/media".to_string())));
+        let message = locked_attachment_message("media", "tank/media");
+        assert!(message.contains("locked"), "{message}");
+        assert!(message.contains("Unlock"), "{message}");
+    }
+
+    #[test]
+    fn attachment_preflight_fails_closed_when_the_agent_is_unavailable() {
+        let records = vec![ManagedDataset {
+            name: "media".into(),
+            host_path: "/var/mnt/tank/media".into(),
+            shared: false,
+            warning_acknowledged: false,
+            created_at: None,
+            attached_to: Vec::new(),
+        }];
+        // Unknown encryption state (no agent client) must refuse, not skip.
+        let err = require_unlocked_attachments(None, &records)
+            .expect_err("an unknown encryption state must refuse the attach");
+        assert!(err.contains("agent client is not configured"), "{err}");
+    }
+
+    #[test]
+    fn an_attachment_on_an_unlocked_or_plain_dataset_is_allowed() {
+        let unlocked = crate::agent::Dataset {
+            name: "tank/media".into(),
+            mountpoint: "/var/mnt/tank/media".into(),
+            encryption: "aes-256-gcm".into(),
+            keystatus: "available".into(),
+            encryption_root: "tank/media".into(),
+            ..Default::default()
+        };
+        let plain = crate::agent::Dataset {
+            name: "tank/plain".into(),
+            mountpoint: "/var/mnt/tank/plain".into(),
+            encryption: "off".into(),
+            keystatus: "none".into(),
+            ..Default::default()
+        };
+        let records = vec![
+            ManagedDataset {
+                name: "media".into(),
+                host_path: "/var/mnt/tank/media".into(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            },
+            ManagedDataset {
+                name: "plain".into(),
+                host_path: "/var/mnt/tank/plain".into(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            },
+        ];
+        assert!(locked_attachment(&records, &[unlocked, plain]).is_none());
+    }
+
+    #[test]
+    fn an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not() {
+        let locked = locked_dataset("tank/media", "/var/mnt/tank/media");
+        let below = vec![ManagedDataset {
+            name: "movies".into(),
+            host_path: "/var/mnt/tank/media/movies".into(),
+            shared: false,
+            warning_acknowledged: false,
+            created_at: None,
+            attached_to: Vec::new(),
+        }];
+        let sibling = vec![ManagedDataset {
+            name: "media2".into(),
+            host_path: "/var/mnt/tank/media2".into(),
+            shared: false,
+            warning_acknowledged: false,
+            created_at: None,
+            attached_to: Vec::new(),
+        }];
+        assert!(locked_attachment(&below, std::slice::from_ref(&locked)).is_some());
+        assert!(locked_attachment(&sibling, &[locked]).is_none());
     }
 }
 
@@ -7008,5 +7445,295 @@ mod lifecycle_hardening_tests {
         let encoded = serde_json::to_value(&rec).unwrap();
         assert_eq!(encoded["source"], "mine");
         assert_eq!(encoded["secretPaths"][0], "/postgresql/auth/password");
+    }
+}
+
+#[cfg(test)]
+mod route_lock_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Records every route write so a test can assert which chokepoint ran.
+    #[derive(Default)]
+    struct RecordingRouter {
+        applies: Mutex<Vec<String>>,
+        deletes: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Router for RecordingRouter {
+        async fn apply(
+            &self,
+            rec: &Record,
+            _namespace: &str,
+            _base_domain: &str,
+            _sso_domains: &[String],
+        ) -> Result<(), String> {
+            self.applies.lock().unwrap().push(rec.name.clone());
+            Ok(())
+        }
+
+        async fn delete(&self, _namespace: &str, name: &str) -> Result<(), String> {
+            self.deletes.lock().unwrap().push(name.to_string());
+            Ok(())
+        }
+    }
+
+    struct NoopGit;
+    #[async_trait::async_trait]
+    impl crate::chartsrepo::GitBackend for NoopGit {
+        async fn sync(
+            &self,
+            _url: &str,
+            _branch: &str,
+            _commit: &str,
+            _dir: &str,
+            _auth: &crate::chartsrepo::GitAuth,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn manager(
+        router: Arc<RecordingRouter>,
+        datasets: Option<Arc<crate::datasets::Registry>>,
+    ) -> (Manager, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("apps.json");
+        let mgr = Manager::new(Config {
+            store_path: store_path.display().to_string(),
+            helm: Arc::new(helm::Client::new("naslos-apps")),
+            helm_privileged: None,
+            privileged_namespace: String::new(),
+            charts: Arc::new(crate::chartsrepo::Manager::new(
+                Arc::new(crate::chartsrepo::Store::new("")),
+                "",
+                std::time::Duration::from_secs(60),
+                None,
+                Arc::new(NoopGit),
+            )),
+            catalog: Arc::new(|| None),
+            router: Some(router),
+            discoverer: None,
+            base_domain: String::new(),
+            sso_domains: None,
+            namespace_pool: Vec::new(),
+            privileged_namespace_pool: Vec::new(),
+            namespace_pool_limit: None,
+            pool_settings_path: String::new(),
+            kube: None,
+            datasets,
+            pool_provisioner_image: String::new(),
+            app_dns: None,
+            agent: None,
+        })
+        .unwrap();
+        (mgr, dir)
+    }
+
+    fn registry_with(path: &str) -> Arc<crate::datasets::Registry> {
+        // The temp file is intentionally leaked: the registry holds the handle
+        // for the test's lifetime and the process cleans it up.
+        let dir = tempfile::tempdir().unwrap();
+        let registry =
+            crate::datasets::Registry::new(&dir.path().join("d.json").display().to_string(), "");
+        registry
+            .add(crate::datasets::ManagedDataset {
+                name: "media".into(),
+                host_path: path.into(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            })
+            .unwrap();
+        std::mem::forget(dir);
+        Arc::new(registry)
+    }
+
+    fn record_with_dataset() -> Record {
+        Record {
+            name: "plex".into(),
+            datasets: vec!["media".into()],
+            ..Default::default()
+        }
+    }
+
+    fn locked_dataset() -> crate::agent::Dataset {
+        crate::agent::Dataset {
+            name: "tank/media".into(),
+            mountpoint: "/var/mnt/tank/media".into(),
+            encryption: "aes-256-gcm".into(),
+            keystatus: "unavailable".into(),
+            encryption_root: "tank/media".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_route_withholds_a_locked_dataset_even_outside_reconcile() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        let rec = record_with_dataset();
+        let datasets = vec![locked_dataset()];
+
+        mgr.apply_route(&rec, "", Some(&datasets)).await.unwrap();
+
+        assert!(
+            router.applies.lock().unwrap().is_empty(),
+            "a locked app must not get a route"
+        );
+        assert_eq!(router.deletes.lock().unwrap().as_slice(), ["plex"]);
+    }
+
+    #[tokio::test]
+    async fn apply_route_fails_closed_when_the_state_is_unknown() {
+        let router = Arc::new(RecordingRouter::default());
+        // No agent: datasets_snapshot is None, so an attached app's lock state
+        // is unknown and must be withheld rather than served.
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        let rec = record_with_dataset();
+
+        mgr.apply_route(&rec, "", None).await.unwrap();
+
+        assert!(router.applies.lock().unwrap().is_empty());
+        assert_eq!(router.deletes.lock().unwrap().as_slice(), ["plex"]);
+    }
+
+    #[tokio::test]
+    async fn apply_route_applies_when_the_dataset_is_known_unlocked() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        let rec = record_with_dataset();
+        let datasets = vec![crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset()
+        }];
+
+        mgr.apply_route(&rec, "", Some(&datasets)).await.unwrap();
+
+        assert_eq!(router.applies.lock().unwrap().as_slice(), ["plex"]);
+        assert!(router.deletes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_lock_state_survives_a_cold_cache_for_apps_without_data() {
+        // An app with no attached datasets is always served: there is no mount
+        // to be empty, so an unknown agent state must not withdraw it.
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), None);
+        let rec = Record {
+            name: "plain".into(),
+            ..Default::default()
+        };
+
+        mgr.apply_route(&rec, "", None).await.unwrap();
+
+        assert_eq!(router.applies.lock().unwrap().as_slice(), ["plain"]);
+        assert!(router.deletes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cached_locked_result_keeps_withholding_after_the_agent_drops() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        let rec = record_with_dataset();
+        // First reconcile sees the lock.
+        let locked = vec![locked_dataset()];
+        mgr.apply_route(&rec, "", Some(&locked)).await.unwrap();
+        assert_eq!(router.deletes.lock().unwrap().as_slice(), ["plex"]);
+
+        // The agent then becomes unreadable: the cached lock must keep the
+        // route withdrawn, never silently restore it.
+        mgr.apply_route(&rec, "", None).await.unwrap();
+        assert!(router.applies.lock().unwrap().is_empty());
+        assert_eq!(router.deletes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_unknown_lock_state_is_reported_as_locked_in_the_view() {
+        let (mgr, _dir) = manager(
+            Arc::new(RecordingRouter::default()),
+            Some(registry_with("/var/mnt/tank/media")),
+        );
+        let rec = record_with_dataset();
+
+        // No snapshot: the agent is unavailable, so the state is unknown.
+        let status = mgr.lock_status_for(&rec, None);
+        assert!(status.locked, "an unknown state must read as locked");
+        assert_eq!(status.reason, "lockStateUnknown");
+        assert!(status.datasets.is_empty());
+    }
+
+    #[test]
+    fn a_known_unlocked_state_is_not_reported_as_locked() {
+        let (mgr, _dir) = manager(
+            Arc::new(RecordingRouter::default()),
+            Some(registry_with("/var/mnt/tank/media")),
+        );
+        let rec = record_with_dataset();
+        let datasets = vec![crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset()
+        }];
+
+        let status = mgr.lock_status_for(&rec, Some(&datasets));
+        assert!(!status.locked);
+        assert!(status.reason.is_empty());
+        assert!(status.datasets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_key_state_tick_only_writes_routes_whose_state_changed() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        mgr.store.upsert(record_with_dataset()).unwrap();
+
+        let locked = vec![locked_dataset()];
+        let unlocked = vec![crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset()
+        }];
+
+        // A known-unlocked read leaves the served route untouched.
+        mgr.reconcile_key_state(Some(&unlocked)).await.unwrap();
+        assert!(router.applies.lock().unwrap().is_empty());
+        assert!(router.deletes.lock().unwrap().is_empty());
+
+        // Locking withdraws it once.
+        mgr.reconcile_key_state(Some(&locked)).await.unwrap();
+        assert_eq!(router.deletes.lock().unwrap().as_slice(), ["plex"]);
+        assert!(router.applies.lock().unwrap().is_empty());
+
+        // A second tick at the same state must not write the route again.
+        mgr.reconcile_key_state(Some(&locked)).await.unwrap();
+        assert_eq!(router.deletes.lock().unwrap().len(), 1);
+
+        // Unlocking restores it.
+        mgr.reconcile_key_state(Some(&unlocked)).await.unwrap();
+        assert_eq!(router.applies.lock().unwrap().as_slice(), ["plex"]);
+    }
+
+    #[tokio::test]
+    async fn the_key_state_tick_withdraws_when_the_state_is_unknown() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        mgr.store.upsert(record_with_dataset()).unwrap();
+
+        // First an unlocked reconcile so the route is considered served.
+        let unlocked = vec![crate::agent::Dataset {
+            keystatus: "available".into(),
+            ..locked_dataset()
+        }];
+        mgr.reconcile_key_state(Some(&unlocked)).await.unwrap();
+        assert!(router.deletes.lock().unwrap().is_empty());
+
+        // An unreadable read (None) must withdraw the route, not serve it.
+        mgr.reconcile_key_state(None).await.unwrap();
+        assert_eq!(
+            router.deletes.lock().unwrap().as_slice(),
+            ["plex"],
+            "an unknown state must withdraw the route"
+        );
     }
 }

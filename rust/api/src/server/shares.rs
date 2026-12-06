@@ -82,7 +82,7 @@ pub async fn shares_post(State(state): State<Arc<AppState>>, body: Body) -> Resp
         Ok(s) => s,
         Err(e) => return bad_request(&e),
     };
-    if let Err(e) = apply_shares_config_locked(&state).await {
+    if let Err(e) = apply_shares_config_locked(&state, None).await {
         // The node never got the new share: roll the record back so the next
         // create does not see a phantom share, and report the failure.
         let _ = state.shares.lock().unwrap().delete(&created.name);
@@ -127,7 +127,7 @@ pub async fn share_detail_put(
         Ok(s) => s,
         Err(e) => return bad_request(&e),
     };
-    if let Err(e) = apply_shares_config_locked(&state).await {
+    if let Err(e) = apply_shares_config_locked(&state, None).await {
         if let Some(previous) = previous {
             let _ = state.shares.lock().unwrap().restore(previous);
         }
@@ -151,7 +151,7 @@ pub async fn share_detail_delete(
     if let Err(e) = state.shares.lock().unwrap().delete(&name) {
         return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
     }
-    if let Err(e) = apply_shares_config_locked(&state).await {
+    if let Err(e) = apply_shares_config_locked(&state, None).await {
         let _ = state.shares.lock().unwrap().restore(previous);
         return apply_failure("share deletion was not applied to the node", e);
     }
@@ -275,7 +275,7 @@ pub async fn shares_apply_post(State(state): State<Arc<AppState>>) -> Response {
     if let Some(resp) = store_unavailable(&state) {
         return resp;
     }
-    match apply_shares_config_locked(&state).await {
+    match apply_shares_config_locked(&state, None).await {
         Ok(status) => json(StatusCode::OK, serde_json::to_value(status).unwrap()),
         Err(e) => apply_failure("failed to apply shares config", e),
     }
@@ -324,7 +324,13 @@ async fn dataset_mountpoints(state: &AppState) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-/// Reject a share path that is not on a ZFS dataset.
+/// Reject a share path that is not on a ZFS dataset, or that is on (or beneath)
+/// a locked encrypted dataset (FR-ENC-09).
+///
+/// A locked dataset has no mountpoint, so serving its path would expose an
+/// empty directory on the parent dataset — silently accepting writes that
+/// vanish when the key is loaded. The check fails closed: when the agent cannot
+/// report dataset state, the share is refused rather than served blind.
 async fn require_dataset_path(state: &AppState, path: &str) -> Result<(), String> {
     let client = state.agent.clone().ok_or_else(|| {
         format!("cannot verify that {path} is on a ZFS dataset (agent unavailable)")
@@ -332,6 +338,20 @@ async fn require_dataset_path(state: &AppState, path: &str) -> Result<(), String
     let datasets = client.list_datasets().await.map_err(|e| {
         format!("cannot verify that {path} is on a ZFS dataset (agent unavailable): {e}")
     })?;
+    // Remember the encrypted-dataset set this read observed, so a later apply
+    // that cannot re-read the state still knows which paths to withdraw
+    // (FR-ENC-09).
+    state
+        .shares
+        .lock()
+        .unwrap()
+        .record_dataset_snapshot(&datasets);
+    if let Some(locked) = crate::dataset_encryption::locked_dataset_for_path(path, &datasets) {
+        return Err(format!(
+            "{path} is on encrypted dataset {} which is locked. Unlock it (Encryption → Unlock) before creating or moving a share onto it; serving the path now would expose an empty mountpoint",
+            locked.name
+        ));
+    }
     let mountpoints: Vec<String> = datasets.into_iter().map(|d| d.mountpoint).collect();
     if crate::shares::path_on_dataset(path, &mountpoints).1 {
         return Ok(());
@@ -391,17 +411,95 @@ async fn ldap_nss_groups(state: &AppState) -> Result<Vec<NssGroup>, String> {
 pub async fn apply_shares_config(
     state: &AppState,
 ) -> Result<crate::agent::SharesConfigStatus, String> {
+    apply_shares_config_with_snapshot(state, None).await
+}
+
+/// Like [`apply_shares_config`], but reuses an already-read dataset snapshot so
+/// the periodic key-state reconcile reads the agent only once (FR-ENC-09).
+pub async fn apply_shares_config_with_snapshot(
+    state: &AppState,
+    datasets: Option<&[crate::agent::Dataset]>,
+) -> Result<crate::agent::SharesConfigStatus, String> {
     let _apply = APPLY_LOCK.lock().await;
-    apply_shares_config_locked(state).await
+    apply_shares_config_locked(state, datasets).await
 }
 
 /// The body of [`apply_shares_config`], for callers already holding the apply
 /// lock (they must, otherwise two mutations can interleave with their apply).
+/// `datasets` is a snapshot the caller already read; `None` reads it here.
 async fn apply_shares_config_locked(
     state: &AppState,
+    datasets: Option<&[crate::agent::Dataset]>,
 ) -> Result<crate::agent::SharesConfigStatus, String> {
     state.shares.lock().unwrap().require_loaded()?;
     state.samba_users.lock().unwrap().require_loaded()?;
+
+    // Refresh which shares are on a locked dataset before rendering
+    // (FR-ENC-09). A share on a locked path is skipped from the Samba/NFS
+    // config, so it never serves an empty mountpoint; unlocking the dataset and
+    // re-applying brings it back automatically.
+    //
+    // A failed dataset read must still fail closed. Leaving the running config
+    // in place is NOT safe: the node keeps the last applied config, which
+    // exported the shares as of the last good read. If that read saw a dataset
+    // unlocked and it has been locked since, the share would still be exported
+    // over the now-unmounted, empty path. So on a read failure we withdraw
+    // every share whose path is under a known-encrypted dataset (from the last
+    // successful read; encryption is a create-time property, so that set can
+    // only be stale towards *more* encryption, never less) and push that
+    // reduced config. Shares on known-plain paths keep serving. With no
+    // successful read ever (cold start) every share's state is unknown, so
+    // every share is withdrawn.
+    let client = state
+        .agent
+        .clone()
+        .ok_or_else(|| "agent client not configured".to_string())?;
+    let mut read_failed = false;
+    match datasets {
+        Some(datasets) => {
+            state
+                .shares
+                .lock()
+                .unwrap()
+                .record_dataset_snapshot(datasets);
+            let locked = state.shares.lock().unwrap().apply_locked_state(datasets);
+            if !locked.is_empty() {
+                tracing::warn!(
+                    "skipping shares on locked encrypted datasets: {}",
+                    locked.join(", ")
+                );
+            }
+        }
+        None => match client.list_datasets().await {
+            Ok(datasets) => {
+                state
+                    .shares
+                    .lock()
+                    .unwrap()
+                    .record_dataset_snapshot(&datasets);
+                let locked = state.shares.lock().unwrap().apply_locked_state(&datasets);
+                if !locked.is_empty() {
+                    tracing::warn!(
+                        "skipping shares on locked encrypted datasets: {}",
+                        locked.join(", ")
+                    );
+                }
+            }
+            Err(e) => {
+                read_failed = true;
+                let locked = state
+                    .shares
+                    .lock()
+                    .unwrap()
+                    .withdraw_on_unknown_lock_state();
+                tracing::warn!(
+                    "could not read dataset encryption state while applying shares; withdrawing {} share(s) whose lock state cannot be verified: {e}",
+                    locked.len()
+                );
+            }
+        },
+    }
+
     let bundle = state.shares.lock().unwrap().render_config_bundle();
 
     // Resolve LDAP group membership BEFORE locking the account store: a
@@ -418,10 +516,6 @@ async fn apply_shares_config_locked(
         )
     };
 
-    let client = state
-        .agent
-        .clone()
-        .ok_or_else(|| "agent client not configured".to_string())?;
     let req = SharesConfigRequest {
         samba_conf: bundle.samba_conf,
         ganesha_conf: bundle.ganesha_conf,
@@ -432,9 +526,44 @@ async fn apply_shares_config_locked(
         revision: bundle.revision.clone(),
         share_count: bundle.share_count,
     };
+
+    // A failed dataset read re-renders the same fail-closed config every tick.
+    // When that content is byte-for-byte the config the node already
+    // acknowledged (and nothing is pending), skip the redundant push so a
+    // persistently failing agent read does not re-apply an unchanged config
+    // every 60 s (FR-ENC-09).
+    let fingerprint = config_fingerprint(&req);
+    if read_failed {
+        let already = state
+            .shares
+            .lock()
+            .unwrap()
+            .applied_status_for(&fingerprint)
+            .cloned();
+        if let Some(status) = already {
+            return Ok(status);
+        }
+    }
+
     match client.apply_shares_config(&req).await {
-        Ok(status) => Ok(status),
+        Ok(status) => {
+            // The node acknowledged the rendered config, so the locked flags
+            // (and any fail-closed withdrawal) now match what it serves, and a
+            // later identical fail-closed render can skip a re-push.
+            state
+                .shares
+                .lock()
+                .unwrap()
+                .record_applied(fingerprint, status.clone());
+            Ok(status)
+        }
         Err(e) => {
+            // Whatever caused the failure (startup, an explicit apply, a
+            // mutation, or a lock-state push), keep the apply pending so the
+            // periodic tick retries it until the node acknowledges a config
+            // (FR-ENC-09). Relying on a locked-flag change alone would leave a
+            // startup/explicit apply failure unretried.
+            state.shares.lock().unwrap().mark_push_failed();
             tracing::warn!(
                 "failed to apply shares config (revision {}): {e}",
                 logsafe::field(&bundle.revision)
@@ -442,6 +571,29 @@ async fn apply_shares_config_locked(
             Err(e.to_string())
         }
     }
+}
+
+/// A stable content fingerprint of the pushed config, excluding the revision
+/// (which changes on every render). A failed-read tick that re-renders the same
+/// fail-closed config produces the same fingerprint, so an unchanged re-push
+/// can be skipped (FR-ENC-09).
+fn config_fingerprint(req: &SharesConfigRequest) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [
+        &req.samba_conf,
+        &req.ganesha_conf,
+        &req.samba_users,
+        &req.nss_passwd,
+        &req.nss_group,
+        &req.nss_shadow,
+    ] {
+        h.update(part.as_bytes());
+        h.update(b"\0");
+    }
+    h.update(req.share_count.to_le_bytes());
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Reduce a member reference (DN or plain uid) to a bare uid.
