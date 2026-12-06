@@ -100,17 +100,45 @@ pub struct ActivationLatch {
     pub detail: String,
 }
 
-/// The persisted auto-activation state.
+/// Separator inside a state key. `\x1f` cannot appear in a ZFS pool name or a
+/// device path, so `(pool, vdev)` keys are unambiguous.
+const KEY_SEP: char = '\u{1f}';
+
+/// The state key for one `(pool, vdev)` pair. The store is shared by every
+/// pool, so the pool is part of the key: a pass that evaluates one pool must
+/// never prune another pool's counters (that would defeat the two-pass gate on
+/// any host with more than one pool).
+pub fn state_key(pool: &str, vdev: &str) -> String {
+    format!("{pool}{KEY_SEP}{vdev}")
+}
+
+/// Split a state key back into `(pool, vdev)`. Malformed legacy keys (no
+/// separator) report an empty pool so they are pruned by a full-pass view.
+fn split_key(key: &str) -> (&str, &str) {
+    key.split_once(KEY_SEP).unwrap_or(("", key))
+}
+
+/// The persisted auto-activation state, keyed by `(pool, vdev)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoReplaceState {
-    /// Consecutive faulted passes already seen, numbered per vdev key. A value
+    /// Consecutive faulted passes already seen, keyed by [`state_key`]. A value
     /// of `FAULT_CONFIRM_PASSES` or more means the vdev is confirmed faulted.
     #[serde(default)]
     pub fault_seen: BTreeMap<String, u32>,
-    /// Completed activation attempts (success or failure), so a vdev is never
-    /// acted on twice.
+    /// Activation latches (in progress, activated or failed), keyed by
+    /// [`state_key`], so a vdev is never acted on twice.
     #[serde(default)]
     pub latches: BTreeMap<String, ActivationLatch>,
+}
+
+impl AutoReplaceState {
+    /// Every `(pool, vdev)` key currently present, for a full-pass prune.
+    pub fn keys(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.fault_seen
+            .keys()
+            .chain(self.latches.keys())
+            .map(|key| split_key(key))
+    }
 }
 
 /// What one watcher pass decided to do for a pool.
@@ -199,55 +227,85 @@ pub fn available_spares(health: &PoolHealth) -> Vec<AvailableSpare> {
 }
 
 /// Run one pool through the decision, returning the decision and the state to
-/// persist. `enabled` is the per-pool opt-in (read from the ZFS property by
-/// the caller).
+/// persist. `pool` scopes every key so another pool's counters are untouched;
+/// `enabled` is the per-pool opt-in (read from the ZFS property by the caller).
 ///
 /// Rules are applied in order:
-/// 1. opt-in off → `Disabled` (and the fault counter for any key is dropped).
+/// 1. opt-in off → `Disabled` (only this pool's counters are dropped).
 /// 2. a scrub/resilver in progress → `Busy` (counters are preserved but do not
 ///    advance, so a faulted disk plus a running scrub never auto-activates).
-/// 3. for the first faulted leaf (lowest name):
-///    - already latched → `AlreadyHandled`.
-///    - passes + 1 < required → `Waiting` (counter bumped).
-///    - confirmed and no spare → `NoSpare`.
-///    - confirmed and a spare → `Activate` (latch is written by the caller on
-///      completion; the counter is kept until then).
+/// 3. every non-latched faulted leaf has its counter advanced this pass, so a
+///    second faulted vdev can confirm even while the first is being replaced.
+/// 4. the lowest-name leaf that has reached `FAULT_CONFIRM_PASSES` is acted on:
+///    - already latched leaves are skipped (never a second activation);
+///    - none confirmed yet → `Waiting`;
+///    - confirmed and no spare → `NoSpare`;
+///    - confirmed and a spare → `Activate` (the caller writes the latch).
 pub fn decide(
+    pool: &str,
     health: &PoolHealth,
     enabled: bool,
     state: &AutoReplaceState,
 ) -> (Decision, AutoReplaceState) {
     let mut next = state.clone();
     let leaves = faulted_leaves(health);
+    let live: std::collections::BTreeSet<String> = leaves
+        .iter()
+        .map(|leaf| state_key(pool, &leaf.key()))
+        .collect();
 
-    // Drop fault counters for vdevs that are no longer faulted (they recovered
-    // or were replaced), so a future fault starts the two-pass gate over.
-    let live: std::collections::BTreeSet<String> = leaves.iter().map(FaultedLeaf::key).collect();
-    next.fault_seen.retain(|key, _| live.contains(key));
+    // Drop this pool's counters for vdevs that are no longer faulted (they
+    // recovered or were replaced), so a future fault starts over. Other pools
+    // are untouched.
+    next.fault_seen.retain(|key, _| {
+        let (owner, _) = split_key(key);
+        owner != pool || live.contains(key)
+    });
 
     if !enabled {
-        next.fault_seen.clear();
+        next.fault_seen.retain(|key, _| split_key(key).0 != pool);
         return (Decision::Disabled, next);
     }
 
-    let Some(vdev) = leaves.into_iter().next() else {
+    if leaves.is_empty() {
         return (Decision::NoFault, next);
-    };
-
-    let key = vdev.key();
-    if next.latches.contains_key(&key) {
-        return (Decision::AlreadyHandled { vdev }, next);
     }
 
     if scan_in_progress(&health.scan, health.scan_status.as_ref()) {
         return (Decision::Busy, next);
     }
 
-    let passes = next.fault_seen.get(&key).copied().unwrap_or(0) + 1;
-    next.fault_seen.insert(key.clone(), passes);
-    if passes < FAULT_CONFIRM_PASSES {
-        return (Decision::Waiting { vdev, passes }, next);
+    // Advance every non-latched leaf one pass. Latched leaves are finished.
+    let mut waiting: Option<(FaultedLeaf, u32)> = None;
+    let mut confirmed: Vec<FaultedLeaf> = Vec::new();
+    for leaf in &leaves {
+        let key = state_key(pool, &leaf.key());
+        if next.latches.contains_key(&key) {
+            continue;
+        }
+        let passes = next.fault_seen.get(&key).copied().unwrap_or(0) + 1;
+        next.fault_seen.insert(key, passes);
+        if passes < FAULT_CONFIRM_PASSES {
+            if waiting.is_none() {
+                waiting = Some((leaf.clone(), passes));
+            }
+        } else {
+            confirmed.push(leaf.clone());
+        }
     }
+
+    let Some(vdev) = confirmed.into_iter().next() else {
+        // Everything is either latched or still being confirmed. If every
+        // faulted leaf is latched, say so; otherwise report the first wait.
+        if let Some((vdev, passes)) = waiting {
+            return (Decision::Waiting { vdev, passes }, next);
+        }
+        let first = leaves
+            .into_iter()
+            .next()
+            .expect("leaves is non-empty in this branch");
+        return (Decision::AlreadyHandled { vdev: first }, next);
+    };
 
     let spares = available_spares(health);
     let Some(spare) = spares.into_iter().next() else {
@@ -256,17 +314,54 @@ pub fn decide(
     (Decision::Activate { vdev, spare }, next)
 }
 
+/// Drop state for pools that no longer exist. Call once per full watcher pass
+/// with the live pool names, so a removed pool does not leak counters forever.
+pub fn prune_missing_pools(
+    state: &AutoReplaceState,
+    live_pools: &std::collections::BTreeSet<String>,
+) -> AutoReplaceState {
+    let mut next = state.clone();
+    next.fault_seen
+        .retain(|key, _| live_pools.contains(split_key(key).0));
+    next.latches
+        .retain(|key, _| live_pools.contains(split_key(key).0));
+    next
+}
+
+/// Write an in-progress latch *before* a replace is dispatched, so a crash
+/// during the call cannot re-activate the same vdev on restart.
+pub fn record_attempting(
+    state: &AutoReplaceState,
+    pool: &str,
+    vdev: &FaultedLeaf,
+    spare: &str,
+) -> AutoReplaceState {
+    let mut next = state.clone();
+    let key = state_key(pool, &vdev.key());
+    next.fault_seen.remove(&key);
+    next.latches.insert(
+        key,
+        ActivationLatch {
+            outcome: "attempting".to_string(),
+            spare: spare.to_string(),
+            detail: String::new(),
+        },
+    );
+    next
+}
+
 /// Record a completed activation attempt in the state and persist it. The
 /// fault counter for the vdev is cleared: the latch alone now governs it.
 pub fn record_attempt(
     state: &AutoReplaceState,
+    pool: &str,
     vdev: &FaultedLeaf,
     spare: &str,
     ok: bool,
     detail: &str,
 ) -> AutoReplaceState {
     let mut next = state.clone();
-    let key = vdev.key();
+    let key = state_key(pool, &vdev.key());
     next.fault_seen.remove(&key);
     next.latches.insert(
         key,
@@ -310,6 +405,10 @@ struct Document {
 pub struct Store {
     path: String,
     doc: Mutex<Document>,
+    /// The on-disk schema is newer than this build understands. While set the
+    /// store never writes (a rewrite would discard latches the newer build
+    /// owns) and [`Store::poisoned`] lets the watcher refuse to activate.
+    poisoned: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
@@ -318,6 +417,7 @@ impl Store {
         let mut store = Self {
             path: path.to_string(),
             doc: Mutex::new(Document::default()),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         store.load();
         store
@@ -352,19 +452,20 @@ impl Store {
             return;
         };
         match serde_json::from_slice::<Document>(&data) {
-            Ok(mut doc) => {
+            Ok(doc) => {
                 if doc.version > SCHEMA_VERSION {
                     tracing::warn!(
-                        "spare auto-replace state {} has schema version {}; newer than supported {} — starting empty and refusing writes",
+                        "spare auto-replace state {} has schema version {}; newer than supported {} — refusing writes and auto-activation",
                         self.path,
                         doc.version,
                         SCHEMA_VERSION
                     );
-                    // Fail closed: keep a poisoned marker by leaving the state
-                    // empty but tracking the refusal through the doc version.
-                    doc.state = AutoReplaceState::default();
+                    // Fail closed: leave the file untouched, expose no state and
+                    // poison the store so no pass rewrites it at v1.
+                    self.poisoned
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
                 }
-                doc.version = SCHEMA_VERSION;
                 *self.doc.lock().unwrap() = doc;
             }
             Err(e) => tracing::warn!(
@@ -384,13 +485,27 @@ impl Store {
         crate::chartsrepo::write_atomic(&self.path, &data, 0o600, 0o750)
     }
 
+    /// Whether the on-disk file was written by a newer schema. A poisoned
+    /// store exposes no state and refuses every write, so the watcher must not
+    /// activate anything.
+    pub fn poisoned(&self) -> bool {
+        self.poisoned.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn state(&self) -> AutoReplaceState {
         self.doc.lock().unwrap().state.clone()
     }
 
     /// Replace the persisted state. Persist-then-swap: memory never gets ahead
-    /// of disk.
+    /// of disk. A poisoned store refuses to write, so a newer schema is never
+    /// downgraded and its latches are never lost.
     pub fn set_state(&self, state: AutoReplaceState) -> Result<(), String> {
+        if self.poisoned() {
+            return Err(format!(
+                "spare auto-replace state {} was written by a newer schema; refusing to overwrite it",
+                self.path
+            ));
+        }
         let mut guard = self.doc.lock().unwrap();
         let mut candidate = guard.clone();
         candidate.version = SCHEMA_VERSION;
@@ -466,14 +581,14 @@ mod tests {
             vec![device("/dev/sdd", "AVAIL")],
             "none requested",
         );
-        let (decision, _) = decide(&h, true, &AutoReplaceState::default());
+        let (decision, _) = decide("tank", &h, true, &AutoReplaceState::default());
         assert_eq!(decision, Decision::NoFault);
     }
 
     #[test]
     fn first_pass_waits_for_confirmation() {
         let h = one_faulted();
-        let (decision, next) = decide(&h, true, &AutoReplaceState::default());
+        let (decision, next) = decide("tank", &h, true, &AutoReplaceState::default());
         match decision {
             Decision::Waiting { vdev, passes } => {
                 assert_eq!(vdev.name, "/dev/sdc");
@@ -481,14 +596,17 @@ mod tests {
             }
             other => panic!("expected Waiting, got {other:?}"),
         }
-        assert_eq!(next.fault_seen.get("/dev/sdc"), Some(&1));
+        assert_eq!(
+            next.fault_seen.get(&state_key("tank", "/dev/sdc")),
+            Some(&1)
+        );
     }
 
     #[test]
     fn second_pass_activates() {
         let h = one_faulted();
-        let (_, once) = decide(&h, true, &AutoReplaceState::default());
-        let (decision, _) = decide(&h, true, &once);
+        let (_, once) = decide("tank", &h, true, &AutoReplaceState::default());
+        let (decision, _) = decide("tank", &h, true, &once);
         match decision {
             Decision::Activate { vdev, spare } => {
                 assert_eq!(vdev.name, "/dev/sdc");
@@ -506,10 +624,13 @@ mod tests {
             "resilver in progress since now",
         );
         let mut seed = AutoReplaceState::default();
-        seed.fault_seen.insert("/dev/sdc".to_string(), 5);
-        let (decision, next) = decide(&h, true, &seed);
+        seed.fault_seen.insert(state_key("tank", "/dev/sdc"), 5);
+        let (decision, next) = decide("tank", &h, true, &seed);
         assert_eq!(decision, Decision::Busy);
-        assert_eq!(next.fault_seen.get("/dev/sdc"), Some(&5));
+        assert_eq!(
+            next.fault_seen.get(&state_key("tank", "/dev/sdc")),
+            Some(&5)
+        );
     }
 
     #[test]
@@ -521,14 +642,14 @@ mod tests {
             in_progress: true,
             ..Default::default()
         });
-        let (decision, _) = decide(&h, true, &AutoReplaceState::default());
+        let (decision, _) = decide("tank", &h, true, &AutoReplaceState::default());
         assert_eq!(decision, Decision::Busy);
     }
 
     #[test]
     fn disabled_pool_does_nothing() {
         let h = one_faulted();
-        let (decision, next) = decide(&h, false, &AutoReplaceState::default());
+        let (decision, next) = decide("tank", &h, false, &AutoReplaceState::default());
         assert_eq!(decision, Decision::Disabled);
         assert!(next.fault_seen.is_empty());
     }
@@ -538,14 +659,14 @@ mod tests {
         let h = one_faulted();
         let mut seed = AutoReplaceState::default();
         seed.latches.insert(
-            "/dev/sdc".to_string(),
+            state_key("tank", "/dev/sdc"),
             ActivationLatch {
                 outcome: "activated".to_string(),
                 spare: "/dev/sdd".to_string(),
                 detail: String::new(),
             },
         );
-        let (decision, _) = decide(&h, true, &seed);
+        let (decision, _) = decide("tank", &h, true, &seed);
         assert!(matches!(decision, Decision::AlreadyHandled { .. }));
     }
 
@@ -554,6 +675,7 @@ mod tests {
         let h = one_faulted();
         let state = record_attempt(
             &AutoReplaceState::default(),
+            "tank",
             &FaultedLeaf {
                 name: "/dev/sdc".to_string(),
                 vdev: "mirror-0".to_string(),
@@ -562,7 +684,7 @@ mod tests {
             false,
             "zpool replace failed",
         );
-        let (decision, _) = decide(&h, true, &state);
+        let (decision, _) = decide("tank", &h, true, &state);
         assert!(matches!(decision, Decision::AlreadyHandled { .. }));
     }
 
@@ -574,8 +696,8 @@ mod tests {
             "none requested",
         );
         let mut seed = AutoReplaceState::default();
-        seed.fault_seen.insert("/dev/sdc".to_string(), 1);
-        let (decision, _) = decide(&h, true, &seed);
+        seed.fault_seen.insert(state_key("tank", "/dev/sdc"), 1);
+        let (decision, _) = decide("tank", &h, true, &seed);
         assert!(matches!(decision, Decision::NoSpare { .. }));
     }
 
@@ -587,8 +709,8 @@ mod tests {
             "none requested",
         );
         let mut seed = AutoReplaceState::default();
-        seed.fault_seen.insert("/dev/sdc".to_string(), 1);
-        let (decision, _) = decide(&h, true, &seed);
+        seed.fault_seen.insert(state_key("tank", "/dev/sdc"), 1);
+        let (decision, _) = decide("tank", &h, true, &seed);
         match decision {
             Decision::Activate { spare, .. } => assert_eq!(spare.name, "/dev/sda"),
             other => panic!("expected Activate, got {other:?}"),
@@ -624,14 +746,17 @@ mod tests {
     #[test]
     fn recovered_vdev_resets_the_counter() {
         let mut h = one_faulted();
-        let (_, once) = decide(&h, true, &AutoReplaceState::default());
-        assert_eq!(once.fault_seen.get("/dev/sdc"), Some(&1));
+        let (_, once) = decide("tank", &h, true, &AutoReplaceState::default());
+        assert_eq!(
+            once.fault_seen.get(&state_key("tank", "/dev/sdc")),
+            Some(&1)
+        );
         // The disk comes back: no faulted leaves, so the counter is dropped.
         h.config[0].devices = vec![mirror(vec![
             leaf("/dev/sdb", "ONLINE"),
             leaf("/dev/sdc", "ONLINE"),
         ])];
-        let (_, next) = decide(&h, true, &once);
+        let (_, next) = decide("tank", &h, true, &once);
         assert!(next.fault_seen.is_empty());
     }
 
@@ -676,7 +801,7 @@ mod tests {
         let store = Store::new(&path);
         let mut state = AutoReplaceState::default();
         state.latches.insert(
-            "mirror-0:/dev/sdc".to_string(),
+            state_key("tank", "/dev/sdc"),
             ActivationLatch {
                 outcome: "activated".to_string(),
                 spare: "/dev/sdd".to_string(),
@@ -691,6 +816,107 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"version\": 1"), "versioned document: {raw}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_second_pool_does_not_reset_the_first_pools_counter() {
+        // CRITICAL regression: with one shared store, evaluating pool B must
+        // not prune pool A's counter. Interleave the two pools and confirm.
+        let a = one_faulted(); // named "tank"
+        let b = {
+            let mut h = one_faulted();
+            h.name = "other".to_string();
+            h.config[0].name = "other".to_string();
+            h
+        };
+
+        // Pass 1: A sees the fault, B is healthy/enabled.
+        let (d_a, state) = decide("tank", &a, true, &AutoReplaceState::default());
+        assert!(matches!(d_a, Decision::Waiting { passes: 1, .. }));
+        let (_d_b, state) = decide("other", &b, true, &state);
+        assert_eq!(
+            state.fault_seen.get(&state_key("tank", "/dev/sdc")),
+            Some(&1),
+            "pool B must not wipe pool A's counter"
+        );
+
+        // Pass 2 for A: it must now activate even though B was evaluated.
+        let (d_a2, _state) = decide("tank", &a, true, &state);
+        assert!(
+            matches!(d_a2, Decision::Activate { .. }),
+            "pool A must confirm on its own second pass, got {d_a2:?}"
+        );
+    }
+
+    #[test]
+    fn a_latched_leaf_does_not_block_a_second_faulted_vdev() {
+        // WARNING regression: the first (lowest) leaf is latched, so a second
+        // faulted disk in the same pool must still be considered.
+        let h = health(
+            vec![
+                leaf("/dev/sdb", "FAULTED"),
+                leaf("/dev/sdc", "FAULTED"),
+                leaf("/dev/sdd", "ONLINE"),
+            ],
+            vec![device("/dev/sde", "AVAIL")],
+            "none requested",
+        );
+        let mut state = AutoReplaceState::default();
+        state.latches.insert(
+            state_key("tank", "/dev/sdb"),
+            ActivationLatch {
+                outcome: "activated".to_string(),
+                spare: "/dev/sde".to_string(),
+                detail: String::new(),
+            },
+        );
+        state.fault_seen.insert(state_key("tank", "/dev/sdc"), 1);
+        let (decision, _) = decide("tank", &h, true, &state);
+        match decision {
+            Decision::Activate { vdev, spare } => {
+                assert_eq!(vdev.name, "/dev/sdc");
+                assert_eq!(spare.name, "/dev/sde");
+            }
+            other => panic!("the second faulted vdev must activate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn attempting_latch_survives_a_crash_before_the_result() {
+        // WARNING regression: the in-progress latch is written before the
+        // replace, so a crash cannot re-activate the vdev on restart.
+        let h = one_faulted();
+        let mut confirmed = AutoReplaceState::default();
+        confirmed
+            .fault_seen
+            .insert(state_key("tank", "/dev/sdc"), 2);
+        let vdev = FaultedLeaf {
+            name: "/dev/sdc".to_string(),
+            vdev: "mirror-0".to_string(),
+        };
+        let attempting = record_attempting(&confirmed, "tank", &vdev, "/dev/sdd");
+        // Restart: load the persisted state and decide again.
+        let (decision, _) = decide("tank", &h, true, &attempting);
+        assert!(
+            matches!(decision, Decision::AlreadyHandled { .. }),
+            "an `attempting` latch must prevent a re-activation after a crash"
+        );
+    }
+
+    #[test]
+    fn prune_missing_pools_drops_only_absent_pools() {
+        let mut state = AutoReplaceState::default();
+        state.fault_seen.insert(state_key("tank", "/dev/sdc"), 1);
+        state.fault_seen.insert(state_key("gone", "/dev/sdc"), 1);
+        let mut live = std::collections::BTreeSet::new();
+        live.insert("tank".to_string());
+        let pruned = prune_missing_pools(&state, &live);
+        assert!(pruned
+            .fault_seen
+            .contains_key(&state_key("tank", "/dev/sdc")));
+        assert!(!pruned
+            .fault_seen
+            .contains_key(&state_key("gone", "/dev/sdc")));
     }
 
     #[test]
@@ -709,6 +935,15 @@ mod tests {
         let store = Store::new(path.to_string_lossy().as_ref());
         // The unsupported document is treated as empty, never misread.
         assert_eq!(store.state(), AutoReplaceState::default());
+        assert!(store.poisoned(), "a newer schema must poison the store");
+        // A write must be refused and the newer file left byte-identical.
+        let before = std::fs::read_to_string(&path).unwrap();
+        let err = store
+            .set_state(AutoReplaceState::default())
+            .expect_err("a poisoned store must refuse writes");
+        assert!(err.contains("newer schema"), "{err}");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before, after, "the newer file must not be rewritten");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

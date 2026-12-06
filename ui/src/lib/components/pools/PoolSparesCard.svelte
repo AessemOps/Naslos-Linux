@@ -39,10 +39,11 @@
     <div>
       <div class="font-medium">Auto-replace failed disks</div>
       <p class="mt-1 text-xs text-gray-400">
-        When on, the API health watcher consumes an available spare for a
-        <strong>FAULTED</strong> disk it sees on two consecutive checks. It never
-        acts during a running resilver or scrub, and never twice for the same
-        disk. New pools default on; existing pools default off.
+        When on, the API health watcher consumes an available spare for a disk
+        it sees <strong>FAULTED</strong>, <strong>UNAVAIL</strong> or
+        <strong>REMOVED</strong> on two consecutive checks. It never acts during a
+        running resilver or scrub, and never twice for the same disk. New pools
+        default on; existing pools default off.
       </p>
     </div>
     <label class="inline-flex cursor-pointer items-center gap-2">

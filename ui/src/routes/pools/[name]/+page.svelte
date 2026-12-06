@@ -304,21 +304,24 @@
   }
 
   async function setSpareAutoReplace(enabled: boolean) {
+    const requested = poolName;
     spareAutoReplaceBusy = true;
     actionError = '';
     const previous = spareAutoReplace;
     spareAutoReplace = enabled;
     try {
-      await api(`/api/volumes/zfs/${encodeURIComponent(poolName)}/spare-autoreplace`, {
+      await api(`/api/volumes/zfs/${encodeURIComponent(requested)}/spare-autoreplace`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ enabled })
       });
     } catch (e) {
+      // A pool switch cleared the view; do not write pool A's result onto B.
+      if (poolName !== requested) return;
       spareAutoReplace = previous;
       actionError = message(e, 'Could not change the auto-replace setting.');
     } finally {
-      spareAutoReplaceBusy = false;
+      if (poolName === requested) spareAutoReplaceBusy = false;
     }
   }
 

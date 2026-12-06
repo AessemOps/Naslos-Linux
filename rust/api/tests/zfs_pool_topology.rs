@@ -538,6 +538,22 @@ async fn spare_autoreplace_put_accepts_false() {
 }
 
 #[tokio::test]
+async fn spare_autoreplace_unknown_pool_is_404_not_400() {
+    // A pool the agent does not report must be a 404 (like the sibling GETs),
+    // not a 400 that implies the request was malformed.
+    let h = spawn(Health::idle()).await;
+    let (status, _body) = call(
+        state(&h.base),
+        "GET",
+        "/api/volumes/zfs/ghost/spare-autoreplace",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn special_vdev_requires_exactly_two_disks() {
     let h = spawn(Health::idle()).await;
     let (status, body) = call(

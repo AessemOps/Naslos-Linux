@@ -370,7 +370,7 @@ Requirement IDs are stable: never renumber, only deprecate.
   - a successful activation and a failed one MUST each send exactly one alert
     and write one audit entry.
   The API MUST expose the opt-in as `GET`/`PUT
-  `/api/volumes/zfs/{pool}/spare-autoreplace` (admin, audited) and the UI MUST
+  `/api/volumes/zfs/{pool}/spare-autoreplace` (admin; the PUT is audited) and the UI MUST
   offer a toggle on the pool page. Without an activated spare or opt-in, the UI
   and the API response MUST still say a failed disk is replaced manually with
   `zpool replace`; auto-failover MUST NOT be claimed without evidence.
@@ -385,6 +385,10 @@ Requirement IDs are stable: never renumber, only deprecate.
   `spare_autoreplace::tests::second_pass_activates`,
   `spare_autoreplace::tests::resilver_blocks_activation_and_preserves_counter`,
   `spare_autoreplace::tests::already_latched_vdev_never_activates_again`,
+  `spare_autoreplace::tests::a_second_pool_does_not_reset_the_first_pools_counter`,
+  `spare_autoreplace::tests::a_latched_leaf_does_not_block_a_second_faulted_vdev`,
+  `spare_autoreplace::tests::attempting_latch_survives_a_crash_before_the_result`,
+  `spare_autoreplace::tests::prune_missing_pools_drops_only_absent_pools`,
   `spare_autoreplace::tests::spare_pick_is_deterministic`,
   `spare_autoreplace::tests::property_parsing_defaults_off`,
   `spare_autoreplace::tests::newer_schema_fails_closed`,
@@ -392,7 +396,11 @@ Requirement IDs are stable: never renumber, only deprecate.
   `spare_autoreplace::an_opted_out_pool_never_activates`,
   `spare_autoreplace::a_running_scrub_blocks_activation`,
   `spare_autoreplace::a_failed_replace_is_latched_and_not_retried`,
-  `zfs_pool_topology::spare_autoreplace_put_forwards_to_the_agent`)*
+  `spare_autoreplace::a_second_pool_does_not_reset_the_first_pools_activation`,
+  `spare_autoreplace::a_transient_optin_error_skips_the_pool_without_activating`,
+  `zfs_pool_topology::spare_autoreplace_put_forwards_to_the_agent`,
+  `zfs_pool_topology::spare_autoreplace_unknown_pool_is_404_not_400`,
+  `http_contract::spare_autoreplace_put_requires_enabled`)*
 - **FR-STO-14** — A pool MAY be given a mirrored **special (metadata) vdev**
   (`zpool add <pool> special mirror <d1> <d2>`). Only a mirror of exactly two
   disks MUST be accepted; a single-disk special vdev MUST be refused. When the

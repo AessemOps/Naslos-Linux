@@ -200,7 +200,7 @@ test('the spare auto-replace toggle reflects and updates the pool property', asy
     const toggle = page.getByLabel('Auto-replace failed disks with a hot spare');
     await expect(toggle).toBeVisible();
     await expect(toggle).not.toBeChecked();
-    await expect(page.getByText('Hot spares')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Hot spares' })).toBeVisible();
     await expect(page.getByText('New pools default on; existing pools default off.')).toBeVisible();
 
     let puts = 0;

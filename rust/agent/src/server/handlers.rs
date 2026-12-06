@@ -477,9 +477,10 @@ pub async fn pool_spare_autoreplace_get(
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct SpareAutoreplaceRequest {
-    #[serde(default)]
+    // Required: a missing or mistyped field must not silently disable
+    // auto-replace with `200 {"enabled":false}`.
     enabled: bool,
 }
 

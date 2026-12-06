@@ -310,3 +310,230 @@ async fn spawn_failing_replace(replace_calls: Arc<Mutex<Vec<String>>>) -> String
     });
     format!("http://{addr}")
 }
+
+/// A two-pool agent: `tank` is faulted, `other` is healthy. Evaluating them in
+/// one pass must not reset `tank`'s two-pass counter (CRITICAL regression).
+async fn spawn_two_pools(replace_calls: Arc<Mutex<Vec<String>>>) -> String {
+    fn health(name: &str, faulted: bool) -> Value {
+        let second = if faulted { "FAULTED" } else { "ONLINE" };
+        json!({
+            "name": name,
+            "state": "DEGRADED",
+            "scan": "none requested",
+            "errors": "No known data errors",
+            "config": [{
+                "name": name,
+                "state": "DEGRADED",
+                "read": "0", "write": "0", "cksum": "0",
+                "devices": [{
+                    "name": "mirror-0",
+                    "state": "DEGRADED",
+                    "read": "0", "write": "0", "cksum": "0",
+                    "devices": [
+                        { "name": "/dev/sdb", "state": "ONLINE", "read": "0", "write": "0", "cksum": "0" },
+                        { "name": "/dev/sdc", "state": second, "read": "0", "write": "0", "cksum": "0" }
+                    ]
+                }]
+            }],
+            "spares": [
+                { "name": "/dev/sdd", "state": "AVAIL", "read": "0", "write": "0", "cksum": "0" }
+            ]
+        })
+    }
+    let tank = Arc::new(health("tank", true));
+    let other = Arc::new(health("other", false));
+    let pools = Arc::new(json!([
+        { "name": "tank", "size": "10T", "alloc": "1T", "free": "9T", "health": "DEGRADED" },
+        { "name": "other", "size": "10T", "alloc": "1T", "free": "9T", "health": "ONLINE" }
+    ]));
+
+    let app = Router::new()
+        .route(
+            "/api/v1/pools",
+            get({
+                let pools = pools.clone();
+                move || {
+                    let pools = pools.clone();
+                    async move { Json((*pools).clone()) }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}",
+            get({
+                let tank = tank.clone();
+                let other = other.clone();
+                move |Path(pool): Path<String>| {
+                    let body = if pool == "tank" {
+                        (*tank).clone()
+                    } else {
+                        (*other).clone()
+                    };
+                    async move { Json(body) }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/spare-autoreplace",
+            get(|| async { Json(json!({ "enabled": true })) }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/replace",
+            post({
+                let calls = replace_calls.clone();
+                move |Path(pool): Path<String>, body: Body| {
+                    let calls = calls.clone();
+                    async move {
+                        let bytes = body.collect().await.unwrap().to_bytes();
+                        let value: Value = serde_json::from_slice(&bytes).unwrap();
+                        calls.lock().unwrap().push(format!(
+                            "{pool}:{}|{}",
+                            value["old"].as_str().unwrap_or_default(),
+                            value["new"].as_str().unwrap_or_default()
+                        ));
+                        (StatusCode::ACCEPTED, Json(json!({ "status": "accepted" })))
+                    }
+                }
+            }),
+        )
+        .route("/api/v1/datasets", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/v1/disks/health",
+            get(|| async { Json(json!({ "smartctlAvailable": false, "disks": [] })) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_second_pool_does_not_reset_the_first_pools_activation() {
+    disable_disk_health();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let base = spawn_two_pools(calls.clone()).await;
+    let state = state(&base);
+    let mut unhealthy = HashSet::new();
+
+    // Pass 1 evaluates both pools; the healthy `other` must not wipe `tank`'s
+    // counter.
+    check_once(&state, &mut unhealthy).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "the first faulted pass must not activate"
+    );
+
+    // Pass 2: `tank` is confirmed on its own second pass despite `other`.
+    check_once(&state, &mut unhealthy).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        calls.lock().unwrap().clone(),
+        vec!["tank:/dev/sdc|/dev/sdd".to_string()],
+        "pool tank must confirm on its second pass while another pool is evaluated"
+    );
+}
+
+/// An agent whose opt-in route returns 500 for `tank`. A transient read error
+/// must skip the pool and preserve its counter, not reset it to "off".
+async fn spawn_flaky_optin(replace_calls: Arc<Mutex<Vec<String>>>) -> String {
+    let health = Arc::new(json!({
+        "name": "tank",
+        "state": "DEGRADED",
+        "scan": "none requested",
+        "errors": "No known data errors",
+        "config": [{
+            "name": "tank",
+            "state": "DEGRADED",
+            "read": "0", "write": "0", "cksum": "0",
+            "devices": [{
+                "name": "mirror-0",
+                "state": "DEGRADED",
+                "read": "0", "write": "0", "cksum": "0",
+                "devices": [
+                    { "name": "/dev/sdb", "state": "ONLINE", "read": "0", "write": "0", "cksum": "0" },
+                    { "name": "/dev/sdc", "state": "FAULTED", "read": "0", "write": "0", "cksum": "0" }
+                ]
+            }]
+        }],
+        "spares": [
+            { "name": "/dev/sdd", "state": "AVAIL", "read": "0", "write": "0", "cksum": "0" }
+        ]
+    }));
+    let pools = Arc::new(json!([{
+        "name": "tank", "size": "10T", "alloc": "1T", "free": "9T", "health": "DEGRADED"
+    }]));
+    let app = Router::new()
+        .route(
+            "/api/v1/pools",
+            get({
+                let pools = pools.clone();
+                move || {
+                    let pools = pools.clone();
+                    async move { Json((*pools).clone()) }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}",
+            get({
+                let health = health.clone();
+                move || {
+                    let health = health.clone();
+                    async move { Json((*health).clone()) }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/spare-autoreplace",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "temporary failure" })),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/pools/{pool}/replace",
+            post({
+                let calls = replace_calls.clone();
+                move |Path(_pool): Path<String>| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.lock().unwrap().push("attempt".to_string());
+                        (StatusCode::ACCEPTED, Json(json!({ "status": "accepted" })))
+                    }
+                }
+            }),
+        )
+        .route("/api/v1/datasets", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/v1/disks/health",
+            get(|| async { Json(json!({ "smartctlAvailable": false, "disks": [] })) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_transient_optin_error_skips_the_pool_without_activating() {
+    disable_disk_health();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let base = spawn_flaky_optin(calls.clone()).await;
+    let state = state(&base);
+    let mut unhealthy = HashSet::new();
+    for _ in 0..3 {
+        check_once(&state, &mut unhealthy).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "a transient opt-in read error must never activate"
+    );
+}

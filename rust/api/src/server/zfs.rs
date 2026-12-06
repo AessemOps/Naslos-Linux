@@ -1121,8 +1121,8 @@ pub async fn pool_devices_post(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     if let Err(e) = validate_add_disks(&state, &req.topology, &req.disks, &req.wipe_confirmed).await
     {
@@ -1156,19 +1156,26 @@ pub async fn pool_devices_post(
     }
 }
 
-async fn require_pool(state: &AppState, name: &str) -> Result<(), String> {
-    let client = state
-        .agent
-        .clone()
-        .ok_or_else(|| "agent client not configured".to_string())?;
-    let pools = client
-        .list_pools()
-        .await
-        .map_err(|e| format!("cannot verify pool {name} (agent unavailable): {e}"))?;
-    if pools.iter().any(|p| p.name == name) {
-        Ok(())
-    } else {
-        Err(format!("pool {name:?} not found"))
+/// Refuse when the pool does not exist, mapping the reason to the same status a
+/// sibling GET would: 503 when no agent is configured, the agent's own status
+/// (`write_agent_error`, 502 on a transport failure) when `list_pools` fails,
+/// and 404 for an unknown pool. A transient agent outage must not look like a
+/// bad request.
+#[allow(clippy::result_large_err)]
+async fn require_pool(state: &AppState, name: &str) -> Result<(), Response> {
+    let Some(client) = state.agent.clone() else {
+        return Err(json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "agent client not configured" }),
+        ));
+    };
+    match client.list_pools().await {
+        Ok(pools) if pools.iter().any(|p| p.name == name) => Ok(()),
+        Ok(_) => Err(json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": format!("pool {name:?} not found") }),
+        )),
+        Err(e) => Err(write_agent_error(&e)),
     }
 }
 
@@ -1288,8 +1295,8 @@ pub async fn pool_raidz_expand_post(
             "expanding a RAIDZ vdev cannot be undone; repeat the disk path in confirm",
         );
     }
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
         return resp;
@@ -1352,8 +1359,8 @@ pub async fn pool_spares_post(
             "disk {disk:?} must be an absolute path under /dev"
         ));
     }
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -1381,8 +1388,8 @@ pub async fn pool_spares_post(
 }
 
 /// `GET /api/volumes/zfs/{pool}/spare-autoreplace` — read the per-pool opt-in
-/// for hot-spare auto-activation (FR-STO-13, admin, audited). A pool with no
-/// property reads as OFF.
+/// for hot-spare auto-activation (FR-STO-13, admin). A pool with no property
+/// reads as OFF. The read is not audited; the corresponding PUT is.
 pub async fn pool_spare_autoreplace_get(
     State(state): State<Arc<AppState>>,
     Path(pool): Path<String>,
@@ -1390,8 +1397,8 @@ pub async fn pool_spare_autoreplace_get(
     if !is_valid_pool_name(&pool) {
         return bad_request("invalid pool name");
     }
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -1433,8 +1440,8 @@ pub async fn pool_spare_autoreplace_put(
     let Some(enabled) = req.enabled else {
         return bad_request("enabled (boolean) is required");
     };
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -1532,8 +1539,8 @@ pub async fn pool_special_post(
             ));
         }
     }
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
         return resp;
@@ -1674,8 +1681,8 @@ pub async fn pool_log_post(
             "disk {disk:?} must be an absolute path under /dev"
         ));
     }
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
         return resp;
@@ -1780,8 +1787,8 @@ pub async fn pool_replace_post(
     if req.confirm.trim() != pool {
         return bad_request("replacing a disk requires confirm=<pool name>");
     }
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     let raw_new = req.new.trim();
     let mut new_disk = String::new();
@@ -1898,8 +1905,8 @@ pub async fn pool_offline_post(
     let Some(disk) = normalize_member_path(&req.disk) else {
         return bad_request("a disk name or an absolute /dev path is required");
     };
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -1945,8 +1952,8 @@ pub async fn pool_online_post(
     let Some(disk) = normalize_member_path(&req.disk) else {
         return bad_request("a disk name or an absolute /dev path is required");
     };
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -2008,8 +2015,8 @@ pub async fn pool_attach_post(
     if req.confirm.trim() != pool {
         return bad_request("attaching a disk to a mirror requires confirm=<pool name>");
     }
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     // The attached disk is written, so it must pass the SAME FR-STO-08 guard as
     // add-vdev: usable whole disk, no pool, no ZFS label, and a filesystem
@@ -2083,8 +2090,8 @@ pub async fn pool_detach_post(
     if req.confirm.trim() != pool {
         return bad_request("detaching a mirror disk requires confirm=<pool name>");
     }
-    if let Err(e) = require_pool(&state, &pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
     }
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
         return resp;
@@ -2237,8 +2244,8 @@ pub async fn datasets_post(State(state): State<Arc<AppState>>, body: Body) -> Re
     // Hold this for the whole check → Secret → create sequence. The agent
     // locks the same name too, so a destroy cannot race the create.
     let _guard = lock_dataset(&full).await;
-    if let Err(e) = require_pool(&state, &req.pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &req.pool).await {
+        return resp;
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -3478,8 +3485,8 @@ pub async fn zvols_post(State(state): State<Arc<AppState>>, body: Body) -> Respo
     if let Err(e) = validate_zvol_options(&req.options) {
         return bad_request(&e);
     }
-    if let Err(e) = require_pool(&state, &req.pool).await {
-        return bad_request(&e);
+    if let Err(resp) = require_pool(&state, &req.pool).await {
+        return resp;
     }
     let client = match agent(&state) {
         Ok(c) => c,
