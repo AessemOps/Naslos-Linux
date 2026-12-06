@@ -115,8 +115,12 @@ pub struct Dataset {
     pub refer: String,
     #[serde(default)]
     pub mountpoint: String,
-    #[serde(default)]
+    #[serde(default, rename = "usedBytes")]
     pub used_bytes: i64,
+    /// Exact dataset `refer` bytes: this dataset's own space, excluding
+    /// snapshots and children. A `refquota` applies to this value (FR-ALT-11).
+    #[serde(default, rename = "referencedBytes")]
+    pub referenced_bytes: i64,
     #[serde(default)]
     pub mounted: bool,
     /// `zfs get encryption`: `off` for an unencrypted dataset, else the cipher.
@@ -139,6 +143,30 @@ pub struct Dataset {
     /// mixed ACL tree is visible (FR-ACL-08).
     #[serde(default)]
     pub acltype: String,
+    /// Exact dataset `quota` in bytes when one is set. `None` means no quota
+    /// (FR-ALT-12). Absent from older agents, which never quota-alert.
+    #[serde(
+        default,
+        rename = "quotaBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quota_bytes: Option<u64>,
+    /// Exact dataset `refquota` in bytes when one is set (FR-ALT-12).
+    #[serde(
+        default,
+        rename = "refquotaBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refquota_bytes: Option<u64>,
+}
+
+/// A validated Buddy receive dataset (`POST /api/v1/buddy/store`):
+/// `mountpoint` is the host path; `relative` is that path under `/var/mnt`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuddyStore {
+    pub dataset: String,
+    pub mountpoint: String,
+    pub relative: String,
 }
 
 /// The agent's encryption state for one dataset.
@@ -251,6 +279,39 @@ pub struct PoolHealth {
     /// The pool's separate log (SLOG/ZIL) vdevs (FR-STO-15).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<PoolDevice>,
+    /// The pool's cache (L2ARC) vdevs, classified apart from the data tree so
+    /// they are never a replace/mirror target (FR-STO-16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches: Vec<PoolDevice>,
+    /// The pool's `dedup` vdevs, likewise not data vdevs (FR-STO-16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedup: Vec<PoolDevice>,
+    /// Parsed `scan:` block for a running/finished scrub or resilver (FR-STO-16).
+    #[serde(
+        default,
+        rename = "scanStatus",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scan_status: Option<PoolScan>,
+}
+
+/// The `scan:` block of `zpool status` (mirrors the agent's `PoolScan`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolScan {
+    #[serde(default)]
+    pub function: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, rename = "inProgress")]
+    pub in_progress: bool,
+    #[serde(default)]
+    pub percent: String,
+    #[serde(default)]
+    pub rate: String,
+    #[serde(default)]
+    pub remaining: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// The `expand:` block of `zpool status` (mirrors the agent's `PoolExpand`).
@@ -807,6 +868,90 @@ impl Client {
         .await
     }
 
+    /// Replace a failed member with a whole disk (or itself in place):
+    /// `zpool replace [-f] <pool> <old> <new>` (FR-STO-16).
+    pub async fn replace_pool_disk(
+        &self,
+        pool: &str,
+        old: &str,
+        new: &str,
+        force: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/replace"),
+            )
+            .json(&serde_json::json!({ "old": old, "new": new, "force": force })),
+        )
+        .await
+    }
+
+    /// Take a member offline (`zpool offline [-t] <pool> <device>`, FR-STO-16).
+    pub async fn offline_pool_disk(
+        &self,
+        pool: &str,
+        disk: &str,
+        temporary: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/offline"),
+            )
+            .json(&serde_json::json!({ "disk": disk, "temporary": temporary })),
+        )
+        .await
+    }
+
+    /// Bring a member online (`zpool online [-e] <pool> <device>`, FR-STO-16).
+    pub async fn online_pool_disk(
+        &self,
+        pool: &str,
+        disk: &str,
+        expand: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/online"),
+            )
+            .json(&serde_json::json!({ "disk": disk, "expand": expand })),
+        )
+        .await
+    }
+
+    /// Attach a whole disk to a mirror (`zpool attach [-f] <pool> <vdev>
+    /// <disk>`, FR-STO-16).
+    pub async fn attach_pool_disk(
+        &self,
+        pool: &str,
+        vdev: &str,
+        disk: &str,
+        force: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/attach"),
+            )
+            .json(&serde_json::json!({ "vdev": vdev, "disk": disk, "force": force })),
+        )
+        .await
+    }
+
+    /// Detach a disk from a mirror (`zpool detach <pool> <device>`, FR-STO-16).
+    pub async fn detach_pool_disk(&self, pool: &str, disk: &str) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/detach"),
+            )
+            .json(&serde_json::json!({ "disk": disk })),
+        )
+        .await
+    }
+
     // ---- Datasets -------------------------------------------------------
 
     pub async fn list_datasets(&self) -> Result<Vec<Dataset>, AgentError> {
@@ -814,6 +959,17 @@ impl Client {
             .do_json(self.request(reqwest::Method::GET, "/api/v1/datasets"))
             .await?;
         Ok(datasets)
+    }
+
+    /// Validate a Buddy receive dataset and make its root writable by the API
+    /// user. Returns the host mountpoint and its path relative to `/var/mnt`;
+    /// the API maps that onto its fixed read-write pools mount.
+    pub async fn prepare_buddy_store(&self, dataset: &str) -> Result<BuddyStore, AgentError> {
+        self.do_json(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/buddy/store")
+                .json(&serde_json::json!({ "dataset": dataset })),
+        )
+        .await
     }
 
     pub async fn create_dataset(
@@ -1330,6 +1486,45 @@ mod tests {
         // The pattern substitutes the namespace.
         let url = DEFAULT_BASE_URL_PATTERN.replace("{}", "naslos");
         assert_eq!(url, "https://naslos-agent.naslos.svc.cluster.local:9090");
+    }
+
+    /// A real agent dataset payload uses camelCase wire names
+    /// (`usedBytes`, `referencedBytes`, `quotaBytes`, `refquotaBytes`). A
+    /// missing rename leaves `used_bytes` at 0 and makes the quota alerting
+    /// inert, so decode an actual sample and assert every field.
+    #[test]
+    fn a_real_agent_dataset_payload_decodes() {
+        let payload = r#"{
+            "name": "tank/media",
+            "used": "1.5G",
+            "avail": "9.0G",
+            "refer": "512M",
+            "mountpoint": "/var/mnt/tank/media",
+            "usedBytes": 1610612736,
+            "referencedBytes": 536870912,
+            "mounted": true,
+            "encryption": "-",
+            "keystatus": "none",
+            "encryptionRoot": "",
+            "keyFormat": "",
+            "guid": "12345678901234567890",
+            "acltype": "posix",
+            "quotaBytes": 2147483648,
+            "refquotaBytes": 1073741824
+        }"#;
+        let ds: Dataset = serde_json::from_str(payload).expect("the agent payload must decode");
+        assert_eq!(ds.name, "tank/media");
+        assert_eq!(
+            ds.used_bytes, 1_610_612_736,
+            "usedBytes must map to used_bytes"
+        );
+        assert_eq!(
+            ds.referenced_bytes, 536_870_912,
+            "referencedBytes must map to referenced_bytes"
+        );
+        assert_eq!(ds.quota_bytes, Some(2_147_483_648));
+        assert_eq!(ds.refquota_bytes, Some(1_073_741_824));
+        assert!(ds.mounted);
     }
 
     /// A pool whose member list could not be read carries `disks:null`; that

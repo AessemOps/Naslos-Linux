@@ -108,55 +108,6 @@ spec:
               done
               echo "OpenLDAP not reachable yet - starting anyway (identity will retry)." >&2
               exit 0
-        {{- if .Values.buddy.enabled }}
-        # The receive dataset is created on the host (`zfs create`) and belongs to
-        # root, but the API runs as 65532 and must write into it. Doing this by
-        # hand was a documented step that, when missed, made every push fail with
-        # "mkdir …: permission denied" while the UI looked healthy. Only the
-        # dataset root is chowned: the per-key trees inside are created by the API
-        # itself, so a recursive walk (slow on a large store) buys nothing.
-        # The API container runs as 65532, so this init container intentionally
-        # keeps uid 0 for the single chown, with every capability dropped except
-        # CAP_CHOWN and a read-only root. It reuses the Debian-based OpenLDAP
-        # image that this pod already pulls for the LDAP wait above instead of
-        # adding another image (the API image is Alpine, not distroless, but it
-        # is unprivileged by design).
-        - name: fix-receive-dataset-ownership
-          image: "{{ .Values.openldap.image }}"
-          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
-          securityContext:
-            runAsUser: 0
-            runAsGroup: 0
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-              add: [CHOWN]
-            seccompProfile:
-              type: RuntimeDefault
-          command:
-            - /bin/sh
-            - -c
-            - |
-              target={{ .Values.buddy.receivePath | default "/var/lib/naslos/buddy" }}
-              if [ ! -d "$target" ]; then
-                echo "$target does not exist - is the receive dataset mounted?" >&2
-                exit 1
-              fi
-              current=$(stat -c '%u:%g' "$target")
-              if [ "$current" = "65532:65532" ]; then
-                echo "Receive dataset already owned by 65532."
-                exit 0
-              fi
-              chown 65532:65532 "$target" || {
-                echo "cannot chown $target (currently $current): run 'chown 65532:65532' on the node" >&2
-                exit 1
-              }
-              echo "Receive dataset $target chowned to 65532:65532 (was $current)."
-          volumeMounts:
-            - name: buddy-data
-              mountPath: {{ .Values.buddy.receivePath | default "/var/lib/naslos/buddy" }}
-        {{- end }}
       containers:
         - name: api
           image: {{ include "naslos.image" .Values.api.image }}
@@ -608,6 +559,11 @@ spec:
               value: {{ .Values.api.smtpFile | default "/var/lib/naslos/smtp.json" | quote }}
             - name: ALERT_SYSLOG_CONFIG
               value: {{ .Values.api.syslogFile | default "/var/lib/naslos/syslog.json" | quote }}
+            # Capacity/quota alert policy and its persisted fired state
+            # (FR-ALT-10/11/12): thresholds, re-arm margin and the latched
+            # fired state on the same state volume.
+            - name: ALERT_POLICY_CONFIG
+              value: {{ .Values.api.alertPolicyFile | default "/var/lib/naslos/alert-policy.json" | quote }}
             # MCP endpoint state (FR-MCP): the enabled flag and the SHA-256
             # token hashes live beside the other state files. The endpoint
             # itself stays off until an admin enables it in Settings.
@@ -647,23 +603,33 @@ spec:
             {{- with .Values.networkPolicy.serviceCIDR }}{{ $cloudBlocked = append $cloudBlocked . }}{{ end }}
             - name: CLOUD_BLOCKED_CIDRS
               value: {{ join "," $cloudBlocked | quote }}
-            {{- if .Values.buddy.enabled }}
-            # Buddy Backup receive side (docs/buddy-backup.md): peers push
-            # encrypted chunks that this instance stores but cannot read. The
-            # peer registry lives beside the other state files; the chunks live
-            # on their own dataset.
+            # Buddy Backup receive side (docs/buddy-backup.md). The receiver
+            # capability is ALWAYS rendered; the API-owned node settings decide
+            # whether it is enabled and which dataset it uses, so a web upgrade
+            # never resets it. The two NASLOS_BUDDY_SEED_* values are read only
+            # on the first start (when node-settings.json does not exist) to
+            # migrate a node that enabled receive through Helm.
             - name: BUDDY_NAME
               value: {{ .Values.buddy.name | default "naslos" | quote }}
-            - name: BUDDY_RECEIVE_PATH
-              value: {{ .Values.buddy.receivePath | default "/var/lib/naslos/buddy" | quote }}
             - name: BUDDY_PEERS
               value: {{ .Values.buddy.peersFile | default "/var/lib/naslos/buddy-peers.json" | quote }}
-            # Scheduled backups: the store beside the other state files, and the
-            # runner's tick. Both used to rely on the compiled-in defaults.
             - name: BUDDY_SCHEDULES
               value: {{ .Values.buddy.schedulesFile | default "/var/lib/naslos/buddy-schedules.json" | quote }}
             - name: BUDDY_SCHEDULER_INTERVAL_MS
               value: {{ .Values.buddy.schedulerIntervalMs | default 60000 | quote }}
+            - name: NODE_SETTINGS_PATH
+              value: {{ .Values.api.nodeSettingsFile | default "/var/lib/naslos/node-settings.json" | quote }}
+            # Host path of the pools root and the fixed read-write mount the API
+            # sees it at. The API maps a validated dataset's mountpoint through
+            # these two values and refuses anything outside the root.
+            - name: NASLOS_BUDDY_POOL_HOST_ROOT
+              value: {{ .Values.buddy.poolsHostPath | default "/var/mnt" | quote }}
+            - name: NASLOS_BUDDY_MOUNT_ROOT
+              value: {{ .Values.buddy.poolsMountPath | default "/pools" | quote }}
+            - name: NASLOS_BUDDY_SEED_ENABLED
+              value: {{ .Values.buddy.enabled | default false | quote }}
+            - name: NASLOS_BUDDY_SEED_RECEIVE_HOST_PATH
+              value: {{ .Values.buddy.receiveHostPath | default "" | quote }}
             {{- if or .Values.buddy.enrollToken .Values.buddy.enrollTokenSecret }}
             - name: BUDDY_ENROLL_TOKEN
               valueFrom:
@@ -671,10 +637,12 @@ spec:
                   name: {{ .Values.buddy.enrollTokenSecret | default "naslos-buddy" }}
                   key: enrollToken
             {{- end }}
+            {{- if .Values.buddy.enabled }}
             # PF-M14: take the key-encryption key from a Secret instead of the
-            # identity file, so a read of that file does not also yield the key
-            # that unwraps every backup. The chart generates `naslos-buddy-kek`
-            # unless buddy.kekSecret names an operator-managed Secret.
+            # identity file. The KEK belongs to the sender identity, so it stays
+            # gated on buddy.enabled (the chart only creates the Secret then);
+            # receiving does not need it, and rendering a new KEK beside an
+            # existing identity file would fail closed (FR-BUD-18).
             - name: BUDDY_KEK
               valueFrom:
                 secretKeyRef:
@@ -747,13 +715,20 @@ spec:
             - name: reporting
               mountPath: {{ .Values.api.reporting.mountPath | default "/var/lib/naslos/reporting" }}
             {{- end }}
-            {{- if .Values.buddy.enabled }}
-            # The Buddy Backup receive dataset. It is the only read-write host
-            # path this pod gets, and it is a dataset of its own for two reasons:
-            # a backup volume must be able to fill up without taking the OS with
-            # it, and the API can only ever write opaque ciphertext into it.
-            - name: buddy-data
-              mountPath: {{ .Values.buddy.receivePath | default "/var/lib/naslos/buddy" }}
+            {{- if .Values.buddy.poolsHostPath }}
+            # Fixed read-write view of the pools root. A runtime-chosen hostPath
+            # cannot be added without a pod-spec change, so the chart mounts the
+            # parent once (HostToContainer so datasets mounted later appear) and
+            # the API enforces the exact dataset subpath in code after the agent
+            # validates it. The read-only `datasets` mount above stays for share
+            # validation. This mount is NOT narrowed by the code path: the pod
+            # also carries supplementalGroups [10000] (needed to traverse
+            # 10001:10000 mode-2770 share datasets on the read-only mount), so a
+            # compromised API can write every share dataset. This is an accepted
+            # residual, recorded as an owner decision in docs/buddy-backup.md.
+            - name: buddy-pools
+              mountPath: {{ .Values.buddy.poolsMountPath | default "/pools" }}
+              mountPropagation: HostToContainer
             {{- end }}
             {{- if .Values.api.datasetsHostPath }}
             # Read-only view of the share datasets so the API can list and
@@ -879,13 +854,13 @@ spec:
           configMap:
             name: {{ $ddns.providersConfigMap }}
         {{- end }}
-        {{- if .Values.buddy.enabled }}
-        - name: buddy-data
+        {{- if .Values.buddy.poolsHostPath }}
+        - name: buddy-pools
           hostPath:
-            # Must already exist: `zfs create <pool>/naslos-buddy`
-            # (see docs/buddy-backup.md). Created here rather than by the API
-            # because the API is deliberately not a host writer.
-            path: {{ required "buddy.receiveHostPath is required when buddy.enabled=true: it is the dataset that stores received chunks" .Values.buddy.receiveHostPath }}
+            # The ZFS pools root (all datasets). The API only writes under the
+            # dataset the operator selected and the agent validated; the
+            # subpath is enforced in rust/api/src/node_settings.rs.
+            path: {{ .Values.buddy.poolsHostPath }}
             type: Directory
         {{- end }}
 ---

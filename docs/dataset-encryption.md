@@ -2,12 +2,13 @@
 
 **Status:** raw-key custody, encrypted dataset create, `keystatus`, explicit
 unlock and lock, passphrase-keyed datasets (create + unlock over stdin), key
-rotation (`zfs change-key`, raw↔passphrase) and a config export that refuses to
-claim a full restore, and encrypted (raw) replication are implemented
-(FR-ENC-01/02/03/04/05/06/07/10). Key backup is the documented Secret-backup
+rotation (`zfs change-key`, raw↔passphrase), locked-path consumer preflight for
+shares and apps (FR-ENC-09), a config export that refuses to claim a full
+restore, and encrypted (raw) replication are implemented
+(FR-ENC-01/02/03/04/05/06/07/09/10). Key backup is the documented Secret-backup
 path; the config export reports `fullRestore:false` with the `backupGaps`.
-Raw Buddy sends, live consumer refusal (FR-ENC-08/09) and migration tooling
-(FR-ENC-01) remain `[OPEN]`. The normative requirements and their markers are in
+Raw Buddy sends (FR-ENC-08) and migration tooling (FR-ENC-01) remain `[OPEN]`.
+The normative requirements and their markers are in
 [spec.md](spec.md#312-dataset-encryption-at-rest-fr-enc).
 
 This document records the decision the parity backlog asked for (key custody for
@@ -288,6 +289,98 @@ data-moving operation, not a property change.
   A `key`/`passphrase` dataset option is still rejected by the option
   allow-list.
 
+### Locked-path consumer preflight (FR-ENC-09)
+
+Because a locked dataset has no mountpoint, a share or app pointed at it would
+silently expose an **empty directory** on the parent dataset: clients write into
+a path that disappears when the key is loaded, and reads show nothing. The API
+therefore treats a locked root as unserviceable:
+
+- **Detection** (`rust/api/src/dataset_encryption.rs`): `locked_dataset_for_path`
+  matches a host path against the agent's `Dataset` list. The match is
+  component-boundary aware (`/var/mnt/tank/a` is not beneath
+  `/var/mnt/tank/ab`); it first selects the **deepest** dataset covering the
+  path and only then evaluates its lock state (locked when `encryption` is a
+  real cipher and `keystatus=unavailable`). A nested encryption root has an
+  independent key, so an unlocked child of a locked ancestor is readable and is
+  not refused, while a locked child still wins over its parent. A dataset whose
+  stored mountpoint is empty/`none` falls back to the platform convention
+  `/var/mnt/<pool>/<relative>` so an empty mountpoint is never treated as "no
+  dataset".
+- **Fail closed**: when the encryption state is unknown (the agent client is
+  absent or a dataset read fails) a share or app whose state cannot be verified
+  is refused or withdrawn, never served. A share apply never republishes a
+  config from stale flags: if the agent read fails it pushes a **reduced**
+  config that omits every share whose path is on or beneath a dataset known to
+  be encrypted from the last successful read, while shares on known-plain paths
+  keep serving. Encryption is a create-time property, so that remembered set
+  cannot be stale in the unsafe direction. The set is **unioned** across reads,
+  not replaced: a read that omits a dataset (an unimported pool, a dataset
+  created since the last listing) cannot erase the fail-closed basis, and an
+  entry is pruned only when a successful read shows the dataset still exists
+  and is unencrypted, or the dataset is gone and no share references it. If no
+  successful read has ever happened (cold start) every share's lock state is
+  unknown, so every share is omitted. If the reduced push itself fails, the API
+  keeps a pending-apply flag and the periodic tick retries until the node
+  acknowledges the config, so a lock cannot leave a share exported until a
+  restart. The pending flag is set on *every* failed push, whatever its cause
+  (startup, an explicit apply, a mutation or a lock-state push), not only when
+  a locked flag moves. When a failed read re-renders a fail-closed config that
+  is content-identical to the last config the node acknowledged and nothing is
+  pending, the tick skips the redundant re-push instead of re-applying an
+  unchanged config every interval. App route writes withdraw
+  the route for a locked or unknown state, and the API view reports an unknown
+  state as `locked: true` with `lockedReason: lockStateUnknown` so it never claims
+  a withheld app is served.
+- **Shares**: create/update (`POST`/`PUT /api/shares`) refuse a path on or
+  beneath a locked dataset with a message naming the dataset and the Unlock
+  flow. On reconcile (`apply_shares_config`, used at startup and after every
+  mutation) the manager recomputes each share's transient `locked` flag and the
+  Samba/Ganesha renderers skip locked shares, so neither server serves an empty
+  mountpoint. A failed dataset read withdraws the shares under a known-encrypted
+  dataset instead of leaving them exported (see the fail-closed bullet), and a
+  failed push stays pending until the node acknowledges it (see the retry
+  bullet). The flag is transient and is stripped before `shares.json` is
+  written, so a restart never starts with a stale locked share and a later
+  apply after the unlock restores the share automatically.
+  `POST /api/datasets/unlock` and `/api/datasets/lock` re-apply the share config
+  immediately after a successful key change, so the restore/withdrawal does not
+  wait for a restart or a share edit; it is surfaced as `locked` on
+  `GET /api/shares`.
+- **Apps**: attaching a registry dataset (install/upgrade) fails closed when its
+  host path is on/beneath a locked dataset, and also when the agent is
+  unavailable (the state cannot be verified). Every route write
+  (`apply_route`) re-checks the lock, so an exposure edit cannot recreate a
+  route for a locked app between reconciles; a locked (or unknown) app has its
+  Traefik route withdrawn and carries `locked`/`lockedDatasets` in its API
+  view, with `lockedReason: lockStateUnknown` when no dataset can be named.
+  Unlocking the dataset re-runs the app reconcile and re-applies the route.
+- **Retry and periodic reconcile**: a key change runs one bounded inline
+  consumer apply (5 s) and hands the rest to a single-flight background retry
+  with backoff, releasing the per-root dataset guard first so a slow agent does
+  not block the response or a later `change-key`/destroy. At most one retry
+  chain runs at a time; a trigger that arrives while it is running only sets a
+  dirty flag so the chain repeats once more instead of spawning another, so a
+  slow agent cannot multiply the full reconcile once per tick. The single-flight
+  slot is released by a Drop guard, so a panicking or aborted coordinator cannot
+  leave it claimed forever and silently block every later trigger. A lightweight
+  key-state reconciler runs every 60 s (`ENCRYPTION_RECONCILE_SECONDS`) from
+  `main`: it reads the lock state once, re-applies the shares config only when a
+  share's locked flag actually changed or a previous push is still pending, and
+  skips a fail-closed re-render whose content already matches the last
+  acknowledged config (so a persistently failing dataset read does not re-apply
+  an unchanged config every tick), and
+  withdraws or restores only the app routes whose withheld state changed
+  (through `apply_route`). The full startup route
+  reconcile (release backfill, Helm discovery, NetworkPolicy pruning, DNS) runs
+  at startup only, never on the tick. The dashboard's `zfs.lockedDatasets` list
+  is carried over on a transient agent read failure so the banner does not
+  vanish while datasets are still locked, and the agent-read warning is logged
+  on a state transition rather than every collection.
+- **Dashboard**: `GET /api/dashboard` carries `zfs.lockedDatasets`, and the
+  dashboard renders an "N datasets locked — Unlock" banner linking to the
+  owning pool's page, where the existing Unlock button lives.
+
 ### Key rotation and key backup (FR-ENC-10)
 
 - `POST /api/datasets/change-key {name, keyformat}` rotates an encryption
@@ -334,6 +427,6 @@ data-moving operation, not a property change.
 | Encrypted send | FR-ENC-07 | **Implemented** (raw-only local replication, destination created by the first raw send, same-key Secret copy, unlock-before-mount, mixed-chain refusal, single-root rule) |
 | Buddy raw send | FR-ENC-08 | `[OPEN]`: decide and implement `-w` for encrypted sources without changing the receiver's zero-knowledge guarantee |
 | Cloud raw send | FR-REP-11/12 | **Implemented**: encrypted sources always send raw; restore requires the dataset key and the bucket never holds plaintext |
-| Shares/apps | FR-ENC-09 | `[OPEN]`: refuse locked paths in share/app preflight and reconciliation; destroy confirmation and key deletion are implemented |
+| Shares/apps | FR-ENC-09 | **Implemented**: share/app preflight refuses a path on/beneath a locked root and reconcile skips it (with a visible `locked` status), auto-restoring on unlock; an unknown state fails closed (route withdrawn, app reported `lockedReason: lockStateUnknown`, share apply pushes a reduced config that omits shares under a known-encrypted dataset and every share on a cold start, and a failed push is retried until acknowledged); a lightweight 60 s key-state tick re-applies only what changed (or is pending), with a single-flight background retry; dashboard shows "N datasets locked"; destroy confirmation and key deletion are implemented |
 | Key rotation/backup | FR-ENC-10 | **Implemented** (`zfs change-key` raw↔passphrase via `POST /api/datasets/change-key` with a crash-safe staged Secret; key backup is the documented Secret backup, and the config export reports `fullRestore:false` with `backupGaps`) |
 | Migration tooling | FR-ENC-01 | `[OPEN]`: optional guided create+send/receive migration; never an in-place conversion |

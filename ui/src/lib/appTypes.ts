@@ -65,6 +65,14 @@ export interface AppView {
   imageLatest?: string;
   env?: AppEnvVar[];
   dns?: AppDnsState;
+  /** The app's attached dataset is on a locked encrypted dataset, so its route
+   * is withheld (FR-ENC-09). Also set when the lock state could not be read. */
+  locked?: boolean;
+  /** Why the app is locked when no dataset can be named, e.g. `lockStateUnknown`
+   * after an agent read failure (FR-ENC-09). */
+  lockedReason?: string;
+  /** The locked encrypted datasets backing this app's attachments. */
+  lockedDatasets?: string[];
 }
 
 /** Per-app namespace quota from `GET /api/apps/{name}/quota`. */

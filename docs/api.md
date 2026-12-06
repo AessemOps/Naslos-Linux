@@ -130,7 +130,7 @@ the audit log through the normal middleware.
 | --- | --- | --- |
 | GET | `/api/catalog` | List catalog entries (summary incl. `source`, `channel`, `channels`, `iconUrl`) |
 | GET | `/api/catalog/{name}` | Full entry incl. JSON Schema, `services`, `exposure`, `chartPath`, `iconUrl` |
-| GET | `/api/apps` | Installed-app records with live status (one `helm list` per app namespace, resolved concurrently) and URL, plus `displayName`, `icon`, `iconUrl`, `installedVersion` (live Helm version when readable), `latestVersion`, `latestSource`, `latestChannel`, `updateAvailable`, `imageUpdateAvailable`, `imageCurrent` and `imageLatest` from the current catalog snapshot and cached image drift |
+| GET | `/api/apps` | Installed-app records with live status (one `helm list` per app namespace, resolved concurrently) and URL, plus `displayName`, `icon`, `iconUrl`, `installedVersion` (live Helm version when readable), `latestVersion`, `latestSource`, `latestChannel`, `updateAvailable`, `imageUpdateAvailable`, `imageCurrent` and `imageLatest` from the current catalog snapshot and cached image drift. `locked` and `lockedDatasets` mark an app whose attached dataset is on a locked encrypted dataset (its route is withheld until the dataset is unlocked). When the lock state cannot be read, the app is still reported `locked: true` (the route is withdrawn, fail closed) with `lockedReason: "lockStateUnknown"` and an empty `lockedDatasets` (FR-ENC-09) |
 | POST | `/api/apps` | Enqueue an install job: `{name, values, exposure?, baseDomain?, confirmed:true, privilegedConfirmed?:true, pool?: "<zfs pool>", env?: [{name, value, secret?}], source?, channel?, chartVersion?}`. `source`/`channel`/`chartVersion` pin the catalog entry the operator confirmed; a pinned version must match the chart resolved at job time, and the resolved source/channel/version are recorded for later upgrades (an app never silently switches to a different source that wins its name) | `env` requires the chart's `env` capability (otherwise 400) and is stored in the `naslos-env-<release>` Secret; see [app-catalog.md](app-catalog.md#environment-variables). `exposure.protectedPaths` lists path prefixes that stay behind Authelia while the rest of the host is public (used with `auth:false`). `exposure.internet` defaults to `true`; `false` installs the app with DNS + app-to-app egress only and is rejected for privileged or shared namespaces. With `internet` on and a dedicated baseline namespace, the `<app>-internet` egress policy is applied before the Helm wait (and removed on failure, with a startup/reuse sweep for leftovers) so an app whose first start calls the public network (e.g. Bazarr) can become ready. `pool` puts every chart persistence PVC under `/var/mnt/<pool>/apps` through a pool-scoped StorageClass; the pool must exist. An Install for a name the platform already records is rejected with an `already installed; reconfigure or uninstall it` job error. `confirmed` is always required; an app whose catalog entry declares `privileged: true` additionally requires `privilegedConfirmed:true` (SEC-2026-D8). Values are merged with the catalog defaults and validated against its JSON schema inside the job, so a violation fails the job (the request is still `202`) (SEC-2026-D7). `datasets` is a list of registered dataset names (any number; duplicates are collapsed); with per-app isolation enabled each new app gets a reserved namespace, a PV/PVC per dataset for baseline apps, and every dataset is injected into the chart's `datasets` Helm value as `/datasets/<name>` (SEC-2026-D3) → `202 {jobId, state}`. The runner re-checks `privilegedConfirmed` against the catalog it resolves at job time. |
 | GET | `/api/apps/{name}` | Record + release status, catalog fields (`displayName`, `icon`, versions), `isolated`, `dns` (the maintained CNAME state), and `env: [{name, value, secret}]` read from the env Secret (`value:null` for secret variables). The list endpoint does not read the Secret. Catalog secret values are masked at every nesting depth by JSON pointer (`redactedKeys`, e.g. `/postgresql/auth/password`); when no catalog entry and no persisted pointer list exist the values are omitted (`valuesOmitted:true`) instead of returned |
 | PUT | `/api/apps/{name}` | Enqueue an upgrade job: `{values, datasets?, env?, source?, channel?, chartVersion?}` → `202 {jobId, state}`. Omitted pin fields keep the installed source/channel and resolve that exact catalog entry; a different `source` is an explicit migration. A nested secret echoed back as `null` keeps its stored value | An omitted `env` keeps the stored variables; `[]` removes them; a submitted list replaces them, where a `secret` variable with `value:null` keeps its stored value. The Secret is snapshotted and restored if Helm fails. An omitted `datasets` keeps the stored selection, `[]` detaches every dataset (an isolated app must keep at least one; the job fails otherwise) and a non-empty list reconciles adds/removes. A dataset change on a record outside a per-app isolation namespace fails the upgrade job with a reinstall message (the request itself is still `202`). New claims are created before Helm; removed claims are deleted and detached only after the upgrade succeeds. `{}` keeps stored values and datasets and is the update path used by the Installed UI. CPU/memory quantities under `resources` (flat or per component) are validated before Helm; an invalid quantity fails the job instead of timing out the wait. Aggregate totals are also checked against the app namespace's `naslos-app-quota` and fail with the quota name/limits. The drawer writes `{values:{resources}}` from its Resources editor; that object **replaces** the stored `resources` object (including its `requests`/`limits` and per-component maps), so an omitted key is cleared rather than deep-merged, and `{}` clears every limit. Explicit `null` entries are pruned as removals too |
@@ -208,23 +208,28 @@ are in-memory (a restart abandons a running job; the app record and
 | POST | `/api/disks/recommend` | `{disks:[...]}` → `VolumeAdvisor` topology recommendation |
 | GET | `/api/volumes/zfs` | List ZFS pools via `naslos-agent` (`agent.ListPools`). Each pool carries `fragmentation_percent` when ZFS reports it (FR-RPT-05); the field is absent otherwise, never a synthesized zero |
 | POST | `/api/volumes/zfs` | Create pool `{name, topology, disks, options, wipeConfirmed}` via `naslos-agent` (validated: ZFS-safe name, non-empty disks, known topology; a disk with an existing filesystem needs `wipeConfirmed`, a `zfs_member` disk is refused). `encryption`/`keyformat`/`keylocation` are refused before any disk is wiped; a follow-up property failure returns `201 {partial:true, warnings, repair}` with the pool left in place |
-| GET | `/api/volumes/zfs/{name}` | Structured health data: the data device tree (`config`), IO stats, scan state, errors, RAIDZ `expand` progress, and the `special` vdev / `spares` / `logs` members (FR-STO-12/13/14/15) |
+| GET | `/api/volumes/zfs/{name}` | Structured health data: the data device tree (`config`), IO stats, scan state, errors, parsed scrub/resilver `scanStatus`, RAIDZ `expand` progress, and the `special` vdev / `spares` / `logs` members (FR-STO-12/13/14/15/16) |
 | DELETE | `/api/volumes/zfs/{name}?confirm=<name>` | Destroy a pool via `naslos-agent`. `confirm` must repeat the pool name; `force=true` adds `zpool destroy -f` (absent by default, so a pool with mounted datasets is refused rather than force-destroyed) |
 | GET | `/api/volumes/zfs/{name}/health` | Structured health data (alias) |
 | GET | `/api/volumes/zfs/import` | List pools available for import (on disk but not imported) |
 | POST | `/api/volumes/zfs/import` | Import: `{"name":"tank"}` for one pool, `{"all":true}` for every importable pool. The agent imports with `-N`, remaps stored mountpoints to `/var/mnt/<pool>/…`, and mounts deliberately. `force:true` requires `confirm` equal to the name (or `all`) and is never implied. A missing/malformed body is a 400, never an implicit import-all |
 | POST | `/api/volumes/zfs/{name}/devices` | Attach disks: `{disks, topology, force, wipeConfirmed}` → `zpool add`. Refuses a disk already in any pool (even with `force`), a disk holding a ZFS label, a non-`/dev` path, an unknown disk, and too few disks for the topology (FR-STO-08). A disk with another filesystem signature needs `wipeConfirmed`. |
 | POST | `/api/volumes/zfs/{name}/raidz/expand` | Attach ONE whole disk to an existing top-level RAIDZ vdev (`zpool attach`; FR-STO-12): `{vdev?, disk, confirm, force?}`. `vdev` names a `raidzN-M` from the pool's status; when omitted the pool's only RAIDZ vdev is selected (refused when the pool has none or several). `confirm` MUST repeat the `disk` path because a RAIDZ expansion cannot be undone. `409` while a scrub, resilver or another expansion runs (FR-STO-12) |
-| POST | `/api/volumes/zfs/{name}/spares` | Add a hot spare (`zpool add <pool> spare <disk>`; FR-STO-13): `{disk, force?}`. The response carries `autoActivated:false`: the `siderolabs/zfs` extension ships `zed` but no service starts it, so the spare is **not** failed over automatically and a failed disk is replaced by hand with `zpool replace` |
+| POST | `/api/volumes/zfs/{name}/spares` | Add a hot spare (`zpool add <pool> spare <disk>`; FR-STO-13): `{disk, force?}`. The response carries `autoActivated:false`: the `siderolabs/zfs` extension ships `zed` but no service starts it, so the spare is **not** failed over automatically; use the replace route (FR-STO-16) to consume it |
 | DELETE | `/api/volumes/zfs/{name}/spares?disk=<path>` | Remove an idle hot spare (`zpool remove`; FR-STO-13). A path that is not a spare, and a spare currently `INUSE` for a failed disk, are refused |
 | POST | `/api/volumes/zfs/{name}/special` | Add a mirrored special (metadata) vdev (`zpool add <pool> special mirror <d1> <d2>`; FR-STO-14): `{disks:[d1,d2], confirm?}`. Exactly two disks are required. `confirm` MUST equal the pool name when the data vdevs tolerate more than one failure (the mirror tolerates only one). On a RAIDZ pool the special vdev can never be removed and losing it loses the pool |
 | POST | `/api/volumes/zfs/{name}/log` | Add one disk as a separate log (SLOG/ZIL) vdev (`zpool add <pool> log <disk>`; FR-STO-15): `{disk, force?}`. The disk must be an absolute `/dev` path, must belong to no active or exported pool and must not be mounted/held. A pool has at most one logs group (a second add is `400`), and the call is `409` while a RAIDZ expansion or scrub/resilver runs. Losing the SLOG costs write performance only: ZFS falls back to the main vdevs |
 | DELETE | `/api/volumes/zfs/{name}/log?disk=<path>` | Remove a plain (unmirrored) log vdev (`zpool remove`; FR-STO-15). `disk` accepts the `/dev/...` path or the bare node the health response printed (`sdf`). A path that is not a top-level `logs` member and a whole `mirror-N` log group are refused (a mirrored log is replaced, not removed) |
+| POST | `/api/volumes/zfs/{name}/replace` | Replace a failed member (`zpool replace [-f]`; FR-STO-16): `{old, new?, confirm, force?, wipeConfirmed?}`. `old` is a member name the health response printed (bare node or `/dev/...`); an empty `new` replaces in place, otherwise `new` is a free whole disk or an `AVAIL` hot spare of the same pool. The request requires `confirm=<pool name>`. A free disk passes the SAME FR-STO-08 guard as add-vdev (usable whole disk, in no active/exported pool, no ZFS label); a disk with another filesystem signature needs `wipeConfirmed:["<disk>"]` and `force:true`, exactly like `/devices`. A same-pool spare is resolved from the agent's own `zpool status` health (never the client) and skips that guard, because a spare is both a pool member and ZFS-labelled; its canonical `/dev/...` path is forwarded (a spare `zpool status` printed as a bare node such as `sdf` becomes `/dev/sdf`), and an `INUSE` spare is refused. Any other in-pool or labelled disk is still refused. The UI offers the pool's `AVAIL` spares as targets. `409` while a RAIDZ expansion runs |
+| POST | `/api/volumes/zfs/{name}/offline` | Take a member offline (`zpool offline [-t]`; FR-STO-16): `{disk, temporary?}`. A hot spare, a stripe's only disk, the last usable leg of a mirror/raidz, and the only disk of a single-disk special/log/dedup group are refused |
+| POST | `/api/volumes/zfs/{name}/online` | Bring a member online (`zpool online [-e]`; FR-STO-16): `{disk, expand?}`. A hot spare is refused |
+| POST | `/api/volumes/zfs/{name}/attach` | Attach a whole disk to a mirror (`zpool attach [-f]`; FR-STO-16): `{vdev?, disk, confirm, force?, wipeConfirmed?}`. `vdev` is a top-level `mirror-N` or single-disk vdev from the pool's status (a single disk becomes a mirror); a RAIDZ vdev is refused (use `/raidz/expand`). `confirm` MUST equal the pool name. The attached disk passes the SAME FR-STO-08 guard as add-vdev (`wipeConfirmed` for a disk with another signature). `409` while a scrub/resilver/expansion runs |
+| POST | `/api/volumes/zfs/{name}/detach` | Detach a disk from a mirror (`zpool detach`; FR-STO-16): `{disk, confirm}`. Only a member of a top-level mirror is accepted; detaching the last usable leg is a `400`; `confirm` MUST equal the pool name. `409` while a scrub/resilver/expansion runs |
 | POST | `/api/volumes/zfs/{name}/scrub` | Start a scrub now (`202`). `409` while `zpool status` reports a scrub or resilver in progress (FR-STO-11) |
 | GET/POST/DELETE | `/api/storage/schedules` | Periodic snapshot and scrub schedules (`{id, kind, target, cadence, runAt, keep, recursive, enabled}`; `?id=` deletes). Only one enabled snapshot schedule may cover a dataset tree (recursive overlap is refused; legacy duplicates are disabled on load), and an update that omits `enabled` keeps the stored value. Snapshot runs create `naslos-YYYY-MM-DD_HH-MM-SS` (UTC) and record `user:naslos:schedule=<schedule>`; a failed property write removes the just-created snapshot(s). Retention prunes only snapshots carrying that property (plus legacy `naslos-auto-<schedule>-…` names for one release), never user snapshots; scrub runs are daily/weekly and report the scan result (FR-STO-10/11) |
-| GET | `/api/datasets` | Every dataset with used/avail/refer/mountpoint plus `encryption` (`off` or the cipher), `keystatus` (`none`, `unavailable`/locked, `available`/unlocked) and `encryptionRoot` and `keyFormat` (`raw` or `passphrase`) (FR-ENC-04/05) |
+| GET | `/api/datasets` | Every dataset with used/avail/refer/mountpoint plus exact `usedBytes` and `referencedBytes`, and `quotaBytes`/`refquotaBytes` when set (FR-ALT-11), plus `encryption` (`off` or the cipher), `keystatus` (`none`, `unavailable`/locked, `available`/unlocked) and `encryptionRoot` and `keyFormat` (`raw` or `passphrase`) (FR-ENC-04/05) |
 | GET | `/api/datasets/registry` | List operator-registered datasets apps may mount (`{name, hostPath, shared, warningAcknowledged, createdAt}`) |
-| POST | `/api/datasets/registry` | Register a dataset `{name, hostPath, shared, warningAcknowledged?}`. The path must be a mounted ZFS dataset below `/var/mnt`, must not overlap the Buddy store, and a `shared` dataset requires `warningAcknowledged:true` (400 otherwise) |
+| POST | `/api/datasets/registry` | Register a dataset `{name, hostPath, shared, warningAcknowledged?}`. The path must be a mounted ZFS dataset below `/var/mnt`, must not overlap the Buddy store, and a `shared` dataset requires `warningAcknowledged:true` (400 otherwise). Attaching a registered dataset to an app is refused when its host path is on a locked encrypted dataset (FR-ENC-09) |
 | DELETE | `/api/datasets/registry/{name}` | Unregister a dataset; existing app claims are untouched |
 | POST | `/api/datasets` | Create: `{pool, name, options}` → `zfs create -p` (validated name + safe option subset, FR-STO-07). With `encryption` + `keyformat=raw` the API generates a 32-byte key into a Secret in the `naslos-keys` namespace, then sends it to the agent over the authenticated channel; the response is `201 {status, name, encryption, keystatus:"available"}`. With `keyformat=passphrase` the request carries a one-time `passphrase` that is never persisted or echoed; the agent feeds it to `zfs create` on stdin (`keylocation=prompt`), no Secret is created, and the response adds `keyformat:"passphrase", rebootRequiresPassphrase:true, passphraseRecoverable:false` (FR-ENC-05). A request-supplied `keylocation` is refused. A retry whose key Secret already exists is `409` rather than overwriting it (FR-ENC-03/06; see [dataset-encryption.md](dataset-encryption.md)) |
 | DELETE | `/api/datasets?name=<pool>/<name>&recursive=true&confirm=<name>` | Destroy a dataset. `confirm` equal to the full name is required for EVERY destroy; non-empty needs `recursive=true`; a pool root dataset is refused. A zvol is refused (409; use `/api/zvols`), as is a VM dataset (`<pool>/vms/…`), an app-attached registered dataset, or a replication source/destination. The share guard matches ancestor and descendant paths in both directions and fails closed when shares are not loaded. The destroy is bound to the listed dataset GUID and only then are its key Secret(s) deleted (crypto-shredding); `keysDeleted` reports cleanup. A failed destroy restores mountpoint/canmount and keeps every key (FR-STO-09, FR-ENC-09) |
@@ -428,6 +433,27 @@ Versions** and **Audit file operations** toggles in the share form. The rendered
 `full_audit:*` directives. See [shares.md](shares.md#shadow-copies-previous-versions)
 and [nfsv3.md](nfsv3.md) for NFSv3 (not served).
 
+A share whose path is on (or beneath) a **locked encrypted dataset** is refused
+on create/update (`400`, naming the dataset and the Unlock flow) and skipped on
+reconcile: the Samba/Ganesha renderers omit it rather than serving an empty
+mountpoint, and `GET /api/shares` reports `locked: true` for it. The `locked`
+flag is transient and is not written to `shares.json`, so a restart never
+starts with a stale locked share; the stored definition is unchanged, so
+unlocking the dataset and re-applying brings the share back automatically. The
+check fails closed: when the agent is unavailable or a dataset read fails, the
+apply pushes a **reduced** config that omits every share whose path is on or
+beneath a dataset known to be encrypted from the last successful read (encryption
+is a create-time property, so that remembered set cannot be stale in the unsafe
+direction) while shares on known-plain paths keep serving; with no successful
+read ever (cold start) every share is omitted. It never re-publishes stale flags
+that may now be wrong. If that reduced push itself fails, the API keeps a
+pending-apply flag and the periodic key-state tick retries until the node
+acknowledges the config. `POST /api/shares/apply` (and every mutation that
+re-applies) therefore normally succeeds even while the agent's dataset read is
+failing, but returns `502` when the config push to the agent fails (FR-ENC-09;
+see
+[dataset-encryption.md](dataset-encryption.md#locked-path-consumer-preflight-fr-enc-09)).
+
 #### Share permissions (POSIX ACL editor)
 
 Owner-gated like the other share routes (admin). The editor is restricted to
@@ -537,7 +563,9 @@ migration snapshot, and datasets created after it are not removed.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/buddy/status` | Owner view: free space, peers, stored backups (503 when not configured) |
+| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Audited |
+| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset. The agent validates it (exists, mounted, unencrypted) and the API writes only under that dataset; a registered app dataset or a share path is refused with `409` naming the owner. The candidate mountpoint is reserved in the dataset registry before the agent chowns it, so a concurrent registration cannot land on it (released on failure). Audited |
+| GET | `/api/buddy/status` | Owner view: free space, peers, stored backups (503 until a receive dataset is configured) |
 | GET, POST, DELETE | `/api/buddy/peers` | List / authorize / revoke peer keys (authenticated session required) |
 | GET, POST | `/api/buddy/identity` | This instance's public key / create it (`replace` to overwrite) |
 | POST | `/api/buddy/send` | Back a dataset up: `202 {"jobId","status":"started"}` immediately; the send runs under a server-owned context |
@@ -559,6 +587,8 @@ migration snapshot, and datasets created after it are not removed.
 | POST | `/api/notifications/smtp/test` | Send a test email (`400` disabled, `502` delivery failure; errors carry no host or credentials) |
 | GET/PUT/DELETE | `/api/notifications/syslog` | Syslog channel settings / update / reset (`400` for a bad protocol, facility or non-routable target) |
 | POST | `/api/notifications/syslog/test` | Send a test RFC 5424 message (`400` disabled, `502` delivery failure) |
+| GET | `/api/notifications/policy` | Capacity/quota alert policy: `enabled`, `poolWarningPercent`, `poolCriticalPercent`, `poolEmergencyPercent`, `quotaPercent`, `rearmMarginPercent` (FR-ALT-10/11) |
+| PUT | `/api/notifications/policy` | Update the alert policy. Thresholds MUST be strictly ascending and within 1–100, and `rearmMarginPercent` MUST be below both `poolWarningPercent` and `quotaPercent`; a bad value or an explicit `null` for a required number is `400` and is not persisted. A store/IO failure after validation is `500`. Omitted fields keep their stored value |
 | GET | `/api/metrics` | Full `SystemMetrics` object |
 | GET | `/api/dashboard` | Dashboard-formatted subset (home screen) |
 
@@ -582,6 +612,12 @@ when the host does not expose `/proc/spl/kstat/zfs/arcstats`.
 dashboard shows ARC separately from application memory because the kernel
 counts reclaimable ARC cache as used. The history store also records
 `memory.arc_bytes` when ARC stats are available.
+
+`/api/dashboard` also returns `zfs.lockedDatasets` (`[{name, mountpoint,
+encryptionRoot}]`), the encrypted datasets whose key is not loaded. The
+dashboard renders an "N datasets locked — Unlock" banner from it, linking to the
+owning pool's page (FR-ENC-09; see
+[dataset-encryption.md](dataset-encryption.md#locked-path-consumer-preflight-fr-enc-09)).
 
 ### Historical reporting (`FR-RPT`, see [reporting.md](reporting.md))
 
@@ -756,12 +792,15 @@ value. All routes are admin-only (owner router).
   "datasetRegistry": [
     { "name": "media", "hostPath": "/var/mnt/tank/media", "shared": false,
       "warningAcknowledged": false }
-  ]
+  ],
+  "nodeSettings": {
+    "buddy": { "receiveEnabled": true, "receiveDataset": "tank/naslos-buddy" }
+  }
 }
 ```
 
-All sections are arrays (never `null`), including when the subsystem is
-unavailable. Runtime state is not exported: `lastRun`/`lastResult`/`lastError`/
+Every list section is an array (never `null`), including when the subsystem is
+unavailable; `nodeSettings` is the one object section. Runtime state is not exported: `lastRun`/`lastResult`/`lastError`/
 `nextRun`, per-receiver and per-destination results, cloud credential flags,
 `conditionalCreate` and server-owned timestamps are omitted. Cloud destinations
 are exported without credentials or the Secret name, and a created destination
@@ -988,6 +1027,11 @@ rule, client configuration).
 | GET/PUT/DELETE | `/api/v1/quotas/{dataset}` | Per-user/per-group quotas by **numeric** POSIX id (the host has no NSS/LDAP): GET `{dataset, users:[{id, usedBytes, quotaBytes}], groups:[…]}` from `zfs userspace`/`groupspace`; PUT `{kind:"user"\|"group", id, bytes}` → `zfs set userquota@/groupquota@<id>=<bytes>`; DELETE `?kind=&id=` → `…=none`. Run as argv, never a shell string (FR-QUO) |
 | POST | `/api/v1/pools/{pool}/scrub` | Start `zpool scrub <pool>` (pool name validated; no other arguments) |
 | POST/DELETE | `/api/v1/pools/{pool}/log` | Add one disk as a separate log vdev `{disk, force?}` (`zpool add <pool> log <disk>`) or remove a plain log `{disk}` (`zpool remove`, FR-STO-15). One logs group; a whole `mirror-N` log is refused on removal. Applies the whole-disk/ownership/mount guards and refuses while a RAIDZ expansion or scan runs |
+| POST | `/api/v1/pools/{pool}/replace` | Replace a failed member `{old, new?, force?}` (`zpool replace`; FR-STO-16). `old` must be a member from `zpool status`; empty `new` replaces in place; a free whole disk or a same-pool spare is accepted. Refuses while a RAIDZ expansion runs. (The API applies the FR-STO-08 disk-selection/wipe guard before calling this route.) |
+| POST | `/api/v1/pools/{pool}/offline` | Take a member offline `{disk, temporary?}` (`zpool offline`; FR-STO-16). A spare, the only stripe disk, the last usable mirror/raidz leg and the only disk of a single-disk special/log/dedup group are refused |
+| POST | `/api/v1/pools/{pool}/online` | Bring a member online `{disk, expand?}` (`zpool online`; FR-STO-16) |
+| POST | `/api/v1/pools/{pool}/attach` | Attach a disk to a mirror `{vdev?, disk, force?}` (`zpool attach`; FR-STO-16). The target is resolved from `zpool status`; a RAIDZ vdev is refused. Refuses while a scrub/resilver/expansion runs |
+| POST | `/api/v1/pools/{pool}/detach` | Detach a mirror member `{disk}` (`zpool detach`; FR-STO-16). Only a top-level mirror member is accepted; the last usable leg is refused. Refuses while a scrub/resilver/expansion runs |
 | GET | `/api/v1/zfs/send/{dataset}?to=&from=&raw=&estimate=` | Stream a `zfs send` (or report its size with `estimate=true`) |
 | POST | `/api/v1/zfs/receive/{dataset}?force=&confirm=&raw=` | Stream a restore into `zfs receive -u -x mountpoint,canmount,sharenfs,sharesmb`. `force=true` requires `confirm=<dataset>` and is refused when the destination has a foreign snapshot or child dataset. `raw=true` accepts an `x-naslos-unlock-key` header (64 hex chars) and loads that key before the mount; a key without `raw=true`, or together with `force=true`, is refused with `400`. After success the agent sets `/var/mnt/<pool>/…` and mounts it |
 | GET | `/api/v1/zfs/snapshots/{dataset}` | Snapshots as `{dataset, name, guid, created}` (the owning dataset matters for recursive listings; the GUID is how an incremental base is found) |
@@ -1022,7 +1066,11 @@ rule, client configuration).
 | `NASLOS_NAMESPACE` | — | Namespace injected by the Helm chart |
 | `KUBECONFIG` | — | Path to kubeconfig (default: in-cluster) |
 | `BUDDY_NAME` | `naslos` | Name this instance reports to backup peers |
-| `BUDDY_RECEIVE_PATH` | unset | Dataset (mounted read-write) that stores received sealed chunks. **Unset disables the receiver** (the chart sets it when `buddy.enabled=true`). The VM profile sets `receiveHostPath: /var/mnt/test/naslos-buddy`, so chunks land on their own dataset (AUDIT-H2 / SEC-2026-C10) |
+| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1). Buddy receive enablement/dataset live here and survive a web upgrade |
+| `NASLOS_BUDDY_POOL_HOST_ROOT` | `/var/mnt` | Host path of the ZFS pools root. A receive dataset must be a child of it |
+| `NASLOS_BUDDY_MOUNT_ROOT` | `/pools` | In-pod mount of that root (fixed read-write hostPath, `HostToContainer`); the API maps a validated dataset's mountpoint here and enforces the subpath. The pod also carries group 10000, so this mount can write every share dataset (accepted residual; docs/buddy-backup.md) |
+| `NASLOS_BUDDY_SEED_ENABLED` | `false` | Migration seed only: read on first start when `node-settings.json` does not exist, then ignored. A web upgrade seeds from the current release instead |
+| `NASLOS_BUDDY_SEED_RECEIVE_HOST_PATH` | unset | Migration seed only: the legacy `buddy.receiveHostPath`, used once to seed the settings file. The dataset name is resolved through the agent, not path arithmetic |
 | `BUDDY_PEERS` | `/var/lib/naslos/buddy-peers.json` | Authorized-keys registry for backup peers |
 | `BUDDY_ENROLL_TOKEN` | — | One-time token that lets a peer authorize its own key (from the `naslos-buddy` Secret) |
 | `PROXY_SHARED_SECRET` | — | **Required.** Shared secret Traefik's `proxy-identity` middleware injects; the API refuses to start without it (from the `naslos-proxy` Secret, key `secret`). There is no opt-out |
@@ -1048,6 +1096,7 @@ rule, client configuration).
 | `ALERT_WEBHOOK_CONFIG` | `/var/lib/naslos/webhook.json` | Generic webhook alert channel settings (`FR-ALT`, mode `0600`; may hold a bearer token) |
 | `ALERT_SMTP_CONFIG` | `/var/lib/naslos/smtp.json` | SMTP/email alert channel settings (`FR-ALT-07`, mode `0600`; may hold the write-only password) |
 | `ALERT_SYSLOG_CONFIG` | `/var/lib/naslos/syslog.json` | Syslog forwarding settings (`FR-ALT-09`; no credentials) |
+| `ALERT_POLICY_CONFIG` | `/var/lib/naslos/alert-policy.json` | Capacity/quota alert policy and its persisted fired state (`FR-ALT-10/11/12`; mode `0600`) |
 | `STORAGE_SCHEDULES` | `/var/lib/naslos/storage-schedules.json` | Snapshot and scrub schedules plus their last/next-run state (`FR-STO-10/11`) |
 | `DDNS_PROVIDERS_DIR` | — | Override directory for provider `*.yaml` files |
 | `DDNS_IP_SOURCE` / `DDNS_IPV6_SOURCE` | `https://api.ipify.org` / `https://api6.ipify.org` | Public-IP detection URLs |

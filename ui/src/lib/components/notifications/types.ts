@@ -62,8 +62,12 @@ export interface Choice {
 export const eventTypes: EventType[] = [
   { id: 'zfs_health', label: 'ZFS Pool Health' },
   { id: 'disk_failure', label: 'Disk Failure' },
+  { id: 'capacity', label: 'Pool Capacity Threshold' },
+  { id: 'quota', label: 'Dataset Quota Near Full' },
+  { id: 'scrub_error', label: 'Scrub Errors' },
   { id: 'backup_failure', label: 'Backup Failure' },
   { id: 'backup_success', label: 'Backup Success' },
+  { id: 'job_failure', label: 'Job Failure' },
   { id: 'vm_failed', label: 'VM Failed to Start' },
   { id: 'vm_exited_unexpected', label: 'VM Unexpected Exit' }
 ];

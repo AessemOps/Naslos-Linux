@@ -511,6 +511,335 @@ fn agent(state: &AppState) -> Result<Arc<crate::agent::Client>, Response> {
     })
 }
 
+/// How long the lock/unlock handlers wait for the consumer reconcile before
+/// handing the rest to a background retry. The key change has already
+/// succeeded; a slow reconcile must not hold the response (or the dataset
+/// guard) open.
+const INLINE_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The result of the bounded inline reconcile attempt.
+#[derive(Debug)]
+enum InlineReconcile {
+    Applied,
+    /// The attempt failed or exceeded its timeout; the payload is the reason.
+    NeedsRetry(String),
+}
+
+/// Run one reconcile attempt, bounded by `timeout`.
+async fn bounded_inline_attempt<F, Fut>(timeout: std::time::Duration, attempt: F) -> InlineReconcile
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    match tokio::time::timeout(timeout, attempt()).await {
+        Ok(Ok(())) => InlineReconcile::Applied,
+        Ok(Err(e)) => InlineReconcile::NeedsRetry(e),
+        Err(_) => {
+            InlineReconcile::NeedsRetry(format!("the reconcile did not finish within {timeout:?}"))
+        }
+    }
+}
+
+/// Re-evaluate locked-dataset consumers after a key-state change (FR-ENC-09).
+///
+/// A successful unlock must bring paused shares/apps back, and a lock must
+/// withdraw them promptly, without waiting for the next restart or share edit.
+/// One attempt runs inline under [`INLINE_RECONCILE_TIMEOUT`] so the handler
+/// responds quickly and releases its dataset guard; if it fails or times out,
+/// the remaining retries run in the background with backoff. The periodic
+/// key-state reconcile in `main` is the final guarantee, so no path depends on
+/// the handler waiting for a slow agent.
+pub async fn reconcile_encrypted_consumers(state: Arc<AppState>) {
+    match bounded_inline_attempt(INLINE_RECONCILE_TIMEOUT, || {
+        apply_encrypted_consumers_once(&state)
+    })
+    .await
+    {
+        InlineReconcile::Applied => {}
+        InlineReconcile::NeedsRetry(reason) => {
+            tracing::warn!(
+                "inline locked-dataset reconcile did not complete ({reason}); retrying in the background"
+            );
+            spawn_consumer_retry(state);
+        }
+    }
+}
+
+/// Retry the consumer reconcile in the background with backoff, so the handler
+/// can return and release the dataset guard before any long work.
+///
+/// Single-flight (FR-ENC-09): at most one retry chain runs at a time. A trigger
+/// that arrives while a chain is running only sets the dirty flag, so the
+/// running chain repeats once more instead of spawning a second chain. This
+/// stops a slow agent from multiplying the full reconcile once per tick.
+static CONSUMER_RETRY_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CONSUMER_RETRY_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Claim the single-flight retry slot. Returns `true` when the caller owns the
+/// slot and must spawn the coordinator; `false` when a coordinator already
+/// runs (it has been marked dirty to run once more).
+fn try_start_consumer_retry(
+    running: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+) -> bool {
+    dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+    running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
+/// Releases the single-flight retry slot when the coordinator unwinds.
+///
+/// The coordinator normally clears `running` before it exits, but a panic or an
+/// aborted task would otherwise leave the slot claimed forever, so later
+/// triggers would silently no-op while the log still claims a retry is running.
+/// The guard is disarmed whenever the slot is handed off or already released, so
+/// it never clears a claim another coordinator owns.
+struct ConsumerRetryGuard<'a> {
+    running: &'a std::sync::atomic::AtomicBool,
+    armed: bool,
+}
+
+impl<'a> ConsumerRetryGuard<'a> {
+    fn new(running: &'a std::sync::atomic::AtomicBool) -> Self {
+        Self {
+            running,
+            armed: true,
+        }
+    }
+
+    /// Stop the guard from releasing the slot, because it has been handed off
+    /// (a new coordinator owns it) or already released.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConsumerRetryGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// The single-flight coordinator: run `attempt` once, then exit, unless a
+/// trigger set the dirty flag while it ran; in that case run once more. The
+/// release/re-check after clearing `running` closes the race where a trigger
+/// arrives exactly as the coordinator exits.
+async fn run_consumer_retry_single_flight<F, Fut>(
+    running: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+    mut attempt: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    use std::sync::atomic::Ordering;
+    let mut guard = ConsumerRetryGuard::new(running);
+    loop {
+        dirty.store(false, Ordering::SeqCst);
+        if let Err(e) = attempt().await {
+            tracing::warn!(
+                "could not re-apply locked-dataset consumers after an encryption state change; the periodic key-state reconcile will retry: {e}"
+            );
+        }
+        // Release the slot, then re-check: a trigger that arrived after our
+        // last store must be picked up by exactly one coordinator.
+        running.store(false, Ordering::SeqCst);
+        if !dirty.swap(false, Ordering::SeqCst) {
+            guard.disarm();
+            break;
+        }
+        if running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // Another spawner owns the slot and will run the retry.
+            guard.disarm();
+            break;
+        }
+    }
+}
+
+fn spawn_consumer_retry(state: Arc<AppState>) {
+    if !try_start_consumer_retry(&CONSUMER_RETRY_RUNNING, &CONSUMER_RETRY_DIRTY) {
+        return;
+    }
+    tokio::spawn(async move {
+        run_consumer_retry_single_flight(&CONSUMER_RETRY_RUNNING, &CONSUMER_RETRY_DIRTY, || {
+            let state = state.clone();
+            async move {
+                retry_bounded(3, std::time::Duration::from_secs(2), || {
+                    let state = state.clone();
+                    async move { apply_encrypted_consumers_once(&state).await }
+                })
+                .await
+            }
+        })
+        .await;
+    });
+}
+
+/// Apply shares and app routes once, reporting every failure.
+async fn apply_encrypted_consumers_once(state: &AppState) -> Result<(), String> {
+    // Read the dataset state once and reuse it for both consumers, so a
+    // lock/unlock does not hit the agent twice.
+    let snapshot: Option<Vec<crate::agent::Dataset>> = match &state.agent {
+        Some(agent) => match agent.list_datasets().await {
+            Ok(datasets) => Some(datasets),
+            Err(e) => {
+                tracing::warn!("could not read datasets after an encryption state change: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+    let mut errs = Vec::new();
+    match crate::server::shares::apply_shares_config_with_snapshot(state, snapshot.as_deref()).await
+    {
+        Ok(_) => tracing::info!("re-applied shares after an encryption state change"),
+        Err(e) => errs.push(format!("shares: {e}")),
+    }
+    if let Some(manager) = state.app_manager.clone() {
+        // Only the lock-gated routes need to move here; the full startup
+        // reconcile is not re-run from a lock/periodic event.
+        if let Err(e) = manager.reconcile_key_state(snapshot.as_deref()).await {
+            errs.push(format!("app routes: {e}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+/// The periodic tick: a lightweight key-state reconcile (FR-ENC-09).
+///
+/// Reads the dataset lock state once, re-applies the shares config only when a
+/// share's locked flag actually changed, and withdraws or restores only the app
+/// routes whose withheld state changed. The full startup reconcile
+/// (`reconcile_routes`) is never re-run from this tick.
+async fn key_state_tick_once(state: &AppState) -> Result<(), String> {
+    let snapshot: Option<Vec<crate::agent::Dataset>> = match &state.agent {
+        Some(agent) => match agent.list_datasets().await {
+            Ok(datasets) => Some(datasets),
+            Err(e) => {
+                tracing::warn!("key-state reconcile could not read datasets: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let mut errs = Vec::new();
+    match snapshot.as_deref() {
+        Some(datasets) => {
+            // Re-apply shares only if a share's locked flag moved or a previous
+            // push failed (the dirty flag stays set until the node
+            // acknowledges it, FR-ENC-09).
+            let changed = state.shares.lock().unwrap().locked_state_differs(datasets);
+            if changed {
+                match crate::server::shares::apply_shares_config_with_snapshot(
+                    state,
+                    Some(datasets),
+                )
+                .await
+                {
+                    Ok(_) => tracing::info!("re-applied shares after a lock-state change"),
+                    Err(e) => errs.push(format!("shares: {e}")),
+                }
+            }
+        }
+        None => {
+            // The read failed: re-apply fail closed (withdraw shares under a
+            // known-encrypted dataset, keep known-plain ones; cold start
+            // withdraws everything). The apply re-reads the datasets itself, so
+            // it either verifies the state or pushes the reduced config.
+            if let Err(e) =
+                crate::server::shares::apply_shares_config_with_snapshot(state, None).await
+            {
+                errs.push(format!("shares: {e}"));
+            }
+        }
+    }
+    if let Some(manager) = state.app_manager.clone() {
+        if let Err(e) = manager.reconcile_key_state(snapshot.as_deref()).await {
+            errs.push(format!("app routes: {e}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+/// Run `attempt` up to `attempts` times, sleeping `base * attempt` between
+/// failures. Returns the last error when every attempt fails.
+async fn retry_bounded<F, Fut>(
+    attempts: u32,
+    base: std::time::Duration,
+    mut attempt: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut last = String::new();
+    for n in 1..=attempts {
+        match attempt().await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e;
+                if n < attempts {
+                    tracing::warn!("locked-dataset reconcile attempt {n}: {last}");
+                    tokio::time::sleep(base * n).await;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Periodically re-evaluate locked-dataset consumers (FR-ENC-09).
+///
+/// This is the retry guarantee behind [`reconcile_encrypted_consumers`]: even
+/// if a lock/unlock's best-effort call fails (or the process was busy), shares
+/// on a now-locked dataset and app routes on one are withdrawn within one
+/// interval instead of waiting for a restart or an unrelated share edit. The
+/// tick is lightweight (see [`key_state_tick_once`]); the full startup
+/// reconcile is never re-run here. The interval defaults to 60 s and is
+/// configurable with `ENCRYPTION_RECONCILE_SECONDS`.
+pub async fn run_key_state_reconciler(state: Arc<AppState>) {
+    let interval = std::env::var("ENCRYPTION_RECONCILE_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_secs(60));
+    let mut ticker = tokio::time::interval(interval);
+    // A slow reconcile must not queue several runs back to back.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    tracing::info!("Key-state reconciler started (interval {interval:?})");
+    loop {
+        ticker.tick().await;
+        if let Err(e) = key_state_tick_once(&state).await {
+            tracing::warn!("key-state reconcile: {e}");
+        }
+    }
+}
+
 /// Map an agent client error to HTTP: agent-side failures carry their upstream
 /// status (notably 503 degraded); transport failures (status 0) become 502.
 pub fn write_agent_error(err: &AgentError) -> Response {
@@ -885,6 +1214,37 @@ async fn ensure_pool_idle(state: &AppState, pool: &str) -> Result<(), Response> 
     Ok(())
 }
 
+/// Refuse only while a RAIDZ expansion is in progress. A replace is allowed
+/// during a scrub or another resilver: it queues its own resilver and ZFS
+/// supports replacing the second failed disk while the first rebuilds.
+#[allow(clippy::result_large_err)]
+async fn ensure_no_expansion(state: &AppState, pool: &str) -> Result<(), Response> {
+    let client = match agent(state) {
+        Ok(c) => c,
+        Err(resp) => return Err(resp),
+    };
+    let health = match client.pool_health(pool).await {
+        Ok(h) => h,
+        Err(e) => return Err(write_agent_error(&e)),
+    };
+    if let Some(expand) = health.expand.as_ref().filter(|exp| exp.in_progress) {
+        let vdev = if expand.vdev.is_empty() {
+            "a RAIDZ vdev".to_string()
+        } else {
+            expand.vdev.clone()
+        };
+        return Err(json(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": format!(
+                    "a RAIDZ expansion of {vdev} is already in progress on this pool; wait for it to finish before replacing a disk"
+                )
+            }),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default, Deserialize)]
 struct ExpandRaidzBody {
     /// The top-level `raidzN-M` to expand. Empty selects the pool's only RAIDZ
@@ -1119,19 +1479,32 @@ pub async fn pool_special_post(
     }
 }
 
-/// Normalize a log member the caller named into an absolute `/dev` path.
+/// Normalize a member the caller named into an absolute path.
 ///
-/// The health response prints a log member by its label: a bare node (`sdf`)
-/// for a created pool, `/dev/disk/by-id/...` for an imported one. A bare name
-/// is only a single safe component (no `/`, no traversal); anything else must
-/// already be an absolute `/dev/...` path.
+/// The health response prints a member by its label: a bare node (`sdf`) for a
+/// created pool, `/dev/disk/by-id/...` for an imported one, or a file path for
+/// a file-backed drill pool. A bare name is only a single safe component (no
+/// `/`, no traversal) and becomes `/dev/<name>`. An absolute path MUST start
+/// with `/dev/` or `/var/mnt/` (the datasets root the agent and terminal both
+/// see), and MUST NOT contain a `.`/`..` segment or control character. The
+/// agent then re-checks it against the real `zpool status` member, so a caller
+/// can never name an arbitrary path (FR-STO-16). Refusing here gives a 400
+/// before any agent call.
 fn normalize_member_path(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    if raw.starts_with("/dev/") {
-        return Some(raw.to_string());
+    if raw.starts_with("/dev/") || raw.starts_with("/var/mnt/") {
+        let rest = raw
+            .strip_prefix("/dev/")
+            .or_else(|| raw.strip_prefix("/var/mnt/"))?;
+        let safe = !rest.is_empty()
+            && rest
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+            && !raw.chars().any(char::is_control);
+        return if safe { Some(raw.to_string()) } else { None };
     }
     let safe = !raw.contains('/')
         && !raw.contains('\\')
@@ -1145,6 +1518,48 @@ fn normalize_member_path(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Require an absolute `/dev/...` path with no `.`/`..` segment or control
+/// character. Used for a disk being written (replace/attach), where a bare
+/// node is deliberately not accepted.
+fn normalize_dev_path(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if !raw.starts_with("/dev/") {
+        return None;
+    }
+    normalize_member_path(raw)
+}
+
+/// Whether the caller's path names this spare member. `zpool status` may print
+/// a bare node (`sdf`) while the UI sends `/dev/sdf`; compare the final path
+/// component, matching the agent's own spare lookup.
+fn matches_spare_name(caller: &str, printed: &str) -> bool {
+    let caller = caller.trim().trim_end_matches('/');
+    let printed = printed.trim().trim_end_matches('/');
+    caller == printed || caller.rsplit('/').next() == printed.rsplit('/').next()
+}
+
+/// The canonical `/dev/...` path the agent can write for a matched spare.
+///
+/// `zpool status` prints a spare by whatever its label stores: a bare node
+/// (`sdf`) for a created pool or `/dev/...` (often `/dev/disk/by-id/...`) for an
+/// imported one. The agent's replace path only accepts an absolute `/dev` path,
+/// so a bare node is prefixed after confirming it is a safe single component.
+/// The name the agent reported is authoritative and tried first; the caller's
+/// path is only a normalized fallback, never forwarded verbatim.
+fn spare_replace_path(caller: &str, printed: &str) -> Option<String> {
+    let printed = printed.trim();
+    if printed.starts_with("/dev/") {
+        if let Some(path) = normalize_dev_path(printed) {
+            return Some(path);
+        }
+    } else if let Some(path) = normalize_member_path(printed) {
+        if path.starts_with("/dev/") {
+            return Some(path);
+        }
+    }
+    normalize_dev_path(caller.trim())
 }
 
 #[derive(Default, Deserialize)]
@@ -1238,6 +1653,376 @@ pub async fn pool_log_delete(
             json(
                 StatusCode::OK,
                 serde_json::json!({ "status": "log vdev removed", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+// ---- Disk replacement and per-vdev lifecycle (FR-STO-16) ------------------
+
+#[derive(Default, Deserialize)]
+struct ReplaceBody {
+    /// The failed member as `zpool status` prints it (a bare node or a
+    /// `/dev/...` path).
+    #[serde(default)]
+    old: String,
+    /// The replacement whole disk (`/dev/...`); empty replaces in place.
+    #[serde(default)]
+    new: String,
+    /// Must repeat the pool name: replacing a disk rewrites the vdev.
+    #[serde(default)]
+    confirm: String,
+    #[serde(default)]
+    force: bool,
+    /// Disks the operator explicitly accepted erasing (FR-STO-08). Required
+    /// for a replacement disk that already carries a filesystem signature.
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
+}
+
+/// `POST /api/volumes/zfs/{pool}/replace` — replace a failed member (FR-STO-16).
+pub async fn pool_replace_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: ReplaceBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(old) = normalize_member_path(&req.old) else {
+        return bad_request("the failed disk must be a member name or an absolute /dev path");
+    };
+    if req.confirm.trim() != pool {
+        return bad_request("replacing a disk requires confirm=<pool name>");
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let raw_new = req.new.trim();
+    let mut new_disk = String::new();
+    let mut same_pool_spare = false;
+    if !raw_new.is_empty() {
+        // A hot spare of THIS pool is a legitimate replace target even though
+        // `zpool status` lists it as a pool member and it carries a ZFS label.
+        // Resolve it from the agent's own health, never from the client: only a
+        // spare this pool reports may skip the FR-STO-08 add-disk guard.
+        let client = match agent(&state) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        let health = match client.pool_health(&pool).await {
+            Ok(h) => h,
+            Err(e) => return write_agent_error(&e),
+        };
+        if let Some(spare) = health
+            .spares
+            .iter()
+            .find(|spare| matches_spare_name(raw_new, &spare.name))
+        {
+            if !spare.state.eq_ignore_ascii_case("AVAIL") {
+                return bad_request(&format!(
+                    "spare {} is not available (state {}); it cannot replace a failed disk",
+                    spare.name, spare.state
+                ));
+            }
+            // Forward a canonical `/dev/...` path: the agent writes an absolute
+            // device path, but `zpool status` may report the spare as a bare
+            // node. The caller's path is reused only after it normalizes.
+            let Some(path) = spare_replace_path(raw_new, &spare.name) else {
+                return bad_request(&format!("spare {} has no usable /dev path", spare.name));
+            };
+            new_disk = path;
+            same_pool_spare = true;
+        } else {
+            let Some(disk) = normalize_dev_path(raw_new) else {
+                return bad_request(&format!(
+                    "disk {raw_new:?} must be an absolute path under /dev"
+                ));
+            };
+            new_disk = disk;
+        }
+    }
+    // A replacement disk is written, so it must pass the SAME FR-STO-08 guard
+    // as add-vdev: a whole disk the node reported usable, in no active/exported
+    // pool, and no ZFS label. A disk with another filesystem needs the wipe
+    // confirmation. An in-place replace (empty `new`) writes no new disk, and a
+    // resolved same-pool AVAIL spare is exempt (the agent verifies it again).
+    if !new_disk.is_empty() && !same_pool_spare {
+        if let Err(e) = validate_add_disks(
+            &state,
+            "single",
+            std::slice::from_ref(&new_disk),
+            &req.wipe_confirmed,
+        )
+        .await
+        {
+            return bad_request(&e);
+        }
+    }
+    if let Err(resp) = ensure_no_expansion(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client
+        .replace_pool_disk(&pool, &old, &new_disk, req.force)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "started replacement of {} in pool {} with {:?}",
+                logsafe::field(&old),
+                logsafe::field(&pool),
+                logsafe::field(&new_disk)
+            );
+            json(
+                StatusCode::ACCEPTED,
+                serde_json::json!({
+                    "status": "replacement started", "pool": pool,
+                    "old": old, "new": new_disk
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct OfflineBody {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    temporary: bool,
+}
+
+/// `POST /api/volumes/zfs/{pool}/offline` — take a member offline (FR-STO-16).
+pub async fn pool_offline_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: OfflineBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(disk) = normalize_member_path(&req.disk) else {
+        return bad_request("a disk name or an absolute /dev path is required");
+    };
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.offline_pool_disk(&pool, &disk, req.temporary).await {
+        Ok(()) => {
+            tracing::info!(
+                "took {} offline in pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "disk offline", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct OnlineBody {
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    expand: bool,
+}
+
+/// `POST /api/volumes/zfs/{pool}/online` — bring a member online (FR-STO-16).
+pub async fn pool_online_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: OnlineBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(disk) = normalize_member_path(&req.disk) else {
+        return bad_request("a disk name or an absolute /dev path is required");
+    };
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.online_pool_disk(&pool, &disk, req.expand).await {
+        Ok(()) => {
+            tracing::info!(
+                "brought {} online in pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "disk online", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct AttachBody {
+    /// The mirror vdev to attach to; a single-disk vdev converts to a mirror.
+    #[serde(default)]
+    vdev: String,
+    #[serde(default)]
+    disk: String,
+    /// Must repeat the pool name: the new disk is written and a resilver starts.
+    #[serde(default)]
+    confirm: String,
+    #[serde(default)]
+    force: bool,
+    /// Disks the operator explicitly accepted erasing (FR-STO-08).
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
+}
+
+/// `POST /api/volumes/zfs/{pool}/attach` — attach a disk to a mirror vdev
+/// (FR-STO-16).
+pub async fn pool_attach_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: AttachBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(disk) = normalize_dev_path(&req.disk) else {
+        return bad_request(&format!(
+            "disk {:?} must be an absolute path under /dev",
+            req.disk.trim()
+        ));
+    };
+    if req.confirm.trim() != pool {
+        return bad_request("attaching a disk to a mirror requires confirm=<pool name>");
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    // The attached disk is written, so it must pass the SAME FR-STO-08 guard as
+    // add-vdev: usable whole disk, no pool, no ZFS label, and a filesystem
+    // signature needs the wipe confirmation.
+    if let Err(e) = validate_add_disks(
+        &state,
+        "single",
+        std::slice::from_ref(&disk),
+        &req.wipe_confirmed,
+    )
+    .await
+    {
+        return bad_request(&e);
+    }
+    if let Err(resp) = ensure_pool_idle(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client
+        .attach_pool_disk(&pool, req.vdev.trim(), &disk, req.force)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "attached {} to {} in pool {}",
+                logsafe::field(&disk),
+                logsafe::field(req.vdev.trim()),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::ACCEPTED,
+                serde_json::json!({
+                    "status": "disk attached", "pool": pool,
+                    "vdev": req.vdev.trim(), "disk": disk
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct DetachBody {
+    #[serde(default)]
+    disk: String,
+    /// Must repeat the pool name: detaching removes a mirror replica.
+    #[serde(default)]
+    confirm: String,
+}
+
+/// `POST /api/volumes/zfs/{pool}/detach` — detach a disk from a mirror
+/// (FR-STO-16).
+pub async fn pool_detach_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: DetachBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(disk) = normalize_member_path(&req.disk) else {
+        return bad_request("a disk name or an absolute /dev path is required");
+    };
+    if req.confirm.trim() != pool {
+        return bad_request("detaching a mirror disk requires confirm=<pool name>");
+    }
+    if let Err(e) = require_pool(&state, &pool).await {
+        return bad_request(&e);
+    }
+    if let Err(resp) = ensure_pool_idle(&state, &pool).await {
+        return resp;
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.detach_pool_disk(&pool, &disk).await {
+        Ok(()) => {
+            tracing::info!(
+                "detached {} from pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "disk detached", "pool": pool, "disk": disk }),
             )
         }
         Err(e) => write_agent_error(&e),
@@ -1912,6 +2697,11 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
         logsafe::field(&root),
         after.keystatus
     );
+    // Unlocking brings paused shares/apps back (FR-ENC-09). Drop the per-root
+    // guard first: the reconcile can talk to the agent for a while and holding
+    // the guard would queue `change-key`/destroy behind it.
+    drop(_unlock_guard);
+    reconcile_encrypted_consumers(state.clone()).await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -1962,6 +2752,8 @@ pub async fn datasets_lock_post(State(state): State<Arc<AppState>>, body: Body) 
         logsafe::field(&root),
         after.keystatus
     );
+    // A lock must withdraw paused shares/apps promptly (FR-ENC-09).
+    reconcile_encrypted_consumers(state.clone()).await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -2714,6 +3506,480 @@ fn bad_request(msg: &str) -> Response {
 mod tests {
     use super::*;
 
+    /// A fake agent whose dataset listing reports one locked encrypted dataset
+    /// and whose config apply fails `fail_first` times before succeeding. The
+    /// apply count proves a retry actually re-pushed.
+    async fn failing_apply_agent(fail_first: usize) -> (String, Arc<Mutex<usize>>) {
+        apply_agent_with_datasets(
+            fail_first,
+            serde_json::json!([
+                {
+                    "name": "tank/enc",
+                    "mountpoint": "/var/mnt/tank/enc",
+                    "encryption": "aes-256-gcm",
+                    "keystatus": "unavailable",
+                    "encryptionRoot": "tank/enc"
+                }
+            ]),
+        )
+        .await
+    }
+
+    /// The same fake agent but with a plain (unlocked, unencrypted) dataset, so
+    /// a read moves no locked flag.
+    async fn plain_apply_agent(fail_first: usize) -> (String, Arc<Mutex<usize>>) {
+        apply_agent_with_datasets(
+            fail_first,
+            serde_json::json!([
+                {
+                    "name": "tank/plain",
+                    "mountpoint": "/var/mnt/tank/plain",
+                    "encryption": "off",
+                    "keystatus": "none"
+                }
+            ]),
+        )
+        .await
+    }
+
+    /// A fake agent whose dataset read always fails and whose config apply
+    /// succeeds, counting every push.
+    async fn unreadable_datasets_agent() -> (String, Arc<Mutex<usize>>) {
+        use axum::response::IntoResponse;
+        use axum::routing::{get, put};
+        use tokio::net::TcpListener;
+        let calls = Arc::new(Mutex::new(0usize));
+        let counter = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/datasets",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "datasets unavailable",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/v1/shares/config",
+                put(move || {
+                    let counter = counter.clone();
+                    async move {
+                        *counter.lock().unwrap() += 1;
+                        axum::Json(serde_json::json!({
+                            "applied": true, "revision": "r1",
+                            "sambaConfPath": "/var/lib/naslos/smb.conf",
+                            "ganeshaConfPath": "/var/lib/naslos/ganesha.conf",
+                            "smbShareCount": 0, "nfsExportCount": 0
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), calls)
+    }
+
+    /// A fake agent serving `datasets` from `GET /api/v1/datasets` whose config
+    /// apply fails `fail_first` times before succeeding.
+    async fn apply_agent_with_datasets(
+        fail_first: usize,
+        datasets: serde_json::Value,
+    ) -> (String, Arc<Mutex<usize>>) {
+        use axum::response::IntoResponse;
+        use axum::routing::{get, put};
+        use tokio::net::TcpListener;
+        let calls = Arc::new(Mutex::new(0usize));
+        let counter = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/datasets",
+                get(move || {
+                    let datasets = datasets.clone();
+                    async move { axum::Json(datasets) }
+                }),
+            )
+            .route(
+                "/api/v1/shares/config",
+                put(move || {
+                    let counter = counter.clone();
+                    async move {
+                        let n = {
+                            let mut n = counter.lock().unwrap();
+                            *n += 1;
+                            *n
+                        };
+                        if n <= fail_first {
+                            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "push failed")
+                                .into_response()
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "applied": true, "revision": "r1",
+                                "sambaConfPath": "/var/lib/naslos/smb.conf",
+                                "ganeshaConfPath": "/var/lib/naslos/ganesha.conf",
+                                "smbShareCount": 0, "nfsExportCount": 0
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), calls)
+    }
+
+    #[tokio::test]
+    async fn a_failed_shares_push_is_retried_by_the_next_tick() {
+        // A locked dataset changes a share's locked flag. The first push fails;
+        // without the dirty flag the next tick would see matching flags and
+        // never retry, leaving the share exported. The dirty flag keeps it
+        // pending until a push succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("shares.json");
+        std::fs::write(
+            &store,
+            serde_json::to_vec(&serde_json::json!([
+                { "name": "enc", "path": "/var/mnt/tank/enc", "protocol": "smb", "enabled": true }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (base, calls) = failing_apply_agent(1).await;
+
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.shares = Mutex::new(crate::shares::Manager::new(
+            store.to_str().unwrap(),
+            "/var/mnt",
+        ));
+        state.samba_users = Mutex::new(crate::shares::SambaUserStore::new(""));
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&base, "token", "").unwrap(),
+        ));
+        let state = Arc::new(state);
+
+        // The first tick marks the share locked, sets the dirty flag, and its
+        // push fails.
+        let first = key_state_tick_once(&state).await;
+        assert!(first.is_err(), "the first push fails");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(state.shares.lock().unwrap().needs_apply());
+
+        // The next tick must retry the push rather than skip it.
+        let second = key_state_tick_once(&state).await;
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "a failed push must be retried by the next tick"
+        );
+        assert!(!state.shares.lock().unwrap().needs_apply());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_fail_closed_config_is_not_re_pushed_every_tick() {
+        // With a dataset read that keeps failing, the tick re-renders the same
+        // fail-closed config. Once the node acknowledged that exact config, a
+        // later tick must skip the unchanged re-push instead of re-applying it
+        // every 60 s (FR-ENC-09).
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("shares.json");
+        std::fs::write(
+            &store,
+            serde_json::to_vec(&serde_json::json!([
+                { "name": "plain", "path": "/var/mnt/tank/plain", "protocol": "smb", "enabled": true }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (base, calls) = unreadable_datasets_agent().await;
+
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.shares = Mutex::new(crate::shares::Manager::new(
+            store.to_str().unwrap(),
+            "/var/mnt",
+        ));
+        state.samba_users = Mutex::new(crate::shares::SambaUserStore::new(""));
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&base, "token", "").unwrap(),
+        ));
+        let state = Arc::new(state);
+
+        // The first tick cannot read the datasets, withdraws every share (cold
+        // start) and pushes the reduced config.
+        assert!(key_state_tick_once(&state).await.is_ok());
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!state.shares.lock().unwrap().needs_apply());
+
+        // The read still fails, but the rendered config is unchanged and was
+        // acknowledged, so the tick must not push it again.
+        assert!(key_state_tick_once(&state).await.is_ok());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "an unchanged acknowledged fail-closed config must not be re-pushed"
+        );
+        assert!(key_state_tick_once(&state).await.is_ok());
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_startup_push_failure_without_a_lock_change_is_retried_by_the_next_tick() {
+        // A startup or explicit apply can fail while every share's locked flag
+        // already matches the read (a plain dataset, no lock movement). Relying
+        // on a locked-flag change alone would never retry that push; the failed
+        // push itself must mark the apply pending so the tick re-pushes.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("shares.json");
+        std::fs::write(
+            &store,
+            serde_json::to_vec(&serde_json::json!([
+                { "name": "plain", "path": "/var/mnt/tank/plain", "protocol": "smb", "enabled": true }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (base, calls) = plain_apply_agent(1).await;
+
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.shares = Mutex::new(crate::shares::Manager::new(
+            store.to_str().unwrap(),
+            "/var/mnt",
+        ));
+        state.samba_users = Mutex::new(crate::shares::SambaUserStore::new(""));
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&base, "token", "").unwrap(),
+        ));
+        let state = Arc::new(state);
+
+        // A startup-style apply reads the datasets, finds no lock-state change,
+        // and its push fails.
+        let first = crate::server::shares::apply_shares_config(&state).await;
+        assert!(first.is_err(), "the startup push fails");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(
+            state.shares.lock().unwrap().needs_apply(),
+            "a failed push must leave the apply pending"
+        );
+
+        // The tick must retry the push even though no locked flag moved.
+        let second = key_state_tick_once(&state).await;
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "a failed startup push must be retried by the next tick"
+        );
+        assert!(!state.shares.lock().unwrap().needs_apply());
+    }
+
+    #[test]
+    fn concurrent_retry_triggers_start_at_most_one_chain() {
+        // The triggers must race on *real* threads, not a current-thread
+        // runtime: `try_start_consumer_retry` has no await, so spawned tasks on
+        // a single-thread runtime would run one after another and a racy
+        // check-then-set would also claim exactly once. A `std::sync::Barrier`
+        // over OS threads releases them together, so only the compare-and-swap
+        // can keep the claim to one (FR-ENC-09).
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Barrier};
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(16));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let running = running.clone();
+            let dirty = dirty.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                // Line every trigger up so they race the CAS together.
+                barrier.wait();
+                try_start_consumer_retry(&running, &dirty)
+            }));
+        }
+        let mut claimed = 0usize;
+        for handle in handles {
+            if handle.join().expect("trigger thread panicked") {
+                claimed += 1;
+            }
+        }
+        assert_eq!(claimed, 1, "exactly one concurrent trigger owns the slot");
+        assert!(running.load(Ordering::SeqCst));
+        assert!(dirty.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_retry_running_while_triggered_coalesces_into_one_more_run() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let running = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        // The first run blocks until the triggers have all arrived, so they land
+        // while the chain is in flight.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        assert!(try_start_consumer_retry(&running, &dirty));
+
+        let counter = attempts.clone();
+        let entered_run = entered.clone();
+        let release_run = release.clone();
+        let running_run = running.clone();
+        let dirty_run = dirty.clone();
+        let coordinator = tokio::spawn(async move {
+            run_consumer_retry_single_flight(&running_run, &dirty_run, move || {
+                let counter = counter.clone();
+                let entered_run = entered_run.clone();
+                let release_run = release_run.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        entered_run.notify_one();
+                        release_run.notified().await;
+                    }
+                    Ok::<(), String>(())
+                }
+            })
+            .await;
+        });
+
+        // Wait for the first run, then fire many triggers while it is in flight.
+        entered.notified().await;
+        let mut claimed_while_running = 0usize;
+        for _ in 0..16 {
+            if try_start_consumer_retry(&running, &dirty) {
+                claimed_while_running += 1;
+            }
+        }
+        assert_eq!(
+            claimed_while_running, 0,
+            "a trigger during a running chain must not spawn another"
+        );
+
+        release.notify_one();
+        coordinator.await.unwrap();
+        // The initial run plus exactly one coalesced run; never one per trigger.
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_claimed_retry_slot_releases_it() {
+        // A panic or abort skips the normal release, so the guard's Drop must
+        // clear the slot; otherwise later triggers silently no-op forever.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let running = AtomicBool::new(false);
+        assert!(try_start_consumer_retry(&running, &AtomicBool::new(false)));
+        assert!(running.load(Ordering::SeqCst));
+        {
+            let _guard = ConsumerRetryGuard::new(&running);
+            // Unwind path: no explicit release.
+        }
+        assert!(
+            !running.load(Ordering::SeqCst),
+            "an unwinding coordinator must release the slot"
+        );
+        // The slot is claimable again.
+        assert!(try_start_consumer_retry(&running, &AtomicBool::new(false)));
+    }
+
+    #[tokio::test]
+    async fn a_disarmed_guard_does_not_clear_another_owners_claim() {
+        // The normal exit releases the slot, then a separate trigger may claim
+        // it; the disarmed guard must not clear that new claim on drop.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let running = AtomicBool::new(false);
+        let dirty = AtomicBool::new(false);
+        assert!(try_start_consumer_retry(&running, &dirty));
+        {
+            let mut guard = ConsumerRetryGuard::new(&running);
+            running.store(false, Ordering::SeqCst);
+            guard.disarm();
+            // Another trigger claims the released slot while the guard lives.
+            assert!(try_start_consumer_retry(&running, &dirty));
+        }
+        assert!(
+            running.load(Ordering::SeqCst),
+            "a disarmed guard must leave another owner's claim intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_bounded_retries_until_success() {
+        let attempts = Arc::new(Mutex::new(0u32));
+        let seen = attempts.clone();
+        let result = retry_bounded(3, std::time::Duration::from_millis(1), || {
+            let seen = seen.clone();
+            async move {
+                let mut n = seen.lock().unwrap();
+                *n += 1;
+                if *n < 3 {
+                    Err(format!("fail {n}"))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*attempts.lock().unwrap(), 3, "it must retry until success");
+    }
+
+    #[tokio::test]
+    async fn retry_bounded_gives_up_and_returns_the_last_error() {
+        let attempts = Arc::new(Mutex::new(0u32));
+        let seen = attempts.clone();
+        let result = retry_bounded(2, std::time::Duration::from_millis(1), || {
+            let seen = seen.clone();
+            async move {
+                let mut n = seen.lock().unwrap();
+                *n += 1;
+                Err(format!("fail {n}"))
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), "fail 2");
+        assert_eq!(*attempts.lock().unwrap(), 2, "it must stop at the bound");
+    }
+
+    #[tokio::test]
+    async fn bounded_inline_attempt_returns_applied_on_success() {
+        let outcome =
+            bounded_inline_attempt(std::time::Duration::from_millis(50), || async { Ok(()) }).await;
+        assert!(matches!(outcome, InlineReconcile::Applied));
+    }
+
+    #[tokio::test]
+    async fn bounded_inline_attempt_hands_off_on_failure() {
+        let outcome = bounded_inline_attempt(std::time::Duration::from_millis(50), || async {
+            Err("agent down".to_string())
+        })
+        .await;
+        match outcome {
+            InlineReconcile::NeedsRetry(reason) => assert!(reason.contains("agent down")),
+            InlineReconcile::Applied => panic!("a failure must ask for a retry"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_inline_attempt_hands_off_when_it_times_out() {
+        let outcome = bounded_inline_attempt(std::time::Duration::from_millis(20), || async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(())
+        })
+        .await;
+        match outcome {
+            InlineReconcile::NeedsRetry(reason) => {
+                assert!(reason.contains("did not finish"), "{reason}")
+            }
+            InlineReconcile::Applied => panic!("a timeout must ask for a retry"),
+        }
+    }
+
     #[tokio::test]
     async fn a_running_cloud_send_blocks_destroying_its_source() {
         let state = AppState::for_test("test-secret");
@@ -2757,6 +4023,85 @@ mod tests {
         );
         assert_eq!(whole_disk_path("/dev/sdc"), None);
         assert_eq!(whole_disk_path("/dev/zd32"), None);
+    }
+
+    #[test]
+    fn member_paths_are_absolute_and_traversal_free() {
+        assert_eq!(normalize_member_path("sdc").as_deref(), Some("/dev/sdc"));
+        assert_eq!(
+            normalize_member_path("/dev/sdc").as_deref(),
+            Some("/dev/sdc")
+        );
+        assert_eq!(
+            normalize_member_path("/dev/disk/by-id/ata-WDC_XYZ").as_deref(),
+            Some("/dev/disk/by-id/ata-WDC_XYZ")
+        );
+        // A file-backed drill vdev under the datasets root is a valid member.
+        assert_eq!(
+            normalize_member_path("/var/mnt/drill/d1.img").as_deref(),
+            Some("/var/mnt/drill/d1.img")
+        );
+        for bad in [
+            "",
+            "..",
+            "../etc/passwd",
+            "/dev/../etc/passwd",
+            "/dev/",
+            "/dev//sdc",
+            "sdc/../sda",
+            "/etc/passwd",
+            "/var/mnt/../etc/passwd",
+            "/var/mnt/",
+            "/var/tmp/drill.img",
+        ] {
+            assert_eq!(normalize_member_path(bad), None, "{bad}");
+        }
+
+        // A disk being written must be an absolute /dev path: a bare node is
+        // not accepted for replace/attach.
+        assert_eq!(normalize_dev_path("/dev/sdc").as_deref(), Some("/dev/sdc"));
+        for bad in ["sdc", "/dev/../etc/passwd", "/etc/passwd", ""] {
+            assert_eq!(normalize_dev_path(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn spare_replace_path_forwards_a_canonical_dev_path() {
+        // `zpool status` printed the spare as a bare node (a pool created from
+        // bare nodes). The caller's `/dev/sdf` and the printed `sdf` both reach
+        // the agent as `/dev/sdf`, never a bare name.
+        assert_eq!(
+            spare_replace_path("/dev/sdf", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        assert_eq!(
+            spare_replace_path("sdf", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        // A by-id spare printed exactly as stored is forwarded unchanged.
+        assert_eq!(
+            spare_replace_path("/dev/disk/by-id/ata-WDC_XYZ", "/dev/disk/by-id/ata-WDC_XYZ")
+                .as_deref(),
+            Some("/dev/disk/by-id/ata-WDC_XYZ")
+        );
+        // A bare printed name is normalized even when the caller only gave the
+        // final component.
+        assert_eq!(
+            spare_replace_path("ata-WDC_XYZ", "/dev/disk/by-id/ata-WDC_XYZ").as_deref(),
+            Some("/dev/disk/by-id/ata-WDC_XYZ")
+        );
+        // A caller path that does not normalize is never forwarded; the printed
+        // name is the fallback.
+        assert_eq!(
+            spare_replace_path("/dev/../etc/passwd", "sdf").as_deref(),
+            Some("/dev/sdf")
+        );
+        // Neither side is a `/dev` path (a file-backed drill vdev) is refused.
+        assert_eq!(
+            spare_replace_path("/var/mnt/drill/d1.img", "/var/mnt/drill/d1.img"),
+            None
+        );
+        assert_eq!(spare_replace_path("../sda", "/dev/../sda"), None);
     }
 
     #[test]

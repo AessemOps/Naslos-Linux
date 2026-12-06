@@ -5,7 +5,7 @@ use naslos_api::buddy::auth::Authenticator;
 use naslos_api::buddy::client::{Client, PushOptions, RestoreOptions};
 use naslos_api::buddy::keys::new_identity;
 use naslos_api::buddy::{Peer, PeerStore, Store};
-use naslos_api::server::buddy::Receiver;
+use naslos_api::server::buddy::{BuddyManager, Receiver};
 use naslos_api::server::build_router;
 use naslos_api::state::AppState;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ async fn push_then_restore_round_trip() {
     receiver.enroll_token = String::new();
 
     let mut st = AppState::for_test("proxy");
-    st.buddy = Some(Arc::new(receiver));
+    st.buddy = Arc::new(BuddyManager::new(Some(Arc::new(receiver))));
     let state = Arc::new(st);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -118,7 +118,7 @@ async fn failed_push_bumps_and_persists_the_nonce_generation() {
     let auth = Arc::new(Authenticator::new(peers.clone()));
     let receiver = Receiver::new(store, peers, auth, "naslos-test");
     let mut st = AppState::for_test("proxy");
-    st.buddy = Some(Arc::new(receiver));
+    st.buddy = Arc::new(BuddyManager::new(Some(Arc::new(receiver))));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -190,7 +190,7 @@ async fn self_receiver_url_dials_the_loopback_listener() {
     let auth = Arc::new(Authenticator::new(peers.clone()));
     let receiver = Receiver::new(store, peers, auth, "naslos-test");
     let mut st = AppState::for_test("proxy");
-    st.buddy = Some(Arc::new(receiver));
+    st.buddy = Arc::new(BuddyManager::new(Some(Arc::new(receiver))));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     std::env::set_var("NASLOS_NODE_IP", "127.0.0.1");
@@ -251,7 +251,7 @@ async fn a_replay_window_refusal_is_retried_with_a_fresh_nonce() {
     let auth = Arc::new(Authenticator::new(peers.clone()));
     let receiver = Receiver::new(store, peers, auth, "naslos-test");
     let mut st = AppState::for_test("proxy");
-    st.buddy = Some(Arc::new(receiver));
+    st.buddy = Arc::new(BuddyManager::new(Some(Arc::new(receiver))));
 
     let put_count = Arc::new(AtomicUsize::new(0));
     let nonces: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));

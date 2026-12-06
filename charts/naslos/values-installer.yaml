@@ -193,6 +193,7 @@ ovhWebhook:
   enabled: true
 # Buddy Backup stays off until a receive dataset exists on the node; the UI can
 # enable it later once a pool/dataset is created.
+# First-start migration seed only; the API owns Buddy receive afterwards.
 buddy:
   enabled: false
   receiveHostPath: ""

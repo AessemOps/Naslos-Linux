@@ -34,6 +34,7 @@ pub mod share_acl;
 pub mod shares;
 pub mod storage_schedules;
 pub mod system;
+pub mod system_settings;
 pub mod users;
 pub mod virt;
 pub mod ws;
@@ -130,6 +131,11 @@ fn owner_routes() -> Router<Arc<AppState>> {
                 .delete(ddns::ddns_detail_delete),
         )
         .route("/api/system/version", get(system::version))
+        // API-owned node settings (D1): toggles that survive web upgrades.
+        .route(
+            "/api/system/settings",
+            get(system_settings::settings_get).put(system_settings::settings_put),
+        )
         .route("/api/system/config/export", get(config_export::export))
         .route(
             "/api/system/config/import",
@@ -181,6 +187,26 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/volumes/zfs/{pool}/log",
             post(zfs::pool_log_post).delete(zfs::pool_log_delete),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/replace",
+            post(zfs::pool_replace_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/offline",
+            post(zfs::pool_offline_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/online",
+            post(zfs::pool_online_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/attach",
+            post(zfs::pool_attach_post),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/detach",
+            post(zfs::pool_detach_post),
         )
         .route(
             "/api/volumes/zfs/{pool}",
@@ -354,6 +380,12 @@ fn owner_routes() -> Router<Arc<AppState>> {
             "/api/notifications/syslog/test",
             post(notifications::syslog_test_post),
         )
+        // Capacity/quota alert policy thresholds (FR-ALT-10/11). A policy, not a
+        // channel: it applies to every configured alert channel.
+        .route(
+            "/api/notifications/policy",
+            get(notifications::policy_get).put(notifications::policy_put),
+        )
         // Host network settings (FR-NET). Literal change routes before the
         // `{id}` wildcard, and all of them before the `/api/{*rest}` fallback.
         .route("/api/network", get(network::network_get))
@@ -475,32 +507,34 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     // Buddy peers authenticate with their own Ed25519 key, not the proxy.
     //
-    // Mount the receiver routes only when a receiver exists. The `BuddyState`
-    // extractor requires one, and the release profile is `panic = "abort"`, so
-    // mounting them unconditionally turned any request into an API-process
-    // abort on a Buddy-disabled install (AUD-2611-T6-1). A disabled install
-    // answers 503 instead.
-    if state.buddy.is_some() {
-        public = public
-            .route("/api/buddy/v1/status", get(buddy::status))
-            .route("/api/buddy/v1/enroll", post(buddy::enroll))
-            .route("/api/buddy/v1/backups", get(buddy::backups))
-            .route(
-                "/api/buddy/v1/chunks/{*source}",
-                get(buddy::chunks).put(buddy::chunks),
-            )
-            .route("/api/buddy/v1/chains/{*source}", get(buddy::chains))
-            .route("/api/buddy/v1/sequence/{*source}", get(buddy::sequence))
-            .route(
-                "/api/buddy/v1/manifest/{*source}",
-                get(buddy::manifest).put(buddy::manifest),
-            )
-            .route("/api/buddy/v1/prune/{*source}", post(buddy::prune));
-    } else {
-        public = public
-            .route("/api/buddy/v1", any(buddy_disabled))
-            .route("/api/buddy/v1/{*rest}", any(buddy_disabled));
-    }
+    // The routes are always mounted because the chart always renders the
+    // receiver capability and receive is enabled at runtime from the API-owned
+    // node settings. `require_configured` (scoped to this router only) answers
+    // 503 until a receive dataset is chosen (the historical disabled shape), so
+    // a request can never abort the API through a missing `BuddyState`
+    // (AUD-2611-T6-1).
+    let buddy_routes: Router<Arc<AppState>> = Router::new()
+        .route("/api/buddy/v1/status", get(buddy::status))
+        .route("/api/buddy/v1/enroll", post(buddy::enroll))
+        .route("/api/buddy/v1/backups", get(buddy::backups))
+        .route(
+            "/api/buddy/v1/chunks/{*source}",
+            get(buddy::chunks).put(buddy::chunks),
+        )
+        .route("/api/buddy/v1/chains/{*source}", get(buddy::chains))
+        .route("/api/buddy/v1/sequence/{*source}", get(buddy::sequence))
+        .route(
+            "/api/buddy/v1/manifest/{*source}",
+            get(buddy::manifest).put(buddy::manifest),
+        )
+        .route("/api/buddy/v1/prune/{*source}", post(buddy::prune))
+        .route("/api/buddy/v1", any(buddy_disabled))
+        .route("/api/buddy/v1/{*rest}", any(buddy_disabled))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            buddy::require_configured,
+        ));
+    public = public.merge(buddy_routes);
 
     // Every authenticated route: one role check after authentication, then the
     // audit middleware around the role check and the handler. The layer order
@@ -561,8 +595,7 @@ pub fn internal_router(state: Arc<AppState>) -> Router {
         .method_not_allowed_fallback(method_not_allowed)
 }
 
-/// Answer for the Buddy peer routes on an install where the receiver is off
-/// (`BUDDY_RECEIVE_PATH` unset / `buddy.enabled=false`).
+/// Answer for the Buddy peer routes until a receive dataset is configured.
 async fn buddy_disabled() -> Response {
     crate::json(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -766,6 +799,26 @@ mod tests {
                 "/api/datasets/quotas?dataset=tank%2Fdata&kind=user&name=mcp-probe".to_string(),
             ),
             (axum::http::Method::PUT, "/api/account/password".to_string()),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/replace".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/offline".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/online".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/attach".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/detach".to_string(),
+            ),
         ] {
             out.push((method, path));
         }
@@ -811,6 +864,92 @@ mod tests {
             }));
         }
         request
+    }
+
+    fn json_put(uri: &str, body: &str) -> Request<Body> {
+        let mut request = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::PUT,
+            uri,
+            false,
+        );
+        request.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        *request.body_mut() = Body::from(body.to_string());
+        request
+    }
+
+    #[tokio::test]
+    async fn node_settings_are_admin_only_and_require_the_agent_to_enable() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state);
+
+        let get = || {
+            signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::GET,
+                "/api/system/settings",
+                false,
+            )
+        };
+        let response = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["buddy"]["receiveEnabled"], false);
+        assert_eq!(value["schemaVersion"], crate::node_settings::SCHEMA_VERSION);
+
+        // A non-admin is refused by the owner route table.
+        let viewer = signed(
+            Some("test-secret"),
+            "viewer",
+            "naslos_users",
+            axum::http::Method::GET,
+            "/api/system/settings",
+            false,
+        );
+        let response = app.clone().oneshot(viewer).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Enabling needs the agent for validation; the test state has none.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"buddy":{"receiveEnabled":true,"receiveDataset":"tank/naslos-buddy"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Unknown fields are rejected rather than silently ignored.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"buddy":{"receiveEnabled":false,"receiveDataset":""},"surprise":1}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Disabling is always safe and does not need the agent.
+        let response = app
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"buddy":{"receiveEnabled":false,"receiveDataset":""}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1500,18 +1639,25 @@ mod tests {
     async fn buddy_routes_are_unavailable_when_the_receiver_is_disabled() {
         let state = Arc::new(AppState::for_test("test-secret"));
         let app = build_router(state);
-        for uri in [
-            "/api/buddy/v1/status",
-            "/api/buddy/v1/enroll",
-            "/api/buddy/v1/chunks/media/app",
-            "/api/buddy/v1/manifest/media/app",
+        for (method, uri) in [
+            ("GET", "/api/buddy/v1/status"),
+            ("POST", "/api/buddy/v1/enroll"),
+            ("GET", "/api/buddy/v1/chunks/media/app"),
+            ("GET", "/api/buddy/v1/manifest/media/app"),
+            // An unknown subpath under the prefix is disabled-shaped rather
+            // than revealing whether a receiver is configured.
+            ("GET", "/api/buddy/v1/unknown"),
         ] {
-            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(
                 response.status(),
                 StatusCode::SERVICE_UNAVAILABLE,
-                "{uri} must be 503 when the receiver is disabled"
+                "{method} {uri} must be 503 when the receiver is disabled"
             );
         }
     }

@@ -132,6 +132,15 @@ pub fn parse_zfs_size(value: &str) -> Option<u64> {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ZfsMetrics {
     pub pools: Option<Vec<PoolMetrics>>,
+    /// Encrypted datasets whose key is not loaded, so their mountpoint is
+    /// absent and no share/app can serve them (FR-ENC-09). The dashboard shows
+    /// the count and links to the unlock flow.
+    #[serde(
+        default,
+        rename = "lockedDatasets",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub locked_datasets: Vec<crate::dataset_encryption::LockedDataset>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -217,7 +226,11 @@ impl Manager {
                 "used": m.disk.used,
                 "free": m.disk.free,
             },
-            "zfs": { "poolCount": m.zfs.pools.as_deref().unwrap_or(&[]).len(), "pools": m.zfs.pools },
+            "zfs": {
+                "poolCount": m.zfs.pools.as_deref().unwrap_or(&[]).len(),
+                "pools": m.zfs.pools,
+                "lockedDatasets": m.zfs.locked_datasets,
+            },
             "system": {
                 "hostname": m.system.hostname,
                 "uptime": m.system.uptime,

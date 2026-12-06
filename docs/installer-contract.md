@@ -411,11 +411,35 @@ networkPolicy.nfsClientCIDR
 `rust/api/src/upgrade/overrides.rs` is unit-tested against a merged-values
 fixture; keep this list and `helm.Overrides` identical.
 
+**Keys outside this list are API-owned, not installer-owned.** A web upgrade
+renders `values.yaml` + `values-installer.yaml` from the new pack, so any
+runtime toggle stored in Helm (Buddy receive today; UPS, DR and system settings
+later) is reset to the pack's default. Such toggles MUST live in the API's
+versioned node-settings store on the state volume (`/var/lib/naslos/node-settings.json`,
+`GET|PUT /api/system/settings`) and the chart MUST always render the capability.
+A node-settings file survives the upgrade untouched; the API seeds it from the
+chart-rendered legacy values only when the file does not exist yet.
+
+**The upgrader MUST seed before it upgrades.** The web upgrader already reads the
+current release (`helm get values`). Before `helm upgrade`, if
+`/var/lib/naslos/node-settings.json` does not exist, it MUST write the seed from
+*that* document (`buddy.enabled` / `buddy.receiveHostPath`), not from the new
+pack's render. `overrides::rebuild` drops every `buddy.*` key and the installer
+profile ships Buddy off, so seeding from the post-upgrade render would lose a
+Helm-enabled receiver exactly on the path D1 exists for. (A fresh
+`make install-vm` seeds from `NASLOS_BUDDY_SEED_*` on the API's first start.) The
+seed records the legacy mountpoint; the startup reconciler resolves the dataset
+name through the agent, so a custom `zfs set mountpoint` is not misread.
+
+The eight keys above are therefore the only Helm-owned state, and
+`KEYS`/`Overrides` MUST NOT grow to carry an API-owned setting.
+
 ### 7.7 API surface
 
 | Route | Methods | Notes |
 | --- | --- | --- |
 | `/api/system/version` | GET | running Naslos/chart/Talos/Kubernetes, release pins, profile, `upgradable` |
+| `/api/system/settings` | GET, PUT | API-owned node settings (D1); admin-only, audited; survives a web upgrade |
 | `/api/system/updates` | GET | cached check, candidate, stepping decision, notes URL |
 | `/api/system/updates/check` | POST | run a check now (admin) |
 | `/api/system/operations` | POST | `{op, version?}` → `202 {operationId}`; `409` lock/job conflict; `412` precondition |

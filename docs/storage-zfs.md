@@ -86,6 +86,153 @@ The device tree preserves indentation: top-level vdevs (mirror, raidz, cache)
 nest their child disks under `devices`. The UI renders this on the
 **Pool Health** page (`/pools/{name}`) with color-coded state badges.
 
+## Replacing a disk (FR-STO-16)
+
+A failed or failing member is replaced from the pool page; no terminal is
+needed. `zpool status` is parsed into the vdev tree, and each row offers the
+actions valid for its state:
+
+| Vdev state | Actions |
+| --- | --- |
+| `FAULTED`, `UNAVAIL`, `REMOVED`, `DEGRADED`, `OFFLINE` | **Replace disk** |
+| `ONLINE` | **Offline** |
+| `OFFLINE` | **Online** |
+| member of a top-level `mirror-N` | **Detach** (and **Attach disk** on the mirror) |
+| a single-disk (stripe) vdev | **Attach disk** (converts it to a mirror) |
+
+**Replace disk** picks a free whole disk (or replaces in place in the same
+slot) and runs `zpool replace`; ZFS copies the pool's data and starts a
+resilver. **Attach disk** runs `zpool attach` and also starts a resilver;
+**Detach** removes a mirror leg. Replace, attach and detach require typing the
+pool name, and the API routes are admin-only and audited.
+
+Guards are shared with pool create/add-vdev: every new disk must be a whole
+disk under `/dev`, must belong to no pool (active or **exported**) and must not
+be mounted or held. A hot spare of the same pool is exempt from that guard (it
+is both a pool member and ZFS-labelled) and may be consumed by a replace: the
+API resolves an `AVAIL` spare from the agent's own `zpool status`, never from
+the caller, and refuses an `INUSE` spare.
+The agent never trusts a caller-supplied vdev/target: it resolves the member
+from `zpool status`, and runs `zpool` argv-only (no shell). A RAIDZ vdev is
+never "attached to" here — that is the expansion action (FR-STO-12). A scrub,
+resilver or expansion in flight refuses attach/detach and a replace waits for
+an expansion.
+
+### Resilver progress
+
+While a replace or mirror attach rebuilds, `zpool status` prints a `scan:`
+block. The agent parses it into `scanStatus` on the pool health response:
+
+```json
+{
+  "scan": "resilver in progress since ...",
+  "scanStatus": {
+    "function": "resilver",
+    "state": "in progress",
+    "inProgress": true,
+    "percent": "35.20",
+    "rate": "171M/s",
+    "remaining": "00:42:00",
+    "detail": "resilver in progress since ... 35.20% done"
+  }
+}
+```
+
+A finished replace/attach resilver prints `scan: resilvered …`, which the
+agent reports as `function: "resilver"` and `state: "completed"`; a canceled or
+paused scan, and `none requested`, yield no `scanStatus`. The pool page shows
+this as a progress card. The pool stays usable during a resilver; do not remove
+the new disk or reboot the node.
+
+### Drill: replacement through the product API
+
+Talos has no host shell, so the drill runs on the node itself without one:
+pool **create/destroy** are the only raw `zpool` steps, run inside the
+privileged **agent pod** (which chroots `/host`); every lifecycle step goes
+through the real **API** with `curl` from the **terminal pod** carrying the
+proxy headers. Use a throwaway file-backed pool under a host path the agent can
+see.
+
+> The agent's host root is mounted **Bidirectional** (chart gotcha: a
+> `HostToContainer` bind made chroot-created mounts invisible to the host). The
+> files live under the datasets root `/var/mnt`, which both the agent and the
+> terminal see, so `zpool status` prints a member path the API accepts.
+
+```sh
+# Names/placeholders only; substitute your own. Set these once on the workstation.
+NS=naslos
+WNS=naslos-privileged
+SECRET=$(kubectl -n "$NS" get secret naslos-proxy -o jsonpath='{.data.secret}' | base64 -d)
+BASE="http://naslos-api.${NS}.svc:8080"
+
+# 1. Create a file-backed mirror INSIDE the agent pod (only raw zpool step).
+AGENT=$(kubectl -n "$WNS" get pod -l app.kubernetes.io/name=naslos-agent -o name | head -1)
+kubectl -n "$WNS" exec "$AGENT" -- sh -c '
+  chroot /host sh -c "
+    mkdir -p /var/mnt/drill &&
+    truncate -s 1G /var/mnt/drill/d1.img /var/mnt/drill/d2.img &&
+    zpool create drill mirror /var/mnt/drill/d1.img /var/mnt/drill/d2.img
+  "'
+
+# 2. Every lifecycle step runs through the API, from the terminal pod.
+TERM=$(kubectl -n "$WNS" get pod -l app.kubernetes.io/name=naslos-terminal -o name | head -1)
+api() {  # api METHOD PATH [JSON]
+  kubectl -n "$WNS" exec "$TERM" -- sh -c "
+    curl -sk -X \"\$0\" \"$BASE\$1\" \
+      -H 'Content-Type: application/json' \
+      -H 'Remote-User: drill-admin' \
+      -H 'Remote-Groups: naslos_admins' \
+      -H 'X-Naslos-Proxy-Secret: $SECRET' \
+      \${2:+-d \"\$2\"}" "$@"
+}
+
+# Offline a leg -> the pool becomes DEGRADED (OFFLINE leg, no data loss).
+api POST /api/volumes/zfs/drill/offline '{"disk":"/var/mnt/drill/d2.img"}'
+api GET  /api/volumes/zfs/drill | grep -E '"state"'      # -> DEGRADED
+
+# Bring it back online.
+api POST /api/volumes/zfs/drill/online  '{"disk":"/var/mnt/drill/d2.img"}'
+api GET  /api/volumes/zfs/drill | grep -E '"state"'      # -> ONLINE
+
+# In-place replace (the slot already holds a disk): starts a resilver.
+api POST /api/volumes/zfs/drill/replace \
+  '{"old":"/var/mnt/drill/d2.img","new":"","confirm":"drill"}'
+# Poll health: watch scanStatus inProgress/percent, then ONLINE.
+api GET  /api/volumes/zfs/drill | grep -A7 '"scanStatus"'
+
+# 3. Tear down in the agent pod (only other raw zpool step).
+kubectl -n "$WNS" exec "$AGENT" -- sh -c '
+  chroot /host sh -c "
+    zpool destroy drill &&
+    rm -f /var/mnt/drill/d1.img /var/mnt/drill/d2.img && rmdir /var/mnt/drill
+  "'
+```
+
+The `scanStatus` block the API returns while the replace resilvers:
+
+```json
+{
+  "scanStatus": {
+    "function": "resilver",
+    "state": "in progress",
+    "inProgress": true,
+    "percent": "35.20",
+    "rate": "171M/s",
+    "remaining": "00:42:00"
+  }
+}
+```
+
+A canceled/paused/none-requested scan yields **no** `scanStatus` (never a
+misleading "completed").
+
+**Coverage note.** File-backed vdevs are not whole `/dev` disks, so the
+FR-STO-08 disk-selection guard correctly **refuses a *new*-disk replace and
+`attach`/`detach`** through the API. Those paths (replace-with-a-new-disk,
+attach, detach) are therefore covered by the **unit/integration tests** listed
+in FR-STO-16, not by this drill. The drill exercises the full API path for
+`offline`, `online` and **in-place** `replace` plus the parsed `scanStatus`.
+
 ## Import existing pools
 
 Pools that already exist on disk but are not currently imported can be discovered
@@ -245,7 +392,7 @@ reaches ZFS:
 | Each name component is ZFS-safe, no traversal, no `@` | A name is interpolated into `zfs create`; `../` or a snapshot marker must not get through |
 | Nested names allowed (`photos/2026`), created with `-p` | One call, and the intermediate levels are what the operator meant |
 | Options limited to `compression`, `quota`, `recordsize`, `atime`, `copies`, `readonly` with validated values | `zfs create -o` accepts arbitrary properties; `mountpoint=/` would put the dataset somewhere unexpected |
-| Encryption is raw-key only for now | `encryption` + `keyformat=raw` creates an encrypted dataset whose 32-byte key lives in a Secret in `naslos-keys`; an administrator must unlock it after every boot. Passphrase keys, encrypted send/receive and in-place conversion are `[OPEN]` (FR-ENC, [dataset-encryption.md](dataset-encryption.md)) |
+| Encryption is create-time only | `encryption` + `keyformat=raw` creates an encrypted dataset whose 32-byte key lives in a Secret in `naslos-keys`; `keyformat=passphrase` creates a passphrase-keyed dataset with no stored key (the operator re-enters the passphrase after every boot). In both cases an administrator must unlock it after boot. Encrypted send/receive of a raw-key dataset is raw-only and implemented (FR-ENC-07); a passphrase-keyed source has no key Secret to copy and is refused. In-place conversion is never done (FR-ENC-01 requires a new encrypted dataset plus send/receive); the migration tooling is `[OPEN]`, see [dataset-encryption.md](dataset-encryption.md) |
 | The pool must exist | Otherwise the failure surfaces after the name was accepted |
 | Every destroy needs `confirm=<full dataset name>`; a non-empty dataset also needs `recursive=true`; a pool's root dataset is never destroyable through the dataset API | A dataset picker must not delete data with one unconfirmed click |
 | A zvol is refused (409) and only deletes through `/api/zvols`; a VM dataset (`<pool>/vms/…`), an app-attached registered dataset, or a replication source/destination is refused (409) naming the owner | Destroying a backing dataset must not silently break a VM, app, or running replica |

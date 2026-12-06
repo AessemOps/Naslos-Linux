@@ -42,7 +42,12 @@ fn is_false(v: &bool) -> bool {
 /// A dataset registry backed by one JSON file.
 pub struct Registry {
     path: String,
-    buddy_host_path: String,
+    buddy_host_path: Mutex<String>,
+    /// The mountpoint an in-flight Buddy receive change has claimed before the
+    /// agent chowns it. Serialised with [`Self::add`]/[`Self::update_config`]
+    /// through this lock (taken before `inner`), so no registration can land on
+    /// a candidate that is still being validated.
+    buddy_reservation: Mutex<Option<String>>,
     inner: Mutex<BTreeMap<String, ManagedDataset>>,
     /// Whether the persisted registry was read and validated successfully. A
     /// missing file is a valid empty registry (fresh install); an unreadable
@@ -57,7 +62,8 @@ impl Registry {
     pub fn new(path: &str, buddy_host_path: &str) -> Self {
         let mut registry = Self {
             path: path.to_string(),
-            buddy_host_path: buddy_host_path.to_string(),
+            buddy_host_path: Mutex::new(buddy_host_path.to_string()),
+            buddy_reservation: Mutex::new(None),
             inner: Mutex::new(BTreeMap::new()),
             // An empty path is an in-memory test registry, not a failed load.
             loaded: path.is_empty(),
@@ -74,6 +80,67 @@ impl Registry {
     /// Whether the persisted registry was read successfully.
     pub fn loaded(&self) -> bool {
         self.loaded
+    }
+
+    /// Update the Buddy receive host path used by the overlap guard and drop
+    /// the in-flight reservation. The API calls this once the agent has chowned
+    /// the root and the setting is persisted.
+    pub fn set_buddy_host_path(&self, path: &str) {
+        let mut reservation = self.buddy_reservation.lock().unwrap();
+        *reservation = None;
+        *self.buddy_host_path.lock().unwrap() = path.to_string();
+    }
+
+    fn buddy_path(&self) -> String {
+        self.buddy_host_path.lock().unwrap().clone()
+    }
+
+    /// Claim `host_path` for Buddy receive before the agent chowns it. The
+    /// registered records are checked under the same lock that [`Self::add`]
+    /// and [`Self::update_config`] take, so a registration cannot slip in
+    /// between the overlap check and the chown. The reservation lasts until
+    /// [`Self::set_buddy_host_path`] commits or [`Self::release_buddy`] rolls
+    /// it back.
+    pub fn reserve_buddy(&self, host_path: &str) -> Result<(), String> {
+        self.require_loaded()?;
+        let host = normalize_host_path(host_path)?;
+        let mut reservation = self.buddy_reservation.lock().unwrap();
+        if let Some(existing) = reservation.as_deref() {
+            if paths_overlap(existing, &host) {
+                return Err(format!(
+                    "the Buddy receive store is already being changed at {existing:?}"
+                ));
+            }
+        }
+        if let Some(conflict) = buddy_store_conflict(&self.list(), &[], &host) {
+            return Err(conflict);
+        }
+        *reservation = Some(host);
+        Ok(())
+    }
+
+    /// Release a claim made by [`Self::reserve_buddy`] after a failed apply.
+    /// Only the matching path is cleared, so a later reservation is untouched.
+    pub fn release_buddy(&self, host_path: &str) {
+        let host = host_path.trim_end_matches('/');
+        let mut reservation = self.buddy_reservation.lock().unwrap();
+        if reservation
+            .as_deref()
+            .is_some_and(|claimed| claimed.trim_end_matches('/') == host)
+        {
+            *reservation = None;
+        }
+    }
+
+    /// The mountpoint currently reserved for an in-flight receive change.
+    pub fn buddy_reservation(&self) -> Option<String> {
+        self.buddy_reservation.lock().unwrap().clone()
+    }
+
+    /// The committed Buddy receive mount used by the overlap guard.
+    pub fn receive_buddy_path(&self) -> Option<String> {
+        let path = self.buddy_path();
+        (!path.is_empty()).then_some(path)
     }
 
     pub fn load_error(&self) -> Option<String> {
@@ -131,8 +198,9 @@ impl Registry {
         // destroy. Build a candidate map and publish it only when every record
         // passes.
         let mut candidate = BTreeMap::new();
+        let buddy_path = self.buddy_path();
         for ds in list {
-            if let Err(e) = validate(&ds, &self.buddy_host_path) {
+            if let Err(e) = validate(&ds, &buddy_path) {
                 let message = format!(
                     "dataset registry {} contains an invalid record ({:?}): {e}; repair it or replace it with a valid registry before changing datasets",
                     self.path, ds.name
@@ -161,13 +229,18 @@ impl Registry {
         let mut ds = ds.clone();
         ds.attached_to.clear();
         ds.host_path = normalize_host_path(&ds.host_path)?;
-        validate(&ds, &self.buddy_host_path)?;
+        validate(&ds, &self.buddy_path())?;
         Ok(ds)
     }
 
     pub fn update_config(&self, ds: ManagedDataset) -> Result<ManagedDataset, String> {
         self.require_loaded()?;
+        // Hold the Buddy reservation lock across validate and commit so a
+        // concurrent receive change cannot claim this record's path after the
+        // check. Lock order is reservation -> buddy_host_path -> inner.
+        let reservation = self.buddy_reservation.lock().unwrap();
         let ds = self.check(&ds)?;
+        claimed_overlap(reservation.as_deref(), &ds.host_path)?;
         let mut inner = self.inner.lock().unwrap();
         let Some(existing) = inner.get(&ds.name) else {
             return Err(format!("dataset {:?} is not registered", ds.name));
@@ -199,7 +272,12 @@ impl Registry {
 
     pub fn add(&self, ds: ManagedDataset) -> Result<ManagedDataset, String> {
         self.require_loaded()?;
+        // Hold the Buddy reservation lock across validate and commit so a
+        // concurrent receive change cannot claim this record's path after the
+        // check. Lock order is reservation -> buddy_host_path -> inner.
+        let reservation = self.buddy_reservation.lock().unwrap();
         let mut ds = self.check(&ds)?;
+        claimed_overlap(reservation.as_deref(), &ds.host_path)?;
         if ds.created_at.is_none() {
             ds.created_at = Some(Utc::now());
         }
@@ -346,6 +424,63 @@ pub fn overlaps_buddy(host: &str, buddy_paths: &[String]) -> bool {
     })
 }
 
+/// Whether two absolute paths are equal, one contains the other, or either is
+/// a strict parent. Used by the Buddy-store isolation guard.
+pub fn paths_overlap(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('/');
+    let b = b.trim_end_matches('/');
+    !a.is_empty()
+        && !b.is_empty()
+        && (a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/")))
+}
+
+/// Refuse a registration that overlaps the in-flight Buddy receive claim. The
+/// caller holds the reservation lock so the claim cannot change under it.
+fn claimed_overlap(claimed: Option<&str>, host: &str) -> Result<(), String> {
+    match claimed {
+        Some(claimed) if paths_overlap(claimed, host) => Err(format!(
+            "host path {host:?} overlaps the Buddy receive store being configured at {claimed:?}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The reason a candidate Buddy receive mount cannot be used, if any.
+///
+/// `host_path` is the dataset mountpoint the agent reported. It must not
+/// overlap a registered app dataset (the agent would chown the app's dataset
+/// root to the API user) or a share path (apps and SMB/NFS clients would see
+/// the ciphertext store). The caller turns this into a `409` naming the owner.
+pub fn buddy_store_conflict(
+    registered: &[ManagedDataset],
+    shares: &[(String, String)],
+    host_path: &str,
+) -> Option<String> {
+    let target = host_path.trim_end_matches('/');
+    for dataset in registered {
+        if paths_overlap(&dataset.host_path, target) {
+            let owner = match (dataset.shared, dataset.attached_to.is_empty()) {
+                (true, true) => "shared".to_string(),
+                (true, false) => format!("shared; attached to {}", dataset.attached_to.join(", ")),
+                (false, true) => "registered".to_string(),
+                (false, false) => format!("attached to {}", dataset.attached_to.join(", ")),
+            };
+            return Some(format!(
+                "the receive dataset at {target:?} overlaps registered dataset {:?} ({owner}); choose an unregistered, unshared dataset",
+                dataset.name
+            ));
+        }
+    }
+    for (name, path) in shares {
+        if paths_overlap(path, target) {
+            return Some(format!(
+                "the receive dataset at {target:?} is used by share {name:?} at {path:?}; choose a dataset that is not shared"
+            ));
+        }
+    }
+    None
+}
+
 pub fn normalize_host_path(raw: &str) -> Result<String, String> {
     if raw.split('/').any(|part| part == "." || part == "..") {
         return Err(format!(
@@ -419,6 +554,90 @@ mod tests {
         assert!(overlaps_buddy("/var/mnt/test/naslos-buddy/chunks", &buddy));
         assert!(!overlaps_buddy("/var/mnt/test/drill", &buddy));
         assert!(!overlaps_buddy("/var/mnt/other", &buddy));
+    }
+
+    #[test]
+    fn the_buddy_store_cannot_use_a_registered_or_shared_dataset() {
+        let mut media = ds("media", "/var/mnt/tank/media");
+        media.shared = true;
+        media.warning_acknowledged = true;
+        media.attached_to = vec!["sonarr".into(), "radarr".into()];
+        let conflict = buddy_store_conflict(&[media], &[], "/var/mnt/tank/media")
+            .expect("a registered dataset must be refused");
+        assert!(conflict.contains("media"), "{conflict}");
+        assert!(conflict.contains("sonarr"), "{conflict}");
+        // A parent or child of a registered record is the same exposure.
+        assert!(
+            buddy_store_conflict(&[ds("media", "/var/mnt/tank/media")], &[], "/var/mnt/tank")
+                .is_some()
+        );
+        assert!(buddy_store_conflict(
+            &[ds("media", "/var/mnt/tank/media")],
+            &[],
+            "/var/mnt/tank/media/chunks"
+        )
+        .is_some());
+
+        let shares = vec![("library".to_string(), "/var/mnt/tank/media".to_string())];
+        let conflict = buddy_store_conflict(&[], &shares, "/var/mnt/tank/media")
+            .expect("a share-backed dataset must be refused");
+        assert!(conflict.contains("library"), "{conflict}");
+        assert!(buddy_store_conflict(&[], &shares, "/var/mnt/tank/buddy").is_none());
+    }
+
+    #[test]
+    fn a_receive_reservation_blocks_a_concurrent_registration_until_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Registry::new(&dir.path().join("d.json").display().to_string(), "");
+
+        // The receive path is claimed before the agent chowns it; a
+        // registration that overlaps the claim must be refused even though the
+        // saved `buddy_host_path` is still empty (the check-then-act race).
+        store.reserve_buddy("/var/mnt/tank/buddy").unwrap();
+        assert_eq!(
+            store.buddy_reservation().as_deref(),
+            Some("/var/mnt/tank/buddy")
+        );
+        let error = store
+            .add(ds("media", "/var/mnt/tank/buddy"))
+            .expect_err("a registration must not land on the reserved receive dataset");
+        assert!(error.contains("being configured"), "{error}");
+        assert!(store
+            .add(ds("parent", "/var/mnt/tank"))
+            .expect_err("a parent registration overlaps the claim")
+            .contains("being configured"));
+        assert!(store.list().is_empty(), "nothing was registered");
+
+        // A path elsewhere is unaffected.
+        store.add(ds("other", "/var/mnt/other/media")).unwrap();
+
+        // A failed apply releases the claim, so the dataset becomes usable as
+        // an app dataset again.
+        store.release_buddy("/var/mnt/tank/buddy");
+        assert!(store.buddy_reservation().is_none());
+        store.add(ds("media", "/var/mnt/tank/buddy")).unwrap();
+    }
+
+    #[test]
+    fn a_receive_claim_refuses_an_already_registered_dataset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Registry::new(&dir.path().join("d.json").display().to_string(), "");
+        store.add(ds("media", "/var/mnt/tank/media")).unwrap();
+        let error = store
+            .reserve_buddy("/var/mnt/tank/media")
+            .expect_err("a registered dataset cannot become the receive store");
+        assert!(error.contains("media"), "{error}");
+        assert!(store.buddy_reservation().is_none(), "no claim on failure");
+
+        // Committing the claim persists the receive path.
+        store.reserve_buddy("/var/mnt/tank/buddy").unwrap();
+        store.set_buddy_host_path("/var/mnt/tank/buddy");
+        assert!(store.buddy_reservation().is_none());
+        assert!(store.add(ds("cluster", "/var/mnt/tank/buddy")).is_err());
+        assert!(store
+            .add(ds("cluster", "/var/mnt/tank/buddy/chunks"))
+            .is_err());
+        assert!(store.add(ds("ok", "/var/mnt/tank/other")).is_ok());
     }
 
     #[test]

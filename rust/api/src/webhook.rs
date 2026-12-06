@@ -49,6 +49,10 @@ impl Default for Settings {
             enabled_events: vec![
                 crate::notifications::EVENT_ZFS_HEALTH.to_string(),
                 crate::notifications::EVENT_DISK_FAILURE.to_string(),
+                crate::notifications::EVENT_CAPACITY.to_string(),
+                crate::notifications::EVENT_QUOTA.to_string(),
+                crate::notifications::EVENT_SCRUB_ERROR.to_string(),
+                crate::notifications::EVENT_JOB_FAILURE.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,

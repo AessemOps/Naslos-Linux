@@ -18,8 +18,9 @@
     <ErrorState message={error} retry={() => dispatch('retry')} />
   {:else if missing}
     <p class="text-sm text-gray-400">
-      Buddy Backup is not configured on this instance. Create the receive dataset and set
-      <code class="font-mono">buddy.receiveHostPath</code> — see docs/buddy-backup.md §5.1.
+      Buddy Backup receive is not configured on this instance. Choose a mounted,
+      unencrypted dataset in <strong>Receive settings</strong> above; the API
+      validates it through the agent.
     </p>
   {:else if receiver}
     <p class="text-sm text-gray-400">

@@ -56,11 +56,18 @@ pub async fn create(State(state): State<Arc<AppState>>, body: Body) -> Response 
             }),
         );
     }
-    let buddy_paths: Vec<String> = datasets
+    let mut buddy_paths: Vec<String> = datasets
         .iter()
         .filter(|d| d.name == "naslos-buddy" || d.name.ends_with("/naslos-buddy"))
         .filter_map(|d| normalize_host_path(&d.mountpoint).ok())
         .collect();
+    // D1: the receive dataset is API-owned and may be any dataset, not only
+    // one called naslos-buddy. Include the live setting so a later registration
+    // cannot expose the chosen store.
+    let configured = state.node_settings.receive_host_path();
+    if !configured.is_empty() {
+        buddy_paths.push(configured);
+    }
     if overlaps_buddy(&normalized, &buddy_paths) {
         return json(
             StatusCode::BAD_REQUEST,

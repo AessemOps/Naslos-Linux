@@ -56,6 +56,8 @@ pub struct Export {
     pub ddns_entries: Vec<DdnsEntryExport>,
     pub apps: Vec<AppExport>,
     pub dataset_registry: Vec<DatasetExport>,
+    /// API-owned node settings (D1), projected without server paths or secrets.
+    pub node_settings: crate::node_settings::Export,
     /// Whether this document, applied on a fresh node, restores every secret-
     /// bearing part of the system. It is always `false`: the export never reads
     /// or contains Secret material (FR-CFG-01/05, FR-ENC-10), so encrypted
@@ -569,6 +571,7 @@ pub fn build(state: &AppState, now: DateTime<Utc>) -> Export {
             .iter()
             .map(DatasetExport::project)
             .collect(),
+        node_settings: state.node_settings.get().export(),
     }
 }
 
@@ -757,6 +760,7 @@ mod tests {
         "ddnsEntries",
         "apps",
         "datasetRegistry",
+        "nodeSettings",
         "fullRestore",
         "backupGaps",
     ];
@@ -1023,6 +1027,14 @@ mod tests {
             &value["datasetRegistry"][0],
             DATASET_KEYS,
         );
+
+        assert_allowed(
+            "node settings buddy",
+            &value["nodeSettings"]["buddy"],
+            &["receiveEnabled", "receiveDataset"],
+        );
+        assert_eq!(value["nodeSettings"]["buddy"]["receiveEnabled"], false);
+        assert_eq!(value["nodeSettings"]["buddy"]["receiveDataset"], "");
 
         assert_eq!(value["shares"][0]["name"], "media");
         assert_eq!(value["shares"][0]["protocol"], "smb");

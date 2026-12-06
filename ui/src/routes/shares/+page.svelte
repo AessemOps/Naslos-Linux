@@ -23,6 +23,9 @@
     timeMachine: boolean;
     createdAt: string;
     enabled: boolean;
+    /** The share's path is on a locked encrypted dataset and is not served
+     * until the dataset is unlocked (FR-ENC-09). */
+    locked?: boolean;
   }
 
   let shares: Share[] = [];
@@ -190,7 +193,9 @@
               {#if share.timeMachine}
                 <span class="badge badge-info">Time Machine</span>
               {/if}
-              {#if !share.enabled}
+              {#if share.locked}
+                <StatusBadge state="locked" label="Locked" tone="warn" />
+              {:else if !share.enabled}
                 <StatusBadge state="disabled" label="Disabled" tone="warn" />
               {/if}
             </div>

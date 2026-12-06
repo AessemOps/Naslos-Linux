@@ -76,9 +76,415 @@ impl Receiver {
     }
 }
 
-/// Build the signing audience for this receiver instance. The receiver has no
-/// mandatory keypair of its own, so use a per-process random id rather than the
-/// non-unique display name (R-017). The name is kept as a readable prefix.
+/// A root that never exists, so the emergency receiver used in the tiny window
+/// between a settings change and an in-flight request cannot write anywhere.
+const DISABLED_STORE_ROOT: &str = "/naslos-buddy-disabled";
+
+/// The live receiver, replaceable at runtime when the API-owned node settings
+/// change. `None` means Buddy receive is not configured; the public peer routes
+/// answer 503 until it is.
+#[derive(Default)]
+pub struct BuddyManager {
+    inner: std::sync::RwLock<Option<Arc<Receiver>>>,
+}
+
+impl BuddyManager {
+    pub fn new(receiver: Option<Arc<Receiver>>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(receiver),
+        }
+    }
+
+    pub fn current(&self) -> Option<Arc<Receiver>> {
+        self.inner.read().unwrap().clone()
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.inner.read().unwrap().is_some()
+    }
+
+    /// Replace the receiver. In-flight requests keep their `Arc` to the old
+    /// one, so a settings change never splits a chunk between two stores.
+    pub fn set(&self, receiver: Option<Arc<Receiver>>) {
+        *self.inner.write().unwrap() = receiver;
+    }
+}
+
+/// Build a receiver from the environment and, when configured, a store root.
+///
+/// The receiver object exists even when Buddy receive is off so the chart can
+/// always render the plumbing; the manager decides whether peers are served.
+pub fn receiver_from_env(root: Option<&str>) -> Arc<Receiver> {
+    use crate::buddy::{auth::Authenticator, peers::PeerStore};
+    let peers_path = std::env::var("BUDDY_PEERS")
+        .unwrap_or_else(|_| "/var/lib/naslos/buddy-peers.json".to_string());
+    let peers = Arc::new(PeerStore::new(&peers_path));
+    if let Err(e) = peers.load() {
+        tracing::warn!("could not load buddy peers: {e}");
+    }
+    let store = Arc::new(Store::new(root.unwrap_or(DISABLED_STORE_ROOT)));
+    let auth = Arc::new(Authenticator::new(peers.clone()));
+    if let Some(root) = root.filter(|root| !root.trim().is_empty()) {
+        auth.persist_nonces(root);
+    }
+    let name = std::env::var("BUDDY_NAME").unwrap_or_else(|_| "naslos".to_string());
+    let mut receiver = Receiver::new(store, peers, auth, &name);
+    receiver.enroll_token = std::env::var("BUDDY_ENROLL_TOKEN").unwrap_or_default();
+    receiver.enroll_open = std::env::var("BUDDY_ENROLL_OPEN")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    receiver.default_quota_bytes = std::env::var("BUDDY_DEFAULT_QUOTA_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    Arc::new(receiver)
+}
+
+/// The emergency receiver for a request that passed the configured middleware
+/// and then raced a disable. It points at a nonexistent path, so it answers
+/// errors instead of writing to a real directory.
+fn emergency_receiver() -> Arc<Receiver> {
+    receiver_from_env(None)
+}
+
+/// Route middleware for the public peer routes: 503 until a receive dataset is
+/// configured (matches the historical disabled shape).
+pub async fn require_configured(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.buddy.is_configured() {
+        return disabled_response();
+    }
+    next.run(request).await
+}
+
+/// `503` for every peer route while receive is not configured.
+pub fn disabled_response() -> Response {
+    crate::json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({ "error": "Buddy Backup is disabled on this instance" }),
+    )
+}
+
+/// Serialise setting writers (PUT and each startup-reconcile attempt) so the
+/// persisted value, the dataset registry reservation and the live receiver are
+/// published in one order. A stale writer is refused by the store's generation
+/// check instead of overwriting an admin change.
+static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Release a receive-dataset reservation when an apply fails. The registry
+/// clears it on a successful `set_buddy_host_path`, so a committed guard is a
+/// no-op.
+struct BuddyReservation<'a> {
+    registry: &'a crate::datasets::Registry,
+    host_path: String,
+    committed: bool,
+}
+
+impl Drop for BuddyReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.registry.release_buddy(&self.host_path);
+        }
+    }
+}
+
+/// Validate and apply a receive setting through the agent, then swap the live
+/// receiver. Shared by `PUT /api/system/settings` and the startup reconciler.
+///
+/// `expected_generation` is `Some` for the startup reconciler: the write is
+/// refused when an admin changed or disabled the setting while the agent was
+/// unavailable. A `406`-like conflict is reported as `409`.
+pub async fn apply_receive_setting(
+    state: &AppState,
+    enabled: bool,
+    dataset: &str,
+    expected_generation: Option<u64>,
+) -> Result<crate::node_settings::BuddySettings, (StatusCode, String)> {
+    let _apply = APPLY_LOCK.lock().await;
+    state
+        .node_settings
+        .require_loaded()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let settings = &state.node_settings;
+
+    if !enabled {
+        // Keep the chosen dataset so re-enabling does not lose it, but never
+        // serve peers while disabled. The dataset stays reserved against the
+        // app-registry overlap guard.
+        let mut buddy = settings.buddy();
+        buddy.receive_enabled = false;
+        settings
+            .update_buddy_if(expected_generation, buddy)
+            .map_err(update_error)?;
+        state.buddy.set(None);
+        return Ok(settings.buddy());
+    }
+
+    let dataset = dataset.trim();
+    if dataset.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "receiveDataset is required when receive is enabled".to_string(),
+        ));
+    }
+    let Some(agent) = state.agent.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the agent is unavailable; cannot validate the receive dataset".to_string(),
+        ));
+    };
+    // Refuse a registered app dataset and a share-backed dataset before the
+    // agent chowns the root. `prepare_buddy_store` chowns to the API user, so
+    // checking afterwards would already break the app's ownership. The
+    // registered-dataset check and the claim are one step under the registry's
+    // reservation lock, so a concurrent `POST /api/datasets/registry` cannot
+    // land on this mountpoint while the agent round-trip is in flight.
+    let listed = agent.list_datasets().await.map_err(|e| {
+        let status = if e.status == 0 || e.status >= 500 {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, e.message)
+    })?;
+    let mut reservation = None;
+    if let Some(found) = listed.iter().find(|candidate| candidate.name == dataset) {
+        state
+            .datasets_registry
+            .require_loaded()
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        let shares = {
+            let manager = state.shares.lock().unwrap();
+            if !manager.loaded() {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the share registry did not load; refusing to reserve a receive dataset".into(),
+                ));
+            }
+            manager.list()
+        };
+        let share_paths: Vec<(String, String)> = shares
+            .iter()
+            .map(|share| (share.name.clone(), share.path.clone()))
+            .collect();
+        if let Some(conflict) =
+            crate::datasets::buddy_store_conflict(&[], &share_paths, &found.mountpoint)
+        {
+            return Err((StatusCode::CONFLICT, conflict));
+        }
+        state
+            .datasets_registry
+            .reserve_buddy(&found.mountpoint)
+            .map_err(|conflict| (StatusCode::CONFLICT, conflict))?;
+        reservation = Some(BuddyReservation {
+            registry: &state.datasets_registry,
+            host_path: found.mountpoint.clone(),
+            committed: false,
+        });
+    }
+    let prepared = agent.prepare_buddy_store(dataset).await.map_err(|e| {
+        let status = if e.status == 0 || e.status >= 500 {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, e.message)
+    })?;
+    let Some(path) = crate::node_settings::map_rooted(
+        &prepared.mountpoint,
+        settings.host_root(),
+        settings.mount_root(),
+    ) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "dataset {} is mounted at {} which is outside the pools root {}",
+                prepared.dataset,
+                prepared.mountpoint,
+                settings.host_root()
+            ),
+        ));
+    };
+    // The agent validated and chowned the dataset root. The fixed pools mount
+    // must actually expose it: if the parent mount or the dataset path is not
+    // visible, refuse instead of writing into the container's overlay (the
+    // mount-propagation trap) so a bad mount is reported, not hidden.
+    if !std::path::Path::new(settings.mount_root()).is_dir() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "the pools mount {} is not present; cannot reach the receive dataset",
+                settings.mount_root()
+            ),
+        ));
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "the receive dataset {} is not visible at {path} yet; it may be mid-mount",
+                prepared.dataset
+            ),
+        ));
+    }
+    // Fail at save time rather than on the first peer push when the API cannot
+    // actually write into the (already chowned) dataset root.
+    let probe = std::path::Path::new(&path).join(".naslos-write-probe");
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(e) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("cannot write into the receive store at {path}: {e}"),
+            ));
+        }
+    }
+
+    let buddy = crate::node_settings::BuddySettings {
+        receive_enabled: true,
+        receive_dataset: prepared.dataset,
+        receive_host_path: prepared.mountpoint,
+        receive_path: path,
+    };
+    // Persist before publishing. The apply lock keeps another writer from
+    // interleaving, and the generation check refuses a stale reconciler.
+    settings
+        .update_buddy_if(expected_generation, buddy.clone())
+        .map_err(update_error)?;
+    state
+        .datasets_registry
+        .set_buddy_host_path(&buddy.receive_host_path);
+    if let Some(reservation) = reservation.as_mut() {
+        reservation.committed = true;
+    }
+    state
+        .buddy
+        .set(Some(receiver_from_env(Some(&buddy.receive_path))));
+    Ok(buddy)
+}
+
+fn update_error(error: crate::node_settings::UpdateError) -> (StatusCode, String) {
+    match error {
+        crate::node_settings::UpdateError::Stale => (StatusCode::CONFLICT, error.to_string()),
+        crate::node_settings::UpdateError::Failed(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+    }
+}
+
+/// Clear a receiver that the startup reconciler could not validate, but only
+/// when no writer changed the setting since the snapshot it started from.
+///
+/// The check and the clear both run under [`APPLY_LOCK`], so a concurrent
+/// `PUT /api/system/settings` either completes first (bumping the generation,
+/// which suppresses the clear) or waits until the stale receiver is gone.
+async fn clear_receiver_if_current(state: &AppState, generation: u64) {
+    let _apply = APPLY_LOCK.lock().await;
+    if state.node_settings.generation() == generation && state.node_settings.buddy().receive_enabled
+    {
+        state.buddy.set(None);
+    }
+}
+
+/// Keep a seeded (or previously configured) receive alive after a restart:
+/// revalidate through the agent and rebuild the receiver with the live
+/// mountpoint. A failure leaves receive off (503) but keeps the saved setting
+/// so the UI can show what is wrong.
+///
+/// A seed can carry only the host mountpoint; the dataset name is resolved
+/// through the agent on each attempt. The reconciler re-reads the settings
+/// before every retry and stops the moment an admin changes or disables them,
+/// so it can never re-enable a receiver an operator just turned off.
+pub async fn reconcile_startup(state: Arc<AppState>) {
+    let initial = state.node_settings.buddy();
+    if !initial.receive_enabled {
+        return;
+    }
+    let generation = state.node_settings.generation();
+    // The API pod can start before the agent DaemonSet is ready (or before a
+    // dataset mount has propagated). Retry a transient unavailability for about
+    // a minute; a validation failure (bad/locked dataset) is not retried.
+    for attempt in 0..30 {
+        let current = state.node_settings.buddy();
+        if !current.receive_enabled {
+            tracing::info!("buddy receive was disabled while waiting for the agent");
+            return;
+        }
+        if state.node_settings.generation() != generation || current != initial {
+            tracing::info!("buddy receive settings changed while waiting for the agent; leaving the new state to its writer");
+            return;
+        }
+        let dataset = if !current.receive_dataset.is_empty() {
+            current.receive_dataset.clone()
+        } else if !current.receive_host_path.is_empty() {
+            match state.agent.as_ref() {
+                Some(agent) => match agent.list_datasets().await {
+                    Ok(datasets) => crate::node_settings::dataset_for_mountpoint(
+                        &datasets,
+                        &current.receive_host_path,
+                    )
+                    .unwrap_or_default(),
+                    Err(e) => {
+                        if attempt < 29 {
+                            tracing::warn!("buddy receive is waiting for the agent: {e}");
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        String::new()
+                    }
+                },
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        if dataset.is_empty() {
+            if attempt < 29 {
+                tracing::warn!(
+                    "buddy receive has no dataset at {} yet; waiting for the agent",
+                    current.receive_host_path
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+            tracing::warn!(
+                "buddy receive is configured at {} but the dataset could not be resolved",
+                current.receive_host_path
+            );
+            clear_receiver_if_current(&state, generation).await;
+            return;
+        }
+        match apply_receive_setting(&state, true, &dataset, Some(generation)).await {
+            Ok(applied) => {
+                tracing::info!(
+                    "buddy receive reconciled at {} ({})",
+                    applied.receive_path,
+                    applied.receive_dataset
+                );
+                return;
+            }
+            Err((StatusCode::CONFLICT, e)) => {
+                tracing::info!("buddy receive settings changed while reconciling: {e}");
+                return;
+            }
+            Err((StatusCode::SERVICE_UNAVAILABLE, e)) if attempt < 29 => {
+                tracing::warn!("buddy receive is waiting for the agent: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err((_, e)) => {
+                tracing::warn!("buddy receive is configured but unavailable: {e}");
+                clear_receiver_if_current(&state, generation).await;
+                return;
+            }
+        }
+    }
+}
+
 fn instance_audience(name: &str) -> String {
     let name = match name.trim() {
         "" => "receiver",
@@ -1037,10 +1443,11 @@ impl std::ops::Deref for BuddyState {
 impl axum::extract::FromRef<Arc<AppState>> for BuddyState {
     fn from_ref(state: &Arc<AppState>) -> Self {
         BuddyState {
-            receiver: state
-                .buddy
-                .clone()
-                .expect("buddy routes are only mounted when the receiver is configured"),
+            // The route middleware has already answered 503 when no receiver is
+            // configured. This fallback only covers the tiny window where a
+            // settings change disables receive after the middleware ran; it
+            // points at a nonexistent path so it can never write.
+            receiver: state.buddy.current().unwrap_or_else(emergency_receiver),
             app: Some(state.clone()),
         }
     }
@@ -1048,8 +1455,12 @@ impl axum::extract::FromRef<Arc<AppState>> for BuddyState {
 
 #[cfg(test)]
 mod tests {
-    use super::{chain_summaries, enrollment_quota, instance_audience, Receiver};
+    use super::{
+        chain_summaries, clear_receiver_if_current, enrollment_quota, instance_audience, Receiver,
+    };
     use crate::buddy::envelope::{Manifest, ManifestChunk, ENVELOPE_VERSION};
+    use crate::node_settings::BuddySettings;
+    use crate::state::AppState;
     use std::sync::Arc;
 
     fn receiver_named(name: &str) -> Receiver {
@@ -1110,6 +1521,138 @@ mod tests {
         assert_eq!(enrollment_quota(50, 100), 50);
         assert_eq!(enrollment_quota(10_000, 100), 100);
         assert_eq!(enrollment_quota(i64::MAX, 0), 1i64 << 40);
+    }
+
+    fn receive_settings(dataset: &str, host_path: &str) -> BuddySettings {
+        BuddySettings {
+            receive_enabled: true,
+            receive_dataset: dataset.into(),
+            receive_host_path: host_path.into(),
+            receive_path: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reconciler_clear_does_not_wipe_a_newly_published_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_test("secret");
+        state.node_settings = Arc::new(crate::node_settings::Store::with_roots(
+            &dir.path().join("node-settings.json").display().to_string(),
+            "/var/mnt",
+            "/pools",
+        ));
+        state
+            .node_settings
+            .update_buddy(receive_settings("tank/buddy", "/var/mnt/tank/buddy"))
+            .unwrap();
+        let stale = state.node_settings.generation();
+
+        // An admin PUT (or another writer) replaces the setting and publishes a
+        // receiver while the reconciler is resolving the old one.
+        state
+            .node_settings
+            .update_buddy(receive_settings("tank/other", "/var/mnt/tank/other"))
+            .unwrap();
+        state.buddy.set(Some(Arc::new(receiver_named("naslos"))));
+
+        clear_receiver_if_current(&state, stale).await;
+        assert!(
+            state.buddy.is_configured(),
+            "a stale reconciler must not clear a receiver the admin just published"
+        );
+
+        // The current generation still clears a receiver the reconciler could
+        // not validate.
+        let current = state.node_settings.generation();
+        clear_receiver_if_current(&state, current).await;
+        assert!(!state.buddy.is_configured());
+    }
+
+    #[tokio::test]
+    async fn a_receive_apply_reserves_the_mountpoint_before_the_agent_chowns_it() {
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_root = dir.path().join("host");
+        let mount_root = dir.path().join("pools");
+        let host_dataset = host_root.join("tank/buddy");
+        let mounted = mount_root.join("tank/buddy");
+        std::fs::create_dir_all(&host_dataset).unwrap();
+        std::fs::create_dir_all(&mounted).unwrap();
+
+        let registry = Arc::new(crate::datasets::Registry::new("", ""));
+        // What the registry had claimed at the moment the agent was asked to
+        // chown the root: an empty value means the reservation came too late.
+        let observed = Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_handler = observed.clone();
+        let registry_handler = registry.clone();
+        let dataset = host_dataset.display().to_string();
+        let dataset_for_store = dataset.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/datasets",
+                get(move || {
+                    let dataset = dataset.clone();
+                    async move {
+                        axum::Json(serde_json::json!([{
+                            "name": "tank/buddy",
+                            "mountpoint": dataset,
+                            "mounted": true,
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/buddy/store",
+                axum::routing::post(move |body: axum::body::Body| {
+                    let dataset = dataset_for_store.clone();
+                    let observed = observed_handler.clone();
+                    let registry = registry_handler.clone();
+                    async move {
+                        let _ = axum::body::to_bytes(body, usize::MAX).await;
+                        *observed.lock().unwrap() = registry.buddy_reservation();
+                        axum::Json(serde_json::json!({
+                            "dataset": "tank/buddy",
+                            "mountpoint": dataset,
+                            "relative": "tank/buddy",
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut state = AppState::for_test("secret");
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&format!("http://{addr}"), "", "").unwrap(),
+        ));
+        state.datasets_registry = registry;
+        state.node_settings = Arc::new(crate::node_settings::Store::with_roots(
+            &dir.path().join("node-settings.json").display().to_string(),
+            &host_root.display().to_string(),
+            &mount_root.display().to_string(),
+        ));
+        state.shares = std::sync::Mutex::new(crate::shares::Manager::new("", "/var/mnt"));
+
+        let applied = super::apply_receive_setting(&state, true, "tank/buddy", None)
+            .await
+            .expect("the agent validated the dataset");
+        assert_eq!(applied.receive_dataset, "tank/buddy");
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some(host_dataset.to_str().unwrap()),
+            "the mountpoint must be claimed before prepare_buddy_store runs"
+        );
+        // The claim is committed, not released: the registry now guards the
+        // live receive path instead of the in-flight reservation.
+        assert!(state.datasets_registry.buddy_reservation().is_none());
+        assert_eq!(
+            state.datasets_registry.receive_buddy_path().as_deref(),
+            Some(host_dataset.to_str().unwrap())
+        );
     }
 
     #[test]

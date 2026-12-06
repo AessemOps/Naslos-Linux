@@ -111,6 +111,35 @@ mod tests {
 
     #[test]
     fn the_key_list_is_documented_and_stable() {
+        // The installer owns exactly these keys. Node settings (Buddy receive,
+        // later UPS/DR) must never be added here: they live in the API-owned
+        // node_settings store and survive a web upgrade (FR-CFG-07).
+        assert_eq!(
+            KEYS,
+            &[
+                "domain",
+                "sso.domains",
+                "shares.discovery.name",
+                "openldap.host",
+                "api.talosConfigSecret",
+                "networkPolicy.nodeCIDR",
+                "networkPolicy.ingressPluginsCIDR",
+                "networkPolicy.nfsClientCIDR",
+            ]
+        );
         assert_eq!(KEYS.len(), 8);
+    }
+
+    #[test]
+    fn rebuild_never_carries_api_owned_node_settings() {
+        let mut values = merged();
+        values["buddy"] = json!({
+            "enabled": true,
+            "receiveHostPath": "/var/mnt/tank/naslos-buddy",
+        });
+        values["virt"] = json!({"enabled": true});
+        let out = rebuild(&values).unwrap();
+        assert!(out.get("buddy").is_none());
+        assert!(out.get("virt").is_none());
     }
 }

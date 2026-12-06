@@ -1082,9 +1082,13 @@ async fn disk_health_merges_members_on_one_disk() {
 
 /// Group rows are only needed for disk membership; the pool page's config
 /// must keep its previous shape (no `cache` pseudo-device, no extra entry).
+/// Cache (L2ARC) and dedup vdevs are cache/not-data, so they are classified
+/// into their own fields and MUST NOT be folded into the data vdevs
+/// (FR-STO-16): a replace or mirror attach must never target a cache disk as
+/// if it were data.
 #[test]
 fn pool_health_config_omits_group_rows() {
-    let status = "  pool: Data\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\tData        ONLINE       0     0     0\n\t  sdc2      ONLINE       0     0     0\n\tcache\n\t  sdb1      ONLINE       0     0     0\n\nerrors: No known data errors\n";
+    let status = "  pool: Data\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\tData        ONLINE       0     0     0\n\t  sdc2      ONLINE       0     0     0\n\tcache\n\t  sdb1      ONLINE       0     0     0\n\tdedup\n\t  sdd1      ONLINE       0     0     0\n\nerrors: No known data errors\n";
     let health = parse_pool_health("Data", status);
     assert_eq!(
         health.config.len(),
@@ -1099,5 +1103,13 @@ fn pool_health_config_omits_group_rows() {
         .iter()
         .map(|d| d.name.as_str())
         .collect();
-    assert_eq!(children, vec!["sdc2", "sdb1"]);
+    assert_eq!(
+        children,
+        vec!["sdc2"],
+        "cache/dedup must not fold into data"
+    );
+    let caches: Vec<&str> = health.caches.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(caches, vec!["sdb1"], "cache is classified separately");
+    let dedup: Vec<&str> = health.dedup.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(dedup, vec!["sdd1"], "dedup is classified separately");
 }

@@ -1229,10 +1229,17 @@ async fn run_job(
     // fail without deleting its Secret.
     if created_destination && !replica_secret_ready {
         let Some(key) = unlock_key.as_ref() else {
-            finish_failed(&job, "the replica key is missing".to_string());
+            let msg = "the replica key is missing".to_string();
+            state
+                .notify_job_failure("replication", &format!("{source} -> {destination}"), &msg)
+                .await;
+            finish_failed(&job, msg);
             return;
         };
         if let Err(e) = write_replica_secret(&state, &destination, key).await {
+            state
+                .notify_job_failure("replication", &format!("{source} -> {destination}"), &e)
+                .await;
             finish_failed(&job, e);
             return;
         }
@@ -1243,6 +1250,9 @@ async fn run_job(
             if created_destination {
                 rollback_created_destination(&state, &agent, &destination).await;
             }
+            state
+                .notify_job_failure("replication", &format!("{source} -> {destination}"), &msg)
+                .await;
             finish_failed(&job, msg);
             return;
         }};

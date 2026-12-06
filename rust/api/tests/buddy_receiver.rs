@@ -12,7 +12,7 @@ use naslos_api::buddy::envelope::{
 };
 use naslos_api::buddy::keys::new_identity;
 use naslos_api::buddy::{Authenticator, PeerStore, Store};
-use naslos_api::server::buddy::Receiver;
+use naslos_api::server::buddy::{BuddyManager, Receiver};
 use naslos_api::server::build_router;
 use naslos_api::state::AppState;
 use serde_json::Value;
@@ -29,7 +29,7 @@ fn state_with_receiver(root: &str) -> Arc<AppState> {
     let mut receiver = Receiver::new(store, peers, auth, RECEIVER);
     receiver.enroll_token = TOKEN.to_string();
     let mut st = AppState::for_test("proxy");
-    st.buddy = Some(Arc::new(receiver));
+    st.buddy = Arc::new(BuddyManager::new(Some(Arc::new(receiver))));
     Arc::new(st)
 }
 
@@ -59,11 +59,8 @@ fn signed(
     uri: &str,
     body: &[u8],
 ) -> Request<Body> {
-    let audience = &state
-        .buddy
-        .as_ref()
-        .expect("the test mounts a receiver")
-        .audience;
+    let receiver = state.buddy.current().expect("the test mounts a receiver");
+    let audience = &receiver.audience;
     let digest = body_digest(body);
     let auth = sign_request_for(id, method, uri, &digest, audience, Utc::now()).unwrap();
     let mut b = Request::builder().method(method).uri(uri);
@@ -289,7 +286,7 @@ async fn one_enrollment_token_authorizes_only_one_peer_under_concurrency() {
         1,
         "{first:?} {second:?}"
     );
-    let receiver = state.buddy.as_ref().expect("receiver is mounted");
+    let receiver = state.buddy.current().expect("receiver is mounted");
     assert_eq!(
         receiver.peers.count(),
         1,

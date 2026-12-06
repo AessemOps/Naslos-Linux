@@ -47,11 +47,19 @@ export interface NetworkInfo {
   interfaces?: Array<{ name: string; ipAddress?: string }>;
 }
 
+/** One locked encrypted dataset (FR-ENC-09): its key is not loaded, so its
+ * mountpoint is absent and no share/app can serve it until it is unlocked. */
+export interface LockedDataset {
+  name: string;
+  mountpoint: string;
+  encryptionRoot: string;
+}
+
 export interface DashboardData {
   cpu?: CpuInfo;
   memory?: MemoryInfo;
   disk?: DiskInfo;
-  zfs?: { poolCount: number; pools: Pool[] };
+  zfs?: { poolCount: number; pools: Pool[]; lockedDatasets?: LockedDataset[] };
   system?: SystemInfo;
   network?: NetworkInfo;
   updatedAt?: string;

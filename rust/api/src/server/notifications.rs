@@ -453,3 +453,125 @@ pub async fn syslog_test_post(State(state): State<Arc<AppState>>) -> Response {
         Err(e) => json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e })),
     }
 }
+
+/// `GET /api/notifications/policy` — capacity/quota thresholds (FR-ALT-10/11).
+pub async fn policy_get(State(state): State<Arc<AppState>>) -> Response {
+    json(
+        StatusCode::OK,
+        crate::alert_policy::public_view(&state.alert_policy.policy()),
+    )
+}
+
+/// Distinguish a field that is absent (`None`) from one present as JSON `null`
+/// (`Some(None)`), so a required threshold sent as `null` can be refused while
+/// an omitted field still keeps its stored value. Plain `Option<Option<u8>>`
+/// collapses both to `None`, because the outer `Option` consumes the `null`.
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// A PUT body. Each numeric threshold is `Option<Option<u8>>` so a missing
+/// field (keep the stored value) is distinguishable from an explicit `null`
+/// (refused): serde maps missing to the outer `None` and `null` to
+/// `Some(None)`.
+#[derive(Default, serde::Deserialize)]
+struct PolicyBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(
+        default,
+        rename = "poolWarningPercent",
+        deserialize_with = "double_option"
+    )]
+    pool_warning_percent: Option<Option<u8>>,
+    #[serde(
+        default,
+        rename = "poolCriticalPercent",
+        deserialize_with = "double_option"
+    )]
+    pool_critical_percent: Option<Option<u8>>,
+    #[serde(
+        default,
+        rename = "poolEmergencyPercent",
+        deserialize_with = "double_option"
+    )]
+    pool_emergency_percent: Option<Option<u8>>,
+    #[serde(default, rename = "quotaPercent", deserialize_with = "double_option")]
+    quota_percent: Option<Option<u8>>,
+    #[serde(
+        default,
+        rename = "rearmMarginPercent",
+        deserialize_with = "double_option"
+    )]
+    rearm_margin_percent: Option<Option<u8>>,
+}
+
+/// `PUT /api/notifications/policy`
+pub async fn policy_put(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let req: PolicyBody = match super::zfs::read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let existing = state.alert_policy.policy();
+    // A required threshold sent as an explicit `null` must be refused, not
+    // silently replaced with the stored value (the UI would report success
+    // while the change was dropped). A field omitted from the body still keeps
+    // its stored value.
+    for (name, value) in [
+        ("poolWarningPercent", &req.pool_warning_percent),
+        ("poolCriticalPercent", &req.pool_critical_percent),
+        ("poolEmergencyPercent", &req.pool_emergency_percent),
+        ("quotaPercent", &req.quota_percent),
+        ("rearmMarginPercent", &req.rearm_margin_percent),
+    ] {
+        if matches!(value, Some(None)) {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("{name} must be a number, not null") }),
+            );
+        }
+    }
+    let policy = crate::alert_policy::Policy {
+        enabled: req.enabled.unwrap_or(existing.enabled),
+        pool_warning_percent: req
+            .pool_warning_percent
+            .flatten()
+            .unwrap_or(existing.pool_warning_percent),
+        pool_critical_percent: req
+            .pool_critical_percent
+            .flatten()
+            .unwrap_or(existing.pool_critical_percent),
+        pool_emergency_percent: req
+            .pool_emergency_percent
+            .flatten()
+            .unwrap_or(existing.pool_emergency_percent),
+        quota_percent: req
+            .quota_percent
+            .flatten()
+            .unwrap_or(existing.quota_percent),
+        rearm_margin_percent: req
+            .rearm_margin_percent
+            .flatten()
+            .unwrap_or(existing.rearm_margin_percent),
+    };
+    // Validate first so a client error is a 400; a store/IO failure after that
+    // is a server error (500) and must not tell the operator their input is
+    // wrong.
+    if let Err(e) = policy.validate() {
+        return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e }));
+    }
+    match state.alert_policy.update_policy(policy) {
+        Ok(()) => json(
+            StatusCode::OK,
+            serde_json::json!({ "status": "alert policy updated" }),
+        ),
+        Err(e) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        ),
+    }
+}

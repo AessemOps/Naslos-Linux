@@ -401,6 +401,102 @@ Requirement IDs are stable: never renumber, only deprecate.
   `log_add_is_refused_while_an_expansion_runs`,
   `log_remove_requires_a_dev_path_or_a_bare_node`,
   `log_remove_accepts_the_bare_node_the_health_endpoint_printed`)*
+- **FR-STO-16** — A pool MUST support replacing a failed member disk and the
+  per-vdev lifecycle actions, all argv-only with no shell interpolation:
+  - **replace** (`zpool replace [-f] <pool> <old> [<new>]`): `<old>` MUST be a
+    disk member read from `zpool status` (never an arbitrary string); `<new>`
+    MAY be empty for an in-place replacement, a free whole disk, or a hot spare
+    of the same pool. A replacement disk MUST pass the SAME FR-STO-08 guard as
+    add-vdev (usable whole disk, in no active/exported pool, no ZFS label), and
+    a disk carrying another filesystem signature MUST require the explicit
+    `wipeConfirmed` acknowledgement the add-vdev flow uses. The HOT SPARES of
+    the same pool MUST be offered as replace targets even though `/api/disks`
+    marks them `inPool`/`zfs_member`: the API MUST resolve a spare from the
+    agent's OWN `zpool status` health (never trust the client), MUST accept only
+    an `AVAIL` spare, and MUST skip the add-disk guard for it; any other
+    in-pool or labelled disk MUST still be refused. The API MUST forward a
+    canonical `/dev/...` path for a matched spare (normalising a spare that
+    `zpool status` printed as a bare node, e.g. `sdf`), because the agent only
+    writes an absolute `/dev` path; the agent's reported name is authoritative
+    and the caller's path is reused only after it normalises. A RAIDZ expansion
+    in flight MUST refuse the replace; a scrub or another resilver MUST NOT (the
+    replace queues its own resilver).
+  - **offline/online** (`zpool offline [-t]` / `zpool online [-e]`): the target
+    MUST be a real member; a hot spare MUST NOT be taken offline; the only disk
+    of a stripe MUST NOT be taken offline; the LAST USABLE leg of a
+    mirror/raidz (counting only non-`OFFLINE`/`FAULTED`/`UNAVAIL`/`REMOVED`
+    siblings) MUST NOT be taken offline; and the only usable disk of a
+    single-disk `special`/`log`/`dedup` group MUST NOT be taken offline.
+  - **attach/detach (mirrors)**: `zpool attach [-f] <pool> <vdev> <disk>` takes
+    a top-level mirror or single-disk vdev resolved from `zpool status` (never
+    a caller-supplied arbitrary target), and `zpool detach <pool> <device>`
+    accepts only a member of a top-level mirror. Detach MUST count only usable
+    legs, so removing the last usable leg is a validation refusal (400), not a
+    `zpool` failure. A RAIDZ vdev MUST be refused here (FR-STO-12 owns
+    expansion), and a scrub/resilver/expansion in flight MUST refuse attach and
+    detach. **Cache (L2ARC) and `dedup` vdevs MUST be classified separately
+    from data vdevs and MUST NOT be offered as a data replace or mirror attach
+    target.**
+
+  The API routes (`POST /api/volumes/zfs/{pool}/replace`, `/offline`,
+  `/online`, `/attach`, `/detach`) MUST be admin-only and audited; `replace`,
+  `attach` and `detach` MUST require `confirm` equal to the pool name (a disk
+  is written and a resilver starts). The agent MUST parse the `scan:` block,
+  including its indented continuation line, into the scan's function
+  (`scrub`/`resilver`), in-progress flag, percentage, rate and remaining time;
+  a `canceled`, `paused` or `none requested` scan MUST NOT be reported as a
+  completed scrub (it yields no scan status), and a finished resilver
+  (`resilvered …`) MUST be reported as a completed `resilver`. The UI MUST show the
+  scrub/resilver progress on the pool page. The UI MUST offer **Replace disk**
+  on a FAULTED/UNAVAIL/DEGRADED/REMOVED/OFFLINE leaf vdev (data, log or
+  special) plus offline/online/attach/detach where valid, and MUST require the
+  pool name typed before replace, attach and detach. *(tests:
+  `zfs::operations::tests::parse_scan_reads_a_resilver_in_progress_with_its_continuation`,
+  `zfs::operations::tests::parse_scan_reads_a_finished_scrub`,
+  `zfs::operations::tests::parse_scan_reads_a_finished_resilver`,
+  `zfs::operations::tests::parse_scan_does_not_report_canceled_paused_or_none_as_completed`,
+  `zfs::topology::tests::disk_members_distinguish_mirror_legs_stripes_and_spares`,
+  `zfs::topology::tests::mirror_attach_targets_exclude_raidz_and_resolve_a_mirror_member`,
+  `zfs::topology::tests::offline_blocker_refuses_a_spare_and_the_only_stripe`,
+  `zfs::topology::tests::offline_blocker_refuses_the_last_healthy_mirror_leg`,
+  `zfs::topology::tests::offline_blocker_refuses_the_only_disk_of_a_single_special_and_log`,
+  `zfs::topology::tests::offline_blocker_refuses_a_single_dedup_vdev`,
+  `zfs::topology::tests::offline_blocker_refuses_the_last_usable_leg_of_a_mirrored_dedup_vdev`,
+  `zfs::topology::tests::resolve_member_matches_a_file_backed_vdev_path`,
+  `pool_health_config_omits_group_rows`,
+  `zfs_agent::replace_disk_builds_the_replace_argv_argv_only`,
+  `zfs_agent::replace_disk_can_replace_in_place`,
+  `zfs_agent::replace_disk_refuses_a_device_that_is_not_a_member`,
+  `zfs_agent::replace_disk_refuses_while_an_expansion_is_in_progress`,
+  `zfs_agent::offline_disk_builds_the_offline_argv`,
+  `zfs_agent::offline_refuses_a_spare_and_the_only_stripe_disk`,
+  `zfs_agent::offline_refuses_the_last_healthy_mirror_leg`,
+  `zfs_agent::online_disk_builds_the_online_argv`,
+  `zfs_agent::attach_disk_builds_the_attach_argv_for_a_mirror`,
+  `zfs_agent::attach_disk_refuses_a_raidz_vdev`,
+  `zfs_agent::detach_disk_builds_the_detach_argv_for_a_mirror_member`,
+  `zfs_agent::detach_disk_refuses_a_raidz_member`,
+  `zfs_agent::detach_refuses_the_last_healthy_mirror_leg`,
+  `replace_requires_the_typed_pool_name`,
+  `replace_forwards_member_and_disk_when_valid`,
+  `replace_refuses_a_disk_the_node_did_not_report`,
+  `replace_refuses_the_system_disk`,
+  `replace_refuses_a_disk_already_in_a_pool`,
+  `replace_accepts_a_same_pool_avail_spare`,
+  `replace_forwards_a_dev_path_for_a_bare_node_spare`,
+  `replace_forwards_a_by_id_spare_path_unchanged`,
+  `spare_replace_path_forwards_a_canonical_dev_path`,
+  `replace_refuses_an_in_use_spare`,
+  `replace_refuses_a_labelled_disk_that_is_not_this_pools_spare`,
+  `replace_requires_wipe_confirmation_for_a_disk_with_a_signature`,
+  `replace_in_place_needs_no_disk_guard`,
+  `replace_is_refused_while_a_raidz_expansion_runs`,
+  `replace_is_allowed_while_a_scrub_runs`,
+  `offline_and_online_forward_the_member`,
+  `attach_requires_the_typed_pool_name_and_a_dev_disk`,
+  `attach_forwards_a_valid_mirror_target`,
+  `attach_applies_the_disk_selection_guard`,
+  `detach_requires_the_typed_pool_name`)*
 
 ### 3.1.1 Disk health (`FR-DHK`)
 
@@ -551,11 +647,92 @@ and `zfs change-key` only rewraps an existing key.
   destroyed with it and the data is unrecoverable without a backup); after a
   successful destroy the API MUST delete the key Secret(s), and MUST bind that
   deletion to the encryption roots/GUIDs it verified before the destroy. Key
-  deletion MUST be presented as irreversible. **[OPEN]** for consumers: a share
-  or app mount whose path is inside a locked encrypted dataset MUST be refused
-  rather than served empty or served from the parent dataset. Verified by
+  deletion MUST be presented as irreversible. A locked encrypted dataset (one
+  whose key is not loaded, so it has no mountpoint) MUST NOT be served: a share
+  or app whose path is on, or beneath, a locked encrypted dataset MUST be
+  refused on create/edit and skipped on reconcile rather than served empty or
+  served from the parent dataset, and the skip MUST be visible in the API/UI
+  (a share `locked` flag, an app `locked`/`lockedDatasets` status, and a
+  dashboard "N datasets locked" banner linking to the unlock flow). Path
+  matching MUST be component-boundary aware (`/var/mnt/tank/a` is not beneath
+  `/var/mnt/tank/ab`) and MUST pick the most specific (deepest) dataset when
+  encryption roots are nested, then evaluate that dataset's lock state (an
+  unlocked nested encryption root is readable and MUST NOT be refused because
+  an ancestor is locked). The check MUST fail closed: when the encryption
+  state is unknown (the agent is unavailable or a dataset read fails) a share
+  or app whose state cannot be verified MUST be refused or withdrawn, never
+  served, and the API view MUST report that app as `locked: true` with
+  `lockedReason: lockStateUnknown` so it does not claim a withheld app is
+  served.   A share apply MUST NOT re-publish stale flags from an earlier read: on
+  a dataset-read failure it MUST fail closed by pushing a config that omits
+  every share whose path is on or beneath a dataset known to be encrypted from
+  the last successful read (encryption is a create-time property, so that set
+  cannot go stale towards serving an encrypted path) and keeps shares on
+  known-plain paths serving; when no successful read has ever happened (cold
+  start) it MUST omit every share whose lock state is unknown. The remembered
+  encrypted set MUST be unioned across reads, not replaced: a read that omits a
+  dataset (an unimported pool, a dataset created since the last listing) MUST
+  NOT erase the fail-closed basis, and an entry is pruned only when a
+  successful read shows the dataset still exists and is unencrypted, or the
+  dataset is gone and no share references it. A failed push MUST be retried
+  until the node acknowledges the config (a pending-apply flag set on *every*
+  failed push whatever its cause — startup, explicit apply, a mutation or a
+  lock-state push — that the periodic tick re-checks), not dropped until a
+  restart. When a failed dataset read re-renders a fail-closed config that is
+  content-identical to the last config the node acknowledged and nothing is
+  pending, the tick MUST skip the redundant re-push rather than re-applying an
+  unchanged config every interval. Every route write
+  MUST pass through a single lock check, so an exposure edit cannot recreate a
+  route for a locked (or unknown) dataset between reconciles. Reconcile MUST
+  bring the share/app back automatically once the dataset is unlocked. A key
+  change MUST run one bounded inline consumer apply and hand a failure or
+  timeout to a single-flight background retry with backoff (concurrent triggers
+  coalesce into at most one running chain plus one more run), releasing the
+  per-root dataset guard before any long work; the single-flight slot MUST be
+  released by a Drop guard so a panicking or aborted coordinator cannot leave
+  it claimed forever. A periodic key-state reconcile
+  (default 60 s) MUST be lightweight (re-read the lock state, re-apply the
+  shares config only when a share's locked flag changed or a push is still
+  pending, and withdraw or restore only the app routes whose lock state changed)
+  so a failed post-lock/unlock re-apply cannot leave a locked dataset exported
+  until a restart without re-running the full startup reconcile. The transient
+  share `locked` flag MUST NOT be persisted. Verified by
   `datasets_delete` (confirm + GUID verification + post-destroy Secret
-  deletion) and `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`.
+  deletion), `zfs_storage_safety::an_encrypted_subtree_destroy_reports_key_cleanup`,
+  `server::zfs::tests::retry_bounded_retries_until_success`,
+  `server::zfs::tests::bounded_inline_attempt_hands_off_when_it_times_out`,
+  `server::zfs::tests::a_failed_shares_push_is_retried_by_the_next_tick`,
+  `server::zfs::tests::a_startup_push_failure_without_a_lock_change_is_retried_by_the_next_tick`,
+  `server::zfs::tests::an_unchanged_fail_closed_config_is_not_re_pushed_every_tick`,
+  `server::zfs::tests::dropping_a_claimed_retry_slot_releases_it`,
+  `server::zfs::tests::a_disarmed_guard_does_not_clear_another_owners_claim`,
+  `server::zfs::tests::concurrent_retry_triggers_start_at_most_one_chain`,
+  `server::zfs::tests::a_retry_running_while_triggered_coalesces_into_one_more_run`,
+  and the locked-path tests
+  `dataset_encryption::tests::a_locked_dataset_matches_its_mountpoint_and_descendants_only`,
+  `dataset_encryption::tests::a_nested_encryption_root_wins_over_its_parent`,
+  `dataset_encryption::tests::an_unlocked_nested_root_is_not_shadowed_by_its_locked_parent`,
+  `dataset_encryption::tests::a_locked_dataset_without_a_mountpoint_uses_the_platform_convention`,
+  `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`,
+  `shares::tests::a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`,
+  `shares::tests::the_transient_locked_flag_is_never_persisted`,
+  `shares::tests::locked_state_differs_only_when_a_flag_would_move`,
+  `shares::tests::a_failed_read_withdraws_only_shares_under_a_known_encrypted_dataset`,
+  `shares::tests::a_cold_start_read_failure_withdraws_every_share`,
+  `shares::tests::a_read_that_omits_a_dataset_keeps_the_fail_closed_basis`,
+  `shares::tests::a_read_prunes_a_remembered_dataset_only_when_it_proves_it_plain_or_gone`,
+  `shares::tests::a_failed_push_keeps_the_apply_pending_until_acknowledged`,
+  `share_apply_failure::a_first_apply_withdraws_every_share_when_the_dataset_read_fails`,
+  `share_apply_failure::a_later_dataset_read_failure_withdraws_shares_under_encrypted_datasets`,
+  `share_apply_failure::a_cold_start_read_failure_withdraws_every_share`,
+  `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused`,
+  `apps::dataset_layout_tests::an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not`,
+  `apps::dataset_layout_tests::attachment_preflight_fails_closed_when_the_agent_is_unavailable`,
+  `apps::route_lock_tests::apply_route_fails_closed_when_the_state_is_unknown`,
+  `apps::route_lock_tests::an_unknown_lock_state_is_reported_as_locked_in_the_view`,
+  `apps::route_lock_tests::the_key_state_tick_only_writes_routes_whose_state_changed`
+  and
+  `apps::route_lock_tests::the_key_state_tick_withdraws_when_the_state_is_unknown`.
 - **FR-ENC-10** — Key lifecycle: the owner MUST be able to rotate an
   encryption root's key with `zfs change-key` (raw→passphrase and back) through
   `POST /api/datasets/change-key`. A raw target key is minted by the API into
@@ -2012,6 +2189,69 @@ additive: ntfy keeps its existing behavior (FR-NTF-01/02) and settings.
   `send_path_refuses_an_unknown_protocol_from_a_hand_edited_file`,
   `tcp_send_tries_every_vetted_address`;
   contract test `syslog_channel_crud_and_test_route`)*
+- **FR-ALT-10** — Pool capacity MUST be alerted through every enabled channel
+  when a pool's usage reaches a configurable warning, critical and emergency
+  threshold (defaults 80 %, 90 %, 95 %). The thresholds MUST be editable through
+  the API and UI, MUST be strictly ascending, and MUST be validated on save. The
+  re-arm margin MUST be below both the lowest threshold and `quotaPercent` (and
+  below 100), so a latched alert can always re-arm. A pool crossing one or more
+  thresholds MUST alert once, at the highest level reached; it MUST re-arm only
+  after usage drops below the latched threshold minus a configurable margin
+  (default 5 %). The fired level MUST be persisted so a restart does not
+  re-alert, and a pool that is deleted MUST be dropped from the persisted state.
+  The API MUST return `400` for a `Policy::validate()` failure and `500` for a
+  store/IO save failure (validation runs first), and a required threshold sent
+  as an explicit `null` MUST be refused rather than silently keeping the old
+  value. If the policy file cannot be written, the latch MUST still be kept in
+  memory for the running process (and the failure logged) so an unwritable
+  state volume does not re-alert every poll. *(tests: `capacity_crossing_alerts_once_and_rearms_with_margin`,
+  `alert_policy::tests::capacity_alerts_once_at_the_highest_crossed_threshold`,
+  `alert_policy::tests::capacity_hysteresis_rearms_only_below_the_margin`,
+  `alert_policy::tests::thresholds_are_validated`,
+  `alert_policy::tests::the_store_round_trips_policy_and_fired_state`,
+  `alert_policy::tests::a_failed_save_still_updates_the_in_memory_latch`,
+  `contract::alert_policy_round_trips_and_rejects_bad_thresholds`)*
+- **FR-ALT-11** — A dataset whose `quota` (or `refquota` when no `quota` is set)
+  is at or above a configurable near-full percentage (default 90 %) MUST alert
+  through every enabled channel, once per crossing with the same hysteresis
+  margin as FR-ALT-10, and the fired state MUST persist across a restart. A
+  `quota` is compared against the snapshot-inclusive `used`; a `refquota` is
+  compared against the dataset's own `referenced` bytes (excluding snapshots and
+  children), so a snapshot-heavy dataset with a `refquota` is not misreported
+  as full. A dataset without a quota MUST NOT alert, and a removed dataset MUST
+  be dropped from the persisted state. The agent's dataset listing MUST expose
+  the exact quota, refquota, used and referenced bytes so this is evaluated from
+  real values, and the API's dataset type MUST decode the agent's camelCase
+  wire names. *(tests: `quota_near_full_alerts_once`,
+  `quota_uses_refquota_when_quota_is_absent`,
+  `refquota_compares_referenced_bytes_not_snapshot_inclusive_used`,
+  `alert_policy::tests::quota_near_full_alerts_once_and_rearms`,
+  `agent::tests::a_real_agent_dataset_payload_decodes`,
+  `zfs_dataset::all_datasets_preserves_the_quota_columns`)*
+- **FR-ALT-12** — A finished scrub that reports one or more errors MUST raise a
+  scrub-error alert through every enabled channel, once per distinct error
+  report; a clean scrub MUST clear the latched detail, and a scrub still in
+  progress, a cancelled or paused scrub, or a pool that never scrubbed MUST NOT
+  alert. Only a completed `scrub repaired`/`scrub finished` outcome with a
+  nonzero error count is error-bearing. The latched detail MUST persist across a
+  restart. A scheduler-started scrub that finishes with data errors MUST raise
+  `scrub_error` only, not also `job_failure`. *(tests:
+  `scrub_errors_alert_once_per_detail`,
+  `alert_policy::tests::scrub_errors_are_detected_from_the_scan_line`,
+  `alert_policy::tests::cancelled_and_paused_scrubs_are_not_errors`,
+  `zfs_agent::scrub_schedule_does_not_alert_job_failure_for_data_errors`)*
+- **FR-ALT-13** — Every background job failure that has no more specific event
+  MUST emit a `job_failure` alert through every enabled channel: local
+  replication, scheduled snapshot and scheduled scrub (a scrub that could not
+  start or hit a command error). A scheduled scrub that completes with data
+  errors MUST NOT emit `job_failure` (the health watcher's `scrub_error` owns
+  it, so one dirty scrub does not alert twice). Buddy and cloud backup runs
+  already emit `backup_failure` and MUST keep it. A retryable
+  agent-unreachable retry (owned by the health watcher's agent-unreachable
+  alert) MUST NOT emit a per-tick job failure; only a terminal failure alerts.
+  App install/upgrade/uninstall failures MUST emit `job_failure` when a
+  notifier is wired. *(tests: replication job-failure path, storage-schedule
+  `fail_storage_schedule`, app-job `notify_failure`)*
 
 ### 3.7.2 Historical reporting (`FR-RPT`)
 
@@ -2231,6 +2471,55 @@ See `docs/buddy-backup.md`.
 - **FR-BUD-21** — The signed manifest's `createdAt` MUST be canonicalized to
   millisecond precision before signing and verification, so a Rust and a Go
   implementation produce identical signed bytes for the same timestamp.
+- **FR-BUD-22** — Buddy receive MUST be API-owned state, not a Helm toggle
+  (D1). The chart MUST always render the receive plumbing (peer routes, KEK
+  gating for the sender identity, enrollment token, fixed pools mount) and the
+  API MUST decide at runtime whether receive is enabled and which dataset it
+  uses. Until a receive dataset is configured the public `/api/buddy/v1/*`
+  routes MUST answer `503` (the historical disabled shape), and enabling or
+  disabling receive MUST NOT require a pod-spec change or a restart. A web
+  upgrade MUST NOT reset receive: the setting lives in the versioned node
+  settings file on the state volume, which the installer override rebuild never
+  writes. *(tests: `node_settings::tests::an_installer_upgrade_does_not_reset_a_ui_enabled_receive`,
+  `upgrade::overrides::tests::rebuild_never_carries_api_owned_node_settings`)*
+- **FR-BUD-23** — The receive dataset MUST be chosen through the admin-only
+  `GET|PUT /api/system/settings` node-settings endpoint and validated through
+  the agent: it MUST exist, be mounted in the node's mount namespace, be
+  unencrypted (the receiver stores ciphertext and must not need a ZFS key), and
+  be a child dataset under the pools root. A dataset that overlaps a registered
+  app dataset (including a shared one, or one attached to an app) or a share
+  path MUST be refused with `409` naming the owner, before the agent chowns the
+  dataset root. The candidate mountpoint MUST be reserved in the dataset
+  registry (under the same lock its registration path uses) before the agent
+  chowns it, so a concurrent `POST /api/datasets/registry` cannot register a
+  dataset that overlaps a receive change in flight; the reservation is released
+  on failure. The agent MUST hand the dataset root
+  to the API user; the API MUST reach it only through a fixed read-write pools
+  mount (a runtime hostPath cannot be added without a pod-spec change) and MUST
+  enforce that the selected dataset's agent-reported mountpoint maps inside
+  that mount, rejecting `..`, absolute and out-of-root paths. The pod's fixed
+  pools mount is not narrowed by that check (it also carries the share group);
+  the accepted residual is recorded in docs/buddy-backup.md. A dataset change
+  MUST take effect for subsequent requests without moving a chunk already in
+  flight. *(tests: `node_settings::tests::rooted_mapping_rejects_traversal`,
+  `datasets::tests::the_buddy_store_cannot_use_a_registered_or_shared_dataset`,
+  `datasets::tests::a_receive_reservation_blocks_a_concurrent_registration_until_commit`,
+  `datasets::tests::a_receive_claim_refuses_an_already_registered_dataset`,
+  `server::buddy::tests::a_receive_apply_reserves_the_mountpoint_before_the_agent_chowns_it`,
+  `zfs::buddy::tests::an_unencrypted_dataset_is_accepted`,
+  `zfs::buddy::tests::an_encrypted_dataset_is_refused`)*
+- **FR-BUD-24** — A receiver MUST NOT serve peers from the saved setting
+  alone: startup MUST answer `503` until the saved dataset has been revalidated
+  through the agent, and the startup reconciler MUST re-read the setting on each
+  retry and stop if an admin changed or disabled it. A seed carries only the
+  legacy mountpoint; the dataset name MUST be resolved through the agent. When
+  the reconciler cannot validate a dataset it MUST clear the live receiver only
+  if the setting's generation is unchanged (checked under the apply lock), so it
+  cannot wipe a receiver an admin just published.
+  *(tests: `state::tests::startup_does_not_publish_a_saved_receiver_before_agent_validation`,
+  `node_settings::tests::a_stale_generation_cannot_re_enable_after_a_disable`,
+  `node_settings::tests::a_seed_keeps_the_mountpoint_for_agent_resolution`,
+  `server::buddy::tests::a_reconciler_clear_does_not_wipe_a_newly_published_receiver`)*
 
 ### 3.9 Dynamic DNS & DNS providers (`FR-DNS`)
 
@@ -2945,6 +3234,32 @@ follow-up.
   reported skipped. Imported domains DO reconcile, however: the record is
   saved, then its Issuer/Certificate is rendered, the SSO handler invariants
   and Authelia sync run, and app DNS records are reconciled (FR-CFG-04).
+- **FR-CFG-07** — API-owned node settings (D1) MUST be a versioned JSON
+  document on the API state volume, written atomically (temp file + fsync +
+  rename + parent-directory fsync) and migrated on load; an unreadable or
+  newer-than-supported document MUST fail closed so it is never silently
+  overwritten. A valid document that is rewritten by a migration MUST be copied
+  aside first, and a version-less document that already has a `buddy` object is
+  v1 shape, not a legacy flat document. The document MUST be seeded once when
+  it does not exist (so a node that enabled Buddy receive through Helm keeps
+  it), and those values MUST be ignored afterwards. On a web upgrade the seed
+  MUST come from the current release's `helm get values` before `helm upgrade`
+  (not from the post-upgrade pack render, whose override rebuild drops
+  `buddy.*`); a fresh install seeds from chart-rendered `NASLOS_BUDDY_SEED_*`.
+  `GET` and `PUT /api/system/settings` MUST be admin-only and audited. `GET
+  /api/system/config/export` MUST include a `nodeSettings` section with only
+  the declarative `receiveEnabled`/`receiveDataset` fields (no server paths or
+  secrets); import MUST accept the section so an export round-trips but MUST
+  NOT apply it because enabling receive needs live agent validation. *(tests:
+  `node_settings::tests::a_legacy_document_is_migrated_backed_up_and_rewritten`,
+  `node_settings::tests::a_versionless_current_shape_is_kept_and_backed_up`,
+  `node_settings::tests::a_web_upgrade_seeds_a_helm_enabled_receive_before_the_new_values_apply`,
+  `upgrade::ops::tests::a_web_upgrade_seeds_receive_from_the_current_release_not_the_new_pack`,
+  `node_settings::tests::update_is_atomic_and_leaves_no_temp_files`,
+  `node_settings::tests::concurrent_writers_keep_disk_and_memory_in_sync`,
+  `node_settings::tests::a_newer_document_fails_closed_and_is_never_overwritten`,
+  `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,
+  `server::config_import::tests::an_exported_document_round_trips_through_import`)*
 ### 3.16 RBAC roles (`FR-RBAC`)
 
 Naslos adds three privileged roles on top of the authenticated baseline:
@@ -3200,6 +3515,7 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
 | `/api/ddns/{id}` | GET, PUT, DELETE | Entry detail / update / delete (deletes its credential Secret) |
 | `/api/ddns/{id}/run` | POST | Force one reconcile even when the IP is unchanged |
 | `/api/system/version` | GET | Running Naslos/chart/Talos/Kubernetes, release pins, profile, `upgradable` (§3.11) |
+| `/api/system/settings` | GET, PUT | API-owned node settings (D1): Buddy receive enable/dataset; admin-only, audited, survives a web upgrade (FR-BUD-22/23, FR-CFG-07) |
 | `/api/system/config/export` | GET | Versioned, secret-free declarative config download (`Content-Disposition`; FR-CFG) |
 | `/api/system/config/import` | POST | Strict import of the export envelope for shares, schedules, domains, DDNS entries and dataset registry records (`?apply=true&confirm=apply` commits; FR-CFG-04) |
 | `/api/system/updates` | GET | Cached update check, candidate, stepping decision |
@@ -3257,6 +3573,7 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
 | `/api/notifications/smtp/test` | POST | Send a test email (FR-ALT-07) |
 | `/api/notifications/syslog` | GET, PUT, DELETE | Syslog channel settings / update / reset (FR-ALT-09) |
 | `/api/notifications/syslog/test` | POST | Send a test RFC 5424 message (FR-ALT-09) |
+| `/api/notifications/policy` | GET, PUT | Capacity/quota alert thresholds and the re-arm margin (FR-ALT-10/11) |
 | `/api/network` | GET | Host network inventory: hostname, resolvers and physical links (§3.12) |
 | `/api/network/changes` | POST | Start a guarded network change (`202`; `409` while pending or during an upgrade) |
 | `/api/network/changes/{id}` | GET | Change phase, target address, deadline and error |
@@ -3325,7 +3642,7 @@ operator and read-only users receive `403` on owner routes.
 - **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03).
 - **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
-- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }] }`. Every section is an array, never `null`. No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
+- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).
 - **DM-11 CloudDestination / DestinationInput / Chain**: `Destination = { "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle": bool, "allowInsecureHttp": bool, "enabled": bool, "credentialsManaged": bool, "hasAccessKey": bool, "hasSecretKey": bool, "hasSessionToken": bool, "conditionalCreate": bool, "createdAt", "lastTestAt"?, "lastError"? }`; `DestinationInput` is the editable fields plus write-only `accessKeyId?`, `secretAccessKey?`, `sessionToken?`, `credentialsSecret?` (blank keeps; there is no clear-token flag in WP-1). `Chain = { "chain", "lineage", "kind": "full"|"incremental", "fromSnapshot", "toSnapshot", "fromGuid", "toGuid", "sequence", "createdAt", "chunks", "plainBytes", "raw": bool }` — `chain` is the link id used by restore/verify, `lineage` the full's id; `raw` means a dataset key is required to restore (FR-REP-11/12).
 - **DM-12 CloudJob / CloudSchedule**: `CloudJob = { "id", "kind": "send"|"restore"|"verify", "destination", "source", "dataset"?, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "error"?, "progress": { "chunk", "totalChunks"?, "plainBytes", "uploaded", "skipped", "link"?, "links"? }, "result"?: { "chain", "snapshot", "kind", "plainBytes", "pruned"?, "chunks"?, "missingIndices"?: { [chain]: number[] }, "badIndices"?: { [chain]: number[] } } }`; `CloudSchedule = { "id", "dataset", "destinations": [id], "cadence": "hourly"|"daily"|"weekly", "runAt"?, "keepLineages", "enabled", "lastRun"?, "lastResult"?, "lastError"?, "nextRun"?, "destinationResults"?: { [id]: "ok"|"failed: <category>" } }`. One running job per `(destination, source)`; restore also holds its target dataset (FR-REP-11/13).
@@ -3502,11 +3819,14 @@ there is no live cloud drill in CI):
 | `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`, `secret_material_is_never_exported` | FR-CFG-01/03 (cloud sections and no credential/Secret-name export) |
 
 Dataset encryption is verified by the pure planners, key-custody tests and
-the agent's command/keyfile tests (FR-ENC-05/08/09-consumers/10 remain
-`[OPEN]`; their tests ship with the implementation):
+the agent's command/keyfile tests (FR-ENC-05/08/10 remain `[OPEN]`; their tests
+ship with the implementation):
 
 | Test | Verifies |
 | --- | --- |
+| `dataset_encryption::tests::a_locked_dataset_matches_its_mountpoint_and_descendants_only`, `a_nested_encryption_root_wins_over_its_parent`, `a_locked_dataset_without_a_mountpoint_uses_the_platform_convention`, `locked_datasets_lists_only_locked_encrypted_roots`, `a_path_outside_any_dataset_is_never_locked` (`naslos_api::dataset_encryption`) | FR-ENC-09 (component-boundary locked-path detection, deepest nested root, empty-mountpoint fallback, banner list) |
+| `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`, `a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`, `a_locked_share_is_not_counted_as_applied`, `a_failed_read_withdraws_only_shares_under_a_known_encrypted_dataset`, `a_cold_start_read_failure_withdraws_every_share`, `a_failed_push_keeps_the_apply_pending_until_acknowledged` (`naslos_api::shares`), `share_apply_failure::a_later_dataset_read_failure_withdraws_shares_under_encrypted_datasets` | FR-ENC-09 (share reconcile skips a locked/…-beneath path in both renderers, prefix sibling is unaffected, unlock restores it; a read failure withdraws shares under a known-encrypted dataset, cold start withdraws all, and a failed push stays pending until acknowledged) |
+| `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused`, `an_attachment_on_an_unlocked_or_plain_dataset_is_allowed`, `an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not` (`naslos_api::apps`) | FR-ENC-09 (app attach preflight refuses a locked path, allows unlocked/plain, boundary-aware) |
 | `naslos_agent::zfs::encryption::tests::planner_matches_shared_fixture`, `naslos_api::dataset_encryption::tests::planner_matches_shared_fixture` | FR-ENC-01/02 (algorithm and key-format allow-list, `keylocation` refusal, `copies=3`, `encryption=off` consistency; the shared fixture is the API/agent parity oracle) |
 | `naslos_api::server::zfs::tests::encryption_options_accept_raw_keys_and_refuse_passphrases`, `naslos_agent::zfs::encryption::tests::raw_key_creation_is_accepted_and_passphrase_is_refused` | FR-ENC-02/05 (raw is implemented, passphrase is refused with `[OPEN]`) |
 | `key_material_is_never_a_dataset_option` (both crates) | FR-ENC-02/03 (a `key`/`passphrase` field is rejected and its value is not echoed) |
@@ -3682,5 +4002,33 @@ corresponding test in the same PR.
 - **VER-4** — Known gaps are tracked as **[OPEN]** requirements here and in
   `AI_Handoff.md`/`docs/AUDIT-2026-09-19-REPORT.md`; a release MUST NOT claim
   conformance to an [OPEN] requirement.
+- **VER-5** — The **1.0** release MUST NOT be cut until every exit criterion
+  below holds; each is a gate, not a target. (a) All ten P0 items are done:
+  API-owned node settings (the Buddy receive store survives a web upgrade);
+  disk replace/offline/online/attach/detach with a resilver UI; opt-in
+  per-pool hot-spare auto-activation; pool-capacity/quota/scrub and
+  job-failure alerts; scheduled SMART self-tests; a network NUT UPS client
+  with graceful shutdown; dataset property edit plus snapshot/rollback/clone;
+  self-service password change with an Authelia SMTP notifier and admin-lockout
+  recovery; FR-ENC-09 locked-path preflight; and scheduled config backup with a
+  disaster-recovery drill. (b) No `[OPEN]` MUST remains in the storage,
+  identity or backup sections (§3.1 `FR-STO`/`FR-DHK`/`FR-ENC`/`FR-NVME`/
+  `FR-ZVOL`/`FR-REP`/`FR-QUO`, §3.2 `FR-IDN`/`FR-EXT`, §3.8 `FR-BUD`): every
+  MUST there is either implemented or explicitly re-scoped from MUST to
+  SHOULD/MAY in place with a written rationale. An `[OPEN]` MUST is not
+  satisfied by moving it to another section. (c) The Playwright suite from
+  `AGENTS.md` is green on the production profile with no skip standing in for a
+  missing setup (a `test.skip` is acceptable only for a documented,
+  deliberately-unconfigured feature; a skip that hides an install or fixture
+  gap is a failure). (d) An **N-1→N web-upgrade drill** passes on an
+  installer-profile node: start at the previous `vX.Y.Z` pack, upgrade to the
+  release candidate through the ordinary web-upgrade path (FR-UPD/FR-INSTALL),
+  and verify node Ready, pods Running, admin login at `/authelia`, SMB login,
+  and a clean rollback when the candidate is rejected. (e) The node completes a
+  **7-day soak** on the release candidate with no crash-loop, no unexplained pod
+  restart, and no data-loss or identity error in the audit log for the soak
+  window. This is a release-process gate (verified by review and the release
+  checklist, not a Rust test), so it has no `T-`/test row of its own; each
+  criterion names the artifact that proves it.
 
 ---

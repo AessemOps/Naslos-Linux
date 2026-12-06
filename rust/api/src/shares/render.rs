@@ -79,6 +79,11 @@ impl Manager {
             if !share.enabled {
                 continue;
             }
+            // A share whose dataset is locked would serve an empty mountpoint;
+            // skip it entirely until the dataset is unlocked (FR-ENC-09).
+            if share.locked {
+                continue;
+            }
 
             sb.push_str(&format!("[{}]\n", share.name));
             sb.push_str(&format!("   path = {}\n", share.path));
@@ -174,6 +179,10 @@ impl Manager {
 
         for share in self.list() {
             if share.protocol != Protocol::Nfs || !share.enabled {
+                continue;
+            }
+            // Never export a locked dataset's would-be mountpoint (FR-ENC-09).
+            if share.locked {
                 continue;
             }
             sb.push_str(&ganesha_export(&share));
