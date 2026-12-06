@@ -50,7 +50,10 @@ sidecar and no new privileged pod.
    reports line power (`OL`) again**, so a cancel is not undone one poll later
    while the battery is still below the threshold. A settings save that only
    changes the policy while the UPS is still on battery does **not** re-arm it:
-   only a positive `OL` does. A cancel that only restores a persisted record
+   only a positive `OL` does. A **power return** abort is different: the `OL`
+   that triggered it is itself the re-arm, so the trigger stays armed and a
+   renewed outage still shuts the node down (`ups_power_restored` does not leave
+   the policy disarmed). A cancel that only restores a persisted record
    from a previous process (for example after comms loss) disarms the policy the
    same way, and the record is deleted only after the restore actually
    succeeds, so a failed restore is retried. A partial restore rewrites the

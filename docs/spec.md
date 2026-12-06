@@ -3558,11 +3558,13 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   is not undone on the next poll while the battery is still below the threshold.
   A cancel that restores a persisted record from a previous process MUST queue
   the restore and disarm the policy the same way, and the record MUST be deleted
-  only after the restore succeeds. Ordinary outage recovery
+  only after the restore succeeds. Only a Manual or Disabled abort disarms the
+  trigger; a power-return abort leaves it armed (the `OL` reading is itself the
+  re-arm), so a renewed outage still shuts the node down. Ordinary outage recovery
   (no shutdown triggered) MUST NOT claim a cancellation. A failed Talos
   power-off MUST be retried with backoff and alerted, not latched. *(tests:
   `seconds_on_battery_trigger_uses_elapsed_time`,
-  `power_return_cancels_before_the_shutdown_point`,
+  `power_return_requests_a_cancel_before_the_shutdown_point`,
   `bounded_graceful_stop_then_force_then_shutdown`,
   `all_vms_stopping_early_skips_the_force_stop`,
   `a_cancel_after_the_app_scale_down_restores_the_apps`,
@@ -3573,9 +3575,11 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   `a_power_return_with_a_persisted_record_restores_and_clears_after`,
   `every_abort_reason_routes_through_one_restore_path`,
   `a_partial_restore_persists_only_the_failed_workloads`,
+  `shutting_down_clears_in_the_same_tick_as_a_successful_restore`,
+  `a_momentary_restore_does_not_disable_future_shutdowns`,
   `shutting_down_stays_visible_after_a_tick_with_a_persisted_record`,
   `a_merge_never_overwrites_a_recorded_prior_count_with_zero`,
-  `an_explicit_abort_restores_apps_only_when_scale_down_ran`,
+  `an_explicit_abort_reports_whether_scale_down_ran`,
   `an_ambiguous_status_does_not_cancel_a_shutdown`,
   `a_failed_talos_power_off_retries_and_stays_cancellable`,
   `the_cancel_route_refuses_when_no_shutdown_is_active`)*

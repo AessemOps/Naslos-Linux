@@ -700,10 +700,12 @@ impl Machine {
     /// caller (the runtime's single abort path) builds the actions, so every
     /// abort reason shares one implementation.
     ///
-    /// The trigger is latched off until the UPS reports a positive `OL` again:
-    /// a cancel must not be undone one poll later while the battery is still
-    /// below the threshold.
-    pub fn abort(&mut self) -> bool {
+    /// The trigger is latched off until the UPS reports a positive `OL` again
+    /// for a Manual or Disabled abort: a cancel must not be undone one poll
+    /// later while the battery is still below the threshold. A PowerRestored
+    /// abort is re-armed immediately: the `OL` reading that caused it is the
+    /// re-arm condition, so a renewed outage must still shut the node down.
+    pub fn abort(&mut self, reason: CancelReason) -> bool {
         let scaled = self
             .sequence
             .take()
@@ -715,7 +717,7 @@ impl Machine {
         } else {
             Phase::Disabled
         };
-        self.trigger_suppressed = true;
+        self.trigger_suppressed = !matches!(reason, CancelReason::PowerRestored);
         self.clear_outage_latches();
         scaled
     }
@@ -1013,7 +1015,7 @@ impl Runtime {
             // Nothing to abort: never emit a false cancellation notice.
             return Vec::new();
         }
-        let scaled = machine.abort();
+        let scaled = machine.abort(reason);
         let mut actions = Vec::new();
         if scaled || record_pending {
             actions.push(Action::RestoreApps);
@@ -1027,6 +1029,13 @@ impl Runtime {
         // first and only then clears the record.
         status.shutting_down = machine.shutting_down() || self.has_pending_restore();
         actions
+    }
+
+    /// Recompute the status flag after a restore completes, so the dashboard
+    /// and the cancel route agree without waiting for the next poll.
+    pub fn refresh_shutting_down(&self) {
+        let active = self.shutting_down();
+        self.status.lock().unwrap().shutting_down = active;
     }
 
     /// Whether a shutdown is in progress, for the Cancel button and status.
@@ -1357,7 +1366,10 @@ mod tests {
             machine.take_pending_abort(),
             Some(CancelReason::PowerRestored)
         );
-        assert!(machine.abort(), "the sequence had scaled apps");
+        assert!(
+            machine.abort(CancelReason::PowerRestored),
+            "the sequence had scaled apps"
+        );
     }
 
     #[test]
@@ -1429,14 +1441,17 @@ mod tests {
         // During the VM stages nothing was scaled.
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 1, 0);
-        assert!(!machine.abort(), "no scale-down ran yet");
+        assert!(
+            !machine.abort(CancelReason::Manual),
+            "no scale-down ran yet"
+        );
         assert!(machine.sequence().is_none());
 
         // After ScaleDownApps ran, abort reports it.
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 0, 0);
         machine.tick(Some(&reading("OB", Some(9))), 0, 1); // -> ScaleDownApps
-        assert!(machine.abort(), "scale-down ran");
+        assert!(machine.abort(CancelReason::Manual), "scale-down ran");
     }
 
     #[test]
@@ -1572,7 +1587,7 @@ mod tests {
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 0, 0);
         assert!(machine.sequence().is_some());
-        assert!(!machine.abort());
+        assert!(!machine.abort(CancelReason::Manual));
         assert!(machine.take_pending_abort().is_none());
         // Still on battery below the floor: the next poll must NOT restart the
         // shutdown, or a cancel would buy a single poll.
@@ -1811,14 +1826,52 @@ mod tests {
                     expects_restore,
                     "{reason:?}/{start:?}: {actions:?}"
                 );
-                // Every abort disarms the trigger until `OL`.
+                // Suppression applies only to Manual and Disabled aborts.
+                // PowerRestored is re-armed immediately: the `OL` that caused
+                // it satisfies the re-arm, so a renewed outage must still act.
+                let expects_suppressed = !matches!(reason, CancelReason::PowerRestored);
                 let next = runtime.tick(Some(&reading("OB", Some(5))), 0, 200);
-                assert!(
+                assert_eq!(
                     !next.contains(&Action::AlertShutdownInitiated),
-                    "{reason:?}/{start:?} re-triggered: {next:?}"
+                    expects_suppressed,
+                    "{reason:?}/{start:?}: suppression mismatch: {next:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn shutting_down_clears_in_the_same_tick_as_a_successful_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ups-shutdown.json");
+        let runtime = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        runtime.remember_scaled_apps(vec![ScaledWorkload {
+            namespace: "ns".into(),
+            kind: "deployment".into(),
+            name: "photos".into(),
+            replicas: 2,
+        }]);
+        runtime.persist_record("scale-down-apps");
+        // A fresh process (or the next tick) sees the outstanding record.
+        let runtime = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        assert!(runtime.status().shutting_down);
+
+        // Simulate the restore action consuming the record, then the notice
+        // refreshing the flag (as the execute path does) in the same tick.
+        runtime.take_scaled_apps();
+        runtime.clear_record_if_restored();
+        runtime.refresh_shutting_down();
+        assert!(
+            !runtime.status().shutting_down,
+            "a completed restore must clear the flag without waiting a poll"
+        );
+        assert!(!runtime.shutting_down());
     }
 
     #[test]
@@ -1868,6 +1921,34 @@ mod tests {
         restarted.clear_record_if_restored();
         assert!(restarted.load_record() == ShutdownRecord::default());
         assert!(!restarted.shutting_down());
+    }
+
+    #[test]
+    fn a_momentary_restore_does_not_disable_future_shutdowns() {
+        // OB below threshold -> sequence -> OL (abort + restore) -> OB below
+        // threshold again must start a second sequence. A power-return abort
+        // must not leave the trigger suppressed.
+        let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
+        machine.tick(Some(&reading("OB", Some(10))), 0, 0);
+        assert!(machine.sequence().is_some());
+        assert_eq!(
+            machine
+                .tick(Some(&reading("OL", Some(80))), 0, 10)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            Vec::new()
+        );
+        assert_eq!(
+            machine.take_pending_abort(),
+            Some(CancelReason::PowerRestored)
+        );
+        machine.abort(CancelReason::PowerRestored);
+        // A second outage below the floor must shut down again.
+        let re = machine.tick(Some(&reading("OB", Some(10))), 0, 20);
+        assert!(
+            re.contains(&Action::AlertShutdownInitiated),
+            "a renewed outage must still trigger: {re:?}"
+        );
     }
 
     #[test]

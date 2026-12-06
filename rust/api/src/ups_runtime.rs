@@ -193,8 +193,10 @@ pub async fn execute(state: &Arc<AppState>, action: Action) {
                 ),
             };
             // Only now, after any restores, is it safe to drop the record: a
-            // failed restore kept it for a retry.
+            // failed restore kept it for a retry. Refresh the status flag in the
+            // same tick so the UI and the cancel route agree immediately.
             state.ups.clear_record_if_restored();
+            state.ups.refresh_shutting_down();
             spawn_alert(
                 state,
                 EVENT_UPS_POWER_RESTORED,
