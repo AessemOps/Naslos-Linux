@@ -152,6 +152,9 @@
   let vdevActionTarget = '';
   let spareBusy = false;
   let logBusy = false;
+  // The pool's hot-spare auto-replace opt-in (FR-STO-13). `null` until loaded.
+  let spareAutoReplace: boolean | null = null;
+  let spareAutoReplaceBusy = false;
 
   // The pool's top-level RAIDZ vdevs and data-vdev tolerance, from the health
   // snapshot. The server repeats every check; these only drive the dialog.
@@ -208,6 +211,8 @@
     vdevAction = null;
     vdevActionDevice = '';
     vdevActionTarget = '';
+    spareAutoReplace = null;
+    spareAutoReplaceBusy = false;
   }
 
   async function loadHealth(background = false) {
@@ -280,6 +285,43 @@
         e instanceof ApiError
           ? `Failed to load schedules (HTTP ${e.status})`
           : 'Failed to connect to the API';
+    }
+  }
+
+  async function loadSpareAutoReplace() {
+    const requested = poolName;
+    try {
+      const data = await api<{ enabled?: boolean }>(
+        `/api/volumes/zfs/${encodeURIComponent(requested)}/spare-autoreplace`
+      );
+      if (poolName !== requested) return;
+      spareAutoReplace = data.enabled === true;
+    } catch {
+      if (poolName !== requested) return;
+      // Unknown is shown as loading-disabled, never as a wrong "Off".
+      spareAutoReplace = null;
+    }
+  }
+
+  async function setSpareAutoReplace(enabled: boolean) {
+    const requested = poolName;
+    spareAutoReplaceBusy = true;
+    actionError = '';
+    const previous = spareAutoReplace;
+    spareAutoReplace = enabled;
+    try {
+      await api(`/api/volumes/zfs/${encodeURIComponent(requested)}/spare-autoreplace`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled })
+      });
+    } catch (e) {
+      // A pool switch cleared the view; do not write pool A's result onto B.
+      if (poolName !== requested) return;
+      spareAutoReplace = previous;
+      actionError = message(e, 'Could not change the auto-replace setting.');
+    } finally {
+      if (poolName === requested) spareAutoReplaceBusy = false;
     }
   }
 
@@ -543,6 +585,7 @@
     void loadDatasets();
     void loadZvols();
     void loadSchedules();
+    void loadSpareAutoReplace();
   }
 </script>
 
@@ -633,8 +676,11 @@
         {spares}
         {poolName}
         busy={spareBusy}
+        autoReplace={spareAutoReplace}
+        autoReplaceBusy={spareAutoReplaceBusy}
         onAdd={() => (topologyMode = 'spare')}
         on:remove={(e) => removeSpare(e.detail.name)}
+        on:autoReplace={(e) => setSpareAutoReplace(e.detail)}
       />
 
       <PoolLogsCard

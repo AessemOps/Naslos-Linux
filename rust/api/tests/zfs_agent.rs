@@ -171,6 +171,7 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
         alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
+        spare_autoreplace: std::sync::Arc::new(naslos_api::spare_autoreplace::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
@@ -364,6 +365,7 @@ async fn no_agent_configured_is_502() {
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
         alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
+        spare_autoreplace: std::sync::Arc::new(naslos_api::spare_autoreplace::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
@@ -1215,6 +1217,7 @@ async fn zvols_without_an_agent_are_502() {
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
         alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
+        spare_autoreplace: std::sync::Arc::new(naslos_api::spare_autoreplace::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),

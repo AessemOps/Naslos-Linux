@@ -467,11 +467,27 @@ procedure are in [operations.md](operations.md#changing-a-pools-vdev-layout)):
 
 RAIDZ expansion is permanent (`zpool detach` is refused for an expanded RAIDZ
 vdev) and reflows data in the background; `zpool status`'s `expand:` block is
-parsed into `PoolHealth.expand` and shown on the pool page. **A hot spare is not
-auto-activated**: the `siderolabs/zfs` extension ships the `zed` binary but no
-service starts it (only `ext-zfs-service`, which imports pools, runs), so a failed
-disk is replaced by hand with `zpool replace`. A special vdev must be a two-disk
-mirror and, on a RAIDZ pool, can never be removed — losing it loses the pool.
+parsed into `PoolHealth.expand` and shown on the pool page.
+
+The `siderolabs/zfs` extension ships the `zed` binary but no service starts it
+(only `ext-zfs-service`, which imports pools, runs), so nothing consumes ZED
+events. The API health watcher substitutes for ZED: when a pool opts in it
+consumes an `AVAIL` spare for a `FAULTED` (or `UNAVAIL`/`REMOVED`) leaf with
+`zpool replace`, through the agent. Opt-in is the pool-root user property
+`naslos:spare-autoreplace=on|off`, which travels with the pool; a pool created
+by this release is set `on`, and a pool that predates it has no property and
+reads as `off` until an admin turns it on. The watcher acts only when all of
+these hold: the fault was seen in two consecutive checks, no scrub or resilver
+is running, and that vdev has no prior activation latch (a persisted, versioned
+JSON file beside the alert-policy state). One `AVAIL` spare is picked
+deterministically (lowest vdev path); a successful or failed attempt sends one
+alert and writes one audit entry, and a failure is not retried on later ticks.
+`GET`/`PUT /api/volumes/zfs/{pool}/spare-autoreplace` reads and sets the flag
+and the pool page has a toggle; without an opted-in spare a failed disk is
+replaced by hand with `zpool replace`.
+
+A special vdev must be a two-disk mirror and, on a RAIDZ pool, can never be
+removed — losing it loses the pool.
 A separate log (SLOG/ZIL) vdev absorbs synchronous writes: a pool has at most one
 `logs` group, only a plain (unmirrored) log disk can be removed from the page,
 and losing the SLOG costs write performance only, never data, because ZFS falls
@@ -484,6 +500,7 @@ back to the main vdevs (FR-STO-15). A mirrored log is replaced with
 - `GET/POST/PUT/DELETE /api/v1/zvols` (list `?pool=`, create, resize, destroy; FR-ZVOL)
 - `GET/POST /api/v1/pools/{pool}/devices` (list disks that are free / attach a vdev)
 - `POST /api/v1/pools/{pool}/raidz/expand`, `POST|DELETE /api/v1/pools/{pool}/spares`,
+  `GET|PUT /api/v1/pools/{pool}/spare-autoreplace`,
   `POST /api/v1/pools/{pool}/special`, `POST|DELETE /api/v1/pools/{pool}/log`
   (FR-STO-12/13/14/15)
 

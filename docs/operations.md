@@ -525,18 +525,46 @@ The node runs OpenZFS 2.4.4, which supports RAIDZ expansion:
 - Capacity grows only as the reflow completes; a nearly full pool can take
   longer.
 
-### Hot spare — NOT auto-activated on this node
+### Hot spare — API auto-replace (ZED substitute)
 
 `zpool add <pool> spare <disk>` adds a hot spare to the `spares` group and
 `zpool remove <pool> <disk>` removes an idle one. The `siderolabs/zfs`
 extension **ships the `zed` binary but no service starts it**: `talosctl ls
 /usr/local/sbin` lists `zed`, yet only `ext-zfs-service` runs (its `zfs-service`
 process just imports pools at boot and exports them at shutdown), and neither
-`talosctl processes` nor `talosctl services` shows any ZED. With no ZED running,
-nothing acts on a `statechange` event, so a spare is **never activated
-automatically** when a disk fails.
+`talosctl processes` nor `talosctl services` shows any ZED. Nothing consumes ZED
+events, so the API health watcher is the substitute: on a pool that opted in it
+consumes an `AVAIL` spare for a faulted leaf.
 
-Consequently replace the failed disk by hand after a failure:
+The opt-in is a user property on the pool root dataset, so it travels with the
+pool:
+
+| Value | Meaning |
+| --- | --- |
+| `on` | The watcher may auto-replace a `FAULTED`/`UNAVAIL`/`REMOVED` leaf with an `AVAIL` spare |
+| `off` or absent | Manual replacement only (every pool created before this release) |
+
+A pool created by this release is written `naslos:spare-autoreplace=on` at
+create. Change it from the pool page toggle or with the API:
+
+```bash
+# read / set the per-pool opt-in (admin; the PUT is audited)
+GET /api/volumes/zfs/<pool>/spare-autoreplace
+PUT /api/volumes/zfs/<pool>/spare-autoreplace  {"enabled": true}
+```
+
+The watcher is deliberately conservative and acts only when **all** hold:
+
+- the faulted leaf was seen in **two consecutive** checks (a blip on one poll
+  does nothing, and a recovered disk resets the count);
+- no scrub or resilver is running on the pool;
+- the vdev has no prior activation latch (a persisted, versioned
+  `spare-autoreplace.json` beside the other API state), so a vdev is acted on
+  at most once — a failed `zpool replace` alerts once and is not retried;
+- an `AVAIL` spare exists; when several do, the lowest vdev path is picked.
+
+Each attempt sends one alert and writes one audit entry (`zfs.spare_autoreplace`).
+If the pool has no opted-in spare, replace the failed disk by hand:
 
 ```bash
 # in the agent pod, on the node
@@ -547,9 +575,9 @@ zpool replace <pool> <failed-disk> <spare>
 To confirm the state on a node: `talosctl get extensions` shows the `zfs`
 extension (2.4.4), `talosctl ls /usr/local/sbin` shows `zed`, and
 `talosctl processes` / `talosctl services` show only `ext-zfs-service` — no
-`zed` process. Do not describe a spare as automatic failover on this platform.
-A spare marked `INUSE` in `zpool status` is serving a failed disk and cannot be
-removed until that disk is replaced.
+`zed` process. Auto-replace is the API watcher's job, not ZED's. A spare marked
+`INUSE` in `zpool status` is serving a failed disk and cannot be removed until
+that disk is replaced.
 
 ### Special (metadata) vdev
 
