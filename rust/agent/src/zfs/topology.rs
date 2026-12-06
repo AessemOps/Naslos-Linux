@@ -686,9 +686,9 @@ impl ZfsClient {
     /// Add one whole disk as a hot spare (`zpool add <pool> spare <disk>`).
     ///
     /// The `siderolabs/zfs` extension ships the `zed` binary but starts no ZED
-    /// service (only `ext-zfs-service`), so the spare is NOT auto-activated on
-    /// a fault: the operator replaces the failed disk by hand (FR-STO-13). The
-    /// operation itself is still supported.
+    /// service (only `ext-zfs-service`). A spare is consumed by the API health
+    /// watcher only on a pool that opted into `naslos:spare-autoreplace`, and
+    /// otherwise the operator replaces the failed disk by hand (FR-STO-13).
     pub async fn add_spare(&self, pool: &str, disk: &str, force: bool) -> ZfsResult<()> {
         validate_pool_name(pool)?;
         let disk = disk.trim();

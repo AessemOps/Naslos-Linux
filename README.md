@@ -45,9 +45,11 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   OpenZFS's reporting name; `posixacl` is an input alias — `atime=off`), and
   discovery of pools already on disk via `zpool import`.
 - **Grow or repair a pool without rebuilding it.** Widen a RAIDZ vdev by one
-  disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
-  replacement only — the extension ships `zed` but starts no ZED service),
-  replace a failed disk, take a member offline/online, and attach/detach a
+  disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare with
+  optional **auto-replace** (the extension ships `zed` but starts no ZED
+  service, so the API watcher consumes an `AVAIL` spare for a faulted disk on
+  an opted-in pool — two consecutive checks, never during a scrub/resilver,
+  never twice), replace a failed disk, take a member offline/online, and attach/detach a
   mirror leg from the pool page, with live scrub/resilver progress and the pool
   name typed for destructive actions. Add a mirrored special (metadata) vdev
   with a `special_small_blocks` dataset option, and add or remove a separate
