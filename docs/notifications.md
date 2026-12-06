@@ -24,7 +24,7 @@ another.
 | `authToken` | — | **Write-only.** Omitted on save keeps the stored token; `""` clears it; any other value replaces it |
 | `email` | — | **Write-only.** `X-Email` header (server-side email sending) |
 | `allowInsecureHttp` | `false` | Explicit acknowledgement for a bearer token over plaintext `http`; audited as `notifications` / `insecure_http_acknowledged` |
-| `enabledEvents` | `[zfs_health, disk_failure, capacity, quota, scrub_error, job_failure]` | Which event types fire |
+| `enabledEvents` | `[zfs_health, disk_failure, capacity, quota, scrub_error, job_failure, smart_selftest_failed]` | Which event types fire |
 | `minSeverity` | `warning` | Only send at/above this severity |
 
 `GET /api/notifications` returns only `category: "ntfy"`, the presence flags
@@ -48,11 +48,12 @@ offers exactly these, and the API only emits these.
 | `backup_success` | Buddy or cloud backup run completed (cloud sends carry the `cloud` tag) |
 | `backup_failure` | Buddy or cloud backup run failed (cloud sends carry the `cloud` tag) |
 | `job_failure` | A local replication, scheduled snapshot/scrub or app install/upgrade/uninstall job failed (FR-ALT-13). Buddy and cloud failures use `backup_failure` instead |
+| `smart_selftest_failed` | A scheduled or run-now SMART self-test completed with a failure (FR-DHK-07). Alerts once per distinct failed result; a later passing test clears the latch |
 | `audit` | The append-only audit log entered the degraded state; mutating API requests are refused until an operator repairs it. Also sent directly to ntfy as critical |
 
-The new default `enabledEvents` also includes `capacity`, `quota`, `scrub_error`
-and `job_failure`; an existing settings file keeps its saved list until the
-operator edits it.
+The new default `enabledEvents` also includes `capacity`, `quota`, `scrub_error`,
+`job_failure` and `smart_selftest_failed`; an existing settings file keeps its
+saved list until the operator edits it.
 
 ## Capacity and quota alerts
 

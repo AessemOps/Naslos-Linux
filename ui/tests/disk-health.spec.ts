@@ -35,9 +35,41 @@ test('disk health page renders the API inventory and SMART state', async ({ page
         await expect(row).not.toContainText('PASSED');
       }
     }
+    // Every disk row offers a run-now action (FR-DHK-07).
+    for (const disk of health.disks) {
+      const row = page.locator('tbody tr').filter({ hasText: disk.device });
+      await expect(row.getByRole('button', { name: 'Run short' })).toBeVisible();
+      await expect(row.getByRole('button', { name: 'Run long' })).toBeVisible();
+    }
   }
 
   expect(consoleErrors, consoleErrors.join('\n')).toEqual([]);
+});
+
+test('scheduled self-test settings are editable and validated', async ({ page }) => {
+  await page.goto('/disks/health');
+  await expect(page.getByRole('heading', { name: 'Scheduled self-tests' })).toBeVisible();
+  const short = page.getByPlaceholder('Sun 02:00');
+  await expect(short).toBeVisible();
+
+  // A bad value is refused by the API (no schedule change persisted).
+  const res = await page.request.put('/api/system/settings', {
+    data: {
+      smartSelfTests: {
+        enabled: true,
+        shortRunAt: 'Funday 02:00',
+        longRunAt: '1 03:00'
+      }
+    }
+  });
+  expect(res.status()).toBe(400);
+});
+
+test('run-now refuses a bad self-test kind', async ({ request }) => {
+  const res = await request.post('/api/disks/selftest', {
+    data: { device: '/dev/nonexistent', kind: 'offline' }
+  });
+  expect(res.status()).toBe(400);
 });
 
 test('disk health API is owner-only', async ({ request }) => {
