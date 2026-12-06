@@ -3015,6 +3015,44 @@ mod tests {
     /// and whose config apply fails `fail_first` times before succeeding. The
     /// apply count proves a retry actually re-pushed.
     async fn failing_apply_agent(fail_first: usize) -> (String, Arc<Mutex<usize>>) {
+        apply_agent_with_datasets(
+            fail_first,
+            serde_json::json!([
+                {
+                    "name": "tank/enc",
+                    "mountpoint": "/var/mnt/tank/enc",
+                    "encryption": "aes-256-gcm",
+                    "keystatus": "unavailable",
+                    "encryptionRoot": "tank/enc"
+                }
+            ]),
+        )
+        .await
+    }
+
+    /// The same fake agent but with a plain (unlocked, unencrypted) dataset, so
+    /// a read moves no locked flag.
+    async fn plain_apply_agent(fail_first: usize) -> (String, Arc<Mutex<usize>>) {
+        apply_agent_with_datasets(
+            fail_first,
+            serde_json::json!([
+                {
+                    "name": "tank/plain",
+                    "mountpoint": "/var/mnt/tank/plain",
+                    "encryption": "off",
+                    "keystatus": "none"
+                }
+            ]),
+        )
+        .await
+    }
+
+    /// A fake agent serving `datasets` from `GET /api/v1/datasets` whose config
+    /// apply fails `fail_first` times before succeeding.
+    async fn apply_agent_with_datasets(
+        fail_first: usize,
+        datasets: serde_json::Value,
+    ) -> (String, Arc<Mutex<usize>>) {
         use axum::response::IntoResponse;
         use axum::routing::{get, put};
         use tokio::net::TcpListener;
@@ -3023,16 +3061,9 @@ mod tests {
         let app = axum::Router::new()
             .route(
                 "/api/v1/datasets",
-                get(|| async {
-                    axum::Json(serde_json::json!([
-                        {
-                            "name": "tank/enc",
-                            "mountpoint": "/var/mnt/tank/enc",
-                            "encryption": "aes-256-gcm",
-                            "keystatus": "unavailable",
-                            "encryptionRoot": "tank/enc"
-                        }
-                    ]))
+                get(move || {
+                    let datasets = datasets.clone();
+                    async move { axum::Json(datasets) }
                 }),
             )
             .route(
@@ -3109,6 +3140,56 @@ mod tests {
             *calls.lock().unwrap(),
             2,
             "a failed push must be retried by the next tick"
+        );
+        assert!(!state.shares.lock().unwrap().needs_apply());
+    }
+
+    #[tokio::test]
+    async fn a_startup_push_failure_without_a_lock_change_is_retried_by_the_next_tick() {
+        // A startup or explicit apply can fail while every share's locked flag
+        // already matches the read (a plain dataset, no lock movement). Relying
+        // on a locked-flag change alone would never retry that push; the failed
+        // push itself must mark the apply pending so the tick re-pushes.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("shares.json");
+        std::fs::write(
+            &store,
+            serde_json::to_vec(&serde_json::json!([
+                { "name": "plain", "path": "/var/mnt/tank/plain", "protocol": "smb", "enabled": true }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (base, calls) = plain_apply_agent(1).await;
+
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.shares = Mutex::new(crate::shares::Manager::new(
+            store.to_str().unwrap(),
+            "/var/mnt",
+        ));
+        state.samba_users = Mutex::new(crate::shares::SambaUserStore::new(""));
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&base, "token", "").unwrap(),
+        ));
+        let state = Arc::new(state);
+
+        // A startup-style apply reads the datasets, finds no lock-state change,
+        // and its push fails.
+        let first = crate::server::shares::apply_shares_config(&state).await;
+        assert!(first.is_err(), "the startup push fails");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(
+            state.shares.lock().unwrap().needs_apply(),
+            "a failed push must leave the apply pending"
+        );
+
+        // The tick must retry the push even though no locked flag moved.
+        let second = key_state_tick_once(&state).await;
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "a failed startup push must be retried by the next tick"
         );
         assert!(!state.shares.lock().unwrap().needs_apply());
     }

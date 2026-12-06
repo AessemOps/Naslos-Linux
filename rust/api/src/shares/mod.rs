@@ -529,6 +529,18 @@ impl Manager {
         self.needs_apply = false;
     }
 
+    /// Record that the node did not acknowledge a rendered config, whatever the
+    /// cause (a failed startup apply, an explicit apply, a mutation, or a
+    /// lock-state push). The periodic tick keeps re-applying until a push
+    /// succeeds, so a transient agent failure is never silent (FR-ENC-09).
+    ///
+    /// Unlike [`apply_locked_state`] this does not depend on a locked flag
+    /// moving: a startup apply with no lock-state change still has to be
+    /// retried when its push fails.
+    pub fn mark_push_failed(&mut self) {
+        self.needs_apply = true;
+    }
+
     pub fn create(&mut self, req: &CreateShareRequest) -> Result<Share, String> {
         validate_share_name(&req.name)?;
         let clean_path = self.normalize_path(&req.path)?;

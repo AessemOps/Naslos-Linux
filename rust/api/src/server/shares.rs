@@ -532,6 +532,12 @@ async fn apply_shares_config_locked(
             Ok(status)
         }
         Err(e) => {
+            // Whatever caused the failure (startup, an explicit apply, a
+            // mutation, or a lock-state push), keep the apply pending so the
+            // periodic tick retries it until the node acknowledges a config
+            // (FR-ENC-09). Relying on a locked-flag change alone would leave a
+            // startup/explicit apply failure unretried.
+            state.shares.lock().unwrap().mark_push_failed();
             tracing::warn!(
                 "failed to apply shares config (revision {}): {e}",
                 logsafe::field(&bundle.revision)
