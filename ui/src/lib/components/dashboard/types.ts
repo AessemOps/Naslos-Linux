@@ -67,6 +67,7 @@ export interface UpsStatus {
   onBattery: boolean;
   lowBattery: boolean;
   phase: 'disabled' | 'online' | 'on-battery' | 'shutting-down' | string;
+  shuttingDown: boolean;
   lastError: string;
   updatedAt: number;
 }

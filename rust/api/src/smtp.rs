@@ -67,6 +67,12 @@ pub struct Settings {
     pub enabled_events: Vec<EventType>,
     #[serde(rename = "minSeverity", default)]
     pub min_severity: Severity,
+    /// Notification-settings schema version.
+    #[serde(default)]
+    pub version: u32,
+    /// Introduced event ids already offered to this channel.
+    #[serde(rename = "eventDefaultsApplied", default)]
+    pub event_defaults_applied: Vec<String>,
 }
 
 impl Default for Settings {
@@ -89,6 +95,8 @@ impl Default for Settings {
                 crate::notifications::EVENT_JOB_FAILURE.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
+            version: crate::notifications::SETTINGS_VERSION,
+            event_defaults_applied: crate::notifications::default_offered_events(),
         }
     }
 }
@@ -253,6 +261,16 @@ impl Manager {
             // the target again, so a hand-edited file that bypassed save-time
             // checks still cannot reach a loopback/metadata address.
             if normalize(&mut settings).is_ok() {
+                let changed = crate::notifications::migrate_event_defaults(
+                    &mut settings.enabled_events,
+                    &mut settings.event_defaults_applied,
+                ) || settings.version != crate::notifications::SETTINGS_VERSION;
+                settings.version = crate::notifications::SETTINGS_VERSION;
+                if changed {
+                    if let Err(e) = self.save(&settings) {
+                        tracing::warn!("could not persist the migrated SMTP events: {e}");
+                    }
+                }
                 *self.settings.lock().unwrap() = settings;
             } else {
                 tracing::warn!("ignoring a malformed SMTP alert configuration file");
@@ -301,6 +319,10 @@ impl Manager {
         password: Option<&str>,
     ) -> Result<(), String> {
         normalize(&mut settings)?;
+        // Server-owned migration state: never taken from a request body.
+        settings.version = crate::notifications::SETTINGS_VERSION;
+        settings.event_defaults_applied =
+            self.settings.lock().unwrap().event_defaults_applied.clone();
         if let Some(password) = password {
             settings.password = password.to_string();
         } else {

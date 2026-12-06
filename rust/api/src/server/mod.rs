@@ -141,6 +141,7 @@ fn owner_routes() -> Router<Arc<AppState>> {
         // UPS test-connection and the live status card (FR-UPS-02).
         .route("/api/system/ups/test", post(system_settings::ups_test))
         .route("/api/system/ups/status", get(system_settings::ups_status))
+        .route("/api/system/ups/cancel", post(system_settings::ups_cancel))
         .route(
             "/api/system/config/import",
             post(config_import::import_config),
@@ -992,6 +993,40 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(!state.node_settings.ups().credentials_set);
+    }
+
+    #[tokio::test]
+    async fn a_combined_body_with_a_bad_ups_section_does_not_apply_buddy() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+        let before = state.node_settings.buddy();
+        // A valid Buddy change (disable) plus a UPS section that fails
+        // validation: the whole request must change nothing.
+        let response = app
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"buddy":{"receiveEnabled":false,"receiveDataset":""},"ups":{"enabled":true,"host":"ups.lan","upsName":"my ups","batteryPercent":25,"onBatterySeconds":120,"gracefulVmTimeoutSeconds":60}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.node_settings.buddy(), before);
+    }
+
+    #[tokio::test]
+    async fn the_cancel_route_refuses_when_no_shutdown_is_active() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state);
+        let cancel = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::POST,
+            "/api/system/ups/cancel",
+            false,
+        );
+        let response = app.oneshot(cancel).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

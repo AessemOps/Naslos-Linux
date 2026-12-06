@@ -49,10 +49,27 @@ offers exactly these, and the API only emits these.
 | `backup_failure` | Buddy or cloud backup run failed (cloud sends carry the `cloud` tag) |
 | `job_failure` | A local replication, scheduled snapshot/scrub or app install/upgrade/uninstall job failed (FR-ALT-13). Buddy and cloud failures use `backup_failure` instead |
 | `audit` | The append-only audit log entered the degraded state; mutating API requests are refused until an operator repairs it. Also sent directly to ntfy as critical |
+| `ups_on_battery` | The UPS lost utility power. Also used for an ordinary recovery notice at `info` |
+| `ups_low_battery` | The UPS reports a low battery during an outage |
+| `ups_comms_lost` | The NUT server stopped answering during an outage |
+| `ups_shutdown` | The configured shutdown policy fired and the node is preparing to power off |
+| `ups_power_restored` | A triggered shutdown was cancelled because utility power returned |
+| `ups_shutdown_failed` | The Talos power-off failed; the API retries with backoff |
 
-The new default `enabledEvents` also includes `capacity`, `quota`, `scrub_error`
-and `job_failure`; an existing settings file keeps its saved list until the
-operator edits it.
+### New events on upgraded installs
+
+A saved channel file stores `enabledEvents` verbatim, so a newly-added default
+event would never fire on an install that predates it. Each channel therefore
+carries a `version` and an `eventDefaultsApplied` record. On load, every event
+in `notifications::INTRODUCED_EVENTS` that the record does not already list is
+appended once and recorded, then the file is rewritten. Because the id stays
+recorded, an operator who later removes it is never re-subscribed: the opt-out
+sticks. Adding a new default-on event is one entry in `INTRODUCED_EVENTS`; no
+per-channel change is needed (`feature/smart-selftests` adds
+`smart_selftest_failed` the same way).
+
+The new default `enabledEvents` also includes `capacity`, `quota`,
+`scrub_error`, `job_failure` and the six `ups_*` events.
 
 ## Capacity and quota alerts
 

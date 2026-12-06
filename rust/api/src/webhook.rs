@@ -38,6 +38,13 @@ pub struct Settings {
     /// bearer token.
     #[serde(rename = "allowInsecureHttp", default)]
     pub allow_insecure_http: bool,
+    /// Notification-settings schema version (see
+    /// [`crate::notifications::SETTINGS_VERSION`]).
+    #[serde(default)]
+    pub version: u32,
+    /// Introduced event ids already offered to this channel.
+    #[serde(rename = "eventDefaultsApplied", default)]
+    pub event_defaults_applied: Vec<String>,
 }
 
 impl Default for Settings {
@@ -56,6 +63,8 @@ impl Default for Settings {
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
+            version: crate::notifications::SETTINGS_VERSION,
+            event_defaults_applied: crate::notifications::default_offered_events(),
         }
     }
 }
@@ -208,7 +217,17 @@ impl Manager {
         let Ok(data) = std::fs::read(&self.config_path) else {
             return;
         };
-        if let Ok(settings) = serde_json::from_slice::<Settings>(&data) {
+        if let Ok(mut settings) = serde_json::from_slice::<Settings>(&data) {
+            let changed = crate::notifications::migrate_event_defaults(
+                &mut settings.enabled_events,
+                &mut settings.event_defaults_applied,
+            ) || settings.version != crate::notifications::SETTINGS_VERSION;
+            settings.version = crate::notifications::SETTINGS_VERSION;
+            if changed {
+                if let Err(e) = self.save(&settings) {
+                    tracing::warn!("could not persist the migrated webhook events: {e}");
+                }
+            }
             *self.settings.lock().unwrap() = settings;
         }
     }
@@ -247,6 +266,9 @@ impl Manager {
             Some(v) => v.to_string(),
             None => guard.auth_token.clone(),
         };
+        // Server-owned migration state: never taken from a request body.
+        settings.version = crate::notifications::SETTINGS_VERSION;
+        settings.event_defaults_applied = guard.event_defaults_applied.clone();
         self.save(&settings)?;
         *guard = settings;
         Ok(())
@@ -680,6 +702,7 @@ mod tests {
             enabled_events: vec![EVENT_DISK_FAILURE.to_string()],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
+            ..Default::default()
         };
         let (_dir, webhook) = temp_manager(Some(&blocked));
         let ntfy = crate::notifications::Manager::new("");

@@ -144,6 +144,27 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
             serde_json::json!({ "error": "expected a buddy or ups section" }),
         );
     }
+    // Validate every supplied section before applying any of them, so a
+    // combined body that fails validation changes nothing (not just the UPS
+    // part). Buddy's own dataset validation needs the agent, so it still runs
+    // in `apply_receive_setting`; its cheap shape check is here.
+    let prepared_ups = match request.ups {
+        Some(update) => match prepare_ups(&state, update) {
+            Ok(prepared) => Some(prepared),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    if let Some(buddy) = &request.buddy {
+        if buddy.receive_enabled && buddy.receive_dataset.trim().is_empty() {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "receiveDataset is required when receive is enabled"
+                }),
+            );
+        }
+    }
     if let Some(buddy) = &request.buddy {
         if let Err((status, message)) = crate::server::buddy::apply_receive_setting(
             &state,
@@ -156,22 +177,26 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
             return json(status, serde_json::json!({ "error": message }));
         }
     }
-    if let Some(update) = request.ups {
-        if let Err(response) = apply_ups(&state, update).await {
+    if let Some(prepared) = prepared_ups {
+        if let Err(response) = apply_ups(&state, prepared).await {
             return response;
         }
     }
     json(StatusCode::OK, settings_document(&state))
 }
 
-/// Persist the UPS section and (when supplied) rotate the credential Secret.
-///
-/// Order matters: validate the candidate *first* so a rejected PUT changes
-/// nothing, then write the Secret, then persist the section with the credential
-/// flag reflecting the Secret that was actually written. That keeps
-/// `credentials_set` truthful even if the Kubernetes write fails.
+/// A validated UPS update: the merged candidate section plus the classified
+/// credential change. Validation happens here, before the Buddy section is
+/// applied, so a rejected combined body leaves everything untouched.
+struct PreparedUps {
+    settings: crate::node_settings::UpsSettings,
+    /// `None` keeps the Secret, `Some(None)` clears it, `Some(Some((u, p)))`
+    /// rotates it.
+    credential_change: Option<Option<(String, String)>>,
+}
+
 #[allow(clippy::result_large_err)]
-async fn apply_ups(state: &AppState, update: UpsUpdate) -> Result<(), Response> {
+fn prepare_ups(state: &AppState, update: UpsUpdate) -> Result<PreparedUps, Response> {
     let mut settings = state.node_settings.ups();
     settings.enabled = update.enabled;
     settings.host = update.host;
@@ -220,14 +245,32 @@ async fn apply_ups(state: &AppState, update: UpsUpdate) -> Result<(), Response> 
         }
     };
 
-    // Validate the declarative section (with the credential flag not yet
-    // decided) before touching the Secret.
     if let Err(e) = state.node_settings.validate_ups(settings.clone()) {
         return Err(json(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": e.0 }),
         ));
     }
+    Ok(PreparedUps {
+        settings,
+        credential_change,
+    })
+}
+
+/// Persist an already-validated UPS section and (when supplied) rotate the
+/// credential Secret.
+///
+/// Order matters: `prepare_ups` validated the candidate *first* so a rejected
+/// PUT changes nothing, then the Secret is written, then the section is
+/// persisted with the credential flag reflecting the Secret that was actually
+/// written. That keeps `credentials_set` truthful even if the Kubernetes write
+/// fails.
+#[allow(clippy::result_large_err)]
+async fn apply_ups(state: &Arc<AppState>, prepared: PreparedUps) -> Result<(), Response> {
+    let PreparedUps {
+        mut settings,
+        credential_change,
+    } = prepared;
 
     // Apply the credential change. `credentials_set` follows the write: a
     // failed Secret write leaves the flag unchanged and the request fails.
@@ -259,7 +302,10 @@ async fn apply_ups(state: &AppState, update: UpsUpdate) -> Result<(), Response> 
             serde_json::json!({ "error": e }),
         ));
     }
-    state.ups.sync_settings(state.node_settings.ups());
+    let restore = state.ups.sync_settings(state.node_settings.ups());
+    for action in restore {
+        crate::ups_runtime::execute(state, action).await;
+    }
     Ok(())
 }
 
@@ -454,6 +500,26 @@ pub async fn ups_test(State(state): State<Arc<AppState>>, body: Body) -> Respons
             json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e.0 }))
         }
     }
+}
+
+/// `POST /api/system/ups/cancel` — abort a live shutdown (FR-UPS-04). An admin
+/// must always be able to stop a false-trigger shutdown before the node powers
+/// off; this runs the same restore path a power-return cancel does.
+pub async fn ups_cancel(State(state): State<Arc<AppState>>) -> Response {
+    if !state.ups.shutting_down() {
+        return json(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "no UPS shutdown is in progress" }),
+        );
+    }
+    let actions = state.ups.cancel();
+    for action in actions {
+        crate::ups_runtime::execute(&state, action).await;
+    }
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "status": "shutdown cancelled" }),
+    )
 }
 
 /// `GET /api/system/ups/status` — the secret-free live status for the

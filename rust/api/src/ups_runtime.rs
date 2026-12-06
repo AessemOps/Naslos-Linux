@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::notifications::{
     Notification, EVENT_UPS_COMMS_LOST, EVENT_UPS_LOW_BATTERY, EVENT_UPS_ON_BATTERY,
     EVENT_UPS_POWER_RESTORED, EVENT_UPS_SHUTDOWN, EVENT_UPS_SHUTDOWN_FAILED, SEVERITY_CRITICAL,
-    SEVERITY_ERROR, SEVERITY_WARNING,
+    SEVERITY_ERROR, SEVERITY_INFO, SEVERITY_WARNING,
 };
 use crate::state::AppState;
 use crate::ups::{Action, NutTarget, UpsReading};
@@ -36,13 +36,20 @@ fn poll_interval() -> std::time::Duration {
 /// opens a socket.
 pub async fn run(state: Arc<AppState>) {
     loop {
-        state.ups.sync_settings(state.node_settings.ups());
+        // A changed section may abort a live sequence; run those restores.
+        let mut actions = state.ups.sync_settings(state.node_settings.ups());
         let settings = state.node_settings.ups();
-        let actions = if settings.poll_ready() {
-            poll_once(&state).await
-        } else {
-            Vec::new()
-        };
+        if settings.poll_ready() {
+            actions.extend(poll_once(&state).await);
+        } else if state.ups.shutting_down() {
+            // A sequence that outlived its settings (a race with a disable)
+            // must still advance rather than freeze half-shut-down.
+            actions.extend(state.ups.tick(
+                None,
+                vms_running(&state).await,
+                crate::ups::now_epoch(),
+            ));
+        }
         for action in actions {
             execute(&state, action).await;
         }
@@ -148,13 +155,26 @@ pub async fn execute(state: &Arc<AppState>, action: Action) {
             );
         }
         Action::AlertPowerRestored => {
-            // Its own event id and WARNING severity so default settings deliver
-            // it: an operator must learn that a shutdown was cancelled.
+            // An ordinary outage recovered: no shutdown was ever triggered, so
+            // this must not claim a cancellation. INFO keeps routine recoveries
+            // out of a default (warning-floor) channel.
+            spawn_alert(
+                state,
+                EVENT_UPS_ON_BATTERY,
+                "UPS power restored",
+                "Utility power returned; the node is back on line power.".to_string(),
+                SEVERITY_INFO,
+                "battery",
+            );
+        }
+        Action::AlertShutdownCancelled => {
+            // A triggered shutdown was stopped: this one must be delivered by
+            // default, so it has its own event at warning severity.
             spawn_alert(
                 state,
                 EVENT_UPS_POWER_RESTORED,
-                "UPS power restored",
-                "Utility power returned before the shutdown point; the shutdown sequence was cancelled.".to_string(),
+                "UPS shutdown cancelled",
+                "Utility power returned before the node powered off; the shutdown was cancelled and workloads were restored.".to_string(),
                 SEVERITY_WARNING,
                 "battery",
             );
@@ -222,6 +242,7 @@ async fn graceful_stop_vms(state: &Arc<AppState>) {
         tracing::warn!("UPS shutdown: pushing the graceful VM stop failed: {e}");
     }
     state.ups.remember_stopped_vms(stopped);
+    state.ups.persist_record("graceful-vms");
 }
 
 /// Force-stop any VM that survived the graceful window.
@@ -239,8 +260,10 @@ async fn force_stop_vms(state: &Arc<AppState>) {
     }
 }
 
-/// Scale every installed app's workloads to zero. Platform workloads in the
-/// release namespace are never touched: they are what flushes and powers off.
+/// Scale every installed app's workloads to zero, recording each workload's
+/// prior replica count first so a cancel restores exactly those counts. Platform
+/// workloads in the release namespace are never touched: they are what flushes
+/// and powers off.
 async fn scale_down_apps(state: &Arc<AppState>) {
     let Some(kube) = state.kube.as_ref() else {
         return;
@@ -248,28 +271,42 @@ async fn scale_down_apps(state: &Arc<AppState>) {
     let Some(manager) = state.app_manager.as_ref() else {
         return;
     };
+    let mut scaled = Vec::new();
     for record in manager.records() {
         let namespace = manager.record_namespace(&record);
         let selector = format!("app.kubernetes.io/instance={}", record.name);
-        if let Err(e) = kube
-            .scale_labeled(&namespace, "deployment", &selector, 0)
-            .await
-        {
-            tracing::warn!(
-                "UPS shutdown: scaling app {} deployments in {namespace} failed: {e}",
-                record.name
-            );
-        }
-        if let Err(e) = kube
-            .scale_labeled(&namespace, "statefulset", &selector, 0)
-            .await
-        {
-            tracing::warn!(
-                "UPS shutdown: scaling app {} statefulsets in {namespace} failed: {e}",
-                record.name
-            );
+        for kind in ["deployment", "statefulset"] {
+            // Capture the current replica count before zeroing it. A workload
+            // already at zero is not "scaled down" and is not recorded, so a
+            // deliberate zero is never turned back on by a restore.
+            let replicas = match kube.replicas(&namespace, kind, &selector).await {
+                Ok(Some(replicas)) if replicas > 0 => replicas,
+                Ok(_) => continue,
+                Err(e) => {
+                    tracing::warn!(
+                        "UPS shutdown: reading app {} {kind}s in {namespace} failed: {e}",
+                        record.name
+                    );
+                    continue;
+                }
+            };
+            if let Err(e) = kube.scale_labeled(&namespace, kind, &selector, 0).await {
+                tracing::warn!(
+                    "UPS shutdown: scaling app {} {kind}s in {namespace} failed: {e}",
+                    record.name
+                );
+                continue;
+            }
+            scaled.push(crate::ups::ScaledWorkload {
+                namespace: namespace.clone(),
+                kind: kind.to_string(),
+                name: record.name.clone(),
+                replicas,
+            });
         }
     }
+    state.ups.remember_scaled_apps(scaled);
+    state.ups.persist_record("scale-down-apps");
 }
 
 /// Flush host writes through the agent before powering off. The agent runs
@@ -300,6 +337,7 @@ async fn shutdown_node(state: &Arc<AppState>) {
         return;
     };
     if let Err(e) = talos.shutdown().await {
+        // Keep the record: the node stayed up and a retry or cancel may follow.
         // The sequence retries with backoff and stays cancellable, so a
         // transient Talos error does not strand the node with workloads down.
         tracing::error!("UPS shutdown: Talos power-off failed, will retry: {e}");
@@ -316,26 +354,33 @@ async fn shutdown_node(state: &Arc<AppState>) {
     }
 }
 
-/// Re-enable the app workloads a shutdown/cancel scaled down. Every installed
-/// app's workloads go back to one replica, the catalog default; an operator can
-/// re-adjust after the node is stable.
+/// Restore exactly the app workloads this sequence scaled down, to the replica
+/// counts captured before the scale-down. If the scale-down never ran, nothing
+/// is recorded and this is a no-op (a cancel during the VM stages must not touch
+/// app workloads at all).
 async fn restore_apps(state: &Arc<AppState>) {
     let Some(kube) = state.kube.as_ref() else {
         return;
     };
-    let Some(manager) = state.app_manager.as_ref() else {
-        return;
-    };
-    for record in manager.records() {
-        let namespace = manager.record_namespace(&record);
-        let selector = format!("app.kubernetes.io/instance={}", record.name);
-        for kind in ["deployment", "statefulset"] {
-            if let Err(e) = kube.scale_labeled(&namespace, kind, &selector, 1).await {
-                tracing::warn!(
-                    "UPS cancel: restoring app {} {kind}s in {namespace} failed: {e}",
-                    record.name
-                );
-            }
+    for workload in state.ups.take_scaled_apps() {
+        // (record cleared by `cancel_shutdown` on the same cancel path)
+        let selector = format!("app.kubernetes.io/instance={}", workload.name);
+        if let Err(e) = kube
+            .scale_labeled(
+                &workload.namespace,
+                &workload.kind,
+                &selector,
+                workload.replicas,
+            )
+            .await
+        {
+            tracing::warn!(
+                "UPS cancel: restoring app {} {}s in {} to {} replicas failed: {e}",
+                workload.name,
+                workload.kind,
+                workload.namespace,
+                workload.replicas
+            );
         }
     }
 }
@@ -344,6 +389,8 @@ async fn restore_apps(state: &Arc<AppState>) {
 /// stopped and clear the outage state.
 async fn cancel_shutdown(state: &Arc<AppState>) {
     let stopped = state.ups.take_stopped_vms();
+    // The sequence is aborted; its record is no longer authoritative.
+    state.ups.clear_record();
     if stopped.is_empty() {
         return;
     }

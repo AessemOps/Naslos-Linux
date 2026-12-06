@@ -3485,7 +3485,8 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
   not load (never a false all-clear). *(tests:
   `the_seeded_share_backed_path_reports_the_refusal_reason`,
   `a_path_outside_every_share_is_not_refused`,
-  `settings_surface_a_refused_buddy_receive_reason`)*
+  `settings_surface_a_refused_buddy_receive_reason`,
+  `a_combined_body_with_a_bad_ups_section_does_not_apply_buddy`)*
 
 ### 3.18 UPS power management (`FR-UPS`)
 
@@ -3496,8 +3497,10 @@ TCP 3493; there is no USB handling and no new privileged pod. See
 - **FR-UPS-01** — The UPS target MUST be API-owned node settings (D1), not Helm
   installer keys: `GET|PUT /api/system/settings` carries a `ups` section with
   `enabled`, `host`, `port` (default 3493), `upsName`, the shutdown policy and
-  the graceful VM-stop timeout. A rejected `PUT` MUST change nothing (validate
-  before the credential Secret is written). Settings MUST be admin-only and audited, MUST
+  the graceful VM-stop timeout. A rejected `PUT` MUST change nothing: every
+  supplied section is validated before any is applied (including a combined
+  Buddy+UPS body) and before the credential Secret is written. Settings MUST be
+  admin-only and audited, MUST
   survive a web upgrade (they live in the API-owned store, not chart values),
   and MUST be included in the config export **without any credential**.
   Credentials MUST be stored only in the `naslos-ups-credentials` Kubernetes
@@ -3537,17 +3540,27 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   graceful window, scale app workloads down, flush host writes, then power the
   node off through Talos — and MUST NEVER run `zpool export`. The sequence MUST
   be a testable state machine with an injectable clock. Utility power returning
-  before the node has powered off MUST cancel it and restore the VMs and app
-  workloads it stopped; only a positive `OL` (with no `OB`) counts as power
-  restored. A failed Talos power-off MUST be retried with backoff and alerted,
-  not latched. *(tests:
+  before the node has powered off MUST cancel it, at any stage before `Done`,
+  and restore exactly what it changed: the VMs it stopped and the app workloads
+  it scaled (to their recorded prior replica counts, and only when the
+  scale-down ran). That restore record MUST be persisted (`UPS_SHUTDOWN_RECORD`,
+  default `/var/lib/naslos/ups-shutdown.json`) so a restart mid-outage can still
+  cancel and restore precisely those workloads. Only a positive `OL` (with no
+  `OB`) counts as power restored. An admin MUST be able to abort a live sequence (`POST
+  /api/system/ups/cancel`, admin + audited) and disabling the client MUST abort
+  it too, so no path leaves a frozen half-shutdown. Ordinary outage recovery
+  (no shutdown triggered) MUST NOT claim a cancellation. A failed Talos
+  power-off MUST be retried with backoff and alerted, not latched. *(tests:
   `seconds_on_battery_trigger_uses_elapsed_time`,
   `power_return_cancels_before_the_shutdown_point`,
   `bounded_graceful_stop_then_force_then_shutdown`,
   `all_vms_stopping_early_skips_the_force_stop`,
-  `no_cancel_after_the_app_scale_down_starts`,
+  `a_cancel_after_the_app_scale_down_restores_the_apps`,
+  `a_talos_stage_cancel_is_still_possible`,
+  `an_explicit_abort_restores_apps_only_when_scale_down_ran`,
   `an_ambiguous_status_does_not_cancel_a_shutdown`,
-  `a_failed_talos_power_off_retries_and_stays_cancellable`)*
+  `a_failed_talos_power_off_retries_and_stays_cancellable`,
+  `the_cancel_route_refuses_when_no_shutdown_is_active`)*
 - **FR-UPS-05** — Network egress to the NUT host MUST be explicit: the chart
   value `networkPolicy.upsCIDR` (default empty = no egress) MUST render an API
   egress NetworkPolicy on TCP 3493. It is operator chart config, not an

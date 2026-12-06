@@ -17,9 +17,12 @@ sidecar and no new privileged pod.
    - `ups_comms_lost` — the server stopped answering during an outage,
    - `ups_shutdown` — the configured policy fired and the node is powering off.
    Alerts use transition hysteresis: one alert per outage, re-armed only after
-   utility power returns. Recovery has its own `ups_power_restored` event at
-   warning severity, so default settings deliver it. Alert delivery runs off the
-   poll loop, so a slow endpoint never eats the graceful VM-stop window.
+   utility power returns. An ordinary recovery (no shutdown was triggered) is a
+   plain info notice; a cancelled shutdown uses `ups_power_restored` at warning
+   severity so default settings deliver it. Alert delivery runs off the poll
+   loop, so a slow endpoint never eats the graceful VM-stop window. New event
+   ids are offered to upgraded installs once, on load, and a later opt-out
+   sticks (see [notifications.md](notifications.md)).
 3. A manual **Test connection** or the dashboard card never starts a shutdown:
    only the poll loop drives the policy machine.
 4. When the **shutdown policy** is reached, runs a bounded sequence:
@@ -30,10 +33,19 @@ sidecar and no new privileged pod.
    5. power the node off through the Talos API.
    It **never** runs `zpool export`: Talos owns the pool lifecycle across a
    power-off. If utility power returns before the node has powered off (a
-   positive `OL` with no `OB`), the sequence is cancelled and the VMs and app
-   workloads it stopped are brought back. A failed Talos power-off is retried
-   with backoff (10 s, 20 s, 40 s, then 60 s) and alerted (`ups_shutdown_failed`)
-   while the cancel remains available.
+   positive `OL` with no `OB`), the sequence is cancelled at any stage and
+   exactly what it changed is restored: the VMs it stopped and the app
+   workloads it scaled (to their recorded prior replica counts; a cancel during
+   the VM stages does not touch app workloads at all). A failed Talos power-off
+   is retried with backoff (10 s, 20 s, 40 s, then 60 s) and alerted
+   (`ups_shutdown_failed`) while the cancel remains available.
+   An admin can abort a live sequence at any time with the **Cancel shutdown**
+   button on the dashboard card or the settings panel
+   (`POST /api/system/ups/cancel`); disabling the client aborts it the same way,
+   so no path leaves a frozen half-shutdown. The exact set of stopped VMs and
+   scaled app workloads (with their prior replica counts) is persisted to
+   `/var/lib/naslos/ups-shutdown.json` (`UPS_SHUTDOWN_RECORD` overrides), so a
+   restart mid-outage can still restore precisely those workloads.
 
 ## Configuration
 

@@ -4,6 +4,7 @@
   // and keep credentials write-only (they are never echoed back).
   import { onMount } from 'svelte';
   import { api, ApiError } from '$lib/api';
+  import { confirmAction } from '$lib/stores/confirm';
 
   interface UpsSettings {
     enabled: boolean;
@@ -23,6 +24,7 @@
       onBattery: boolean;
       lowBattery: boolean;
       phase: string;
+      shuttingDown: boolean;
       lastError: string;
       updatedAt: number;
     };
@@ -66,6 +68,8 @@
   let statusText = '';
   let statusConnected = false;
   let statusError = '';
+  let shuttingDown = false;
+  let cancelling = false;
 
   function message(e: unknown, fallback: string): string {
     return e instanceof ApiError ? e.message : fallback;
@@ -94,6 +98,33 @@
     statusText = status.status ?? '';
     statusConnected = status.connected ?? false;
     statusError = status.lastError ?? '';
+    shuttingDown = status.shuttingDown ?? false;
+  }
+
+  async function cancelShutdown() {
+    if (
+      !(await confirmAction({
+        title: 'Cancel UPS shutdown',
+        message: 'Stop the shutdown sequence and restore the VMs and apps it stopped?',
+        confirmLabel: 'Cancel shutdown',
+        tone: 'danger'
+      }))
+    )
+      return;
+    cancelling = true;
+    error = '';
+    try {
+      await api('/api/system/ups/cancel', { method: 'POST' });
+      const settings = await api<SettingsResponse>('/api/system/settings');
+      const ups = settings.ups;
+      applyStatus(ups.status);
+      shuttingDown = ups.status?.shuttingDown ?? false;
+      saved = 'Shutdown cancelled; workloads restored.';
+    } catch (e) {
+      error = message(e, 'Failed to cancel the shutdown');
+    } finally {
+      cancelling = false;
+    }
   }
 
   async function load() {
@@ -115,6 +146,7 @@
       statusText = ups.status?.status ?? '';
       statusConnected = ups.status?.connected ?? false;
       statusError = ups.status?.lastError ?? '';
+      shuttingDown = ups.status?.shuttingDown ?? false;
       loaded = true;
     } catch (e) {
       error = message(e, 'Failed to load UPS settings');
@@ -249,6 +281,14 @@
       </div>
       {#if statusError}
         <p class="mt-1 text-xs text-red-400">{statusError}</p>
+      {/if}
+      {#if shuttingDown}
+        <div class="mt-2 flex flex-wrap items-center gap-2">
+          <button class="btn" on:click={cancelShutdown} disabled={cancelling}>
+            {cancelling ? 'Cancelling…' : 'Cancel shutdown'}
+          </button>
+          <span class="text-xs text-gray-400">Stops the shutdown and restores VMs and apps.</span>
+        </div>
       {/if}
     </div>
 

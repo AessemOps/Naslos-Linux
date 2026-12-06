@@ -323,7 +323,13 @@ impl AppState {
             datasets_registry,
             node_settings: node_settings.clone(),
             ups: Arc::new({
-                let runtime = crate::ups::Runtime::new(node_settings.ups());
+                // Persist the in-progress shutdown record next to the other
+                // API data, so a restart mid-outage can still restore exactly
+                // what the sequence changed.
+                let record_path = std::env::var("UPS_SHUTDOWN_RECORD")
+                    .unwrap_or_else(|_| "/var/lib/naslos/ups-shutdown.json".to_string());
+                let runtime =
+                    crate::ups::Runtime::new_with_record_path(node_settings.ups(), &record_path);
                 runtime.sync_settings(node_settings.ups());
                 runtime
             }),

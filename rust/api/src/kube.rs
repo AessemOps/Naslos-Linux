@@ -355,6 +355,38 @@ impl Client {
         .map(|_| ())
     }
 
+    /// The replica count of the first workload matching a label selector, or
+    /// `None` when none matches. Used by the UPS scale-down to record the
+    /// prior count for a faithful restore.
+    pub async fn replicas(
+        &self,
+        namespace: &str,
+        kind: &str,
+        selector: &str,
+    ) -> Result<Option<u32>, String> {
+        let out = self
+            .run(
+                &[
+                    "get".into(),
+                    kind.into(),
+                    "-n".into(),
+                    namespace.into(),
+                    "-l".into(),
+                    selector.into(),
+                    "-o".into(),
+                    "jsonpath={.items[*].spec.replicas}".into(),
+                ],
+                None,
+            )
+            .await?;
+        // Any workload with replicas > 0 means the set is running; take the max
+        // so a multi-workload app restores its largest prior count.
+        Ok(out
+            .split_whitespace()
+            .filter_map(|v| v.parse::<u32>().ok())
+            .max())
+    }
+
     /// Write a Secret's string data (server-side apply).
     pub async fn write_secret(
         &self,

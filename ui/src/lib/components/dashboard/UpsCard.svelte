@@ -4,11 +4,34 @@
   // is not configured, so a node without a UPS has no empty card.
   import { onDestroy, onMount } from 'svelte';
   import { api, ApiError } from '$lib/api';
+  import { confirmAction } from '$lib/stores/confirm';
   import type { UpsStatus } from './types';
 
   let status: UpsStatus | null = null;
   let error = '';
   let timer: ReturnType<typeof setInterval> | undefined;
+  let cancelling = false;
+
+  async function cancel() {
+    if (
+      !(await confirmAction({
+        title: 'Cancel UPS shutdown',
+        message: 'Stop the shutdown sequence and restore the VMs and apps it stopped?',
+        confirmLabel: 'Cancel shutdown',
+        tone: 'danger'
+      }))
+    )
+      return;
+    cancelling = true;
+    try {
+      await api('/api/system/ups/cancel', { method: 'POST' });
+      await load();
+    } catch (e) {
+      error = e instanceof ApiError ? e.message : 'Failed to cancel the shutdown';
+    } finally {
+      cancelling = false;
+    }
+  }
 
   function formatRuntime(seconds?: number | null): string {
     if (seconds == null) return '—';
@@ -80,6 +103,14 @@
         <span>Runtime <strong>{formatRuntime(status.runtimeSeconds)}</strong></span>
       </div>
     </div>
+    {#if status.shuttingDown}
+      <div class="mt-3 flex flex-wrap items-center gap-2">
+        <button class="btn" on:click={cancel} disabled={cancelling}>
+          {cancelling ? 'Cancelling…' : 'Cancel shutdown'}
+        </button>
+        <span class="text-xs text-gray-400">Stops the shutdown and restores VMs and apps.</span>
+      </div>
+    {/if}
     {#if status.lastError}
       <p class="mt-2 text-xs text-red-400">{status.lastError}</p>
     {/if}
