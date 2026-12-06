@@ -380,6 +380,7 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs_agent::remove_spare_refuses_an_in_use_spare_by_dev_path`,
   `zfs_agent::create_pool_enables_spare_autoreplace_by_default`,
   `zfs_agent::spare_autoreplace_property_reads_absent_and_set`,
+  `spare_autoreplace::tests::a_healthy_pool_reports_no_fault`,
   `spare_autoreplace::tests::first_pass_waits_for_confirmation`,
   `spare_autoreplace::tests::second_pass_activates`,
   `spare_autoreplace::tests::resilver_blocks_activation_and_preserves_counter`,

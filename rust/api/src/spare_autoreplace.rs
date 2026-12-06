@@ -120,6 +120,8 @@ pub enum Decision {
     Disabled,
     /// The pool is busy with a resilver/scrub; skip this pass.
     Busy,
+    /// No faulted leaf: nothing to do.
+    NoFault,
     /// A faulted leaf has not been confirmed by a second pass yet.
     Waiting { vdev: FaultedLeaf, passes: u32 },
     /// A vdev is already latched; do nothing (no double activation).
@@ -229,16 +231,7 @@ pub fn decide(
     }
 
     let Some(vdev) = leaves.into_iter().next() else {
-        return (
-            Decision::Waiting {
-                vdev: FaultedLeaf {
-                    name: String::new(),
-                    vdev: String::new(),
-                },
-                passes: 0,
-            },
-            next,
-        );
+        return (Decision::NoFault, next);
     };
 
     let key = vdev.key();
@@ -464,6 +457,17 @@ mod tests {
             vec![device("/dev/sdd", "AVAIL")],
             "none requested",
         )
+    }
+
+    #[test]
+    fn a_healthy_pool_reports_no_fault() {
+        let h = health(
+            vec![leaf("/dev/sdb", "ONLINE"), leaf("/dev/sdc", "ONLINE")],
+            vec![device("/dev/sdd", "AVAIL")],
+            "none requested",
+        );
+        let (decision, _) = decide(&h, true, &AutoReplaceState::default());
+        assert_eq!(decision, Decision::NoFault);
     }
 
     #[test]
