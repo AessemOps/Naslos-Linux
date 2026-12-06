@@ -521,6 +521,10 @@ pub struct Machine {
     /// Set by an explicit abort: the policy stays disarmed until the UPS
     /// reports a positive `OL`, so a misfire cancel is not immediately redone.
     trigger_suppressed: bool,
+    /// A cancel the machine detected itself (a power return mid-sequence).
+    /// The runtime consumes it and runs the single abort/restore path, so
+    /// every abort — detected or requested — shares one implementation.
+    pending_abort: Option<CancelReason>,
     sequence: Option<ShutdownSequence>,
 }
 
@@ -539,6 +543,7 @@ impl Machine {
             low_battery_alerted: false,
             comms_lost_alerted: false,
             trigger_suppressed: false,
+            pending_abort: None,
             sequence: None,
         }
     }
@@ -556,20 +561,17 @@ impl Machine {
     /// stage/deadline and the phase/latches are preserved: a settings save (or
     /// an unrelated Buddy save) must never restart a running shutdown or the
     /// on-battery countdown. Disabling the client explicitly does stop it.
-    pub fn apply_settings(&mut self, settings: UpsSettings) -> Vec<Action> {
+    pub fn apply_settings(&mut self, settings: UpsSettings) -> Option<CancelReason> {
         if self.settings == settings {
-            return Vec::new();
+            return None;
         }
         let was_ready = self.settings.poll_ready();
         self.settings = settings;
         if !self.settings.poll_ready() {
-            // Disabling (or clearing the target) is an explicit stop: abort a
-            // live sequence and restore what it changed, rather than freezing
-            // a half-shutdown the runtime would never finish.
-            let actions = self.abort(CancelReason::Disabled);
+            // Disabling (or clearing the target) is an explicit stop. The
+            // runtime runs the single abort/restore path for this reason.
             self.phase = Phase::Disabled;
-            self.clear_outage_latches();
-            return actions;
+            return Some(CancelReason::Disabled);
         }
         if !was_ready && self.sequence.is_none() {
             self.phase = Phase::Online;
@@ -578,7 +580,7 @@ impl Machine {
         // battery, so re-enabling here would re-trigger within one poll and
         // undo the operator's cancel. Only a positive `OL` re-arms (see
         // `tick`), matching FR-UPS-04.
-        Vec::new()
+        None
     }
 
     fn clear_outage_latches(&mut self) {
@@ -613,19 +615,12 @@ impl Machine {
                     // says nothing about utility power and must not restart the
                     // VMs mid-shutdown.
                     if reading.online() && !reading.on_battery() {
-                        // Cancel up to the Talos power-off. Restore exactly what
-                        // this sequence changed: apps only when a scale-down
-                        // ran, VMs only those it stopped.
-                        if sequence.apps_scaled() {
-                            actions.push(Action::RestoreApps);
-                        }
-                        self.phase = Phase::Online;
-                        self.clear_outage_latches();
-                        self.trigger_suppressed = false;
-                        actions.push(Action::CancelShutdown);
-                        actions.push(Action::AlertShutdownCancelled(CancelReason::PowerRestored));
-                        self.sequence = None;
-                        return actions;
+                        // Power came back mid-sequence. Hand off to the runtime's
+                        // single abort path (which owns the restore + notice),
+                        // keeping the sequence so it can report what it scaled.
+                        self.sequence = Some(sequence);
+                        self.pending_abort = Some(CancelReason::PowerRestored);
+                        return Vec::new();
                     }
                 }
             }
@@ -701,23 +696,20 @@ impl Machine {
         actions
     }
 
-    /// Abort a live sequence (an admin pressed Cancel, or the client was
-    /// disabled). Returns the actions needed to undo its partial work, or empty
-    /// when no sequence is running. This never leaves a frozen half-shutdown.
+    /// Stop any live sequence and report whether it had scaled apps down. The
+    /// caller (the runtime's single abort path) builds the actions, so every
+    /// abort reason shares one implementation.
     ///
     /// The trigger is latched off until the UPS reports a positive `OL` again:
     /// a cancel must not be undone one poll later while the battery is still
     /// below the threshold.
-    pub fn abort(&mut self, reason: CancelReason) -> Vec<Action> {
-        let Some(sequence) = self.sequence.take() else {
-            return Vec::new();
-        };
-        let mut actions = Vec::new();
-        if sequence.apps_scaled() {
-            actions.push(Action::RestoreApps);
-        }
-        actions.push(Action::CancelShutdown);
-        actions.push(Action::AlertShutdownCancelled(reason));
+    pub fn abort(&mut self) -> bool {
+        let scaled = self
+            .sequence
+            .take()
+            .map(|sequence| sequence.apps_scaled())
+            .unwrap_or(false);
+        self.pending_abort = None;
         self.phase = if self.settings.poll_ready() {
             Phase::Online
         } else {
@@ -725,7 +717,12 @@ impl Machine {
         };
         self.trigger_suppressed = true;
         self.clear_outage_latches();
-        actions
+        scaled
+    }
+
+    /// Take a cancel the machine detected itself (a power return).
+    pub fn take_pending_abort(&mut self) -> Option<CancelReason> {
+        self.pending_abort.take()
     }
 
     /// Whether a shutdown is in progress.
@@ -977,46 +974,58 @@ impl Runtime {
             }
             *last = settings.clone();
         }
-        let mut machine = self.machine.lock().unwrap();
-        let actions = machine.apply_settings(settings.clone());
-        let mut status = self.status.lock().unwrap();
-        status.enabled = settings.enabled;
-        status.configured = settings.poll_ready();
-        status.ups_name = settings.ups_name.clone();
-        status.phase = machine.phase().as_str().to_string();
-        // A persisted restore record from a previous process keeps this true.
-        status.shutting_down = machine.shutting_down() || self.has_pending_restore();
-        actions
+        let reason = {
+            let mut machine = self.machine.lock().unwrap();
+            let reason = machine.apply_settings(settings.clone());
+            let mut status = self.status.lock().unwrap();
+            status.enabled = settings.enabled;
+            status.configured = settings.poll_ready();
+            status.ups_name = settings.ups_name.clone();
+            status.phase = machine.phase().as_str().to_string();
+            // A persisted restore record from a previous process keeps this true.
+            status.shutting_down = machine.shutting_down() || self.has_pending_restore();
+            reason
+        };
+        // Disabling runs the same single abort/restore path as an admin Cancel.
+        match reason {
+            Some(reason) => self.abort_and_restore(reason),
+            None => Vec::new(),
+        }
     }
 
-    /// Explicitly abort a live shutdown (the admin Cancel action). Returns the
-    /// restore actions, empty when nothing was running.
+    /// Abort a live shutdown from the admin Cancel action. Delegates to the
+    /// single `abort_and_restore` path so it shares every other reason's logic.
     pub fn cancel(&self) -> Vec<Action> {
+        self.abort_and_restore(CancelReason::Manual)
+    }
+
+    /// The single abort/restore path every cancel routes through, whatever its
+    /// reason: an admin Cancel, the client being disabled, or utility power
+    /// returning. It stops any live sequence, queues VM restarts and
+    /// `RestoreApps` whenever a live sequence scaled something or a persisted
+    /// record is outstanding, disarms the trigger until `OL`, and emits the
+    /// reason-specific notice. Returns empty when nothing was in progress.
+    pub fn abort_and_restore(&self, reason: CancelReason) -> Vec<Action> {
         let mut machine = self.machine.lock().unwrap();
-        let mut actions = machine.abort(CancelReason::Manual);
-        // A persisted record may hold apps the previous process scaled. Queue
-        // a restore whenever it exists, even if the live sequence was still in
-        // its VM stages (which alone would not request one), so the record is
-        // never dropped without restoring the workloads. Disarm the policy
-        // until `OL` returns, so a comms-loss cancel does not re-trigger.
-        if self.has_pending_restore() {
-            machine.suppress_trigger();
-            if !actions.contains(&Action::RestoreApps) {
-                actions.insert(0, Action::RestoreApps);
-            }
-            if !actions.contains(&Action::CancelShutdown) {
-                actions.push(Action::CancelShutdown);
-            }
-            if !actions
-                .iter()
-                .any(|a| matches!(a, Action::AlertShutdownCancelled(_)))
-            {
-                actions.push(Action::AlertShutdownCancelled(CancelReason::Manual));
-            }
+        let machine_active = machine.shutting_down();
+        let record_pending = self.has_pending_restore();
+        if !machine_active && !record_pending {
+            // Nothing to abort: never emit a false cancellation notice.
+            return Vec::new();
         }
+        let scaled = machine.abort();
+        let mut actions = Vec::new();
+        if scaled || record_pending {
+            actions.push(Action::RestoreApps);
+        }
+        actions.push(Action::CancelShutdown);
+        actions.push(Action::AlertShutdownCancelled(reason));
+
         let mut status = self.status.lock().unwrap();
         status.phase = machine.phase().as_str().to_string();
-        status.shutting_down = false;
+        // Still shutting down while a record remains; the cancel runs restore
+        // first and only then clears the record.
+        status.shutting_down = machine.shutting_down() || self.has_pending_restore();
         actions
     }
 
@@ -1028,25 +1037,17 @@ impl Runtime {
     }
 
     pub fn tick(&self, reading: Option<&UpsReading>, vms_running: u32, now: u64) -> Vec<Action> {
-        let mut machine = self.machine.lock().unwrap();
-        let mut actions = machine.tick(reading, vms_running, now);
-        // A power return can cancel the sequence while a previous process's
-        // record still holds scaled apps. That cancel must restore them too,
-        // or the record would be dropped with the workloads still down.
-        let powered_restored = actions.iter().any(|a| {
-            matches!(
-                a,
-                Action::AlertShutdownCancelled(CancelReason::PowerRestored)
-            )
-        });
-        if powered_restored && self.has_pending_restore() && !actions.contains(&Action::RestoreApps)
-        {
-            let at = actions
-                .iter()
-                .position(|a| *a == Action::CancelShutdown)
-                .unwrap_or(0);
-            actions.insert(at, Action::RestoreApps);
+        let (mut actions, pending_abort) = {
+            let mut machine = self.machine.lock().unwrap();
+            let actions = machine.tick(reading, vms_running, now);
+            (actions, machine.take_pending_abort())
+        };
+        // A power return mid-sequence is handled by the one abort path, so it
+        // restores VMs and a persisted record exactly like a manual cancel.
+        if let Some(reason) = pending_abort {
+            actions.extend(self.abort_and_restore(reason));
         }
+        let machine = self.machine.lock().unwrap();
         let phase = machine.phase().as_str().to_string();
         // Must agree with `Runtime::shutting_down()`: a live sequence or an
         // outstanding persisted restore record both count, so the Cancel
@@ -1246,19 +1247,18 @@ mod tests {
     }
 
     #[test]
-    fn power_return_cancels_before_the_shutdown_point() {
+    fn power_return_requests_a_cancel_before_the_shutdown_point() {
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(15))), 1, 10);
-        // Utility power returns during the graceful window.
+        // Utility power returns during the graceful window: the machine records
+        // a pending abort for the runtime's single abort path.
         let actions = machine.tick(Some(&reading("OL", Some(40))), 1, 20);
-        assert!(actions.contains(&Action::CancelShutdown));
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::AlertShutdownCancelled(_))));
-        // No app scale-down ran, so no restore is queued.
-        assert!(!actions.contains(&Action::RestoreApps), "{actions:?}");
-        assert_eq!(machine.phase(), Phase::Online);
-        assert!(machine.sequence().is_none());
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(
+            machine.take_pending_abort(),
+            Some(CancelReason::PowerRestored)
+        );
+        assert!(machine.sequence().is_some(), "kept for the abort path");
     }
 
     #[test]
@@ -1312,11 +1312,14 @@ mod tests {
             machine.tick(Some(&reading("OB", Some(9))), 0, 3),
             vec![Action::ShutdownNode]
         );
-        // Power returns during the retry window: cancel restores workloads.
+        // Power returns during the retry window: the machine defers the cancel
+        // to the runtime's abort path, and stays cancellable.
         let actions = machine.tick(Some(&reading("OL", Some(50))), 0, 4);
-        assert!(actions.contains(&Action::CancelShutdown), "{actions:?}");
-        assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
-        assert_eq!(machine.phase(), Phase::Online);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(
+            machine.take_pending_abort(),
+            Some(CancelReason::PowerRestored)
+        );
     }
 
     #[test]
@@ -1347,13 +1350,14 @@ mod tests {
             machine.tick(Some(&reading("OB", Some(9))), 0, 10),
             vec![Action::ScaleDownApps]
         );
-        // Power returns after app scaling: the cancel restores the apps too.
-        let actions = machine.tick(Some(&reading("OL", Some(50))), 0, 20);
-        assert!(actions.contains(&Action::CancelShutdown), "{actions:?}");
-        assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::AlertShutdownCancelled(_))));
+        // Power returns after app scaling: the cancel reports that apps were
+        // scaled, so the runtime restores them.
+        machine.tick(Some(&reading("OL", Some(50))), 0, 20);
+        assert_eq!(
+            machine.take_pending_abort(),
+            Some(CancelReason::PowerRestored)
+        );
+        assert!(machine.abort(), "the sequence had scaled apps");
     }
 
     #[test]
@@ -1421,22 +1425,18 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_abort_restores_apps_only_when_scale_down_ran() {
-        // During the VM stages nothing was scaled, so abort must not restore
-        // apps (it would start a deliberately-zero app or shrink a scaled one).
+    fn an_explicit_abort_reports_whether_scale_down_ran() {
+        // During the VM stages nothing was scaled.
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 1, 0);
-        let actions = machine.abort(CancelReason::Manual);
-        assert!(actions.contains(&Action::CancelShutdown));
-        assert!(!actions.contains(&Action::RestoreApps), "{actions:?}");
+        assert!(!machine.abort(), "no scale-down ran yet");
         assert!(machine.sequence().is_none());
 
-        // After ScaleDownApps ran, abort restores.
+        // After ScaleDownApps ran, abort reports it.
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 0, 0);
         machine.tick(Some(&reading("OB", Some(9))), 0, 1); // -> ScaleDownApps
-        let actions = machine.abort(CancelReason::Manual);
-        assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
+        assert!(machine.abort(), "scale-down ran");
     }
 
     #[test]
@@ -1449,28 +1449,28 @@ mod tests {
             machine.tick(Some(&reading("OB", Some(9))), 0, 3),
             vec![Action::ShutdownNode]
         );
-        // Power returns during the Talos retry window: cancels + restores.
+        // Power returns during the Talos retry window: the machine records a
+        // pending abort for the runtime's single abort path.
         let actions = machine.tick(Some(&reading("OL", Some(50))), 0, 4);
-        assert!(actions.contains(&Action::CancelShutdown), "{actions:?}");
-        assert!(actions.contains(&Action::RestoreApps), "{actions:?}");
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::AlertShutdownCancelled(_))));
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(
+            machine.take_pending_abort(),
+            Some(CancelReason::PowerRestored)
+        );
     }
 
     #[test]
-    fn disabling_the_client_aborts_a_live_sequence() {
+    fn disabling_the_client_returns_the_disabled_reason() {
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 1, 0);
         let mut disabled = settings(ShutdownTrigger::BatteryPercent);
         disabled.enabled = false;
-        let actions = machine.apply_settings(disabled);
-        // An explicit disable is a stop, not a freeze: the sequence aborts and
-        // the restore path runs (no scale-down happened yet, so no RestoreApps).
+        // The machine reports the reason; the runtime runs the abort/restore.
+        assert_eq!(
+            machine.apply_settings(disabled),
+            Some(CancelReason::Disabled)
+        );
         assert_eq!(machine.phase(), Phase::Disabled);
-        assert!(machine.sequence().is_none());
-        assert!(actions.contains(&Action::CancelShutdown), "{actions:?}");
-        assert!(!actions.contains(&Action::RestoreApps), "{actions:?}");
     }
 
     /// Serve one canned reply then close, for the protocol tests.
@@ -1572,10 +1572,8 @@ mod tests {
         let mut machine = Machine::new(settings(ShutdownTrigger::BatteryPercent));
         machine.tick(Some(&reading("OB", Some(10))), 0, 0);
         assert!(machine.sequence().is_some());
-        let actions = machine.abort(CancelReason::Manual);
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::AlertShutdownCancelled(CancelReason::Manual))));
+        assert!(!machine.abort());
+        assert!(machine.take_pending_abort().is_none());
         // Still on battery below the floor: the next poll must NOT restart the
         // shutdown, or a cancel would buy a single poll.
         let next = machine.tick(Some(&reading("OB", Some(10))), 0, 15);
@@ -1713,6 +1711,163 @@ mod tests {
         assert!(!restarted.has_pending_restore());
         restarted.clear_record_if_restored();
         assert!(restarted.load_record() == ShutdownRecord::default());
+    }
+
+    /// Every abort reason across every starting state must go through the one
+    /// path and behave identically: restore when there is work to undo, disarm
+    /// the trigger, and emit exactly one reason-specific notice.
+    #[test]
+    fn every_abort_reason_routes_through_one_restore_path() {
+        let reasons = [
+            CancelReason::Manual,
+            CancelReason::PowerRestored,
+            CancelReason::Disabled,
+        ];
+        // A live sequence at each stage, plus record-only and nothing-pending.
+        #[derive(Clone, Copy, Debug)]
+        enum Start {
+            Graceful,
+            Force,
+            Scaled,
+            Talos,
+            RecordOnly,
+            Empty,
+        }
+        for reason in reasons {
+            for start in [
+                Start::Graceful,
+                Start::Force,
+                Start::Scaled,
+                Start::Talos,
+                Start::RecordOnly,
+                Start::Empty,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("ups-shutdown.json");
+                let runtime = Runtime::new_with_record_path(
+                    settings(ShutdownTrigger::BatteryPercent),
+                    path.to_str().unwrap(),
+                );
+                let scaled_in_machine = match start {
+                    Start::Graceful => {
+                        runtime.tick(Some(&reading("OB", Some(10))), 2, 0);
+                        false
+                    }
+                    Start::Force => {
+                        runtime.tick(Some(&reading("OB", Some(10))), 2, 0);
+                        runtime.tick(Some(&reading("OB", Some(9))), 2, 120);
+                        false
+                    }
+                    Start::Scaled => {
+                        runtime.tick(Some(&reading("OB", Some(10))), 0, 0);
+                        runtime.tick(Some(&reading("OB", Some(9))), 0, 10);
+                        true
+                    }
+                    Start::Talos => {
+                        runtime.tick(Some(&reading("OB", Some(10))), 0, 0);
+                        runtime.tick(Some(&reading("OB", Some(9))), 0, 10);
+                        runtime.tick(Some(&reading("OB", Some(9))), 0, 20);
+                        runtime.tick(Some(&reading("OB", Some(9))), 0, 30);
+                        true
+                    }
+                    Start::RecordOnly => false,
+                    Start::Empty => false,
+                };
+                if matches!(start, Start::RecordOnly) {
+                    runtime.remember_scaled_apps(vec![ScaledWorkload {
+                        namespace: "ns".into(),
+                        kind: "deployment".into(),
+                        name: "photos".into(),
+                        replicas: 3,
+                    }]);
+                    runtime.persist_record("scale-down-apps");
+                }
+                let pending = !matches!(start, Start::Empty);
+                let actions = runtime.abort_and_restore(reason);
+                if !pending {
+                    assert!(
+                        actions.is_empty(),
+                        "empty start must not notice: {actions:?}"
+                    );
+                    continue;
+                }
+                assert!(
+                    actions.contains(&Action::CancelShutdown),
+                    "{reason:?}/{start:?}: {actions:?}"
+                );
+                assert!(
+                    actions
+                        .iter()
+                        .filter(|a| matches!(a, Action::AlertShutdownCancelled(_)))
+                        .count()
+                        == 1,
+                    "exactly one notice: {actions:?}"
+                );
+                // A live sequence past the VM stages, or any record-only case,
+                // restores apps; a graceful/force stage with no record does not.
+                let expects_restore = scaled_in_machine || matches!(start, Start::RecordOnly);
+                assert_eq!(
+                    actions.contains(&Action::RestoreApps),
+                    expects_restore,
+                    "{reason:?}/{start:?}: {actions:?}"
+                );
+                // Every abort disarms the trigger until `OL`.
+                let next = runtime.tick(Some(&reading("OB", Some(5))), 0, 200);
+                assert!(
+                    !next.contains(&Action::AlertShutdownInitiated),
+                    "{reason:?}/{start:?} re-triggered: {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_restore_persists_only_the_failed_workloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ups-shutdown.json");
+        let runtime = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        // Two apps scaled; one restore succeeds, one fails, so the record is
+        // rewritten to the failed workload only.
+        runtime.remember_scaled_apps(vec![
+            ScaledWorkload {
+                namespace: "ns".into(),
+                kind: "deployment".into(),
+                name: "photos".into(),
+                replicas: 3,
+            },
+            ScaledWorkload {
+                namespace: "ns".into(),
+                kind: "statefulset".into(),
+                name: "db".into(),
+                replicas: 2,
+            },
+        ]);
+        // Simulate a successful restore of photos and a failed restore of db:
+        // the code consumes both, then merges the failure back.
+        let all = runtime.take_scaled_apps();
+        let failed: Vec<_> = all.into_iter().filter(|w| w.name == "db").collect();
+        runtime.merge_scaled_apps(failed);
+        runtime.persist_record("partial-restore");
+
+        // A restart sees only db, so it neither re-seeds photos nor reports the
+        // shutdown as still pending beyond db.
+        let restarted = Runtime::new_with_record_path(
+            settings(ShutdownTrigger::BatteryPercent),
+            path.to_str().unwrap(),
+        );
+        let record = restarted.load_record();
+        assert_eq!(record.scaled_apps.len(), 1);
+        assert_eq!(record.scaled_apps[0].name, "db");
+        assert_eq!(record.scaled_apps[0].replicas, 2);
+
+        // Once that last workload is restored, the file is deleted.
+        restarted.take_scaled_apps();
+        restarted.clear_record_if_restored();
+        assert!(restarted.load_record() == ShutdownRecord::default());
+        assert!(!restarted.shutting_down());
     }
 
     #[test]

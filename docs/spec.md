@@ -3548,7 +3548,11 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   cancel and restore precisely those workloads. Only a positive `OL` (with no
   `OB`) counts as power restored. An admin MUST be able to abort a live sequence (`POST
   /api/system/ups/cancel`, admin + audited) and disabling the client MUST abort
-  it too, so no path leaves a frozen half-shutdown. After an explicit cancel or
+  it too, so no path leaves a frozen half-shutdown. Every abort reason (admin
+  cancel, client disable, power restored) MUST share one abort/restore path that
+  queues the VM restarts and app restore, disarms the policy and emits the
+  reason-specific notice; a partial restore MUST persist only the failed
+  workloads (atomically) and delete the record when nothing remains. After an explicit cancel or
   disable the policy MUST stay disarmed until the UPS reports a positive `OL`
   again; a policy change while still on battery MUST NOT re-arm it, so a cancel
   is not undone on the next poll while the battery is still below the threshold.
@@ -3567,6 +3571,8 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   `a_policy_change_while_on_battery_keeps_the_suppression`,
   `a_cancel_during_graceful_vms_still_restores_a_persisted_record`,
   `a_power_return_with_a_persisted_record_restores_and_clears_after`,
+  `every_abort_reason_routes_through_one_restore_path`,
+  `a_partial_restore_persists_only_the_failed_workloads`,
   `shutting_down_stays_visible_after_a_tick_with_a_persisted_record`,
   `a_merge_never_overwrites_a_recorded_prior_count_with_zero`,
   `an_explicit_abort_restores_apps_only_when_scale_down_ran`,

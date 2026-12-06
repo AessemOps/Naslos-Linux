@@ -418,9 +418,13 @@ async fn restore_apps(state: &Arc<AppState>) {
     }
     state.ups.note_restored_apps(restored);
     // A failed workload goes back into the record so the next cancel retries it
-    // and the record is not silently dropped.
+    // and the record is not silently dropped. Rewrite the record to only the
+    // failed workloads so a restart does not re-seed the ones already restored.
     if !failed.is_empty() {
         state.ups.merge_scaled_apps(failed);
+        state.ups.persist_record("partial-restore");
+    } else {
+        state.ups.clear_record_if_restored();
     }
 }
 
@@ -450,6 +454,9 @@ async fn cancel_shutdown(state: &Arc<AppState>) {
     state.ups.note_restored_vms(restored);
     if !failed.is_empty() {
         state.ups.remember_stopped_vms(failed);
+        state.ups.persist_record("partial-restore");
+    } else {
+        state.ups.clear_record_if_restored();
     }
 }
 

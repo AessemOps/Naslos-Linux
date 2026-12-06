@@ -53,7 +53,9 @@ sidecar and no new privileged pod.
    only a positive `OL` does. A cancel that only restores a persisted record
    from a previous process (for example after comms loss) disarms the policy the
    same way, and the record is deleted only after the restore actually
-   succeeds, so a failed restore is retried.
+   succeeds, so a failed restore is retried. A partial restore rewrites the
+   record to only the workloads that failed, so a restart never re-seeds the
+   ones already restored. Every abort reason goes through one code path.
 
 ## Configuration
 
