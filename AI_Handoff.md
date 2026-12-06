@@ -210,6 +210,10 @@ retrying or using the browser path worked around it. Worth watching.
   probe's invalid `insecureSkipTLSVerify`, and moved the Buddy store to
   `/var/mnt/ssd-storage/naslos-buddy`.
 - **Release notes since 0.3.7:**
+  - `0.7.80` (2026-12-06) — live-drill fix on top of 0.7.79: a failed
+    `/api/datasets` load no longer blanks the whole Backups page, so the
+    fail-closed Receive settings card renders with Save disabled instead of
+    hiding behind a page-level error (found during the 0.7.79 live drill).
   - `0.7.79` (2026-12-06) — **P0 of the 1.0 roadmap.** API-owned node settings
     (FR-BUD-22/23/24, FR-CFG-07; D1): Buddy receive is enabled and its dataset
     chosen from the UI (`GET|PUT /api/system/settings`), the chart always
