@@ -6,7 +6,7 @@ use super::devices::{
     vdev_label, vdev_minimum_disks, whole_disk_path,
 };
 use super::types::{
-    ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand, PoolHealth, PoolIOStats,
+    ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand, PoolHealth, PoolIOStats, PoolScan,
     ZfsDiskHealth,
 };
 use super::{args, ZfsClient, WIPEFS_BIN, ZFS_BIN, ZPOOL_BIN};
@@ -917,9 +917,6 @@ pub fn parse_pool_health_with_groups(name: &str, out: &str) -> PoolHealth {
 /// (to disable "Add Special Vdev" and to offer spare removal).
 fn split_vdev_groups(health: &mut PoolHealth) {
     let mut kept = Vec::with_capacity(health.config.len());
-    // cache/logs/dedup members used to render as children of the pool row;
-    // keep that shape so the page's device list does not lose them.
-    let mut folded: Vec<PoolDevice> = Vec::new();
     for (index, dev) in health.config.drain(..).enumerate() {
         // `config[0]` is always the pool row (the `zpool status` contract), and
         // it keeps its name. Identify it by POSITION, not name: a pool may be
@@ -941,15 +938,25 @@ fn split_vdev_groups(health: &mut PoolHealth) {
             // pool page can show and remove it (FR-STO-15). Its members (a
             // plain disk or a mirror) do not render inside the data tree.
             health.logs.extend(dev.devices.unwrap_or_default());
+        } else if dev.name.eq_ignore_ascii_case("cache") {
+            // Cache (L2ARC) is not a data vdev: losing it loses no data, and it
+            // must never appear in the data tree or be offered as a replace or
+            // mirror target (FR-STO-16).
+            health.caches.extend(dev.devices.unwrap_or_default());
+        } else if dev.name.eq_ignore_ascii_case("dedup") {
+            // Dedup vdevs are likewise not data vdevs (FR-STO-16).
+            health.dedup.extend(dev.devices.unwrap_or_default());
         } else if is_vdev_group(&dev.name) {
-            folded.extend(dev.devices.unwrap_or_default());
+            // A leftover group name (none today beyond the ones above) is
+            // folded into the pool row so nothing silently disappears.
+            if let Some(pool_row) = kept.first_mut() {
+                pool_row
+                    .devices
+                    .get_or_insert_with(Vec::new)
+                    .extend(dev.devices.unwrap_or_default());
+            }
         } else {
             kept.push(dev);
-        }
-    }
-    if let Some(pool_row) = kept.first_mut() {
-        if !folded.is_empty() {
-            pool_row.devices.get_or_insert_with(Vec::new).extend(folded);
         }
     }
     health.config = kept;
@@ -1049,7 +1056,102 @@ fn parse_pool_health_with(name: &str, out: &str, keep_groups: bool) -> PoolHealt
     let mut index = 0;
     health.config = build_device_tree(&entries, &mut index, 0);
     health.expand = parse_expand(out);
+    // The scan line is captured above for display; also parse its progress so
+    // the pool page can show a scrub/resilver percentage (FR-STO-16).
+    health.scan_status = parse_scan(out);
     health
+}
+
+/// Parse the `scan:` block of `zpool status`, including its indented
+/// continuation line for an in-progress scrub or resilver (FR-STO-16).
+///
+/// Returns `None` when the pool printed no scan line, or when the line does
+/// not describe a scrub/resilver (for example `scrub canceled`, which carries
+/// no progress).
+pub fn parse_scan(out: &str) -> Option<PoolScan> {
+    let mut lines = out.lines();
+    let mut block: Vec<&str> = Vec::new();
+    for line in lines.by_ref() {
+        let Some(rest) = line.trim().strip_prefix("scan:") else {
+            continue;
+        };
+        block.push(rest.trim());
+        // An in-progress scan wraps onto indented continuation lines; a
+        // finished scan is a single line.
+        for cont in lines.by_ref() {
+            let trimmed = cont.trim();
+            if trimmed.is_empty() || (!cont.starts_with(' ') && !cont.starts_with('\t')) {
+                break;
+            }
+            block.push(trimmed);
+        }
+        break;
+    }
+    if block.is_empty() {
+        return None;
+    }
+    let joined = block.join(" ");
+    parse_scan_block(&joined)
+}
+
+/// Parse the joined text of one `scan:` block into a [`PoolScan`].
+///
+/// Only a running or finished scrub/resilver is reported. `canceled`,
+/// `paused` and `none requested` describe no usable progress (and a canceled
+/// scrub did not complete), so they return `None` instead of a misleading
+/// "completed" state.
+fn parse_scan_block(text: &str) -> Option<PoolScan> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let first = words.first().copied().unwrap_or("");
+    // A finished resilver (from a replace/attach) prints `resilvered …`, while
+    // an in-progress one prints `resilver in progress …`; normalize both to
+    // `resilver` so the completed case is reported, not dropped.
+    let (function, finished_word) = match first {
+        "resilvered" => ("resilver".to_string(), true),
+        "scrub" | "resilver" => (first.to_string(), false),
+        _ => return None,
+    };
+    let in_progress = text.contains(" in progress");
+    let completed = finished_word || text.contains(" repaired ") || text.contains(" finished ");
+    let canceled = text.contains(" canceled ") || text.contains(" paused ");
+    if canceled || (!in_progress && !completed) {
+        return None;
+    }
+    let state = if in_progress {
+        "in progress"
+    } else {
+        "completed"
+    };
+    let percent = words
+        .iter()
+        .find_map(|w| w.strip_suffix('%'))
+        .filter(|p| p.chars().any(|c| c.is_ascii_digit()))
+        .unwrap_or("")
+        .to_string();
+    let rate = words
+        .iter()
+        .find(|w| w.trim_end_matches(',').ends_with("/s"))
+        .map(|w| w.trim_end_matches(',').to_string())
+        .unwrap_or_default();
+    let remaining = words
+        .iter()
+        .position(|w| *w == "done,")
+        .map(|i| {
+            let rest = &words[i + 1..];
+            let end = rest.iter().position(|w| *w == "to").unwrap_or(rest.len());
+            rest[..end].join(" ")
+        })
+        .unwrap_or_default();
+
+    Some(PoolScan {
+        function,
+        state: state.to_string(),
+        in_progress,
+        percent,
+        rate,
+        remaining,
+        detail: text.to_string(),
+    })
 }
 
 /// Parse the `expand:` block of `zpool status` (OpenZFS RAIDZ expansion).
@@ -1336,5 +1438,69 @@ tank        1.2T   3.4T
         assert_eq!(parse_fragmentation("n/a"), None);
         assert_eq!(parse_fragmentation("150"), None);
         assert_eq!(parse_fragmentation("-1"), None);
+    }
+
+    #[test]
+    fn parse_scan_reads_a_resilver_in_progress_with_its_continuation() {
+        let out = "\
+  pool: tank
+ state: DEGRADED
+  scan: resilver in progress since Sun Jan  4 01:00:00 2026
+        1.20T / 3.40T scanned at 171M/s, 35.20% done, 00:42:00 to go
+config:
+
+\tNAME STATE
+\ttank DEGRADED
+\terror No known data errors
+";
+        let scan = parse_scan(out).expect("scan block");
+        assert_eq!(scan.function, "resilver");
+        assert_eq!(scan.state, "in progress");
+        assert!(scan.in_progress);
+        assert_eq!(scan.percent, "35.20");
+        assert_eq!(scan.rate, "171M/s");
+        assert_eq!(scan.remaining, "00:42:00");
+        assert!(scan.detail.contains("scanned"), "{}", scan.detail);
+    }
+
+    #[test]
+    fn parse_scan_reads_a_finished_scrub() {
+        let out = "  pool: tank\n state: ONLINE\n  scan: scrub repaired 0B in 00:01:23 with 0 errors on Sun Nov 17 02:00:00 2024\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n";
+        let scan = parse_scan(out).expect("scan block");
+        assert_eq!(scan.function, "scrub");
+        assert_eq!(scan.state, "completed");
+        assert!(!scan.in_progress);
+        assert!(scan.percent.is_empty());
+        assert!(scan.rate.is_empty());
+    }
+
+    #[test]
+    fn parse_scan_reads_a_finished_resilver() {
+        // A finished replace/attach resilver prints `resilvered …` (past tense),
+        // not `resilver … finished`; it must read as a completed resilver.
+        let out = "  pool: tank\n state: ONLINE\n  scan: resilvered 1.20T in 00:42:00 with 0 errors on Sun Jan  4 02:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n";
+        let scan = parse_scan(out).expect("scan block");
+        assert_eq!(scan.function, "resilver");
+        assert_eq!(scan.state, "completed");
+        assert!(!scan.in_progress);
+    }
+
+    #[test]
+    fn parse_scan_returns_none_without_a_block() {
+        assert!(parse_scan("  pool: tank\n state: ONLINE\nconfig:\n\n").is_none());
+    }
+
+    #[test]
+    fn parse_scan_does_not_report_canceled_paused_or_none_as_completed() {
+        for out in [
+            // A canceled scrub never finished; it must not read as completed.
+            "  pool: tank\n state: ONLINE\n  scan: scrub canceled on Sun Jan  4 01:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n",
+            // Paused resilver carries no completion.
+            "  pool: tank\n state: DEGRADED\n  scan: resilver paused on Sun Jan  4 01:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank DEGRADED\n",
+            // No scrub has run yet.
+            "  pool: tank\n state: ONLINE\n  scan: none requested\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n",
+        ] {
+            assert!(parse_scan(out).is_none(), "{out}");
+        }
     }
 }

@@ -24,8 +24,8 @@ pub use runner::{
 pub use smart::{DiskHealth, DiskHealthReport, SmartClient, SmartInfo};
 pub use types::{
     BuddyStore, Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice,
-    PoolExpand, PoolHealth, PoolIOStats, SendStreamOptions, SnapshotInfo, SnapshotSchedule,
-    ZfsDiskHealth, Zvol,
+    PoolExpand, PoolHealth, PoolIOStats, PoolScan, SendStreamOptions, SnapshotInfo,
+    SnapshotSchedule, ZfsDiskHealth, Zvol,
 };
 pub use validation::{ZfsError, ZfsResult};
 

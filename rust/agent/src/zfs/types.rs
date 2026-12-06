@@ -184,6 +184,58 @@ pub struct PoolHealth {
     /// none (FR-STO-15).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<PoolDevice>,
+    /// The pool's cache (L2ARC) vdevs, when it has any. They are cache, not
+    /// data: losing them loses no data, and they are never a replace/mirror
+    /// target for the data tree (FR-STO-16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches: Vec<PoolDevice>,
+    /// The pool's `dedup` vdevs, when it has any. Like cache, they are not data
+    /// vdevs and are classified separately (FR-STO-16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedup: Vec<PoolDevice>,
+    /// Parsed `scan:` block: a scrub or resilver, in progress or finished
+    /// (FR-STO-16). Absent when `zpool status` printed no scan line.
+    #[serde(
+        default,
+        rename = "scanStatus",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scan_status: Option<PoolScan>,
+}
+
+/// The `scan:` block of `zpool status`, covering a scrub or a resilver.
+///
+/// In progress (a replace/resilver started by `zpool replace`):
+/// ```text
+///   scan: resilver in progress since Sun Jan  4 01:00:00 2026
+///         1.2T / 3.4T scanned at 171M/s, 35.20% done, 00:42:00 to go
+/// ```
+/// Finished:
+/// ```text
+///   scan: scrub repaired 0B in 00:01:23 with 0 errors on Sun Nov 17 02:00:00 2024
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolScan {
+    /// `scrub` or `resilver`.
+    #[serde(default)]
+    pub function: String,
+    /// `in progress` or `completed`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, rename = "inProgress")]
+    pub in_progress: bool,
+    /// Percentage done without the `%`: `35.20`.
+    #[serde(default)]
+    pub percent: String,
+    /// Scan rate (`171M/s`).
+    #[serde(default)]
+    pub rate: String,
+    /// Estimated time remaining (`00:42:00`).
+    #[serde(default)]
+    pub remaining: String,
+    /// The whole joined block, for display.
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// The `expand:` block of `zpool status` (OpenZFS RAIDZ expansion).

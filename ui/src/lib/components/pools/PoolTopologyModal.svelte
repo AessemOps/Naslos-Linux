@@ -147,16 +147,15 @@
     <div role="alert" class="callout callout-warn">
       The siderolabs/zfs extension ships the ZED binary but starts no ZED
       service. A hot spare is <strong>NOT activated automatically</strong> when a
-      disk fails. After a
-      failure, replace the failed disk by hand with
-      <code class="font-mono text-xs">zpool replace &lt;pool&gt; &lt;failed&gt; &lt;spare&gt;</code>.
+      disk fails. After a failure, use the <strong>Replace disk</strong> action on
+      the failed vdev's row on this page; the spare is not consumed by itself.
     </div>
   {:else if mode === 'log'}
     <div role="alert" class="callout callout-warn">
       A separate log (SLOG/ZIL) absorbs synchronous writes. Losing it costs
       write performance, not data: ZFS falls back to the pool's main vdevs. A
       pool has <strong>only one</strong> logs group, and a mirrored log is
-      replaced with <code class="font-mono text-xs">zpool replace</code>, never
+      replaced with <strong>Replace disk</strong>, never
       removed wholesale.
     </div>
   {:else}
