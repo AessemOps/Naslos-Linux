@@ -210,6 +210,23 @@ retrying or using the browser path worked around it. Worth watching.
   probe's invalid `insecureSkipTLSVerify`, and moved the Buddy store to
   `/var/mnt/ssd-storage/naslos-buddy`.
 - **Release notes since 0.3.7:**
+  - `0.7.78` (2026-12-06) — **P0 of the 1.0 roadmap.** API-owned node settings
+    (FR-BUD-22/23/24, FR-CFG-07; D1): Buddy receive is enabled and its dataset
+    chosen from the UI (`GET|PUT /api/system/settings`), the chart always
+    renders the capability, the settings live in
+    `/var/lib/naslos/node-settings.json`, and the web upgrader seeds that file
+    from the current release before upgrading, so a UI-enabled receiver now
+    survives an upgrade (gotcha #20); disk replacement and per-vdev
+    lifecycle — replace/offline/online/attach/detach with typed pool-name
+    confirmation and live resilver progress (FR-STO-16); capacity, quota,
+    scrub-error and job-failure alerts with editable thresholds and hysteresis
+    (FR-ALT-10..13); locked-dataset share/app preflight that fails closed with a
+    dashboard banner and automatic restore on unlock (FR-ENC-09); self-service
+    account page with password change, per-uid backoff, a 2FA link and an
+    Authelia SMTP notifier derived from the alert channel (FR-IDN-19..23). Doc
+    drift fixed (passphrase keys are implemented, not `[OPEN]`), the Authelia
+    wait-for-LDAP init container is chart-managed, and the 1.0 exit criteria
+    are in the spec VER section.
   - `0.7.77` (2026-12-04) — **Talos v1.14.7** install target (talosctl pin,
     Image Factory installer/ISO and the web-upgrader target; the node is
     upgraded from the UI in this release); the open Dependabot dependency
@@ -757,18 +774,26 @@ sh scripts/audit.sh
     that has been image-refreshed once will fail its next update until the fix
     ships.
 
-20. **The web/installer upgrader can reset node-only values** (found
-    2026-11-22). The UI upgrade to 0.7.0 applied the installer profile, so
-    `buddy.enabled` became `false` and `buddy.receiveHostPath` disappeared while
-    `virt` and networking survived; Playwright caught it as a Buddy 503.
-    Re-running `make install-vm` (values.yaml + values-vm.yaml) restored Buddy
-    at revision 62. The 0.7.6 UI upgrade repeated the pattern and also applied
-    the installer Traefik values; the node lost `naslos` from the watched
-    namespaces (gotcha #21), which only a chart/values fix plus
-    `make install-vm` repairs. After any UI-driven upgrade, compare
-    `helm get values naslos` with `values-vm.yaml` (buddy, virt, nodeCIDR,
-    Traefik namespaces and storage/dataset settings) and re-run `make
-    install-vm` if a node-only value was lost.
+20. **Node toggles belong in the API, not Helm** (0.7.78 onwards; the trigger
+    was found 2026-11-22). The web upgrader rebuilds Helm from only the eight
+    installer keys (`rust/api/src/upgrade/overrides.rs`) with `--reset-values`
+    from the pack's `values-installer.yaml`, so *any* other Helm value is reset
+    by a UI upgrade. The 0.7.0 UI upgrade reset `buddy.enabled` to `false` and
+    dropped `buddy.receiveHostPath` (Playwright caught it as a Buddy 503); 0.7.6
+    repeated it and also applied the installer Traefik values (gotcha #21).
+    Since 0.7.78, settings that must survive an upgrade live in
+    `/var/lib/naslos/node-settings.json` (`GET|PUT /api/system/settings`), not
+    in Helm: the chart always renders the capability and the API enables it at
+    runtime. Buddy receive is the first tenant — on the first upgrade from an
+    older build the upgrader seeds the file from the *current* release's
+    `helm get values` before `helm upgrade`, then ignores Helm. A runtime
+    receive dataset is reached through the fixed RW `/pools` mount (not a new
+    hostPath); the agent validates the dataset and the API enforces the
+    subpath. The mount also carries share group 10000, so treat the API as
+    able to write every share dataset (accepted residual for 1.0;
+    docs/buddy-backup.md). Still compare `helm get values naslos` with
+    `values-vm.yaml` after a UI upgrade for the values that remain Helm-owned
+    (virt, nodeCIDR, Traefik namespaces, storage/dataset settings).
 
 21. **Traefik's CRD provider does not watch the release namespace
     automatically** (found 2026-11-24: `https://naslos.local/` answered a bare
