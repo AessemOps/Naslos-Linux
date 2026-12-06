@@ -494,6 +494,35 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ $apriv }}
     {{- end }}
+{{- if .Values.networkPolicy.upsCIDR }}
+---
+# Network NUT client egress (FR-UPS-05): only the API pod may reach the
+# operator-supplied UPS host, and only on the NUT control port 3493. Empty
+# `upsCIDR` (the default) emits no rule, so the poll cannot connect until the
+# operator opts in. This is chart/operator config, not an installer key; see
+# docs/deployment.md and docs/ups.md.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: naslos-api-ups-egress
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: naslos-api
+    app.kubernetes.io/component: api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: naslos-api
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.upsCIDR | quote }}
+      ports:
+        - protocol: TCP
+          port: 3493
+{{- end }}
 {{- if .Values.networkPolicy.imageEgress }}
 ---
 # App image release checks (FR-APP-27): the API resolves a chart image tag's

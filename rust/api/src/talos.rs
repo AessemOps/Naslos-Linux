@@ -195,6 +195,13 @@ impl TalosClient {
         self.run(&["reboot"]).await.map(|_| ())
     }
 
+    /// Power the node off through the Talos API (FR-UPS-04). Like [`reboot`],
+    /// the request is acknowledged before the node goes down, so the caller
+    /// must tolerate the connection dropping immediately afterwards.
+    pub async fn shutdown(&self) -> Result<(), String> {
+        self.run(&["shutdown"]).await.map(|_| ())
+    }
+
     /// Collect CPU, memory, disk, network and system info, tolerating per-field
     /// failures exactly like the Go `GetSystemMetrics`.
     pub async fn get_system_metrics(&self) -> SystemMetrics {

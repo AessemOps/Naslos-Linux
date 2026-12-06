@@ -52,6 +52,8 @@ pub mod syslog;
 pub mod system;
 pub mod talos;
 pub mod upgrade;
+pub mod ups;
+pub mod ups_runtime;
 pub mod virt;
 pub mod vmd;
 pub mod webhook;

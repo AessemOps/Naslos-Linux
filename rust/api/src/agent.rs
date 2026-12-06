@@ -2182,4 +2182,11 @@ impl Client {
         self.do_json(self.request(reqwest::Method::GET, "/api/v1/system/disk"))
             .await
     }
+
+    /// Flush the host filesystems before a power-off (FR-UPS-04): the agent
+    /// runs `chroot /host sync`. A NUT shutdown must never `zpool export`.
+    pub async fn sync(&self) -> Result<(), AgentError> {
+        self.do_empty(self.mutation_request(reqwest::Method::POST, "/api/v1/system/sync"))
+            .await
+    }
 }

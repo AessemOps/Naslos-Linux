@@ -20,6 +20,15 @@ pub const EVENT_SCRUB_ERROR: &str = "scrub_error";
 /// A local replication or app-lifecycle job failed (FR-ALT-13). Buddy and
 /// cloud backup jobs already emit `backup_failure`.
 pub const EVENT_JOB_FAILURE: &str = "job_failure";
+/// The UPS switched to battery power (FR-UPS-03).
+pub const EVENT_UPS_ON_BATTERY: &str = "ups_on_battery";
+/// The UPS reports a low battery (FR-UPS-03).
+pub const EVENT_UPS_LOW_BATTERY: &str = "ups_low_battery";
+/// The configured shutdown policy fired and the node is powering off
+/// (FR-UPS-04).
+pub const EVENT_UPS_SHUTDOWN: &str = "ups_shutdown";
+/// The NUT server stopped answering during an outage (FR-UPS-03).
+pub const EVENT_UPS_COMMS_LOST: &str = "ups_comms_lost";
 /// The event name used by a channel's manual test action. It is not routable.
 pub const EVENT_TEST: &str = "test";
 
@@ -67,6 +76,10 @@ impl Default for Settings {
                 EVENT_QUOTA.to_string(),
                 EVENT_SCRUB_ERROR.to_string(),
                 EVENT_JOB_FAILURE.to_string(),
+                EVENT_UPS_ON_BATTERY.to_string(),
+                EVENT_UPS_LOW_BATTERY.to_string(),
+                EVENT_UPS_SHUTDOWN.to_string(),
+                EVENT_UPS_COMMS_LOST.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,

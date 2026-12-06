@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-12-04.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2026-12-06.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -35,6 +35,7 @@ It also lists the GitHub Actions used by the CI/release workflows.
 | OpenZFS | via `siderolabs/zfs` extension | CDDL-1.0 | https://github.com/openzfs/zfs |
 | `siderolabs/zfs` system extension | `bootstrap/schematic/naslos.yaml` | MPL-2.0 | https://github.com/siderolabs/extensions |
 | smartmontools (`smartctl`) | 7.5, static build, tarball sha256 `690b83ca331378da9ea0d9d61008c4b22dde391387b9bbad7f29387f2595f76e` | GPL-2.0-or-later | https://www.smartmontools.org/ |
+| Network UPS Tools (NUT) | protocol reference only (no code redistributed) | GPL-2.0-or-later | https://networkupstools.org/ |
 
 ## Base & build container images
 

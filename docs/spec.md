@@ -3476,6 +3476,61 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
   `mcp_mutations_fail_closed_when_audit_is_degraded`; receiver mutations
   refuse with 503 while the audit log is degraded)*
 
+### 3.18 UPS power management (`FR-UPS`)
+
+D2: a **network** NUT client only. The API talks to an existing `upsd` over
+TCP 3493; there is no USB handling and no new privileged pod. See
+[ups.md](ups.md).
+
+- **FR-UPS-01** — The UPS target MUST be API-owned node settings (D1), not Helm
+  installer keys: `GET|PUT /api/system/settings` carries a `ups` section with
+  `enabled`, `host`, `port` (default 3493), `upsName`, the shutdown policy and
+  the graceful VM-stop timeout. Settings MUST be admin-only and audited, MUST
+  survive a web upgrade (they live in the API-owned store, not chart values),
+  and MUST be included in the config export **without any credential**.
+  Credentials MUST be stored only in the `naslos-ups-credentials` Kubernetes
+  Secret, MUST never appear in the settings JSON or the export, and the
+  export's `backupGaps` MUST name them. A schema bump that adds the section
+  MUST migrate an older document on load (UPS disabled by default) and back the
+  original up first. *(`node_settings` tests
+  `a_v1_document_migrates_to_v2_with_a_disabled_ups_section`,
+  `a_v2_document_round_trips_the_ups_section`,
+  `the_ups_export_carries_no_credential_signal`; route test
+  `ups_settings_round_trip_and_the_test_endpoint_needs_a_target`)*
+- **FR-UPS-02** — The API MUST poll the NUT server with a minimal, bounded NUT
+  TCP client (`LIST VAR`, `LOGIN` only when credentials are set), parse the
+  `VAR` lines, and expose a `POST /api/system/ups/test` probe and a
+  secret-free live status for the dashboard card. The client MUST cap the
+  response size and total exchange time. *(tests:
+  `parses_var_lines_and_quoted_values`,
+  `parses_a_whole_list_var_body`,
+  `status_tokens_are_parsed_independently_of_order`)*
+- **FR-UPS-03** — On-battery, low-battery and comms-lost alerts MUST be raised
+  through every enabled channel with transition hysteresis: one alert per
+  outage, re-armed only after utility power returns. *(tests:
+  `battery_percent_threshold_triggers_once_and_alerts_with_hysteresis`,
+  `a_cancel_clears_the_outage_latches_so_a_new_outage_alerts_again`,
+  `comms_lost_alerts_once_per_outage`)*
+- **FR-UPS-04** — When the configured shutdown policy (a battery-percent floor
+  OR a continuous on-battery duration) is reached, the API MUST run a bounded
+  sequence — gracefully stop VMs through vmd, force-stop any survivor after the
+  graceful window, scale app workloads down, flush host writes, then power the
+  node off through Talos — and MUST NEVER run `zpool export`. The sequence MUST
+  be a testable state machine with an injectable clock, and utility power
+  returning before the shutdown point (while the sequence is still in the VM
+  stages) MUST cancel it and restore the VMs it stopped. *(tests:
+  `seconds_on_battery_trigger_uses_elapsed_time`,
+  `power_return_cancels_before_the_shutdown_point`,
+  `bounded_graceful_stop_then_force_then_shutdown`,
+  `all_vms_stopping_early_skips_the_force_stop`,
+  `no_cancel_after_the_app_scale_down_starts`)*
+- **FR-UPS-05** — Network egress to the NUT host MUST be explicit: the chart
+  value `networkPolicy.upsCIDR` (default empty = no egress) MUST render an API
+  egress NetworkPolicy on TCP 3493. It is operator chart config, not an
+  installer key, so a web upgrade that re-renders values without the operator's
+  profile resets it; this limitation MUST be documented. *(test: `helm template`
+  render with `networkPolicy.upsCIDR` set; `helm lint` on both overlays)*
+
 ---
 
 ## 4. API contracts (normative)

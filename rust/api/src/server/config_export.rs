@@ -77,6 +77,7 @@ pub const BACKUP_GAPS: &[&str] = &[
     "cloud, DDNS and domain provider credentials",
     "app values the catalog marks secret",
     "Buddy peer identity and KEK",
+    "UPS NUT server credentials (Kubernetes Secret `naslos-ups-credentials`)",
 ];
 
 /// A share definition without the server-owned `createdAt` timestamp.

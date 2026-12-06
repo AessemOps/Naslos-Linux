@@ -33,7 +33,12 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The only schema version this code writes.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// The fixed Secret the API writes UPS NUT credentials into. The Secret is the
+/// only place a username or password is stored; node settings and the config
+/// export only ever carry the boolean [`UpsSettings::credentials_set`].
+pub const UPS_CREDENTIALS_SECRET: &str = "naslos-ups-credentials";
 
 const DEFAULT_FILE: &str = "/var/lib/naslos/node-settings.json";
 const DEFAULT_POOL_HOST_ROOT: &str = "/var/mnt";
@@ -47,6 +52,10 @@ pub struct NodeSettings {
     pub version: u32,
     #[serde(default)]
     pub buddy: BuddySettings,
+    /// Network NUT client settings (FR-UPS). Secrets are never here: the
+    /// credentials live in the `naslos-ups-credentials` Secret.
+    #[serde(default)]
+    pub ups: UpsSettings,
 }
 
 /// Buddy Backup receive-side settings.
@@ -70,11 +79,147 @@ pub struct BuddySettings {
     pub receive_path: String,
 }
 
-/// The secret-free projection included in the config export (`FR-CFG-07`).
+/// Which condition ends the shutdown-policy window (FR-UPS-03). One of the two
+/// is active at a time: a battery-percent floor, or a wall-clock limit on how
+/// long the node may run on battery.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ShutdownTrigger {
+    /// Shut down when `batteryPercent` drops to the configured floor.
+    #[default]
+    BatteryPercent,
+    /// Shut down after `onBatterySeconds` of continuous on-battery time.
+    SecondsOnBattery,
+}
+
+/// Network NUT client settings (D2: a network client only; no USB and no new
+/// privileged pod). The API polls the NUT server over TCP 3493 and triggers the
+/// shutdown sequence itself.
+///
+/// Credentials never live in this document: the username and password are
+/// written to the [`UPS_CREDENTIALS_SECRET`] Kubernetes Secret, and the JSON
+/// carries only whether they are set. The config export is secret-free for the
+/// same reason (FR-CFG-07).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The NUT server host or IP. Empty disables the poll even when `enabled`.
+    #[serde(default)]
+    pub host: String,
+    /// The NUT server's TCP port (`upsd` default 3493).
+    #[serde(default = "default_ups_port")]
+    pub port: u16,
+    /// The UPS name as `upsd` reports it (`LIST UPS`).
+    #[serde(default)]
+    pub ups_name: String,
+    /// Whether the `naslos-ups-credentials` Secret has a username/password.
+    /// Server-owned: a PUT cannot set it, only the credential write can.
+    #[serde(default)]
+    pub credentials_set: bool,
+    #[serde(default)]
+    pub shutdown_trigger: ShutdownTrigger,
+    /// The battery percentage floor for `BatteryPercent` (1..=99).
+    #[serde(default = "default_battery_percent")]
+    pub battery_percent: u8,
+    /// Continuously-on-battery seconds for `SecondsOnBattery` (>= 30).
+    #[serde(default = "default_on_battery_seconds")]
+    pub on_battery_seconds: u64,
+    /// How long the graceful VM stop may take before it escalates to a forced
+    /// stop (30..=1800). The sequence is the FR-UPS-04 state machine.
+    #[serde(default = "default_vm_timeout")]
+    pub graceful_vm_timeout_seconds: u64,
+}
+
+fn default_ups_port() -> u16 {
+    3493
+}
+fn default_battery_percent() -> u8 {
+    20
+}
+fn default_on_battery_seconds() -> u64 {
+    300
+}
+fn default_vm_timeout() -> u64 {
+    120
+}
+
+impl Default for UpsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: default_ups_port(),
+            ups_name: String::new(),
+            credentials_set: false,
+            shutdown_trigger: ShutdownTrigger::BatteryPercent,
+            battery_percent: default_battery_percent(),
+            on_battery_seconds: default_on_battery_seconds(),
+            graceful_vm_timeout_seconds: default_vm_timeout(),
+        }
+    }
+}
+
+impl UpsSettings {
+    /// Trim and validate a declarative UPS setting. Credentials are not part of
+    /// this document, so this only checks the poll target and the policy
+    /// bounds.
+    pub fn normalize(&mut self) -> Result<(), String> {
+        self.host = self.host.trim().to_string();
+        self.ups_name = self.ups_name.trim().to_string();
+        if self.port == 0 {
+            self.port = default_ups_port();
+        }
+        if self.enabled {
+            if self.host.is_empty() {
+                return Err("a UPS host is required when the UPS client is enabled".to_string());
+            }
+            if self.ups_name.is_empty() {
+                return Err("a UPS name is required when the UPS client is enabled".to_string());
+            }
+            if self.ups_name.contains(char::is_whitespace) {
+                return Err("the UPS name must not contain whitespace".to_string());
+            }
+        }
+        if self.battery_percent == 0 || self.battery_percent >= 100 {
+            return Err("batteryPercent must be between 1 and 99".to_string());
+        }
+        // A too-short on-battery window would shut the node down on a blip.
+        if self.on_battery_seconds < 30 {
+            return Err("onBatterySeconds must be at least 30".to_string());
+        }
+        if !(30..=1800).contains(&self.graceful_vm_timeout_seconds) {
+            return Err("gracefulVmTimeoutSeconds must be between 30 and 1800".to_string());
+        }
+        Ok(())
+    }
+
+    /// Whether the poll loop can run: enabled and a target configured.
+    pub fn poll_ready(&self) -> bool {
+        self.enabled && !self.host.is_empty() && !self.ups_name.is_empty()
+    }
+}
+
+/// The secret-free UPS projection included in the config export (FR-CFG-07).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportUps {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub ups_name: String,
+    pub shutdown_trigger: ShutdownTrigger,
+    pub battery_percent: u8,
+    pub on_battery_seconds: u64,
+    pub graceful_vm_timeout_seconds: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Export {
     pub buddy: ExportBuddy,
+    pub ups: ExportUps,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,6 +235,16 @@ impl NodeSettings {
             buddy: ExportBuddy {
                 receive_enabled: self.buddy.receive_enabled,
                 receive_dataset: self.buddy.receive_dataset.clone(),
+            },
+            ups: ExportUps {
+                enabled: self.ups.enabled,
+                host: self.ups.host.clone(),
+                port: self.ups.port,
+                ups_name: self.ups.ups_name.clone(),
+                shutdown_trigger: self.ups.shutdown_trigger,
+                battery_percent: self.ups.battery_percent,
+                on_battery_seconds: self.ups.on_battery_seconds,
+                graceful_vm_timeout_seconds: self.ups.graceful_vm_timeout_seconds,
             },
         }
     }
@@ -142,6 +297,7 @@ impl Seed {
         NodeSettings {
             version: SCHEMA_VERSION,
             buddy,
+            ups: UpsSettings::default(),
         }
     }
 }
@@ -325,6 +481,42 @@ impl Store {
 
     pub fn buddy(&self) -> BuddySettings {
         self.inner.lock().unwrap().buddy.clone()
+    }
+
+    pub fn ups(&self) -> UpsSettings {
+        self.inner.lock().unwrap().ups.clone()
+    }
+
+    /// Replace the UPS section. The caller supplies the credential flag
+    /// (server-owned) because only the credential write can change the Secret.
+    pub fn update_ups(&self, mut ups: UpsSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        ups.normalize()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.ups = ups;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Record whether the credential Secret currently has a username/password.
+    /// Set by the settings handler after the Secret write, never by a PUT body.
+    pub fn set_ups_credentials_set(&self, set: bool) -> Result<(), String> {
+        self.require_loaded()?;
+        let mut current = self.inner.lock().unwrap();
+        if current.ups.credentials_set == set {
+            return Ok(());
+        }
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.ups.credentials_set = set;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// The current write generation, for compare-and-set writers.
@@ -542,7 +734,11 @@ fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
     let migrated = match version {
         0 if has_buddy => value,
         0 => migrate_v0(value),
-        1 => value,
+        // v2 added the required `ups` section; `#[serde(default)]` fills it
+        // from `UpsSettings::default()`. A v1 document therefore loads as a
+        // valid v2 with the UPS client disabled, and `load` backs the original
+        // up before rewriting it.
+        1 | 2 => value,
         other => return Err(format!("unsupported schema version {other}")),
     };
     let mut settings: NodeSettings =
@@ -926,6 +1122,84 @@ mod tests {
             "an installer-profile upgrade reset a UI-enabled Buddy receive"
         );
         assert_eq!(reloaded.buddy().receive_dataset, "tank/naslos-buddy");
+    }
+
+    #[test]
+    fn a_v1_document_migrates_to_v2_with_a_disabled_ups_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = br#"{"version": 1, "buddy": {"receiveEnabled": true, "receiveDataset": "tank/naslos-buddy", "receiveHostPath": "/var/mnt/tank/naslos-buddy", "receivePath": "/pools/tank/naslos-buddy"}}"#;
+        std::fs::write(&path, original).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        assert!(store.buddy().receive_enabled, "v1 Buddy must survive");
+        // The UPS section is added disabled, never enabled by a migration.
+        let ups = store.ups();
+        assert!(!ups.enabled);
+        assert_eq!(ups.port, 3493);
+        assert_eq!(ups.battery_percent, 20);
+        assert_eq!(ups.on_battery_seconds, 300);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert_eq!(rewritten["ups"]["enabled"], false);
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(backups.len(), 1, "a v1→v2 rewrite must be backed up");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn a_v2_document_round_trips_the_ups_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let mut ups = UpsSettings {
+            enabled: true,
+            host: "ups.lan".into(),
+            port: 3493,
+            ups_name: "nas".into(),
+            credentials_set: true,
+            shutdown_trigger: ShutdownTrigger::SecondsOnBattery,
+            battery_percent: 25,
+            on_battery_seconds: 120,
+            graceful_vm_timeout_seconds: 60,
+        };
+        store.update_ups(ups.clone()).unwrap();
+        let reloaded = open_store(&dir);
+        assert!(reloaded.loaded());
+        let loaded = reloaded.ups();
+        // Credentials are server-owned: they survive as a flag, never a value.
+        assert!(loaded.credentials_set);
+        assert_eq!(loaded.host, "ups.lan");
+        assert_eq!(loaded.shutdown_trigger, ShutdownTrigger::SecondsOnBattery);
+        assert_eq!(loaded.battery_percent, 25);
+
+        // Validation is enforced on the write path.
+        ups.battery_percent = 100;
+        assert!(store.update_ups(ups).is_err());
+    }
+
+    #[test]
+    fn the_ups_export_carries_no_credential_signal() {
+        let store = open_store(&tempfile::tempdir().unwrap());
+        store
+            .update_ups(UpsSettings {
+                enabled: true,
+                host: "ups.lan".into(),
+                ups_name: "nas".into(),
+                credentials_set: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let export = serde_json::to_value(store.get().export()).unwrap();
+        assert_eq!(export["ups"]["host"], "ups.lan");
+        assert!(export["ups"].get("credentialsSet").is_none());
+        assert!(export["ups"].get("username").is_none());
+        assert!(export["ups"].get("password").is_none());
     }
 
     #[test]

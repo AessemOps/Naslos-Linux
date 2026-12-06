@@ -146,6 +146,10 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/system/version", ADMIN),
     route!("GET", "/api/system/settings", ADMIN),
     route!("PUT", "/api/system/settings", ADMIN),
+    route!("POST", "/api/system/ups/test", ADMIN),
+    // The dashboard UPS card is shown to every signed-in user; the status is
+    // secret-free (no host, port or credential) so it is baseline-readable.
+    route!("GET", "/api/system/ups/status", BASELINE),
     route!("GET", "/api/system/config/export", ADMIN),
     route!("POST", "/api/system/config/import", ADMIN),
     route!("GET", "/api/system/updates", ADMIN),

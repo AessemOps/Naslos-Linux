@@ -137,6 +137,9 @@ fn owner_routes() -> Router<Arc<AppState>> {
             get(system_settings::settings_get).put(system_settings::settings_put),
         )
         .route("/api/system/config/export", get(config_export::export))
+        // UPS test-connection and the live status card (FR-UPS-02).
+        .route("/api/system/ups/test", post(system_settings::ups_test))
+        .route("/api/system/ups/status", get(system_settings::ups_status))
         .route(
             "/api/system/config/import",
             post(config_import::import_config),
@@ -950,6 +953,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ups_settings_round_trip_and_the_test_endpoint_needs_a_target() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        let get = || {
+            signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::GET,
+                "/api/system/settings",
+                false,
+            )
+        };
+        let response = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ups"]["enabled"], false);
+        assert_eq!(value["ups"]["port"], 3493);
+        assert_eq!(value["ups"]["credentialsSet"], false);
+        assert!(value["ups"].get("password").is_none());
+
+        // A test with no target is a client error, not a false success (and it
+        // never opens a socket).
+        let test = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::POST,
+            "/api/system/ups/test",
+            false,
+        );
+        let response = app.clone().oneshot(test).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A bad threshold is refused with 400 and the stored setting is kept.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":false,"host":"","port":3493,"upsName":"","batteryPercent":0}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Saving a valid target with the client disabled is always safe.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":true,"host":"ups.lan","port":3493,"upsName":"nas","batteryPercent":25,"onBatterySeconds":120,"gracefulVmTimeoutSeconds":60}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ups"]["host"], "ups.lan");
+        assert_eq!(value["ups"]["batteryPercent"], 25);
+        assert_eq!(state.node_settings.ups().ups_name, "nas");
+
+        // A credential body must arrive as a pair.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":true,"host":"ups.lan","upsName":"nas","username":"monitor"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

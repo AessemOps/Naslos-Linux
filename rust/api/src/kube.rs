@@ -327,6 +327,34 @@ impl Client {
         .map(|_| ())
     }
 
+    /// Scale a labelled workload set to `replicas` (FR-UPS-04 app scale-down).
+    /// Uses `kubectl scale --current-replicas`-free form: every matched object
+    /// is set explicitly, and a missing kind or an empty match is not an error
+    /// (the app may be chart-managed or already gone).
+    pub async fn scale_labeled(
+        &self,
+        namespace: &str,
+        kind: &str,
+        selector: &str,
+        replicas: u32,
+    ) -> Result<(), String> {
+        self.run(
+            &[
+                "scale".into(),
+                kind.into(),
+                "-n".into(),
+                namespace.into(),
+                "-l".into(),
+                selector.into(),
+                "--replicas".into(),
+                replicas.to_string(),
+            ],
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Write a Secret's string data (server-side apply).
     pub async fn write_secret(
         &self,
