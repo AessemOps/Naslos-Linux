@@ -3550,17 +3550,18 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   /api/system/ups/cancel`, admin + audited) and disabling the client MUST abort
   it too, so no path leaves a frozen half-shutdown. Every abort reason (admin
   cancel, client disable, power restored) MUST share one abort/restore path that
-  queues the VM restarts and app restore, disarms the policy and emits the
-  reason-specific notice; a partial restore MUST persist only the failed
-  workloads (atomically) and delete the record when nothing remains. After an explicit cancel or
-  disable the policy MUST stay disarmed until the UPS reports a positive `OL`
-  again; a policy change while still on battery MUST NOT re-arm it, so a cancel
-  is not undone on the next poll while the battery is still below the threshold.
-  A cancel that restores a persisted record from a previous process MUST queue
-  the restore and disarm the policy the same way, and the record MUST be deleted
-  only after the restore succeeds. Only a Manual or Disabled abort disarms the
-  trigger; a power-return abort leaves it armed (the `OL` reading is itself the
-  re-arm), so a renewed outage still shuts the node down. Ordinary outage recovery
+  queues the VM restarts and app restore and emits the reason-specific notice;
+  a partial restore MUST persist only the failed workloads (atomically) and
+  delete the record when nothing remains. Disarming the policy depends on the
+  reason: a **manual cancel or client disable** MUST leave the policy disarmed
+  until the UPS reports a positive `OL` again (a policy change while still on
+  battery MUST NOT re-arm it, so a cancel is not undone on the next poll while
+  the battery is still below the threshold), while a **power-return abort**
+  leaves the policy armed because the `OL` reading that caused it is itself the
+  re-arm, so a renewed outage still shuts the node down. A cancel that restores
+  a persisted record from a previous process follows the same rule for its
+  reason, and the record MUST be deleted only after the restore succeeds.
+  Ordinary outage recovery
   (no shutdown triggered) MUST NOT claim a cancellation. A failed Talos
   power-off MUST be retried with backoff and alerted, not latched. *(tests:
   `seconds_on_battery_trigger_uses_elapsed_time`,
