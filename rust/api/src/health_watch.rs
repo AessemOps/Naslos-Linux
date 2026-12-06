@@ -726,19 +726,32 @@ mod tests {
             ..Default::default()
         };
         assert!(super::scheduled_backup_step(&manual, &previous, 2).is_none());
-        let manual_ok = crate::node_settings::DrSettings {
-            last_result: "ok".to_string(),
-            last_manual: true,
-            ..Default::default()
-        };
-        // A latched state is untouched by a manual success too.
+        // An enabled, successful *manual* run must hit the manual guard and
+        // leave a latch untouched (not the enabled/last-run guard).
         let latched = ConfigBackupFired {
             last_run: Some(run(0)),
             failures: 2,
             latched: true,
         };
+        let manual_ok = crate::node_settings::DrSettings {
+            enabled: true,
+            last_result: "ok".to_string(),
+            last_manual: true,
+            last_run: Some(run(5)),
+            ..Default::default()
+        };
         assert!(super::scheduled_backup_step(&manual_ok, &latched, 2).is_none());
         assert!(latched.latched, "the manual run did not clear the latch");
+        // The same fixture marked scheduled DOES clear the latch, proving the
+        // manual flag (not the enabled/last-run guard) is what made it neutral.
+        let scheduled_ok = crate::node_settings::DrSettings {
+            last_manual: false,
+            ..manual_ok.clone()
+        };
+        let step = super::scheduled_backup_step(&scheduled_ok, &latched, 2)
+            .expect("a scheduled success produces a step");
+        assert!(!step.alert);
+        assert!(!step.next.latched, "a scheduled success re-arms the latch");
 
         // Scheduled fail, manual fail (neutral), scheduled fail: the second
         // scheduled failure crosses the threshold and alerts, because the
