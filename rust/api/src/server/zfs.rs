@@ -3323,19 +3323,34 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_retry_triggers_start_at_most_one_chain() {
-        // N concurrent triggers must claim the slot exactly once; the rest only
-        // mark it dirty (FR-ENC-09).
-        let running = std::sync::atomic::AtomicBool::new(false);
-        let dirty = std::sync::atomic::AtomicBool::new(false);
-        let mut claimed = 0usize;
+        // N triggers fire *concurrently* (join_all over spawned tasks, each
+        // released by a barrier) so the test exercises the compare-and-swap
+        // rather than a sequential check-then-set: exactly one may claim the
+        // slot and the rest only mark it dirty (FR-ENC-09).
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut tasks = Vec::new();
         for _ in 0..16 {
-            if try_start_consumer_retry(&running, &dirty) {
-                claimed += 1;
-            }
+            let running = running.clone();
+            let dirty = dirty.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                // Line every trigger up so they race the CAS together.
+                barrier.wait().await;
+                try_start_consumer_retry(&running, &dirty)
+            }));
         }
-        assert_eq!(claimed, 1, "exactly one trigger owns the retry slot");
-        assert!(running.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(dirty.load(std::sync::atomic::Ordering::SeqCst));
+        let outcomes = futures::future::join_all(tasks).await;
+        let claimed = outcomes
+            .into_iter()
+            .filter(|result| matches!(result, Ok(true)))
+            .count();
+        assert_eq!(claimed, 1, "exactly one concurrent trigger owns the slot");
+        assert!(running.load(Ordering::SeqCst));
+        assert!(dirty.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
