@@ -3288,6 +3288,7 @@ follow-up.
   `dr::tests::unsealing_with_a_different_identity_fails`,
   `dr::tests::targets_are_canonical_and_validated`,
   `dr::tests::empty_targets_are_rejected`,
+  `dr::tests::is_due_only_fires_once_per_slot`,
   `dr::tests::schedule_due_computation_is_strictly_in_the_future`,
   `node_settings::tests::a_v1_document_migrates_to_v2_with_an_empty_dr_section`,
   `node_settings::tests::dr_writes_persist_and_do_not_touch_the_buddy_generation`,

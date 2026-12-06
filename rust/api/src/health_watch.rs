@@ -338,6 +338,9 @@ pub async fn run(state: Arc<AppState>) {
 
 /// One poll. Public for the transition tests.
 pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
+    // Config-backup failure alerting is independent of the agent poll: it reads
+    // the last run recorded by the DR scheduler, so evaluate it first.
+    evaluate_config_backup(state).await;
     let Some(agent) = &state.agent else {
         return;
     };
@@ -393,7 +396,6 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
             evaluate_quotas(state).await;
         }
     }
-    evaluate_config_backup(state).await;
 
     if !disk_health_enabled() {
         unhealthy.retain(|key| !key.starts_with("disk:"));

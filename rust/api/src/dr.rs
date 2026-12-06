@@ -106,6 +106,18 @@ pub fn parse_targets(dr: &DrSettings) -> Result<Vec<Target>, String> {
     Ok(out)
 }
 
+/// Whether a scheduled config backup is due at `now`. With no previous run the
+/// first tick is the catch-up (so enabling the schedule backs up once); after
+/// that the recorded `nextRun` gates the run, exactly once per slot.
+pub fn is_due(dr: &DrSettings, now: DateTime<Utc>) -> bool {
+    match (dr.last_run, dr.next_run) {
+        (None, _) => true,
+        (Some(_), Some(next)) => now >= next,
+        // A persisted run without a next slot (an older document) recomputes.
+        (Some(last), None) => now >= crate::schedule::next_run(dr.cadence, &dr.run_at, last),
+    }
+}
+
 /// Validate a DR settings update before anything is persisted or any Secret is
 /// read. The route runs this first so a rejected request changes nothing.
 pub fn validate_settings(state: &AppState, dr: &DrSettings) -> Result<(), String> {
@@ -659,7 +671,7 @@ fn buddy_sequence_dir() -> String {
 pub async fn run_due(state: &Arc<AppState>, now: DateTime<Utc>) -> BTreeMap<String, String> {
     let mut outcomes = BTreeMap::new();
     let dr = state.node_settings.dr();
-    if !dr.enabled {
+    if !dr.enabled || !is_due(&dr, now) {
         return outcomes;
     }
     let next = crate::schedule::next_run(dr.cadence, &dr.run_at, now);
@@ -859,6 +871,30 @@ mod tests {
     #[test]
     fn empty_targets_are_rejected() {
         assert!(parse_targets(&DrSettings::default()).is_err());
+    }
+
+    #[test]
+    fn is_due_only_fires_once_per_slot() {
+        use crate::schedule::Cadence;
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 1, 5, 10, 15, 0).unwrap();
+        let mut dr = DrSettings {
+            enabled: true,
+            cadence: Cadence::Daily,
+            run_at: "03:30".into(),
+            ..Default::default()
+        };
+        // No previous run: the first tick catches up.
+        assert!(is_due(&dr, now));
+        // A run recorded with its next slot in the future is not due.
+        let next = crate::schedule::next_run(dr.cadence, &dr.run_at, now);
+        dr.last_run = Some(now);
+        dr.next_run = Some(next);
+        assert!(!is_due(&dr, now));
+        assert!(!is_due(&dr, next - chrono::Duration::seconds(1)));
+        // At/after the slot it is due again.
+        assert!(is_due(&dr, next));
+        assert!(is_due(&dr, next + chrono::Duration::seconds(1)));
     }
 
     #[test]
