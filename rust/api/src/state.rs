@@ -98,6 +98,8 @@ pub struct AppState {
     pub syslog: Arc<crate::syslog::Manager>,
     /// Capacity/quota alert policy and its persisted fired state (FR-ALT-10/11/12).
     pub alert_policy: Arc<crate::alert_policy::Store>,
+    /// Hot-spare auto-activation counters and latches (FR-STO-13, D4).
+    pub spare_autoreplace: Arc<crate::spare_autoreplace::Store>,
     /// The day-2 host network change manager (FR-NET).
     pub network: Arc<crate::network::Manager>,
     /// The operator-registered datasets an app may mount (D3/F1).
@@ -106,6 +108,8 @@ pub struct AppState {
     pub node_settings: Arc<crate::node_settings::Store>,
     /// Network NUT client runtime (FR-UPS): the poll/supervisor state.
     pub ups: Arc<crate::ups::Runtime>,
+    /// Scheduled SMART self-tests (FR-DHK-07): per-disk start/result state.
+    pub smart_selftests: Arc<crate::smart_selftest_schedule::Store>,
     /// The buddy receiver manager (S6e). Present on every install; `None` in
     /// the manager means receive is not configured and peers get 503.
     pub buddy: Arc<crate::server::buddy::BuddyManager>,
@@ -319,6 +323,7 @@ impl AppState {
             smtp: Arc::new(crate::smtp::Manager::from_env()),
             syslog: Arc::new(crate::syslog::Manager::from_env()),
             alert_policy: Arc::new(crate::alert_policy::Store::from_env()),
+            spare_autoreplace: Arc::new(crate::spare_autoreplace::Store::from_env()),
             network,
             datasets_registry,
             node_settings: node_settings.clone(),
@@ -333,6 +338,7 @@ impl AppState {
                 runtime.sync_settings(node_settings.ups());
                 runtime
             }),
+            smart_selftests: Arc::new(crate::smart_selftest_schedule::Store::from_env()),
             buddy: build_buddy_receiver(&node_settings),
             buddy_jobs: Arc::new(crate::server::buddy_send::BuddyJobManager::new()),
             buddy_schedules: {
@@ -396,12 +402,14 @@ impl AppState {
             smtp: Arc::new(crate::smtp::Manager::new("")),
             syslog: Arc::new(crate::syslog::Manager::new("")),
             alert_policy: Arc::new(crate::alert_policy::Store::new("")),
+            spare_autoreplace: Arc::new(crate::spare_autoreplace::Store::new("")),
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
             node_settings: Arc::new(crate::node_settings::Store::new("")),
             ups: Arc::new(crate::ups::Runtime::new(
                 crate::node_settings::UpsSettings::default(),
             )),
+            smart_selftests: Arc::new(crate::smart_selftest_schedule::Store::new("")),
             buddy: Arc::new(crate::server::buddy::BuddyManager::new(None)),
             buddy_jobs: Arc::new(crate::server::buddy_send::BuddyJobManager::new()),
             buddy_schedules: Arc::new(crate::server::buddy_schedules::ScheduleStore::new("")),

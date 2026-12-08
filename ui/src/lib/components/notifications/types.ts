@@ -68,6 +68,7 @@ export const eventTypes: EventType[] = [
   { id: 'backup_failure', label: 'Backup Failure' },
   { id: 'backup_success', label: 'Backup Success' },
   { id: 'job_failure', label: 'Job Failure' },
+  { id: 'smart_selftest_failed', label: 'SMART Self-Test Failed' },
   { id: 'ups_on_battery', label: 'UPS On Battery' },
   { id: 'ups_low_battery', label: 'UPS Low Battery' },
   { id: 'ups_shutdown', label: 'UPS Shutdown' },

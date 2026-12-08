@@ -348,16 +348,59 @@ Requirement IDs are stable: never renumber, only deprecate.
   bare node `zpool status` prints), MUST apply the FR-STO-08 disk guards, and
   MUST expose the spares and the `special` vdev as their own fields on the
   pool status model (the data `config` tree stays free of group rows).
-  **No ZED service runs on this node**
-  (the `siderolabs/zfs` extension ships the `zed` binary, but only
-  `ext-zfs-service` — which imports pools — runs, so nothing consumes ZED
-  events), so a spare MUST NOT be advertised as auto-activated: the UI and the API response MUST
-  say the spare is not activated automatically and that a failed disk is
-  replaced manually with `zpool replace`. Auto-failover MUST NOT be claimed
-  without evidence. *(tests: `zfs::topology::tests::spare_members_*`,
+  **No ZED service runs on this node** (the `siderolabs/zfs` extension ships
+  the `zed` binary, but only `ext-zfs-service` — which imports pools — runs, so
+  nothing consumes ZED events). The API MUST therefore substitute for ZED:
+  the health watcher MUST auto-activate a spare **only** when the pool opts in
+  via the user property `naslos:spare-autoreplace=on` on the pool root
+  dataset, and MUST leave a pool without the property (every pool that predates
+  this release) OFF. A pool created by this release MUST default the property
+  ON. Activation MUST run `zpool replace` through the agent and MUST meet all
+  of these guards, failing safe rather than acting:
+  - the FAULTED leaf (or a leaf in `UNAVAIL`/`REMOVED`, treated as faulted)
+    MUST be seen in **two consecutive** watcher passes for the same vdev path
+    before any replacement; a recovered vdev MUST reset the count;
+  - nothing MUST be activated while a resilver or scrub is in progress;
+  - a vdev MUST be activated at most once: a persisted latch (versioned JSON,
+    atomic write, migrate on load, fail closed on a newer schema) MUST record
+    the attempt, and a failed `zpool replace` MUST alert once and MUST NOT be
+    retried on a later pass;
+  - one `AVAIL` spare MUST be chosen deterministically (lowest vdev path) when
+    several are available;
+  - a successful activation and a failed one MUST each send exactly one alert
+    and write one audit entry.
+  The API MUST expose the opt-in as `GET`/`PUT
+  `/api/volumes/zfs/{pool}/spare-autoreplace` (admin; the PUT is audited) and the UI MUST
+  offer a toggle on the pool page. Without an activated spare or opt-in, the UI
+  and the API response MUST still say a failed disk is replaced manually with
+  `zpool replace`; auto-failover MUST NOT be claimed without evidence.
+  *(tests: `zfs::topology::tests::spare_members_*`,
   `zfs::topology::tests::an_in_use_spare_is_detected_across_dev_aliases`,
   `zfs_agent::remove_spare_only_removes_a_real_idle_spare`,
-  `zfs_agent::remove_spare_refuses_an_in_use_spare_by_dev_path`)*
+  `zfs_agent::remove_spare_refuses_an_in_use_spare_by_dev_path`,
+  `zfs_agent::create_pool_enables_spare_autoreplace_by_default`,
+  `zfs_agent::spare_autoreplace_property_reads_absent_and_set`,
+  `spare_autoreplace::tests::a_healthy_pool_reports_no_fault`,
+  `spare_autoreplace::tests::first_pass_waits_for_confirmation`,
+  `spare_autoreplace::tests::second_pass_activates`,
+  `spare_autoreplace::tests::resilver_blocks_activation_and_preserves_counter`,
+  `spare_autoreplace::tests::already_latched_vdev_never_activates_again`,
+  `spare_autoreplace::tests::a_second_pool_does_not_reset_the_first_pools_counter`,
+  `spare_autoreplace::tests::a_latched_leaf_does_not_block_a_second_faulted_vdev`,
+  `spare_autoreplace::tests::attempting_latch_survives_a_crash_before_the_result`,
+  `spare_autoreplace::tests::prune_missing_pools_drops_only_absent_pools`,
+  `spare_autoreplace::tests::spare_pick_is_deterministic`,
+  `spare_autoreplace::tests::property_parsing_defaults_off`,
+  `spare_autoreplace::tests::newer_schema_fails_closed`,
+  `spare_autoreplace::two_passes_activate_once_then_stop`,
+  `spare_autoreplace::an_opted_out_pool_never_activates`,
+  `spare_autoreplace::a_running_scrub_blocks_activation`,
+  `spare_autoreplace::a_failed_replace_is_latched_and_not_retried`,
+  `spare_autoreplace::a_second_pool_does_not_reset_the_first_pools_activation`,
+  `spare_autoreplace::a_transient_optin_error_skips_the_pool_without_activating`,
+  `zfs_pool_topology::spare_autoreplace_put_forwards_to_the_agent`,
+  `zfs_pool_topology::spare_autoreplace_unknown_pool_is_404_not_400`,
+  `http_contract::spare_autoreplace_put_requires_enabled`)*
 - **FR-STO-14** — A pool MAY be given a mirrored **special (metadata) vdev**
   (`zpool add <pool> special mirror <d1> <d2>`). Only a mirror of exactly two
   disks MUST be accepted; a single-disk special vdev MUST be refused. When the
@@ -522,8 +565,29 @@ Requirement IDs are stable: never renumber, only deprecate.
 - **FR-DHK-06** — The agent image MUST bundle a pinned, checksum-verified
   `smartctl`, and the DaemonSet MUST mount the host `/sys` read-only for device
   detection. The agent endpoint MUST require the agent bearer token.
-- **FR-DHK-07** — Disk health MUST be read-only: no SMART self-tests, no
-  enabling SMART, no device writes, and no user-controlled command arguments.
+- **FR-DHK-07** — SMART self-tests MUST be available, scheduled and safe. The
+  agent MUST start a short or long self-test and read the self-test log through
+  dedicated routes; the test kind MUST be a closed enum (`short`/`long`) and the
+  device MUST be validated as an existing whole disk under `/dev`, so no
+  user-controlled command argument ever reaches `smartctl` and no alias,
+  partition or traversal path is accepted. A short test MUST run weekly and a
+  long test monthly per disk by default, with the cadence, an enable switch and
+  the standby/scrub guards editable from the UI and persisted in the API-owned
+  node-settings store (not Helm). The scheduler MUST NOT start a test while any
+  pool runs a scrub or resilver **by default** (the operator MAY disable that
+  guard), MUST NOT overlap a test already in progress on
+  that disk, MUST skip a disk in standby by default (an operator MAY override),
+  and MUST catch up at most once after a restart rather than firing every missed
+  period. The UI MUST show the last short/long result with its time and a
+  running progress indicator, and MUST offer a run-test-now action. A completed
+  failing result MUST alert once (event `smart_selftest_failed`) through the
+  shared alert hysteresis, and a later passing test MUST clear the latch.
+  *(tests: `smart_selftest_schedule::tests::*`,
+  `zfs::smart::tests::parses_ata_self_test_log`,
+  `zfs::smart::tests::ata_progress_comes_from_an_in_progress_table_entry`,
+  `zfs::smart::tests::nvme_idle_is_not_running_and_table_entries_parse`,
+  `zfs::smart::tests::validate_device_refuses_aliases_traversal_and_partitions`,
+  `server::tests::smart_selftest_settings_are_admin_only_validated_and_audited`)*
 
 ### 3.1.2 Dataset encryption at rest (`FR-ENC`)
 
@@ -3644,7 +3708,8 @@ TCP 3493; there is no USB handling and no new privileged pod. See
 | `/api/volumes/zfs/import` | POST | Import existing pool |
 | `/api/volumes/zfs/{pool}` | GET, DELETE | Pool health / destroy |
 | `/api/volumes/zfs/{pool}/raidz/expand` | POST | Attach one disk to a RAIDZ vdev (`?confirm=<disk>` in the body; `409` while a scrub/resilver/expansion runs) (FR-STO-12) |
-| `/api/volumes/zfs/{pool}/spares` | POST, DELETE | Add / remove (`?disk=`) a hot spare (not auto-activated: no ZED service) (FR-STO-13) |
+| `/api/volumes/zfs/{pool}/spares` | POST, DELETE | Add / remove (`?disk=`) a hot spare (FR-STO-13) |
+| `/api/volumes/zfs/{pool}/spare-autoreplace` | GET, PUT | Read / set (`{enabled}`) the per-pool hot-spare auto-activation opt-in (`naslos:spare-autoreplace`); new pools default on, existing pools read off (FR-STO-13) |
 | `/api/volumes/zfs/{pool}/special` | POST | Add a mirrored special vdev (two disks; typed confirm on RAIDZ2/3) (FR-STO-14) |
 | `/api/volumes/zfs/{pool}/log` | POST, DELETE | Add (`{disk}`) / remove (`?disk=`) a separate log (SLOG/ZIL) vdev; one logs group, `409` during a RAIDZ expansion (FR-STO-15) |
 | `/api/volumes/zfs/{pool}/scrub` | POST | Start a scrub now (`202`; `409` when a scrub/resilver is running) (FR-STO-11) |
@@ -3754,10 +3819,10 @@ operator and read-only users receive `403` on owner routes.
 - **DM-3 Pool**: `{ "name", "size", "alloc", "free", "usagePercent", "health" }` — sizes in bytes, parsed from human `zpool list` output.
 - **DM-4 Share**: `{ "name", "path", "protocol": "smb"|"nfs", "description", "readOnly": bool, "browseable": bool, "allowedHosts": [], "validUsers": [], "validGroups": [], "timeMachine": bool, "noRootSquash": bool, "shadowCopies": bool, "audit": bool, "createdAt", "enabled": bool }` — `path` MUST be inside the ZFS base and MUST NOT contain a `.zfs` component; the three list fields MUST be arrays (never `null`, including when read back from disk); `validUsers` entries render bare and `validGroups` entries render as `@group` in `smb.conf` (FR-SHR-07/12); `shadowCopies` and `audit` default to false and are valid only for `smb` (FR-SHR-14/15).
 - **DM-5 SystemMetrics**: see FR-MET-03. CPU also carries `model`, `temperatureC` (nullable), and `perCore[]` (`core`, `usagePercent`, optional `frequencyMhz`). `updatedAt` is RFC 3339; before the first successful collection it is the Go zero time and consumers MUST treat it as "no data yet".
-- **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03).
+- **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" }, "selfTest"?: { "device", "lastShortStarted"?, "lastLongStarted"?, "lastShort"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "lastLong"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "pending"?: { "kind", "startedAt" } } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03); `selfTest` is present only after the scheduler has touched the disk (FR-DHK-07).
 - **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
-- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
+- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).
 - **DM-11 CloudDestination / DestinationInput / Chain**: `Destination = { "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle": bool, "allowInsecureHttp": bool, "enabled": bool, "credentialsManaged": bool, "hasAccessKey": bool, "hasSecretKey": bool, "hasSessionToken": bool, "conditionalCreate": bool, "createdAt", "lastTestAt"?, "lastError"? }`; `DestinationInput` is the editable fields plus write-only `accessKeyId?`, `secretAccessKey?`, `sessionToken?`, `credentialsSecret?` (blank keeps; there is no clear-token flag in WP-1). `Chain = { "chain", "lineage", "kind": "full"|"incremental", "fromSnapshot", "toSnapshot", "fromGuid", "toGuid", "sequence", "createdAt", "chunks", "plainBytes", "raw": bool }` — `chain` is the link id used by restore/verify, `lineage` the full's id; `raw` means a dataset key is required to restore (FR-REP-11/12).
 - **DM-12 CloudJob / CloudSchedule**: `CloudJob = { "id", "kind": "send"|"restore"|"verify", "destination", "source", "dataset"?, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "error"?, "progress": { "chunk", "totalChunks"?, "plainBytes", "uploaded", "skipped", "link"?, "links"? }, "result"?: { "chain", "snapshot", "kind", "plainBytes", "pruned"?, "chunks"?, "missingIndices"?: { [chain]: number[] }, "badIndices"?: { [chain]: number[] } } }`; `CloudSchedule = { "id", "dataset", "destinations": [id], "cadence": "hourly"|"daily"|"weekly", "runAt"?, "keepLineages", "enabled", "lastRun"?, "lastResult"?, "lastError"?, "nextRun"?, "destinationResults"?: { [id]: "ok"|"failed: <category>" } }`. One running job per `(destination, source)`; restore also holds its target dataset (FR-REP-11/13).
@@ -3804,7 +3869,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `replication.spec.ts` — replication page | FR-REP-10 (identical pair refused in the browser, nested pairs and the retention bound refused by the API, a job to a terminal result, the history row, and the encrypted-source free-path/raw hint with a mocked API; throwaway datasets only) |
 | `zvols.spec.ts` — block volumes on the pool page | FR-ZVOL-04 (create → resize → typed-confirm destroy, API validation refusals; a throwaway zvol only) |
 | Per-user/per-group quotas (no live spec yet) | FR-QUO-01…04 covered by the Rust agent/API tests listed in §3.1.6; FR-QUO-05 has no Playwright row yet (`[OPEN]`; the live drill would set and clear a quota for a throwaway directory identity only) |
-| `disk-health.spec.ts` — per-disk inventory | FR-DHK-02/03/04 (API/UI shape, SMART-unavailable path) |
+| `disk-health.spec.ts` — per-disk inventory | FR-DHK-02/03/04/07 (API/UI shape, SMART-unavailable path, run-now actions, self-test settings validation) |
 | `dashboard.spec.ts` — auto-refresh | FR-MET-08 (5 s re-render without reload) |
 | `dashboard.spec.ts` — CPU detail | FR-MET-11/12 (model, load averages, one bar per core, unavailable-temperature note) |
 | `TestAddressesByLink`, `TestAddressesByLinkPrefersIPv4OverIPv6` | FR-MET-10 (routable IPv4 over IPv6, no loopback/link-local, no address for an unnamed link) |

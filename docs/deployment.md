@@ -695,19 +695,19 @@ printf 'NASLOS_ADMIN_USER=admin\nNASLOS_ADMIN_PASSWORD=%s\nNASLOS_TOTP_SECRET=%s
   '<password>' '<base32 secret>' > .env.playwright.local
 chmod 600 .env.playwright.local
 
-PLAYWRIGHT_BASE_URL=https://naslos.local \
-NASLOS_RECEIVER_URL=http://naslos-api.naslos.svc.cluster.local:8080 \
-  npx playwright test
+PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 ```
 
 - `NASLOS_TOTP_SECRET` is the base32 secret behind the enrolment QR; without it
   the suite cannot authenticate. `NASLOS_TOTP_CODE` works for a single run only.
   Authelia refuses a code it has already accepted, so a second run inside the
   same 30 s window waits for the next one and retries.
-- `NASLOS_RECEIVER_URL` matters for the two self-send tests: a page-driven send
-  targets the browser origin, and the API pod cannot resolve `naslos.local`
-  (mDNS is not in cluster DNS), so point it at the in-cluster API. On a network
-  with a real DNS record for the appliance it can be omitted.
+- The two self-send tests target the in-cluster API
+  (`http://naslos-api.naslos.svc.cluster.local:8080`) by default, because the
+  API pod cannot resolve `naslos.local` (mDNS is not in cluster DNS).
+  `NASLOS_RECEIVER_URL` overrides it; `NASLOS_RECEIVER_URL=origin` targets the
+  browser origin instead, for a network with a real DNS record for the
+  appliance.
 - The suite **mutates the live instance**: it creates and deletes users, groups,
   shares and datasets, writes and removes buddy schedules, and performs real
   self-sends. Run it on a maintenance window, not on a system you cannot afford

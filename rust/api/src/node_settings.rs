@@ -33,7 +33,11 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The only schema version this code writes.
-pub const SCHEMA_VERSION: u32 = 2;
+///
+/// v2 added the SMART self-test section (FR-DHK-07) and v3 added the UPS NUT
+/// client section (FR-UPS); both are defaulted, so an older document loads and
+/// is backed up before the rewrite.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The fixed Secret the API writes UPS NUT credentials into. The Secret is the
 /// only place a username or password is stored; node settings and the config
@@ -56,6 +60,80 @@ pub struct NodeSettings {
     /// credentials live in the `naslos-ups-credentials` Secret.
     #[serde(default)]
     pub ups: UpsSettings,
+    /// Scheduled SMART self-tests (FR-DHK-07), additive in schema v2.
+    #[serde(default, rename = "smartSelfTests")]
+    pub smart_selftests: SmartSelfTestSettings,
+}
+
+/// Scheduled SMART self-test settings (schema v2).
+///
+/// `short` runs weekly and `long` monthly by default, both editable from the
+/// UI. `run_at` is the UTC `HH:MM` both cadences anchor to (a short test does
+/// not start while a long one is due today). `skip_standby` leaves a parked
+/// disk asleep rather than spinning it up for a test.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartSelfTestSettings {
+    /// Master switch for the scheduler. Run-test-now is independent of it.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Weekly short-test day and time (`Mon 02:00`, UTC).
+    #[serde(default = "default_short_run_at")]
+    pub short_run_at: String,
+    /// Monthly long-test day-of-month and time (`1 03:00`, UTC).
+    #[serde(default = "default_long_run_at")]
+    pub long_run_at: String,
+    /// Skip a disk that is in standby instead of waking it (FR-DHK-07).
+    #[serde(default = "default_true")]
+    pub skip_standby: bool,
+    /// Do not start a self-test while any pool runs a scrub or resilver.
+    #[serde(default = "default_true")]
+    pub skip_during_scrub: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_short_run_at() -> String {
+    "Sun 02:00".to_string()
+}
+
+fn default_long_run_at() -> String {
+    "1 03:00".to_string()
+}
+
+impl Default for SmartSelfTestSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            short_run_at: default_short_run_at(),
+            long_run_at: default_long_run_at(),
+            skip_standby: true,
+            skip_during_scrub: true,
+        }
+    }
+}
+
+impl SmartSelfTestSettings {
+    /// Normalize and validate a save. The `runAt` values must parse; a bad
+    /// value is refused rather than silently replaced.
+    pub fn normalize(&self) -> Result<Self, String> {
+        let mut next = self.clone();
+        next.short_run_at = next
+            .short_run_at
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        next.long_run_at = next
+            .long_run_at
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        crate::smart_selftest_schedule::parse_weekly(&next.short_run_at)?;
+        crate::smart_selftest_schedule::parse_monthly(&next.long_run_at)?;
+        Ok(next)
+    }
 }
 
 /// Buddy Backup receive-side settings.
@@ -257,6 +335,8 @@ pub struct ExportUps {
 pub struct Export {
     pub buddy: ExportBuddy,
     pub ups: ExportUps,
+    #[serde(default, rename = "smartSelfTests")]
+    pub smart_selftests: ExportSmartSelfTests,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -264,6 +344,16 @@ pub struct Export {
 pub struct ExportBuddy {
     pub receive_enabled: bool,
     pub receive_dataset: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSmartSelfTests {
+    pub enabled: bool,
+    pub short_run_at: String,
+    pub long_run_at: String,
+    pub skip_standby: bool,
+    pub skip_during_scrub: bool,
 }
 
 impl NodeSettings {
@@ -282,6 +372,13 @@ impl NodeSettings {
                 battery_percent: self.ups.battery_percent,
                 on_battery_seconds: self.ups.on_battery_seconds,
                 graceful_vm_timeout_seconds: self.ups.graceful_vm_timeout_seconds,
+            },
+            smart_selftests: ExportSmartSelfTests {
+                enabled: self.smart_selftests.enabled,
+                short_run_at: self.smart_selftests.short_run_at.clone(),
+                long_run_at: self.smart_selftests.long_run_at.clone(),
+                skip_standby: self.smart_selftests.skip_standby,
+                skip_during_scrub: self.smart_selftests.skip_during_scrub,
             },
         }
     }
@@ -335,6 +432,7 @@ impl Seed {
             version: SCHEMA_VERSION,
             buddy,
             ups: UpsSettings::default(),
+            smart_selftests: SmartSelfTestSettings::default(),
         }
     }
 }
@@ -621,6 +719,27 @@ impl Store {
         Ok(())
     }
 
+    pub fn smart_selftests(&self) -> SmartSelfTestSettings {
+        self.inner.lock().unwrap().smart_selftests.clone()
+    }
+
+    /// Replace the SMART self-test section. Validation runs before anything is
+    /// written, so a bad `runAt` never reaches the file. This deliberately does
+    /// NOT bump `generation`: that counter is Buddy's compare-and-set token, and
+    /// changing it would abort the startup Buddy reconcile (`reconcile_startup`)
+    /// for an unrelated schedule save.
+    pub fn update_smart_selftests(&self, settings: SmartSelfTestSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let settings = settings.normalize()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.smart_selftests = settings;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
     fn load(&self) -> Result<(), String> {
         self.loaded.store(false, Ordering::SeqCst);
         *self.load_error.lock().unwrap() = None;
@@ -794,15 +913,22 @@ fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
     let migrated = match version {
         0 if has_buddy => value,
         0 => migrate_v0(value),
-        // v2 added the required `ups` section; `#[serde(default)]` fills it
-        // from `UpsSettings::default()`. A v1 document therefore loads as a
-        // valid v2 with the UPS client disabled, and `load` backs the original
-        // up before rewriting it.
-        1 | 2 => value,
+        // Each newer section is defaulted, so an older document loads as the
+        // current version: v1 is v2 minus the SMART self-tests, and v2 is v3
+        // minus the UPS client. `load` backs the original up before rewriting
+        // it, and a future version (`N+1`) is still refused.
+        1..=3 => value,
         other => return Err(format!("unsupported schema version {other}")),
     };
     let mut settings: NodeSettings =
         serde_json::from_value(migrated).map_err(|e| format!("invalid document: {e}"))?;
+    // A section that arrived from a v1 (or hand-repaired) document is filled
+    // with the current defaults; a bad stored `runAt` is normalized when it
+    // parses and otherwise left for the scheduler to refuse, rather than
+    // failing the whole load.
+    if let Ok(normalized) = settings.smart_selftests.normalize() {
+        settings.smart_selftests = normalized;
+    }
     settings.version = SCHEMA_VERSION;
     Ok(settings)
 }
@@ -923,6 +1049,67 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
             .count();
         assert_eq!(backups, 1, "a migrated document must be copied aside");
+    }
+
+    #[test]
+    fn a_v1_document_gains_the_smart_selftest_section_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        // A v1 document (no smartSelfTests) must load with the defaults and be
+        // migrated to v2 with a backup.
+        std::fs::write(
+            &path,
+            br#"{"version": 1, "buddy": {"receiveEnabled": false, "receiveDataset": "", "receiveHostPath": "", "receivePath": ""}}"#,
+        )
+        .unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        let smart = store.smart_selftests();
+        assert!(smart.enabled);
+        assert!(smart.skip_standby);
+        assert_eq!(smart.short_run_at, "Sun 02:00");
+        assert_eq!(smart.long_run_at, "1 03:00");
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert_eq!(rewritten["smartSelfTests"]["shortRunAt"], "Sun 02:00");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 1, "a migrated v1 document must be copied aside");
+    }
+
+    #[test]
+    fn updating_smart_selftests_refuses_a_bad_run_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.smart_selftests();
+        let bad = SmartSelfTestSettings {
+            short_run_at: "Funday 02:00".into(),
+            ..before.clone()
+        };
+        assert!(store.update_smart_selftests(bad).is_err());
+        assert_eq!(
+            store.smart_selftests(),
+            before,
+            "a refused save changes nothing"
+        );
+
+        let good = SmartSelfTestSettings {
+            enabled: false,
+            short_run_at: "Mon 04:30".into(),
+            long_run_at: "15 05:00".into(),
+            skip_standby: false,
+            skip_during_scrub: false,
+        };
+        store.update_smart_selftests(good.clone()).unwrap();
+        assert_eq!(store.smart_selftests(), good);
+        // The exported projection carries the same values.
+        let export = store.get().export();
+        assert_eq!(export.smart_selftests.short_run_at, "Mon 04:30");
+        assert!(!export.smart_selftests.skip_standby);
     }
 
     #[test]
@@ -1091,6 +1278,28 @@ mod tests {
     }
 
     #[test]
+    fn a_smart_selftest_save_does_not_bump_the_buddy_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.generation();
+        store
+            .update_smart_selftests(SmartSelfTestSettings {
+                enabled: false,
+                short_run_at: "Mon 04:30".into(),
+                long_run_at: "15 05:00".into(),
+                skip_standby: false,
+                skip_during_scrub: true,
+            })
+            .unwrap();
+        assert_eq!(
+            store.generation(),
+            before,
+            "a SMART save must not invalidate the Buddy reconcile token"
+        );
+        assert_eq!(store.smart_selftests().short_run_at, "Mon 04:30");
+    }
+
+    #[test]
     fn a_stale_generation_cannot_re_enable_after_a_disable() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(&dir);
@@ -1185,7 +1394,29 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_document_migrates_to_v2_with_a_disabled_ups_section() {
+    fn a_v2_smart_document_migrates_to_v3_with_a_disabled_ups_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        // A #339 document: v2 with the SMART loop present, no UPS section.
+        let original = br#"{"version": 2, "buddy": {"receiveEnabled": true, "receiveDataset": "tank/naslos-buddy", "receiveHostPath": "/var/mnt/tank/naslos-buddy", "receivePath": "/pools/tank/naslos-buddy"}, "smartSelfTests": {"enabled": false, "shortRunAt": "Mon 04:00", "longRunAt": "2 05:00", "skipStandby": false, "skipDuringScrub": true}}"#;
+        std::fs::write(&path, original).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        // Both existing sections survive.
+        assert!(store.buddy().receive_enabled);
+        assert!(!store.get().smart_selftests.enabled);
+        assert_eq!(store.get().smart_selftests.short_run_at, "Mon 04:00");
+        // UPS is added disabled.
+        assert!(!store.ups().enabled);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert_eq!(rewritten["ups"]["enabled"], false);
+        assert_eq!(rewritten["smartSelfTests"]["shortRunAt"], "Mon 04:00");
+    }
+
+    #[test]
+    fn a_v1_document_migrates_to_v3_with_disabled_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node-settings.json");
         let original = br#"{"version": 1, "buddy": {"receiveEnabled": true, "receiveDataset": "tank/naslos-buddy", "receiveHostPath": "/var/mnt/tank/naslos-buddy", "receivePath": "/pools/tank/naslos-buddy"}}"#;
@@ -1199,17 +1430,20 @@ mod tests {
         assert_eq!(ups.port, 3493);
         assert_eq!(ups.battery_percent, 20);
         assert_eq!(ups.on_battery_seconds, 300);
+        // The SMART self-test section (v2) is also defaulted on.
+        assert!(store.get().smart_selftests.enabled);
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(rewritten["version"], SCHEMA_VERSION);
         assert_eq!(rewritten["ups"]["enabled"], false);
+        assert_eq!(rewritten["smartSelfTests"]["enabled"], true);
         let backups: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
             .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
             .map(|entry| entry.path())
             .collect();
-        assert_eq!(backups.len(), 1, "a v1→v2 rewrite must be backed up");
+        assert_eq!(backups.len(), 1, "a v1→v3 rewrite must be backed up");
         assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
     }
 

@@ -7,6 +7,10 @@
 //! for UPS the operator picks a network target and the API tests it. UPS
 //! credentials are write-only and land in the `naslos-ups-credentials` Secret,
 //! never in the settings JSON and never in the config export.
+//!
+//! The SMART self-test section (FR-DHK-07) is flat: `enabled`, the weekly and
+//! monthly `runAt` values, and the standby/scrub guards. It is validated here
+//! (a bad `runAt` is a 400) and written through the node-settings store.
 
 use axum::body::Body;
 use axum::extract::State;
@@ -16,6 +20,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::json;
+use crate::node_settings::SmartSelfTestSettings;
 use crate::state::AppState;
 
 /// The settings response. Paths are server-resolved and included for display;
@@ -23,6 +28,8 @@ use crate::state::AppState;
 fn settings_document(state: &AppState) -> serde_json::Value {
     let buddy = state.node_settings.buddy();
     let ups = state.node_settings.ups();
+    let smart = state.node_settings.smart_selftests();
+    let disks = state.smart_selftests.list();
     let status = state.ups.status();
     // F1: the seeded 0.7.79 receive path sits under a share, so the receiver is
     // refused and stays 503. Surface the reason so the UI can explain it and
@@ -51,6 +58,14 @@ fn settings_document(state: &AppState) -> serde_json::Value {
             "onBatterySeconds": ups.on_battery_seconds,
             "gracefulVmTimeoutSeconds": ups.graceful_vm_timeout_seconds,
             "status": status.view(),
+        },
+        "smartSelfTests": {
+            "enabled": smart.enabled,
+            "shortRunAt": smart.short_run_at,
+            "longRunAt": smart.long_run_at,
+            "skipStandby": smart.skip_standby,
+            "skipDuringScrub": smart.skip_during_scrub,
+            "disks": disks,
         }
     })
 }
@@ -69,10 +84,14 @@ pub async fn settings_get(State(state): State<Arc<AppState>>) -> Response {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateRequest {
+    // A partial update: each section is optional, so a body can carry Buddy,
+    // UPS and SMART together or any subset; an absent section is untouched.
     #[serde(default)]
     buddy: Option<BuddyUpdate>,
     #[serde(default)]
     ups: Option<UpsUpdate>,
+    #[serde(default, rename = "smartSelfTests")]
+    smart_selftests: Option<SmartSelfTestUpdate>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +101,22 @@ struct BuddyUpdate {
     receive_enabled: bool,
     #[serde(default)]
     receive_dataset: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SmartSelfTestUpdate {
+    enabled: bool,
+    short_run_at: String,
+    long_run_at: String,
+    #[serde(default = "default_skip_guard")]
+    skip_standby: bool,
+    #[serde(default = "default_skip_guard")]
+    skip_during_scrub: bool,
+}
+
+fn default_skip_guard() -> bool {
+    true
 }
 
 /// The declarative UPS fields. Credentials are a separate, write-only body so
@@ -138,12 +173,30 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
         Ok(request) => request,
         Err(response) => return response,
     };
-    if request.buddy.is_none() && request.ups.is_none() {
+    if request.buddy.is_none() && request.ups.is_none() && request.smart_selftests.is_none() {
         return json(
             StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": "expected a buddy or ups section" }),
+            serde_json::json!({ "error": "expected a buddy, ups or smartSelfTests section" }),
         );
     }
+    // Validate/normalize every section BEFORE persisting any, so a 400 on one
+    // section leaves the others unchanged (a bad `runAt` never reaches Buddy).
+    let smart = match request.smart_selftests {
+        Some(smart) => {
+            let settings = SmartSelfTestSettings {
+                enabled: smart.enabled,
+                short_run_at: smart.short_run_at,
+                long_run_at: smart.long_run_at,
+                skip_standby: smart.skip_standby,
+                skip_during_scrub: smart.skip_during_scrub,
+            };
+            match settings.normalize() {
+                Ok(settings) => Some(settings),
+                Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+            }
+        }
+        None => None,
+    };
     // Validate every supplied section before applying any of them, so a
     // combined body that fails validation changes nothing (not just the UPS
     // part). Buddy's own dataset validation needs the agent, so it still runs
@@ -180,6 +233,11 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
     if let Some(prepared) = prepared_ups {
         if let Err(response) = apply_ups(&state, prepared).await {
             return response;
+        }
+    }
+    if let Some(settings) = smart {
+        if let Err(e) = state.node_settings.update_smart_selftests(settings) {
+            return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e }));
         }
     }
     json(StatusCode::OK, settings_document(&state))
@@ -543,5 +601,7 @@ mod tests {
         let text = document.to_string();
         assert!(!text.contains("password"), "{text}");
         assert!(!text.contains("username"), "{text}");
+        // Both master's SMART section and this branch's UPS section survive.
+        assert_eq!(document["smartSelfTests"]["enabled"], true);
     }
 }

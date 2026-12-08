@@ -24,7 +24,7 @@ another.
 | `authToken` | — | **Write-only.** Omitted on save keeps the stored token; `""` clears it; any other value replaces it |
 | `email` | — | **Write-only.** `X-Email` header (server-side email sending) |
 | `allowInsecureHttp` | `false` | Explicit acknowledgement for a bearer token over plaintext `http`; audited as `notifications` / `insecure_http_acknowledged` |
-| `enabledEvents` | `[zfs_health, disk_failure, capacity, quota, scrub_error, job_failure]` | Which event types fire |
+| `enabledEvents` | `[zfs_health, disk_failure, capacity, quota, scrub_error, job_failure, smart_selftest_failed]` | Which event types fire |
 | `minSeverity` | `warning` | Only send at/above this severity |
 
 `GET /api/notifications` returns only `category: "ntfy"`, the presence flags
@@ -48,6 +48,7 @@ offers exactly these, and the API only emits these.
 | `backup_success` | Buddy or cloud backup run completed (cloud sends carry the `cloud` tag) |
 | `backup_failure` | Buddy or cloud backup run failed (cloud sends carry the `cloud` tag) |
 | `job_failure` | A local replication, scheduled snapshot/scrub or app install/upgrade/uninstall job failed (FR-ALT-13). Buddy and cloud failures use `backup_failure` instead |
+| `smart_selftest_failed` | A scheduled or run-now SMART self-test completed with a failure (FR-DHK-07). Alerts once per distinct failed result; a later passing test clears the latch |
 | `audit` | The append-only audit log entered the degraded state; mutating API requests are refused until an operator repairs it. Also sent directly to ntfy as critical |
 | `ups_on_battery` | The UPS lost utility power. Also used for an ordinary recovery notice at `info` |
 | `ups_low_battery` | The UPS reports a low battery during an outage |
@@ -65,11 +66,12 @@ in `notifications::INTRODUCED_EVENTS` that the record does not already list is
 appended once and recorded, then the file is rewritten. Because the id stays
 recorded, an operator who later removes it is never re-subscribed: the opt-out
 sticks. Adding a new default-on event is one entry in `INTRODUCED_EVENTS`; no
-per-channel change is needed (`feature/smart-selftests` adds
-`smart_selftest_failed` the same way).
+per-channel change is needed. This covers both `smart_selftest_failed` (#339)
+and the six `ups_*` events.
 
 The new default `enabledEvents` also includes `capacity`, `quota`,
-`scrub_error`, `job_failure` and the six `ups_*` events.
+`scrub_error`, `job_failure`, `smart_selftest_failed` and the six `ups_*`
+events.
 
 ## Capacity and quota alerts
 

@@ -727,3 +727,29 @@ async fn a_raw_receive_unlock_key_is_validated_before_any_stream() {
     }
     assert!(argv.lock().unwrap().is_empty(), "no zfs command may run");
 }
+
+#[tokio::test]
+async fn spare_autoreplace_put_requires_enabled() {
+    // A body without `enabled` (or a mistyped key) must be a 400, not a silent
+    // `zfs set …=off`.
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[]));
+    let calls = runner.calls();
+    let zfs = ZfsClient::new(runner, host.root.clone());
+    let server = server_with(Some(zfs), None, TOKEN);
+
+    let (status, _body) = send(
+        &server,
+        put_json("/api/v1/pools/tank/spare-autoreplace", "{}"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an empty body must be refused"
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "a refused request must not run zfs set"
+    );
+}

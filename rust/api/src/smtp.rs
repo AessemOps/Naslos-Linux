@@ -93,6 +93,7 @@ impl Default for Settings {
                 crate::notifications::EVENT_QUOTA.to_string(),
                 crate::notifications::EVENT_SCRUB_ERROR.to_string(),
                 crate::notifications::EVENT_JOB_FAILURE.to_string(),
+                crate::notifications::EVENT_SMART_SELFTEST_FAILED.to_string(),
                 crate::notifications::EVENT_UPS_ON_BATTERY.to_string(),
                 crate::notifications::EVENT_UPS_LOW_BATTERY.to_string(),
                 crate::notifications::EVENT_UPS_SHUTDOWN.to_string(),

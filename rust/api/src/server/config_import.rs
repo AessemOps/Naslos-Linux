@@ -222,6 +222,8 @@ pub struct NodeSettingsRecord {
     /// as a skip like Buddy.
     #[serde(default)]
     pub ups: Option<UpsRecord>,
+    #[serde(default, rename = "smartSelfTests")]
+    pub smart_selftests: Option<NodeSettingsSmartSelfTestRecord>,
 }
 
 /// The secret-free UPS projection an export carries. It never holds a
@@ -255,6 +257,21 @@ pub struct NodeSettingsBuddyRecord {
     pub receive_enabled: bool,
     #[serde(default)]
     pub receive_dataset: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsSmartSelfTestRecord {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub short_run_at: String,
+    #[serde(default)]
+    pub long_run_at: String,
+    #[serde(default)]
+    pub skip_standby: bool,
+    #[serde(default)]
+    pub skip_during_scrub: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1777,6 +1794,23 @@ fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Vec<SkipRe
             skips.push(SkipReport {
                 entry: "ups".to_string(),
                 reason: "UPS settings are API-owned and the credentials are never in an export; apply them with PUT /api/system/settings (including the Secret) after the import"
+                    .to_string(),
+            });
+        }
+    }
+    // The SMART self-test section is API-owned too; report it as skipped rather
+    // than silently applying it. Every field is compared, including the guards.
+    if let Some(smart) = record.smart_selftests.as_ref() {
+        let current = state.node_settings.smart_selftests();
+        let differs = smart.enabled != current.enabled
+            || smart.short_run_at != current.short_run_at
+            || smart.long_run_at != current.long_run_at
+            || smart.skip_standby != current.skip_standby
+            || smart.skip_during_scrub != current.skip_during_scrub;
+        if differs {
+            skips.push(SkipReport {
+                entry: "smartSelfTests".to_string(),
+                reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import"
                     .to_string(),
             });
         }

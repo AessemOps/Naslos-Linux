@@ -295,6 +295,13 @@ pub struct PoolHealth {
     pub scan_status: Option<PoolScan>,
 }
 
+/// The pool's `naslos:spare-autoreplace` opt-in (FR-STO-13).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PoolAutoReplace {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 /// The `scan:` block of `zpool status` (mirrors the agent's `PoolScan`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolScan {
@@ -424,6 +431,73 @@ pub struct DiskHealthReport {
     pub error: String,
     #[serde(default)]
     pub disks: Vec<DiskHealth>,
+}
+
+/// The fixed SMART self-test kinds (FR-DHK-07). A closed enum so the API and
+/// the agent agree and no caller string reaches `smartctl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SelfTestKind {
+    Short,
+    Long,
+}
+
+impl SelfTestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SelfTestKind::Short => "short",
+            SelfTestKind::Long => "long",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "short" => Some(SelfTestKind::Short),
+            "long" => Some(SelfTestKind::Long),
+            _ => None,
+        }
+    }
+}
+
+/// One self-test log entry (mirrors the agent's `SelfTestEntry`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfTestEntry {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub hours: Option<u64>,
+    #[serde(default)]
+    pub result: String,
+}
+
+/// The agent's `GET /api/v1/disks/selftest` payload.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SelfTestLog {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default, rename = "inProgress")]
+    pub in_progress: bool,
+    #[serde(default, rename = "remainingPercent")]
+    pub remaining_percent: Option<u8>,
+    #[serde(default)]
+    pub entries: Vec<SelfTestEntry>,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// The agent's `POST /api/v1/disks/selftest` acknowledgement.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SelfTestStart {
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default, rename = "skippedStandby")]
+    pub skipped_standby: bool,
+    #[serde(default)]
+    pub message: String,
 }
 
 /// The desired share configuration pushed to the node.
@@ -731,6 +805,32 @@ impl Client {
             .await
     }
 
+    /// Start a SMART short/long self-test on a whole disk (FR-DHK-07). The agent
+    /// validates the device path and refuses anything but a closed kind.
+    pub async fn start_self_test(
+        &self,
+        device: &str,
+        kind: SelfTestKind,
+        skip_standby: bool,
+    ) -> Result<SelfTestStart, AgentError> {
+        self.do_json(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/disks/selftest")
+                .json(&serde_json::json!({
+                    "device": device,
+                    "kind": kind.as_str(),
+                    "skipStandby": skip_standby,
+                })),
+        )
+        .await
+    }
+
+    /// Read the SMART self-test log for one whole disk.
+    pub async fn self_test_log(&self, device: &str) -> Result<SelfTestLog, AgentError> {
+        let path = format!("/api/v1/disks/selftest?device={device}");
+        self.do_json(self.request(reqwest::Method::GET, &path))
+            .await
+    }
+
     pub async fn list_importable_pools(&self) -> Result<Vec<ImportablePool>, AgentError> {
         let pools: Vec<ImportablePool> = self
             .do_json(self.request(reqwest::Method::GET, "/api/v1/pools/import"))
@@ -819,6 +919,34 @@ impl Client {
                 &format!("/api/v1/pools/{pool}/spares"),
             )
             .json(&serde_json::json!({ "disk": disk })),
+        )
+        .await
+    }
+
+    /// Read a pool's `naslos:spare-autoreplace` opt-in (FR-STO-13).
+    pub async fn spare_autoreplace(&self, pool: &str) -> Result<PoolAutoReplace, AgentError> {
+        let value: serde_json::Value = self
+            .do_json(self.request(
+                reqwest::Method::GET,
+                &format!("/api/v1/pools/{pool}/spare-autoreplace"),
+            ))
+            .await?;
+        Ok(PoolAutoReplace {
+            enabled: value
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    /// Set a pool's `naslos:spare-autoreplace` opt-in (FR-STO-13).
+    pub async fn set_spare_autoreplace(&self, pool: &str, enabled: bool) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::PUT,
+                &format!("/api/v1/pools/{pool}/spare-autoreplace"),
+            )
+            .json(&serde_json::json!({ "enabled": enabled })),
         )
         .await
     }

@@ -20,6 +20,8 @@ pub const EVENT_SCRUB_ERROR: &str = "scrub_error";
 /// A local replication or app-lifecycle job failed (FR-ALT-13). Buddy and
 /// cloud backup jobs already emit `backup_failure`.
 pub const EVENT_JOB_FAILURE: &str = "job_failure";
+/// A scheduled SMART self-test (short or long) failed (FR-DHK-07).
+pub const EVENT_SMART_SELFTEST_FAILED: &str = "smart_selftest_failed";
 /// The UPS switched to battery power (FR-UPS-03).
 pub const EVENT_UPS_ON_BATTERY: &str = "ups_on_battery";
 /// The UPS reports a low battery (FR-UPS-03).
@@ -52,9 +54,14 @@ pub struct IntroducedEvent {
 }
 
 /// Every event id added since channels were first persisted. Add one entry when
-/// a new default-on event ships; `#339` (smart self-test) adds its own entry
-/// when it merges after this branch, with no other change needed.
+/// a new default-on event ships.
 pub const INTRODUCED_EVENTS: &[IntroducedEvent] = &[
+    // The SMART self-test event (#339) and all six UPS events are new in this
+    // release; an upgraded install must gain every one.
+    IntroducedEvent {
+        id: EVENT_SMART_SELFTEST_FAILED,
+        release: "0.7.81",
+    },
     // All six UPS events are new in 0.7.81; a 0.7.80 install must gain every
     // one, not just the two the first draft listed, or the on-battery,
     // low-battery, shutdown and comms-lost alerts would never fire.
@@ -163,6 +170,7 @@ impl Default for Settings {
                 EVENT_QUOTA.to_string(),
                 EVENT_SCRUB_ERROR.to_string(),
                 EVENT_JOB_FAILURE.to_string(),
+                EVENT_SMART_SELFTEST_FAILED.to_string(),
                 EVENT_UPS_ON_BATTERY.to_string(),
                 EVENT_UPS_LOW_BATTERY.to_string(),
                 EVENT_UPS_SHUTDOWN.to_string(),
@@ -690,9 +698,10 @@ mod tests {
         let mut enabled = manager.get_settings().enabled_events;
         enabled.sort();
         assert!(enabled.contains(&"disk_failure".to_string()));
-        // Every introduced event was appended and recorded. Assert all six UPS
-        // ids explicitly so a partial list (the round-2 bug) fails this test.
+        // Every introduced event was appended and recorded. Assert the SMART
+        // event and all six UPS ids explicitly so a partial list fails.
         for id in [
+            EVENT_SMART_SELFTEST_FAILED,
             EVENT_UPS_ON_BATTERY,
             EVENT_UPS_LOW_BATTERY,
             EVENT_UPS_SHUTDOWN,

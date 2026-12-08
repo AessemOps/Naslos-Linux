@@ -1036,6 +1036,17 @@ mod tests {
         );
         assert_eq!(value["nodeSettings"]["buddy"]["receiveEnabled"], false);
         assert_eq!(value["nodeSettings"]["buddy"]["receiveDataset"], "");
+        assert_allowed(
+            "node settings smart self tests",
+            &value["nodeSettings"]["smartSelfTests"],
+            &[
+                "enabled",
+                "shortRunAt",
+                "longRunAt",
+                "skipStandby",
+                "skipDuringScrub",
+            ],
+        );
 
         assert_eq!(value["shares"][0]["name"], "media");
         assert_eq!(value["shares"][0]["protocol"], "smb");
