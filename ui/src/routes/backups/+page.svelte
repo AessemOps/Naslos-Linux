@@ -9,6 +9,7 @@
   import BackupRestoreCard from '$lib/components/backups/BackupRestoreCard.svelte';
   import BackupSchedulesCard from '$lib/components/backups/BackupSchedulesCard.svelte';
   import BackupSendCard from '$lib/components/backups/BackupSendCard.svelte';
+  import DisasterRecoveryCard from '$lib/components/backups/DisasterRecoveryCard.svelte';
   import type {
     BackupJob,
     DatasetSummary,
@@ -324,6 +325,8 @@
     />
 
     <BackupRestoreCard />
+
+    <DisasterRecoveryCard on:changed={loadSchedules} />
 
     <BuddyReceiveSettings on:changed={loadReceiver} />
 

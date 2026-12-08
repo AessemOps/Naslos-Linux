@@ -3324,6 +3324,71 @@ follow-up.
   `node_settings::tests::a_newer_document_fails_closed_and_is_never_overwritten`,
   `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,
   `server::config_import::tests::an_exported_document_round_trips_through_import`)*
+- **FR-CFG-08** — Scheduled disaster-recovery config backups MUST reuse the
+  secret-free config export (FR-CFG-01..07), seal it and store it on a schedule
+  with retention. The export MUST be sealed with the **cloud key hierarchy**
+  exactly like a cloud backup chunk (a per-chain DEK that the node identity's
+  KEK wraps, so the remote copy is never plaintext at rest) when pushed to an
+  S3-compatible cloud destination, and MAY additionally be pushed to Buddy
+  peers using the existing Buddy sealing and Ed25519 signing; the Buddy
+  zero-knowledge guarantee (FR-BUD-02) MUST stay intact. The schedule and
+  targets MUST live in the API-owned node settings (FR-CFG-07) under a new
+  `dr` section (schema version 2, migrated from v1 on load) and MUST be
+  written only through the admin-only, audited `PUT /api/system/settings`.
+  Enabling the schedule MUST validate the cadence, the `keep` count (1..=100),
+  at least one target and every named cloud destination **before** persisting
+  anything or reading a Secret, so a rejected request changes nothing; a
+  disabled section MUST save with no targets and MUST accept a destination that
+  was deleted (surfaced as a warning, not a save blocker, so it can be cleared),
+  but an **enabled** section MUST refuse a target or cloud destination that does
+  not exist so a schedule cannot be saved where every run fails. A manual
+  "Back up now" MUST run every target regardless of the schedule slot (a
+  disabled schedule is a clear `409`), reporting the real per-target result so a
+  failed run can be retried; runs MUST be serialized so a manual run while one
+  is in flight is refused rather than racing the destination's sequence write.
+  A manual run MUST be audited as manual and MUST NOT advance the
+  scheduled-failure hysteresis. A scheduled run whose run-state write fails MUST
+  back off rather than re-running every target on the next tick, and a failed
+  run whose state cannot be recorded MUST still raise one alert (latching the
+  alert state) so it is never silent. The run MUST retain `keep` copies per
+  target by whole lineages, record the last run status and per-target outcome
+  (with `nextRun` derived from the stored cadence so a schedule change during an
+  in-flight run cannot restore the old slot), and audit every run. Only the
+  health watcher raises the existing `backup_failure` alert event for scheduled
+  failures, and only after a consecutive-failure hysteresis threshold, re-arming
+  on the next success; the scheduler MUST NOT send a duplicate alert. A restore
+  path
+  MUST list the remote config backups, fetch and unseal one with the node
+  identity/KEK, and feed it into the existing config import dry-run/apply flow
+  (`POST /api/system/dr/restore`; apply requires `confirm: "apply"`). The
+  declarative `dr` schedule/targets MUST be exported (FR-CFG-01) but the run
+  status and the escrow checklist acknowledgements MUST NOT be. *(tests:
+  `dr::tests::sealing_round_trip_recovers_the_export_bytes`,
+  `dr::tests::the_stored_chunks_are_not_the_plaintext`,
+  `dr::tests::unsealing_with_a_different_identity_fails`,
+  `dr::tests::targets_are_canonical_and_validated`,
+  `dr::tests::empty_targets_are_rejected`,
+  `dr::tests::is_due_only_fires_once_per_slot`,
+  `dr::tests::schedule_due_computation_is_strictly_in_the_future`,
+  `node_settings::tests::a_v1_document_migrates_to_v2_with_an_empty_dr_section`,
+  `node_settings::tests::dr_writes_persist_and_do_not_touch_the_buddy_generation`,
+  `node_settings::tests::updating_the_dr_schedule_merges_fields_and_recomputes_next_run`,
+  `dr::tests::a_cloud_push_publishes_lists_fetches_unseals_and_imports`,
+  `dr::tests::a_second_cloud_push_is_a_new_sequence_and_both_list`,
+  `dr::tests::a_disabled_section_accepts_no_targets_and_a_dangling_destination`,
+  `dr::tests::a_failed_record_backs_off_and_a_success_clears_it`,
+  `dr::tests::a_changed_schedule_is_due_again_immediately`,
+  `dr::tests::the_restore_client_uses_the_shared_sequence_dir_so_withholding_is_caught`,
+  `dr::tests::only_one_run_may_hold_the_lock`,
+  `dr::tests::an_unrecordable_failure_alerts_once`,
+  `node_settings::tests::manual_runs_are_marked_and_a_later_scheduled_run_clears_the_flag`,
+  `node_settings::tests::a_run_completion_cannot_restore_an_old_cadences_slot`,
+  `health_watch::tests::a_manual_failure_does_not_count_as_a_scheduled_failure`,
+  `health_watch::tests::a_manual_run_is_neutral_to_the_scheduled_hysteresis`,
+  `alert_policy::tests::config_backup_alerts_only_after_the_threshold_and_rearms_on_success`,
+  `node_settings::tests::the_dr_export_omits_runtime_state_and_acknowledgements`,
+  `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`,
+  `server::tests::dr_settings_and_routes_are_admin_only`)*
 ### 3.16 RBAC roles (`FR-RBAC`)
 
 Naslos adds three privileged roles on top of the authenticated baseline:

@@ -46,7 +46,7 @@ offers exactly these, and the API only emits these.
 | `quota` | A dataset quota (or refquota) reached the near-full percentage (FR-ALT-11). Alerts once per crossing |
 | `scrub_error` | A finished scrub reported one or more errors (FR-ALT-12). Alerts once per distinct error report |
 | `backup_success` | Buddy or cloud backup run completed (cloud sends carry the `cloud` tag) |
-| `backup_failure` | Buddy or cloud backup run failed (cloud sends carry the `cloud` tag) |
+| `backup_failure` | Buddy or cloud backup run failed (cloud sends carry the `cloud` tag), or the scheduled disaster-recovery config backup failed after its consecutive-failure threshold (FR-CFG-08) |
 | `job_failure` | A local replication, scheduled snapshot/scrub or app install/upgrade/uninstall job failed (FR-ALT-13). Buddy and cloud failures use `backup_failure` instead |
 | `smart_selftest_failed` | A scheduled or run-now SMART self-test completed with a failure (FR-DHK-07). Alerts once per distinct failed result; a later passing test clears the latch |
 | `audit` | The append-only audit log entered the degraded state; mutating API requests are refused until an operator repairs it. Also sent directly to ntfy as critical |
@@ -66,12 +66,13 @@ in `notifications::INTRODUCED_EVENTS` that the record does not already list is
 appended once and recorded, then the file is rewritten. Because the id stays
 recorded, an operator who later removes it is never re-subscribed: the opt-out
 sticks. Adding a new default-on event is one entry in `INTRODUCED_EVENTS`; no
-per-channel change is needed. This covers both `smart_selftest_failed` (#339)
-and the six `ups_*` events.
+per-channel change is needed. This covers `smart_selftest_failed` (#339), the
+six `ups_*` events and `backup_failure` (the disaster-recovery scheduled
+config-backup failure, FR-CFG-08).
 
 The new default `enabledEvents` also includes `capacity`, `quota`,
-`scrub_error`, `job_failure`, `smart_selftest_failed` and the six `ups_*`
-events.
+`scrub_error`, `job_failure`, `smart_selftest_failed`, the six `ups_*` events
+and `backup_failure`.
 
 ## Capacity and quota alerts
 
