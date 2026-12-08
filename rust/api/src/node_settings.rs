@@ -27,6 +27,7 @@
 //! `zfs set mountpoint` is not turned into a non-existent name.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -34,10 +35,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The only schema version this code writes.
 ///
-/// v2 added the SMART self-test section (FR-DHK-07) and v3 added the UPS NUT
-/// client section (FR-UPS); both are defaulted, so an older document loads and
-/// is backed up before the rewrite.
-pub const SCHEMA_VERSION: u32 = 3;
+/// v2 added the SMART self-test section (FR-DHK-07), v3 added the UPS NUT client
+/// section (FR-UPS) and v4 added the disaster-recovery config-backup section
+/// (FR-CFG-08); all are defaulted, so an older document loads and is backed up
+/// before the rewrite.
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// The fixed Secret the API writes UPS NUT credentials into. The Secret is the
 /// only place a username or password is stored; node settings and the config
@@ -63,6 +65,9 @@ pub struct NodeSettings {
     /// Scheduled SMART self-tests (FR-DHK-07), additive in schema v2.
     #[serde(default, rename = "smartSelfTests")]
     pub smart_selftests: SmartSelfTestSettings,
+    /// Scheduled disaster-recovery config backups (FR-CFG-08), additive in v4.
+    #[serde(default)]
+    pub dr: DrSettings,
 }
 
 /// Scheduled SMART self-test settings (schema v2).
@@ -133,6 +138,121 @@ impl SmartSelfTestSettings {
         crate::smart_selftest_schedule::parse_weekly(&next.short_run_at)?;
         crate::smart_selftest_schedule::parse_monthly(&next.long_run_at)?;
         Ok(next)
+    }
+}
+
+/// The fixed logical backup source name for a scheduled config export. It is a
+/// separate Buddy/cloud source so the small config document never mixes with a
+/// dataset's ZFS stream and retention is independent.
+pub const DR_SOURCE: &str = "naslos-dr-config";
+
+fn default_dr_keep() -> usize {
+    7
+}
+
+fn default_dr_run_at() -> String {
+    "03:30".to_string()
+}
+
+/// Scheduled disaster-recovery config backups.
+///
+/// The schedule and its targets are declarative and survive a web upgrade. The
+/// `last*` fields are run state and are **not** part of the config export
+/// projection ([`ExportDr`]); the checklist "acknowledged" map is per-item UI
+/// state persisted here so it survives a browser reset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DrSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Cloud destination ids (`/api/cloud/destinations`).
+    #[serde(default)]
+    pub cloud_destinations: Vec<String>,
+    /// Buddy receiver base URLs.
+    #[serde(default)]
+    pub buddy_receivers: Vec<String>,
+    #[serde(default)]
+    pub cadence: crate::schedule::Cadence,
+    #[serde(default = "default_dr_run_at")]
+    pub run_at: String,
+    /// How many copies to retain per target (whole lineages/chains).
+    #[serde(default = "default_dr_keep")]
+    pub keep: usize,
+    /// Escrow checklist acknowledgements: item id → RFC 3339 timestamp.
+    #[serde(default)]
+    pub acknowledged: BTreeMap<String, String>,
+    #[serde(default, rename = "lastRun", skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(
+        default,
+        rename = "lastResult",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub last_result: String,
+    #[serde(
+        default,
+        rename = "lastError",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub last_error: String,
+    /// Per-target outcome of the last run (`ok` or `failed`).
+    #[serde(
+        default,
+        rename = "lastTargets",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub last_targets: BTreeMap<String, String>,
+    /// Whether the last run was user-triggered ("Back up now"). A manual run is
+    /// audited as manual and excluded from the scheduled-failure hysteresis.
+    #[serde(default, rename = "lastManual")]
+    pub last_manual: bool,
+    #[serde(default, rename = "nextRun", skip_serializing_if = "Option::is_none")]
+    pub next_run: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Default for DrSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cloud_destinations: Vec::new(),
+            buddy_receivers: Vec::new(),
+            cadence: crate::schedule::Cadence::Daily,
+            run_at: default_dr_run_at(),
+            keep: default_dr_keep(),
+            acknowledged: BTreeMap::new(),
+            last_run: None,
+            last_result: String::new(),
+            last_error: String::new(),
+            last_targets: BTreeMap::new(),
+            last_manual: false,
+            next_run: None,
+        }
+    }
+}
+
+impl DrSettings {
+    /// The canonical target list: trimmed, de-duplicated and sorted, so a
+    /// reordered save is a no-op and retention keys are stable.
+    pub fn targets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .cloud_destinations
+            .iter()
+            .map(|id| format!("cloud:{}", id.trim()))
+            .chain(
+                self.buddy_receivers
+                    .iter()
+                    .map(|url| format!("buddy:{}", url.trim())),
+            )
+            .filter(|target| !target.ends_with(':'))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn is_empty_targets(&self) -> bool {
+        self.cloud_destinations.iter().all(|v| v.trim().is_empty())
+            && self.buddy_receivers.iter().all(|v| v.trim().is_empty())
     }
 }
 
@@ -337,6 +457,7 @@ pub struct Export {
     pub ups: ExportUps,
     #[serde(default, rename = "smartSelfTests")]
     pub smart_selftests: ExportSmartSelfTests,
+    pub dr: ExportDr,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -354,6 +475,20 @@ pub struct ExportSmartSelfTests {
     pub long_run_at: String,
     pub skip_standby: bool,
     pub skip_during_scrub: bool,
+}
+
+/// The declarative DR schedule and targets. Runtime status and the escrow
+/// acknowledgement map are deliberately omitted: they are not configuration a
+/// fresh node should inherit, and the acknowledgement is browser-owner state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportDr {
+    pub enabled: bool,
+    pub cadence: crate::schedule::Cadence,
+    pub run_at: String,
+    pub keep: usize,
+    pub cloud_destinations: Vec<String>,
+    pub buddy_receivers: Vec<String>,
 }
 
 impl NodeSettings {
@@ -379,6 +514,14 @@ impl NodeSettings {
                 long_run_at: self.smart_selftests.long_run_at.clone(),
                 skip_standby: self.smart_selftests.skip_standby,
                 skip_during_scrub: self.smart_selftests.skip_during_scrub,
+            },
+            dr: ExportDr {
+                enabled: self.dr.enabled,
+                cadence: self.dr.cadence,
+                run_at: self.dr.run_at.clone(),
+                keep: self.dr.keep,
+                cloud_destinations: self.dr.cloud_destinations.clone(),
+                buddy_receivers: self.dr.buddy_receivers.clone(),
             },
         }
     }
@@ -433,6 +576,7 @@ impl Seed {
             buddy,
             ups: UpsSettings::default(),
             smart_selftests: SmartSelfTestSettings::default(),
+            dr: DrSettings::default(),
         }
     }
 }
@@ -740,6 +884,106 @@ impl Store {
         Ok(())
     }
 
+    pub fn dr(&self) -> DrSettings {
+        self.inner.lock().unwrap().dr.clone()
+    }
+
+    /// Apply the client-writable schedule/target fields of `update` onto the
+    /// current section **inside the lock**, leaving run state (`lastRun`,
+    /// `nextRun`, `lastResult`, ...) and the escrow acknowledgements alone. A
+    /// caller's stale snapshot therefore cannot revert a concurrent
+    /// `record_dr_run`/`set_dr_acknowledged`. When the cadence or run-at
+    /// changes, `nextRun` is recomputed so a new schedule takes effect at once.
+    pub fn update_dr(&self, update: DrSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let run_at = update.run_at.trim().to_string();
+        let cloud_destinations = normalize_list(&update.cloud_destinations);
+        let buddy_receivers = normalize_list(&update.buddy_receivers);
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        let schedule_changed =
+            candidate.dr.cadence != update.cadence || candidate.dr.run_at != run_at;
+        candidate.dr.enabled = update.enabled;
+        candidate.dr.cloud_destinations = cloud_destinations;
+        candidate.dr.buddy_receivers = buddy_receivers;
+        candidate.dr.cadence = update.cadence;
+        candidate.dr.run_at = run_at;
+        candidate.dr.keep = update.keep;
+        if schedule_changed {
+            // Recompute the next slot from the new schedule immediately (so the
+            // UI shows a Next run and the schedule takes effect at once). A run
+            // already in flight cannot clobber this: `record_dr_run` derives its
+            // next slot from the stored cadence under the same lock.
+            candidate.dr.next_run = Some(crate::schedule::next_run(
+                candidate.dr.cadence,
+                &candidate.dr.run_at,
+                chrono::Utc::now(),
+            ));
+        }
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
+    /// Record the outcome of one DR run, leaving the schedule/targets intact.
+    pub fn record_dr_run(
+        &self,
+        at: chrono::DateTime<chrono::Utc>,
+        targets: BTreeMap<String, String>,
+        error: &str,
+        manual: bool,
+    ) -> Result<(), String> {
+        self.require_loaded()?;
+        let failed = targets.values().any(|v| v != "ok");
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.dr.last_run = Some(at);
+        // Derive the next slot from the *stored* cadence, so a schedule change
+        // that landed while this run was in flight is honoured rather than the
+        // old cadence's slot being restored.
+        candidate.dr.next_run = Some(crate::schedule::next_run(
+            candidate.dr.cadence,
+            &candidate.dr.run_at,
+            at,
+        ));
+        candidate.dr.last_result = if failed { "failed" } else { "ok" }.to_string();
+        candidate.dr.last_error = if failed {
+            error.to_string()
+        } else {
+            String::new()
+        };
+        candidate.dr.last_targets = targets;
+        candidate.dr.last_manual = manual;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
+    /// Mark one escrow-checklist item acknowledged (or clear it).
+    pub fn set_dr_acknowledged(&self, item: &str, acknowledged: bool) -> Result<(), String> {
+        self.require_loaded()?;
+        let item = item.trim();
+        if item.is_empty() {
+            return Err("checklist item is required".to_string());
+        }
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        if acknowledged {
+            candidate
+                .dr
+                .acknowledged
+                .insert(item.to_string(), chrono::Utc::now().to_rfc3339());
+        } else {
+            candidate.dr.acknowledged.remove(item);
+        }
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
     fn load(&self) -> Result<(), String> {
         self.loaded.store(false, Ordering::SeqCst);
         *self.load_error.lock().unwrap() = None;
@@ -837,6 +1081,18 @@ impl Store {
 /// listing is the source of truth, and a mountpoint can be custom. A seed that
 /// has only a host mountpoint therefore stays enabled with an empty
 /// `receiveDataset` until the startup reconciler resolves it.
+/// A de-duplicated, sorted, trimmed target list.
+fn normalize_list(values: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = values
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn normalize(buddy: &mut BuddySettings, host_root: &str, mount_root: &str) {
     buddy.receive_dataset = buddy.receive_dataset.trim().to_string();
     buddy.receive_host_path = buddy.receive_host_path.trim().to_string();
@@ -914,10 +1170,11 @@ fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
         0 if has_buddy => value,
         0 => migrate_v0(value),
         // Each newer section is defaulted, so an older document loads as the
-        // current version: v1 is v2 minus the SMART self-tests, and v2 is v3
-        // minus the UPS client. `load` backs the original up before rewriting
-        // it, and a future version (`N+1`) is still refused.
-        1..=3 => value,
+        // current version: v1 is v2 minus the SMART self-tests, v2 is v3 minus
+        // the UPS client and v3 is v4 minus the DR config-backup section.
+        // `load` backs the original up before rewriting it, and a future
+        // version (`N+1`) is already refused above.
+        1..=SCHEMA_VERSION => value,
         other => return Err(format!("unsupported schema version {other}")),
     };
     let mut settings: NodeSettings =
@@ -1134,6 +1391,230 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn a_v1_document_migrates_to_v4_with_an_empty_dr_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        std::fs::write(
+            &path,
+            br#"{"version":1,"buddy":{"receiveEnabled":true,"receiveDataset":"tank/b","receiveHostPath":"/var/mnt/tank/b","receivePath":"/pools/tank/b"}}"#,
+        )
+        .unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        assert_eq!(store.get().version, SCHEMA_VERSION);
+        assert!(store.buddy().receive_enabled, "v1 Buddy state is preserved");
+        let dr = store.dr();
+        assert!(!dr.enabled);
+        assert!(dr.targets().is_empty());
+        assert!(dr.acknowledged.is_empty());
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert!(rewritten["dr"].is_object(), "v4 writes the dr section");
+    }
+
+    #[test]
+    fn dr_writes_persist_and_do_not_touch_the_buddy_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.generation();
+        store
+            .update_dr(DrSettings {
+                enabled: true,
+                cloud_destinations: vec![" d1 ".into(), "d1".into()],
+                buddy_receivers: vec!["https://peer.example/".into()],
+                keep: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store.generation(),
+            before,
+            "the DR section must not bump Buddy's compare-and-set token"
+        );
+        let dr = store.dr();
+        assert_eq!(dr.cloud_destinations, vec!["d1".to_string()]);
+        assert_eq!(dr.keep, 3);
+        assert_eq!(
+            dr.targets(),
+            vec![
+                "buddy:https://peer.example/".to_string(),
+                "cloud:d1".to_string()
+            ]
+        );
+
+        store.set_dr_acknowledged("buddy-kek", true).unwrap();
+        assert!(store.dr().acknowledged.contains_key("buddy-kek"));
+        store.set_dr_acknowledged("buddy-kek", false).unwrap();
+        assert!(!store.dr().acknowledged.contains_key("buddy-kek"));
+        assert_eq!(store.generation(), before);
+    }
+
+    #[test]
+    fn updating_the_dr_schedule_merges_fields_and_recomputes_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        store
+            .update_dr(DrSettings {
+                enabled: true,
+                cloud_destinations: vec!["d1".into()],
+                cadence: crate::schedule::Cadence::Daily,
+                run_at: "03:30".into(),
+                keep: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        // A run records state the update must not revert.
+        let at = chrono::Utc::now();
+        store
+            .record_dr_run(
+                at,
+                BTreeMap::from([("cloud:d1".to_string(), "ok".to_string())]),
+                "",
+                false,
+            )
+            .unwrap();
+        store.set_dr_acknowledged("buddy-kek", true).unwrap();
+        // The recorded next slot is derived from the stored (daily) schedule.
+        let recorded_next = store.dr().next_run.unwrap();
+        assert!(recorded_next > at);
+        assert_eq!(
+            recorded_next.format("%H:%M").to_string(),
+            "03:30",
+            "the next slot comes from the stored cadence"
+        );
+
+        // The client sends a stale snapshot (its last/next run values are old)
+        // with a changed cadence. The merge must keep the run state, update the
+        // schedule, and recompute a fresh next slot for the new schedule.
+        let mut update = store.dr();
+        update.cadence = crate::schedule::Cadence::Hourly;
+        update.run_at = String::new();
+        update.next_run = Some(at - chrono::Duration::days(9)); // stale
+        update.last_result = String::new(); // stale, must be ignored
+        store.update_dr(update).unwrap();
+
+        let dr = store.dr();
+        assert_eq!(dr.cadence, crate::schedule::Cadence::Hourly);
+        assert_eq!(dr.last_run, Some(at), "run state survives the update");
+        assert_eq!(dr.last_result, "ok", "run result survives the update");
+        // The stale slot is replaced by a fresh one computed for the new
+        // schedule, so the hourly cadence takes effect immediately.
+        let recomputed = dr.next_run.expect("a schedule change computes a next slot");
+        assert!(recomputed > at);
+        assert!(
+            recomputed <= at + chrono::Duration::hours(1),
+            "the new hourly slot is at most an hour out, got {recomputed}"
+        );
+        assert!(
+            dr.acknowledged.contains_key("buddy-kek"),
+            "acknowledgements survive the update"
+        );
+    }
+
+    #[test]
+    fn manual_runs_are_marked_and_a_later_scheduled_run_clears_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        store
+            .update_dr(DrSettings {
+                enabled: true,
+                buddy_receivers: vec!["https://peer.example".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let at = chrono::Utc::now();
+        store
+            .record_dr_run(
+                at,
+                BTreeMap::from([(
+                    "buddy:https://peer.example".to_string(),
+                    "failed".to_string(),
+                )]),
+                "boom",
+                true,
+            )
+            .unwrap();
+        assert!(store.dr().last_manual, "a manual run is marked as such");
+        assert_eq!(store.dr().last_result, "failed");
+        // A later scheduled run clears the flag.
+        store
+            .record_dr_run(
+                at + chrono::Duration::hours(1),
+                BTreeMap::from([("buddy:https://peer.example".to_string(), "ok".to_string())]),
+                "",
+                false,
+            )
+            .unwrap();
+        assert!(!store.dr().last_manual);
+        assert_eq!(store.dr().last_result, "ok");
+    }
+
+    #[test]
+    fn a_run_completion_cannot_restore_an_old_cadences_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        store
+            .update_dr(DrSettings {
+                enabled: true,
+                buddy_receivers: vec!["https://peer.example".into()],
+                cadence: crate::schedule::Cadence::Weekly,
+                run_at: "Mon 03:30".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Simulate a scheduled run that started under the weekly schedule but
+        // completes after the cadence changed to hourly.
+        let at = chrono::Utc::now();
+        let mut update = store.dr();
+        update.cadence = crate::schedule::Cadence::Hourly;
+        update.run_at = String::new();
+        store.update_dr(update).unwrap();
+        // The in-flight run's completion derives next_run from the *stored*
+        // hourly cadence, so it cannot reinstate the weekly slot.
+        store
+            .record_dr_run(
+                at,
+                BTreeMap::from([("buddy:https://peer.example".to_string(), "ok".to_string())]),
+                "",
+                false,
+            )
+            .unwrap();
+        let next = store.dr().next_run.expect("next slot");
+        assert!(
+            next <= at + chrono::Duration::hours(1) + chrono::Duration::seconds(1),
+            "next slot follows the stored hourly cadence, got {next}"
+        );
+    }
+
+    #[test]
+    fn the_dr_export_omits_runtime_state_and_acknowledgements() {
+        let mut settings = NodeSettings {
+            dr: DrSettings {
+                enabled: true,
+                cloud_destinations: vec!["d1".into()],
+                buddy_receivers: vec!["https://peer.example".into()],
+                keep: 5,
+                last_result: "failed".into(),
+                last_error: "boom".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings
+            .dr
+            .acknowledged
+            .insert("buddy-kek".into(), "now".into());
+        let export = settings.export();
+        assert!(export.dr.enabled);
+        assert_eq!(export.dr.keep, 5);
+        let json = serde_json::to_string(&export).unwrap();
+        assert!(!json.contains("acknowledged"));
+        assert!(!json.contains("lastResult"));
+        assert!(!json.contains("boom"));
     }
 
     #[test]

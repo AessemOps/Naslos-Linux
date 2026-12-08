@@ -734,10 +734,20 @@ value. All routes are admin-only (owner router).
 
 ### System config export/import (`FR-CFG`, see [spec.md §3.15](spec.md#315-system-config-exportimport-fr-cfg))
 
+Scheduled disaster-recovery config backups (FR-CFG-08) reuse this export. The
+`dr` section of `PUT /api/system/settings` carries `enabled`, `cadence`,
+`runAt`, `keep`, `cloudDestinations` and `buddyReceivers`; the run status and
+the escrow-checklist acknowledgements are server-owned and not client-writable.
+See [disaster-recovery.md](disaster-recovery.md) for the end-to-end story.
+
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/api/system/config/export` | Versioned, secret-free JSON download of the declarative records. Admin-only owner route; `Content-Disposition: attachment` and `Cache-Control: no-store`. Always carries `fullRestore:false` and `backupGaps` (encrypted dataset keys, provider credentials, secret app values, Buddy identity/KEK): it is a declarative-record snapshot, not a full restore (FR-CFG-05, FR-ENC-10) |
 | POST | `/api/system/config/import` | Strict import of that envelope. Default is a dry-run report; `?apply=true&confirm=apply` writes the plan. Admin-only owner route; body limit 8 MiB |
+| POST | `/api/system/dr/backup` | Run every configured disaster-recovery target now. Returns the per-target outcome map and the updated `dr` settings; `502` when a target failed (FR-CFG-08). Admin-only, audited |
+| GET | `/api/system/dr/backups` | List remote config backups (target, chain, sequence, createdAt, size). No plaintext. Admin-only |
+| POST | `/api/system/dr/restore` | Fetch + unseal one remote config backup and feed the config import flow. Body `{ "target", "chain", "apply", "confirm" }`; `apply:true` requires `confirm:"apply"`. Admin-only |
+| PUT | `/api/system/dr/ack` | Mark an escrow-checklist item acknowledged. Body `{ "item", "acknowledged" }`. Admin-only |
 
 ```json
 {

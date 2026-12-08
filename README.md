@@ -90,6 +90,11 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   node. The receive dataset is chosen in the UI and validated through the
   agent; receive settings are API-owned and survive a web upgrade (see
   [docs/buddy-backup.md](docs/buddy-backup.md)).
+- **Disaster recovery.** Schedule a sealed, secret-free copy of the node
+  configuration to a cloud destination and/or Buddy peers with retention, alert
+  on failures, restore it through the config import flow, and track an escrow
+  checklist for the identity/KEK and recovery material (see
+  [docs/disaster-recovery.md](docs/disaster-recovery.md)).
 - **Disk health.** Per-disk SMART (read-only health reads, standby-safe) plus
   ZFS vdev state and error counters, with temperature and wear threshold alerts.
   Scheduled weekly short / monthly long SMART self-tests run per disk (editable,
@@ -305,6 +310,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [vm-lan-bridge](docs/vm-lan-bridge.md) | VM LAN bridge design spike (FR-VMT-04) |
 | [buddy-backup](docs/buddy-backup.md) | Owner-to-owner encrypted backup: enrollment, verify, restore |
 | [cloud-backup](docs/cloud-backup.md) | S3-compatible encrypted ZFS backup: providers, setup, DR |
+| [disaster-recovery](docs/disaster-recovery.md) | Fresh install → config import → pool import → cloud restore, and secret recovery |
 | [monitoring](docs/monitoring.md) / [reporting](docs/reporting.md) | Live metrics and bounded history |
 | [notifications](docs/notifications.md) | ntfy, webhook, SMTP, and syslog channels |
 | [deployment](docs/deployment.md) | Prerequisites, Make targets, Helm values |

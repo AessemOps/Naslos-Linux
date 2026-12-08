@@ -29,6 +29,17 @@ fn settings_document(state: &AppState) -> serde_json::Value {
     let buddy = state.node_settings.buddy();
     let ups = state.node_settings.ups();
     let smart = state.node_settings.smart_selftests();
+    let dr = state.node_settings.dr();
+    let escrow: Vec<serde_json::Value> = crate::dr::ESCROW_ITEMS
+        .iter()
+        .map(|(id, label)| {
+            serde_json::json!({
+                "id": id,
+                "label": label,
+                "acknowledgedAt": dr.acknowledged.get(*id),
+            })
+        })
+        .collect();
     let disks = state.smart_selftests.list();
     let status = state.ups.status();
     // F1: the seeded 0.7.79 receive path sits under a share, so the receiver is
@@ -66,6 +77,23 @@ fn settings_document(state: &AppState) -> serde_json::Value {
             "skipStandby": smart.skip_standby,
             "skipDuringScrub": smart.skip_during_scrub,
             "disks": disks,
+        },
+        "dr": {
+            "enabled": dr.enabled,
+            "cloudDestinations": dr.cloud_destinations,
+            "buddyReceivers": dr.buddy_receivers,
+            "targets": dr.targets(),
+            "cadence": dr.cadence,
+            "runAt": dr.run_at,
+            "keep": dr.keep,
+            "lastRun": dr.last_run,
+            "lastResult": dr.last_result,
+            "lastError": dr.last_error,
+            "lastTargets": dr.last_targets,
+            "lastManual": dr.last_manual,
+            "nextRun": dr.next_run,
+            "escrow": escrow,
+            "warnings": crate::dr::warnings(state, &dr),
         }
     })
 }
@@ -92,6 +120,47 @@ struct UpdateRequest {
     ups: Option<UpsUpdate>,
     #[serde(default, rename = "smartSelfTests")]
     smart_selftests: Option<SmartSelfTestUpdate>,
+    #[serde(default)]
+    dr: Option<DrUpdate>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DrUpdate {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    cloud_destinations: Vec<String>,
+    #[serde(default)]
+    buddy_receivers: Vec<String>,
+    #[serde(default)]
+    cadence: crate::schedule::Cadence,
+    #[serde(default)]
+    run_at: String,
+    #[serde(default)]
+    keep: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AckRequest {
+    item: String,
+    #[serde(default)]
+    acknowledged: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreRequest {
+    target: String,
+    #[serde(default)]
+    chain: String,
+    /// `true` applies the unsealed document; the default is a dry run.
+    #[serde(default)]
+    apply: bool,
+    /// Required with `apply: true`, mirroring `/api/system/config/import`.
+    #[serde(default)]
+    confirm: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,12 +242,43 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
         Ok(request) => request,
         Err(response) => return response,
     };
-    if request.buddy.is_none() && request.ups.is_none() && request.smart_selftests.is_none() {
+    if request.buddy.is_none()
+        && request.ups.is_none()
+        && request.smart_selftests.is_none()
+        && request.dr.is_none()
+    {
         return json(
             StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": "expected a buddy, ups or smartSelfTests section" }),
+            serde_json::json!({ "error": "expected a buddy, ups, smartSelfTests or dr section" }),
         );
     }
+    // Validate the DR section before persisting any section, so a 400 (or a
+    // 409 from a rejected target) changes nothing. The route never reads a
+    // cloud Secret; `validate_settings` only checks the shape and target ids.
+    let prepared_dr = match request.dr {
+        Some(update) => {
+            let current = state.node_settings.dr();
+            let dr = crate::node_settings::DrSettings {
+                enabled: update.enabled,
+                cloud_destinations: update.cloud_destinations,
+                buddy_receivers: update.buddy_receivers,
+                cadence: update.cadence,
+                run_at: if update.run_at.trim().is_empty() {
+                    current.run_at
+                } else {
+                    update.run_at
+                },
+                keep: update.keep.unwrap_or(current.keep),
+                // Run state and acknowledgements are not client-writable.
+                ..current
+            };
+            if let Err(e) = crate::dr::validate_settings(&state, &dr) {
+                return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e }));
+            }
+            Some(dr)
+        }
+        None => None,
+    };
     // Validate/normalize every section BEFORE persisting any, so a 400 on one
     // section leaves the others unchanged (a bad `runAt` never reaches Buddy).
     let smart = match request.smart_selftests {
@@ -238,6 +338,14 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
     if let Some(settings) = smart {
         if let Err(e) = state.node_settings.update_smart_selftests(settings) {
             return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e }));
+        }
+    }
+    if let Some(dr) = prepared_dr {
+        if let Err(e) = state.node_settings.update_dr(dr) {
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            );
         }
     }
     json(StatusCode::OK, settings_document(&state))
@@ -585,6 +693,153 @@ pub async fn ups_cancel(State(state): State<Arc<AppState>>) -> Response {
 /// settings read, so the card and the settings panel stay consistent.
 pub async fn ups_status(State(state): State<Arc<AppState>>) -> Response {
     json(StatusCode::OK, state.ups.status().view())
+}
+
+pub async fn dr_backup_now(State(state): State<Arc<AppState>>) -> Response {
+    if let Err(e) = state.node_settings.require_loaded() {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
+    let now = chrono::Utc::now();
+    // Manual runs bypass the schedule slot; a disabled schedule is a clear 409.
+    let outcomes = match crate::dr::run_manual(&state, now).await {
+        Ok(outcomes) => outcomes,
+        Err(e) => return json(StatusCode::CONFLICT, serde_json::json!({ "error": e })),
+    };
+    let failed = outcomes.values().any(|v| v != "ok");
+    let status = if failed {
+        StatusCode::BAD_GATEWAY
+    } else {
+        StatusCode::OK
+    };
+    let failing: Vec<&String> = outcomes
+        .iter()
+        .filter(|(_, v)| *v != "ok")
+        .map(|(k, _)| k)
+        .collect();
+    let error = if failed {
+        format!(
+            "failed targets: {}",
+            failing
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        String::new()
+    };
+    json(
+        status,
+        serde_json::json!({
+            "result": if failed { "failed" } else { "ok" },
+            "error": error,
+            "targets": outcomes,
+            "settings": settings_document(&state)["dr"],
+        }),
+    )
+}
+
+/// `GET /api/system/dr/backups` — list remote config backups.
+pub async fn dr_backups_get(State(state): State<Arc<AppState>>) -> Response {
+    if let Err(e) = state.node_settings.require_loaded() {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
+    let dr = state.node_settings.dr();
+    match crate::dr::list_remote(&state, &dr).await {
+        Ok(backups) => json(StatusCode::OK, serde_json::json!({ "backups": backups })),
+        Err(e) => json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e })),
+    }
+}
+
+/// `POST /api/system/dr/restore` — unseal a remote config backup and feed the
+/// config import dry-run/apply flow.
+pub async fn dr_restore_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    if let Err(e) = state.node_settings.require_loaded() {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
+    let request: RestoreRequest = match super::zfs::read_json(body).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if request.apply && request.confirm.trim() != "apply" {
+        return json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "apply requires the explicit confirmation confirm=apply" }),
+        );
+    }
+    let dr = state.node_settings.dr();
+    let target = match crate::dr::parse_targets(&dr) {
+        Ok(targets) => targets
+            .into_iter()
+            .find(|target| target.key() == request.target),
+        Err(e) => {
+            return json(StatusCode::CONFLICT, serde_json::json!({ "error": e }));
+        }
+    };
+    let Some(target) = target else {
+        return json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": format!("{} is not a configured DR target", request.target) }),
+        );
+    };
+    let plaintext = match crate::dr::fetch_remote(&state, &dr, &target, &request.chain).await {
+        Ok(plaintext) => plaintext,
+        Err(e) => return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e })),
+    };
+    let query = crate::server::config_import::ImportQuery {
+        apply: Some(if request.apply { "true" } else { "false" }.to_string()),
+        confirm: if request.apply {
+            "apply".to_string()
+        } else {
+            String::new()
+        },
+    };
+    crate::server::config_import::import_bytes(&state, &query, &plaintext).await
+}
+
+/// `PUT /api/system/dr/ack` — mark an escrow-checklist item acknowledged.
+pub async fn dr_ack_put(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    if let Err(e) = state.node_settings.require_loaded() {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
+    let request: AckRequest = match super::zfs::read_json(body).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if !crate::dr::ESCROW_ITEMS
+        .iter()
+        .any(|(id, _)| *id == request.item)
+    {
+        return json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": format!("unknown escrow item {:?}", request.item) }),
+        );
+    }
+    if let Err(e) = state
+        .node_settings
+        .set_dr_acknowledged(&request.item, request.acknowledged)
+    {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "dr": settings_document(&state)["dr"] }),
+    )
 }
 
 #[cfg(test)]

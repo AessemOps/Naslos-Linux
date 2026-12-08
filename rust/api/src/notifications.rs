@@ -89,6 +89,11 @@ pub const INTRODUCED_EVENTS: &[IntroducedEvent] = &[
         id: EVENT_UPS_SHUTDOWN_FAILED,
         release: "0.7.81",
     },
+    // The disaster-recovery scheduled config-backup failure (FR-CFG-08).
+    IntroducedEvent {
+        id: EVENT_BACKUP_FAILURE,
+        release: "0.7.81",
+    },
 ];
 
 /// The ids every freshly-defaulted channel starts with.
@@ -177,6 +182,7 @@ impl Default for Settings {
                 EVENT_UPS_COMMS_LOST.to_string(),
                 EVENT_UPS_POWER_RESTORED.to_string(),
                 EVENT_UPS_SHUTDOWN_FAILED.to_string(),
+                EVENT_BACKUP_FAILURE.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
@@ -708,6 +714,7 @@ mod tests {
             EVENT_UPS_COMMS_LOST,
             EVENT_UPS_POWER_RESTORED,
             EVENT_UPS_SHUTDOWN_FAILED,
+            EVENT_BACKUP_FAILURE,
         ] {
             assert!(enabled.contains(&id.to_string()), "missing {id}");
         }

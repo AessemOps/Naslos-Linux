@@ -224,6 +224,28 @@ pub struct NodeSettingsRecord {
     pub ups: Option<UpsRecord>,
     #[serde(default, rename = "smartSelfTests")]
     pub smart_selftests: Option<NodeSettingsSmartSelfTestRecord>,
+    /// Additive since DR config backup (FR-CFG-08). Accepted so an export
+    /// round-trips; the schedule is API-owned and applied via
+    /// `PUT /api/system/settings`.
+    #[serde(default)]
+    pub dr: Option<NodeSettingsDrRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsDrRecord {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cadence: Option<Cadence>,
+    #[serde(default)]
+    pub run_at: Option<String>,
+    #[serde(default)]
+    pub keep: Option<usize>,
+    #[serde(default)]
+    pub cloud_destinations: Vec<String>,
+    #[serde(default)]
+    pub buddy_receivers: Vec<String>,
 }
 
 /// The secret-free UPS projection an export carries. It never holds a
@@ -287,9 +309,9 @@ pub struct DatasetRecord {
 #[serde(rename_all = "camelCase")]
 pub struct ImportQuery {
     #[serde(default)]
-    apply: Option<String>,
+    pub apply: Option<String>,
     #[serde(default)]
-    confirm: String,
+    pub confirm: String,
 }
 
 #[derive(Debug, Clone)]
@@ -473,14 +495,6 @@ pub async fn import_config(
     Query(query): Query<ImportQuery>,
     body: Body,
 ) -> Response {
-    let apply = match parse_apply(query.apply.as_deref()) {
-        Ok(apply) => apply,
-        Err(e) => return bad_request(&e),
-    };
-    if apply && query.confirm.trim() != APPLY_CONFIRM {
-        return bad_request("apply requires the explicit confirmation confirm=apply");
-    }
-
     let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -494,7 +508,22 @@ pub async fn import_config(
             );
         }
     };
-    let document: ImportDocument = match serde_json::from_slice(&bytes) {
+    import_bytes(&state, &query, &bytes).await
+}
+
+/// The body of [`import_config`], shared with the disaster-recovery restore
+/// route so an unsealed remote config backup goes through the same dry-run /
+/// apply flow the UI and CLI use.
+pub async fn import_bytes(state: &Arc<AppState>, query: &ImportQuery, bytes: &[u8]) -> Response {
+    let apply = match parse_apply(query.apply.as_deref()) {
+        Ok(apply) => apply,
+        Err(e) => return bad_request(&e),
+    };
+    if apply && query.confirm.trim() != APPLY_CONFIRM {
+        return bad_request("apply requires the explicit confirmation confirm=apply");
+    }
+
+    let document: ImportDocument = match serde_json::from_slice(bytes) {
         Ok(document) => document,
         Err(e) => {
             return bad_request(&format!("invalid config import document: {e}"));
@@ -504,7 +533,7 @@ pub async fn import_config(
         return bad_request(&e);
     }
 
-    let mut plan = match build_plan(&state, &document).await {
+    let mut plan = match build_plan(state, &document).await {
         Ok(plan) => plan,
         Err(errors) => {
             return json(
@@ -517,7 +546,7 @@ pub async fn import_config(
         }
     };
     if apply {
-        apply_plan(&state, &mut plan).await;
+        apply_plan(state, &mut plan).await;
         tracing::info!(
             created = plan_created(&plan),
             updated = plan_updated(&plan),
@@ -1811,6 +1840,26 @@ fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Vec<SkipRe
             skips.push(SkipReport {
                 entry: "smartSelfTests".to_string(),
                 reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import"
+                    .to_string(),
+            });
+        }
+    }
+    // The disaster-recovery schedule/targets are API-owned too (FR-CFG-08).
+    if let Some(dr_record) = record.dr.as_ref() {
+        let dr = state.node_settings.dr();
+        let differs = dr_record.enabled != dr.enabled
+            || (dr_record.cadence.is_some() && dr_record.cadence != Some(dr.cadence))
+            || (dr_record
+                .run_at
+                .as_deref()
+                .is_some_and(|at| at != dr.run_at))
+            || (dr_record.keep.is_some_and(|keep| keep != dr.keep))
+            || (dr_record.cloud_destinations != dr.cloud_destinations)
+            || (dr_record.buddy_receivers != dr.buddy_receivers);
+        if differs {
+            skips.push(SkipReport {
+                entry: "dr".to_string(),
+                reason: "the disaster-recovery schedule is API-owned; apply it with PUT /api/system/settings after the import (targets are validated against the configured destinations)"
                     .to_string(),
             });
         }

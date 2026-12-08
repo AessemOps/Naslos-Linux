@@ -37,6 +37,7 @@ order for the full picture, or jump to the topic you need.
 | [nfsv3.md](nfsv3.md) | Why NFSv3 is not served, and what would be required | Current |
 | [acl.md](acl.md) | Dataset/share ACL decision spike: POSIX presets vs NFSv4 + Samba mapping, migration fallout, recommendation | New |
 | [terminal.md](terminal.md) | Web terminal: exec scoping, RBAC, terminal namespace | New |
+| [disaster-recovery.md](disaster-recovery.md) | Fresh install → config import → pool import → cloud restore, and how each secret is recovered |
 | [buddy-backup.md](buddy-backup.md) | Buddy Backup: owner-to-owner encrypted backup, enrollment, verify/restore | New |
 | [cloud-backup.md](cloud-backup.md) | S3-compatible encrypted ZFS backup: providers (B2/S3/R2/MinIO), bucket and credential setup, private endpoints, retention, verify, fresh-NAS DR | New |
 | [app-catalog.md](app-catalog.md) | App catalog: git chart repositories, `naslos-app.yaml`, install lifecycle, exposure/routing, domains/certs, privileged namespace | Rebuilt |

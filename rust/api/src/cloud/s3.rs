@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use object_store::aws::{AmazonS3, AmazonS3Builder, AwsCredential};
+use object_store::aws::{AmazonS3Builder, AwsCredential};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
     HttpResponseBody, HttpService,
@@ -166,10 +166,30 @@ fn classify_text(text: &str) -> Category {
 
 /// The per-destination object store.
 pub struct S3Storage {
-    store: AmazonS3,
+    store: Arc<dyn ObjectStore>,
     root: String,
     pub conditional_create: bool,
     pub endpoint: Endpoint,
+}
+
+impl S3Storage {
+    /// Build an in-memory transport over an arbitrary `ObjectStore` (tests).
+    /// Production always goes through [`S3Storage::build`] with real
+    /// credentials and the endpoint policy.
+    #[cfg(test)]
+    pub fn from_store(store: Arc<dyn ObjectStore>, root: &str, conditional_create: bool) -> Self {
+        Self {
+            store,
+            root: root.trim_matches('/').to_string(),
+            conditional_create,
+            endpoint: Endpoint {
+                url: "http://memory".to_string(),
+                host: "memory".to_string(),
+                port: 0,
+                plaintext: true,
+            },
+        }
+    }
 }
 
 impl S3Storage {
@@ -242,7 +262,7 @@ impl S3Storage {
             message: format!("building the S3 client: {e}"),
         })?;
         Ok(Self {
-            store,
+            store: Arc::new(store),
             root: destination.prefix.trim_matches('/').to_string(),
             conditional_create: destination.conditional_create,
             endpoint,
