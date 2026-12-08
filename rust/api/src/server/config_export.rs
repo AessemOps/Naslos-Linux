@@ -77,6 +77,7 @@ pub const BACKUP_GAPS: &[&str] = &[
     "cloud, DDNS and domain provider credentials",
     "app values the catalog marks secret",
     "Buddy peer identity and KEK",
+    "UPS NUT server credentials (Kubernetes Secret `naslos-ups-credentials`)",
 ];
 
 /// A share definition without the server-owned `createdAt` timestamp.
@@ -1035,6 +1036,17 @@ mod tests {
         );
         assert_eq!(value["nodeSettings"]["buddy"]["receiveEnabled"], false);
         assert_eq!(value["nodeSettings"]["buddy"]["receiveDataset"], "");
+        assert_allowed(
+            "node settings smart self tests",
+            &value["nodeSettings"]["smartSelfTests"],
+            &[
+                "enabled",
+                "shortRunAt",
+                "longRunAt",
+                "skipStandby",
+                "skipDuringScrub",
+            ],
+        );
 
         assert_allowed(
             "node settings dr",

@@ -312,6 +312,71 @@ async fn create_pool_command_line() {
 }
 
 #[tokio::test]
+async fn create_pool_enables_spare_autoreplace_by_default() {
+    let host = FakeHost::new();
+    let runner = Arc::new(FakeRunner::new(&[
+        "ERR:cannot open 'tank': no such pool\n",
+        "",
+    ]));
+    let calls = runner.calls();
+    let c = client(&host, runner);
+
+    c.create_pool(&PoolConfig {
+        name: "tank".into(),
+        disks: vec!["/dev/sdb".into()],
+        ..Default::default()
+    })
+    .await
+    .expect("create should succeed");
+
+    assert!(
+        ran_command(&calls, "zfs set naslos:spare-autoreplace=on tank"),
+        "a new pool must default auto-replace ON; calls: {:?}",
+        calls.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn spare_autoreplace_property_reads_absent_and_set() {
+    let host = FakeHost::new();
+
+    // Absent: `zfs get -H -o value` prints `-`; it maps to None (reads as OFF).
+    let runner = Arc::new(FakeRunner::new(&["-\n"]));
+    let c = client(&host, runner.clone());
+    let value = c.spare_autoreplace_property("tank").await.expect("read");
+    assert_eq!(value, None);
+    assert!(ran_command(
+        &runner.calls(),
+        "zfs get -H -o value naslos:spare-autoreplace tank"
+    ));
+
+    let runner = Arc::new(FakeRunner::new(&["on\n"]));
+    let c = client(&host, runner.clone());
+    let value = c.spare_autoreplace_property("tank").await.expect("read");
+    assert_eq!(value.as_deref(), Some("on"));
+
+    let runner = Arc::new(FakeRunner::new(&[""]));
+    let c = client(&host, runner.clone());
+    c.set_spare_autoreplace_property("tank", false)
+        .await
+        .expect("set off");
+    assert!(ran_command(
+        &runner.calls(),
+        "zfs set naslos:spare-autoreplace=off tank"
+    ));
+}
+
+#[test]
+fn spare_autoreplace_parse_treats_absent_as_off() {
+    use naslos_agent::zfs::operations::parse_spare_autoreplace;
+    assert!(parse_spare_autoreplace(Some("on")));
+    assert!(parse_spare_autoreplace(Some("true")));
+    assert!(!parse_spare_autoreplace(None));
+    assert!(!parse_spare_autoreplace(Some("")));
+    assert!(!parse_spare_autoreplace(Some("garbage")));
+}
+
+#[tokio::test]
 async fn pool_sinks_refuse_invalid_names() {
     let bad = ["", "  ", "-f", "tank/name", "../etc", "tank pool"];
     for name in bad {

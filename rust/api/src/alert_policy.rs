@@ -179,6 +179,10 @@ pub struct FiredState {
     /// detail re-alerts; a clean scrub clears it.
     #[serde(default)]
     pub scrub: BTreeMap<String, String>,
+    /// The last alerted SMART self-test failure detail, per `<device>:<kind>`
+    /// key (FR-DHK-07). A new failed result re-alerts; a pass clears it.
+    #[serde(default)]
+    pub smart_selftest: BTreeMap<String, String>,
     /// Scheduled disaster-recovery config backup failure latch (FR-CFG-08).
     #[serde(default)]
     pub config_backup: ConfigBackupFired,
@@ -369,6 +373,21 @@ impl Store {
             }
             None => {
                 doc.state.scrub.remove(key);
+            }
+        })
+    }
+
+    /// Record the last alerted SMART self-test failure detail for a disk/kind
+    /// (FR-DHK-07). `None` clears the latch after a passing test.
+    pub fn set_smart_selftest(&self, key: &str, detail: Option<&str>) -> Result<(), String> {
+        self.mutate(|doc| match detail {
+            Some(detail) => {
+                doc.state
+                    .smart_selftest
+                    .insert(key.to_string(), detail.to_string());
+            }
+            None => {
+                doc.state.smart_selftest.remove(key);
             }
         })
     }
@@ -854,6 +873,20 @@ mod tests {
         assert_eq!(
             store.fired().scrub.get("pool:tank").map(String::as_str),
             Some("3 errors")
+        );
+        assert!(store
+            .set_smart_selftest(
+                "/dev/sda:short",
+                Some("short self-test failed: read failure")
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .fired()
+                .smart_selftest
+                .get("/dev/sda:short")
+                .map(String::as_str),
+            Some("short self-test failed: read failure")
         );
         // The reload from an unwritable path yields an empty state, proving the
         // latch lives only in memory (and the caller logged the failed save).

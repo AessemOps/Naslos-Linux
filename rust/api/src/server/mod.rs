@@ -10,6 +10,7 @@ pub mod app_jobs;
 pub mod apps;
 pub mod buddy;
 pub mod buddy_owner;
+pub mod buddy_refusal;
 pub mod buddy_restore;
 pub mod buddy_schedules;
 pub mod buddy_send;
@@ -137,6 +138,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
             get(system_settings::settings_get).put(system_settings::settings_put),
         )
         .route("/api/system/config/export", get(config_export::export))
+        // UPS test-connection and the live status card (FR-UPS-02).
+        .route("/api/system/ups/test", post(system_settings::ups_test))
+        .route("/api/system/ups/status", get(system_settings::ups_status))
+        .route("/api/system/ups/cancel", post(system_settings::ups_cancel))
         .route(
             "/api/system/config/import",
             post(config_import::import_config),
@@ -168,6 +173,7 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route("/api/reports/series", get(reports::reports_series_get))
         .route("/api/disks", get(disks::disks_get))
         .route("/api/disks/health", get(disks::disks_health_get))
+        .route("/api/disks/selftest", post(disks::disks_selftest_post))
         .route("/api/disks/recommend", post(disks::disks_recommend))
         .route(
             "/api/volumes/zfs",
@@ -193,6 +199,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/volumes/zfs/{pool}/spares",
             post(zfs::pool_spares_post).delete(zfs::pool_spares_delete),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/spare-autoreplace",
+            get(zfs::pool_spare_autoreplace_get).put(zfs::pool_spare_autoreplace_put),
         )
         .route(
             "/api/volumes/zfs/{pool}/special",
@@ -811,6 +821,8 @@ mod tests {
                 axum::http::Method::POST,
                 "/api/shares/mcp-probe/acl/preview".to_string(),
             ),
+            (axum::http::Method::GET, "/api/disks/health".to_string()),
+            (axum::http::Method::POST, "/api/disks/selftest".to_string()),
             (axum::http::Method::GET, "/api/reports".to_string()),
             (
                 axum::http::Method::GET,
@@ -845,6 +857,14 @@ mod tests {
             (
                 axum::http::Method::POST,
                 "/api/volumes/zfs/tank/detach".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/volumes/zfs/tank/spare-autoreplace".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/volumes/zfs/tank/spare-autoreplace".to_string(),
             ),
         ] {
             out.push((method, path));
@@ -1131,6 +1151,344 @@ mod tests {
             .oneshot(json_put(
                 "/api/system/settings",
                 r#"{"dr":{"enabled":true,"cloudDestinations":["gone"],"buddyReceivers":[],"cadence":"daily","runAt":"03:30","keep":4}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn smart_selftest_settings_are_admin_only_validated_and_audited() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        // The GET exposes the scheduler section and defaults.
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::GET,
+                "/api/system/settings",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["smartSelfTests"]["enabled"], true);
+        assert_eq!(value["smartSelfTests"]["skipStandby"], true);
+
+        // A bad runAt is a 400 and changes nothing.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"smartSelfTests":{"enabled":true,"shortRunAt":"Funday 02:00","longRunAt":"1 03:00"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A valid update persists and is echoed back.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"smartSelfTests":{"enabled":false,"shortRunAt":"Mon 04:30","longRunAt":"15 05:00","skipStandby":false,"skipDuringScrub":true}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["smartSelfTests"]["enabled"], false);
+        assert_eq!(value["smartSelfTests"]["shortRunAt"], "Mon 04:30");
+
+        // An unknown field is refused rather than silently dropped.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"smartSelfTests":{"enabled":true,"shortRunAt":"Sun 02:00","longRunAt":"1 03:00"},"surprise":1}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A non-admin is refused by the owner route table.
+        let viewer = signed(
+            Some("test-secret"),
+            "viewer",
+            "naslos_users",
+            axum::http::Method::PUT,
+            "/api/system/settings",
+            false,
+        );
+        let response = app.oneshot(viewer).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_bad_smart_section_rejects_the_whole_request_before_buddy_is_applied() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+        // The test secret is on, so a valid Buddy disable would persist.
+        state
+            .node_settings
+            .update_buddy(crate::node_settings::BuddySettings {
+                receive_enabled: true,
+                receive_dataset: "tank/naslos-buddy".into(),
+                receive_host_path: "/var/mnt/tank/naslos-buddy".into(),
+                receive_path: "/pools/tank/naslos-buddy".into(),
+            })
+            .unwrap();
+
+        // A valid Buddy section plus an invalid SMART section must 400 and leave
+        // Buddy untouched (all sections validate before any write).
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"buddy":{"receiveEnabled":false,"receiveDataset":""},"smartSelfTests":{"enabled":true,"shortRunAt":"Funday 02:00","longRunAt":"1 03:00"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            state.node_settings.buddy().receive_enabled,
+            "a bad SMART section must not persist the Buddy change"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_ups_put_changes_nothing() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        // A whitespace UPS name is a 400, and the stored section is untouched.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":true,"host":"ups.lan","upsName":"my ups","batteryPercent":25,"onBatterySeconds":120,"gracefulVmTimeoutSeconds":60}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state.node_settings.ups(),
+            crate::node_settings::UpsSettings::default()
+        );
+        // The UPS section has its own write generation; a rejected PUT must not
+        // bump it.
+        assert_eq!(state.node_settings.ups_generation(), 0);
+
+        // A credential pair with a control character is refused before any
+        // Secret write (there is no kube client in the test state, so a write
+        // attempt would surface as 502, not 400).
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":true,"host":"ups.lan","upsName":"nas","batteryPercent":25,"onBatterySeconds":120,"gracefulVmTimeoutSeconds":60,"username":"monitor","password":"a\nb"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!state.node_settings.ups().credentials_set);
+    }
+
+    #[tokio::test]
+    async fn a_combined_body_with_a_bad_ups_section_does_not_apply_buddy() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+        let before = state.node_settings.buddy();
+        // A valid Buddy change (disable) plus a UPS section that fails
+        // validation: the whole request must change nothing.
+        let response = app
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"buddy":{"receiveEnabled":false,"receiveDataset":""},"ups":{"enabled":true,"host":"ups.lan","upsName":"my ups","batteryPercent":25,"onBatterySeconds":120,"gracefulVmTimeoutSeconds":60}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.node_settings.buddy(), before);
+    }
+
+    #[tokio::test]
+    async fn the_cancel_route_refuses_when_no_shutdown_is_active() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state);
+        let cancel = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::POST,
+            "/api/system/ups/cancel",
+            false,
+        );
+        let response = app.oneshot(cancel).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn the_ups_test_endpoint_probes_the_form_without_saving() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+        let mut request = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::POST,
+            "/api/system/ups/test",
+            false,
+        );
+        request.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        // Unsaved form values: the host is not yet persisted, but validation of
+        // the form itself must pass and the probe fail at connect (502), not
+        // 400 "set a host".
+        *request.body_mut() =
+            Body::from(r#"{"host":"ups.lan","port":3493,"upsName":"nas"}"#.to_string());
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        // The probe never persists the form.
+        assert_eq!(
+            state.node_settings.ups(),
+            crate::node_settings::UpsSettings::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_surface_a_refused_buddy_receive_reason() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        // The 0.7.79 seed: a receive host path under a share.
+        state
+            .shares
+            .lock()
+            .unwrap()
+            .create(&crate::shares::CreateShareRequest {
+                name: "media".into(),
+                path: "/var/mnt/tank/media".into(),
+                protocol: crate::shares::Protocol::Smb,
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .node_settings
+            .update_buddy(crate::node_settings::BuddySettings {
+                receive_enabled: true,
+                receive_dataset: String::new(),
+                receive_host_path: "/var/mnt/tank/media/naslos-buddy".into(),
+                receive_path: "/pools/tank/media/naslos-buddy".into(),
+            })
+            .unwrap();
+        let app = build_router(state);
+
+        let get = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::GET,
+            "/api/system/settings",
+            false,
+        );
+        let response = app.oneshot(get).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reason = value["buddy"]["receiveRefusedReason"]
+            .as_str()
+            .expect("a refused seed must report a reason");
+        assert!(reason.contains("media"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn ups_settings_round_trip_and_the_test_endpoint_needs_a_target() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        let get = || {
+            signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::GET,
+                "/api/system/settings",
+                false,
+            )
+        };
+        let response = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ups"]["enabled"], false);
+        assert_eq!(value["ups"]["port"], 3493);
+        assert_eq!(value["ups"]["credentialsSet"], false);
+        assert!(value["ups"].get("password").is_none());
+
+        // A test with no target is a client error, not a false success (and it
+        // never opens a socket).
+        let test = signed(
+            Some("test-secret"),
+            "boss",
+            "naslos_admins",
+            axum::http::Method::POST,
+            "/api/system/ups/test",
+            false,
+        );
+        let response = app.clone().oneshot(test).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A bad threshold is refused with 400 and the stored setting is kept.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":false,"host":"","port":3493,"upsName":"","batteryPercent":0}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Saving a valid target with the client disabled is always safe.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":true,"host":"ups.lan","port":3493,"upsName":"nas","batteryPercent":25,"onBatterySeconds":120,"gracefulVmTimeoutSeconds":60}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ups"]["host"], "ups.lan");
+        assert_eq!(value["ups"]["batteryPercent"], 25);
+        assert_eq!(state.node_settings.ups().ups_name, "nas");
+
+        // A credential body must arrive as a pair.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"ups":{"enabled":true,"host":"ups.lan","upsName":"nas","username":"monitor"}}"#,
             ))
             .await
             .unwrap();

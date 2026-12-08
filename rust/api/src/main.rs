@@ -182,6 +182,13 @@ async fn main() {
         });
     }
 
+    // Network NUT client (FR-UPS): poll the UPS, alert on transitions and run
+    // the injectable shutdown sequence. A disabled setting polls nothing.
+    {
+        let ups_state = state.clone();
+        tokio::spawn(async move { naslos_api::ups_runtime::run(ups_state).await });
+    }
+
     // Buddy receive is API-owned (D1): revalidate the saved dataset through the
     // agent and rebuild the receiver with the live mountpoint after a restart.
     {
@@ -220,6 +227,16 @@ async fn main() {
         tokio::spawn(async move {
             naslos_api::server::storage_schedules::run_scheduler(scheduler_state).await
         });
+    }
+
+    // Scheduled SMART self-tests (FR-DHK-07): weekly short, monthly long. It
+    // catches up at most one missed occurrence and never runs while a pool
+    // scrubs or resilvers.
+    {
+        let scheduler_state = state.clone();
+        tokio::spawn(
+            async move { naslos_api::smart_selftest_schedule::run(scheduler_state).await },
+        );
     }
 
     // Virtual machines (FR-VMT): push the rendered desired state so vmd

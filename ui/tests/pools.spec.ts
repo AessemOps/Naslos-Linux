@@ -178,3 +178,44 @@ test('the add drive dialog shows in-use disks as unavailable', async ({ page, re
   await expect(dialog.locator('p').filter({ hasText: 'NO redundancy' })).toBeVisible();
 });
 
+
+test('the spare auto-replace toggle reflects and updates the pool property', async ({
+  page,
+  request
+}) => {
+  const pool = await firstPool(request);
+  const url = `/api/volumes/zfs/${pool.name}/spare-autoreplace`;
+
+  // Read the current flag so the test restores it in `finally`.
+  const before = await (await request.get(url)).json();
+  expect(typeof before.enabled).toBe('boolean');
+
+  try {
+    // Turn it off through the API, then assert the UI renders the checkbox as
+    // unchecked and sends exactly one PUT when toggled on.
+    const off = await request.put(url, { data: { enabled: false } });
+    expect(off.ok(), await off.text()).toBeTruthy();
+
+    await page.goto(`/pools/${pool.name}`);
+    const toggle = page.getByLabel('Auto-replace failed disks with a hot spare');
+    await expect(toggle).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    await expect(page.getByRole('heading', { name: 'Hot spares' })).toBeVisible();
+    await expect(page.getByText('New pools default on; existing pools default off.')).toBeVisible();
+
+    let puts = 0;
+    page.on('request', (req) => {
+      if (req.method() === 'PUT' && req.url().includes('/spare-autoreplace')) puts += 1;
+    });
+    await toggle.check();
+    await expect
+      .poll(() => puts, { message: 'the toggle sends one PUT' })
+      .toBe(1);
+    await expect
+      .poll(async () => (await (await request.get(url)).json()).enabled)
+      .toBe(true);
+  } finally {
+    // Restore the original flag so a re-run starts from the same state.
+    await request.put(url, { data: { enabled: before.enabled === true } });
+  }
+});

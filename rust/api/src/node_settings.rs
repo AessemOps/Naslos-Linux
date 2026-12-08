@@ -34,7 +34,17 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The only schema version this code writes.
-pub const SCHEMA_VERSION: u32 = 2;
+///
+/// v2 added the SMART self-test section (FR-DHK-07), v3 added the UPS NUT client
+/// section (FR-UPS) and v4 added the disaster-recovery config-backup section
+/// (FR-CFG-08); all are defaulted, so an older document loads and is backed up
+/// before the rewrite.
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// The fixed Secret the API writes UPS NUT credentials into. The Secret is the
+/// only place a username or password is stored; node settings and the config
+/// export only ever carry the boolean [`UpsSettings::credentials_set`].
+pub const UPS_CREDENTIALS_SECRET: &str = "naslos-ups-credentials";
 
 const DEFAULT_FILE: &str = "/var/lib/naslos/node-settings.json";
 const DEFAULT_POOL_HOST_ROOT: &str = "/var/mnt";
@@ -48,9 +58,87 @@ pub struct NodeSettings {
     pub version: u32,
     #[serde(default)]
     pub buddy: BuddySettings,
-    /// Scheduled disaster-recovery config backups (`FR-CFG-08`).
+    /// Network NUT client settings (FR-UPS). Secrets are never here: the
+    /// credentials live in the `naslos-ups-credentials` Secret.
+    #[serde(default)]
+    pub ups: UpsSettings,
+    /// Scheduled SMART self-tests (FR-DHK-07), additive in schema v2.
+    #[serde(default, rename = "smartSelfTests")]
+    pub smart_selftests: SmartSelfTestSettings,
+    /// Scheduled disaster-recovery config backups (FR-CFG-08), additive in v4.
     #[serde(default)]
     pub dr: DrSettings,
+}
+
+/// Scheduled SMART self-test settings (schema v2).
+///
+/// `short` runs weekly and `long` monthly by default, both editable from the
+/// UI. `run_at` is the UTC `HH:MM` both cadences anchor to (a short test does
+/// not start while a long one is due today). `skip_standby` leaves a parked
+/// disk asleep rather than spinning it up for a test.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartSelfTestSettings {
+    /// Master switch for the scheduler. Run-test-now is independent of it.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Weekly short-test day and time (`Mon 02:00`, UTC).
+    #[serde(default = "default_short_run_at")]
+    pub short_run_at: String,
+    /// Monthly long-test day-of-month and time (`1 03:00`, UTC).
+    #[serde(default = "default_long_run_at")]
+    pub long_run_at: String,
+    /// Skip a disk that is in standby instead of waking it (FR-DHK-07).
+    #[serde(default = "default_true")]
+    pub skip_standby: bool,
+    /// Do not start a self-test while any pool runs a scrub or resilver.
+    #[serde(default = "default_true")]
+    pub skip_during_scrub: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_short_run_at() -> String {
+    "Sun 02:00".to_string()
+}
+
+fn default_long_run_at() -> String {
+    "1 03:00".to_string()
+}
+
+impl Default for SmartSelfTestSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            short_run_at: default_short_run_at(),
+            long_run_at: default_long_run_at(),
+            skip_standby: true,
+            skip_during_scrub: true,
+        }
+    }
+}
+
+impl SmartSelfTestSettings {
+    /// Normalize and validate a save. The `runAt` values must parse; a bad
+    /// value is refused rather than silently replaced.
+    pub fn normalize(&self) -> Result<Self, String> {
+        let mut next = self.clone();
+        next.short_run_at = next
+            .short_run_at
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        next.long_run_at = next
+            .long_run_at
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        crate::smart_selftest_schedule::parse_weekly(&next.short_run_at)?;
+        crate::smart_selftest_schedule::parse_monthly(&next.long_run_at)?;
+        Ok(next)
+    }
 }
 
 /// The fixed logical backup source name for a scheduled config export. It is a
@@ -189,11 +277,186 @@ pub struct BuddySettings {
     pub receive_path: String,
 }
 
-/// The secret-free projection included in the config export (`FR-CFG-07`).
+/// Which condition ends the shutdown-policy window (FR-UPS-03). One of the two
+/// is active at a time: a battery-percent floor, or a wall-clock limit on how
+/// long the node may run on battery.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ShutdownTrigger {
+    /// Shut down when `batteryPercent` drops to the configured floor.
+    #[default]
+    BatteryPercent,
+    /// Shut down after `onBatterySeconds` of continuous on-battery time.
+    SecondsOnBattery,
+}
+
+/// Network NUT client settings (D2: a network client only; no USB and no new
+/// privileged pod). The API polls the NUT server over TCP 3493 and triggers the
+/// shutdown sequence itself.
+///
+/// Credentials never live in this document: the username and password are
+/// written to the [`UPS_CREDENTIALS_SECRET`] Kubernetes Secret, and the JSON
+/// carries only whether they are set. The config export is secret-free for the
+/// same reason (FR-CFG-07).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The NUT server host or IP. Empty disables the poll even when `enabled`.
+    #[serde(default)]
+    pub host: String,
+    /// The NUT server's TCP port (`upsd` default 3493).
+    #[serde(default = "default_ups_port")]
+    pub port: u16,
+    /// The UPS name as `upsd` reports it (`LIST UPS`).
+    #[serde(default)]
+    pub ups_name: String,
+    /// Whether the `naslos-ups-credentials` Secret has a username/password.
+    /// Server-owned: a PUT cannot set it, only the credential write can.
+    #[serde(default)]
+    pub credentials_set: bool,
+    #[serde(default)]
+    pub shutdown_trigger: ShutdownTrigger,
+    /// The battery percentage floor for `BatteryPercent` (1..=99).
+    #[serde(default = "default_battery_percent")]
+    pub battery_percent: u8,
+    /// Continuously-on-battery seconds for `SecondsOnBattery` (>= 30).
+    #[serde(default = "default_on_battery_seconds")]
+    pub on_battery_seconds: u64,
+    /// How long the graceful VM stop may take before it escalates to a forced
+    /// stop (30..=1800). The sequence is the FR-UPS-04 state machine.
+    #[serde(default = "default_vm_timeout")]
+    pub graceful_vm_timeout_seconds: u64,
+}
+
+fn default_ups_port() -> u16 {
+    3493
+}
+fn default_battery_percent() -> u8 {
+    20
+}
+fn default_on_battery_seconds() -> u64 {
+    300
+}
+fn default_vm_timeout() -> u64 {
+    120
+}
+
+impl Default for UpsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: default_ups_port(),
+            ups_name: String::new(),
+            credentials_set: false,
+            shutdown_trigger: ShutdownTrigger::BatteryPercent,
+            battery_percent: default_battery_percent(),
+            on_battery_seconds: default_on_battery_seconds(),
+            graceful_vm_timeout_seconds: default_vm_timeout(),
+        }
+    }
+}
+
+/// A UPS setting was rejected. Typed so route handlers map it to `400` without
+/// string matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsValidationError(pub String);
+
+impl std::fmt::Display for UpsValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UpsValidationError {}
+
+impl UpsSettings {
+    /// Trim and validate a declarative UPS setting. Credentials are not part of
+    /// this document, so this only checks the poll target and the policy
+    /// bounds.
+    pub fn normalize(&mut self) -> Result<(), UpsValidationError> {
+        self.host = self.host.trim().to_string();
+        self.ups_name = self.ups_name.trim().to_string();
+        if self.port == 0 {
+            self.port = default_ups_port();
+        }
+        if self.enabled || !self.host.is_empty() || !self.ups_name.is_empty() {
+            if !self.host.is_empty() && self.host.contains(char::is_whitespace) {
+                return Err(UpsValidationError(
+                    "the UPS host must not contain whitespace".to_string(),
+                ));
+            }
+            if self.host.contains(['\n', '\r']) {
+                return Err(UpsValidationError(
+                    "the UPS host must not contain a line break".to_string(),
+                ));
+            }
+        }
+        if self.enabled {
+            if self.host.is_empty() {
+                return Err(UpsValidationError(
+                    "a UPS host is required when the UPS client is enabled".to_string(),
+                ));
+            }
+            if self.ups_name.is_empty() {
+                return Err(UpsValidationError(
+                    "a UPS name is required when the UPS client is enabled".to_string(),
+                ));
+            }
+            if self.ups_name.contains(char::is_whitespace) {
+                return Err(UpsValidationError(
+                    "the UPS name must not contain whitespace".to_string(),
+                ));
+            }
+        }
+        if self.battery_percent == 0 || self.battery_percent >= 100 {
+            return Err(UpsValidationError(
+                "batteryPercent must be between 1 and 99".to_string(),
+            ));
+        }
+        // A too-short on-battery window would shut the node down on a blip.
+        if self.on_battery_seconds < 30 {
+            return Err(UpsValidationError(
+                "onBatterySeconds must be at least 30".to_string(),
+            ));
+        }
+        if !(30..=1800).contains(&self.graceful_vm_timeout_seconds) {
+            return Err(UpsValidationError(
+                "gracefulVmTimeoutSeconds must be between 30 and 1800".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the poll loop can run: enabled and a target configured.
+    pub fn poll_ready(&self) -> bool {
+        self.enabled && !self.host.is_empty() && !self.ups_name.is_empty()
+    }
+}
+
+/// The secret-free UPS projection included in the config export (FR-CFG-07).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportUps {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub ups_name: String,
+    pub shutdown_trigger: ShutdownTrigger,
+    pub battery_percent: u8,
+    pub on_battery_seconds: u64,
+    pub graceful_vm_timeout_seconds: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Export {
     pub buddy: ExportBuddy,
+    pub ups: ExportUps,
+    #[serde(default, rename = "smartSelfTests")]
+    pub smart_selftests: ExportSmartSelfTests,
     pub dr: ExportDr,
 }
 
@@ -202,6 +465,16 @@ pub struct Export {
 pub struct ExportBuddy {
     pub receive_enabled: bool,
     pub receive_dataset: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSmartSelfTests {
+    pub enabled: bool,
+    pub short_run_at: String,
+    pub long_run_at: String,
+    pub skip_standby: bool,
+    pub skip_during_scrub: bool,
 }
 
 /// The declarative DR schedule and targets. Runtime status and the escrow
@@ -224,6 +497,23 @@ impl NodeSettings {
             buddy: ExportBuddy {
                 receive_enabled: self.buddy.receive_enabled,
                 receive_dataset: self.buddy.receive_dataset.clone(),
+            },
+            ups: ExportUps {
+                enabled: self.ups.enabled,
+                host: self.ups.host.clone(),
+                port: self.ups.port,
+                ups_name: self.ups.ups_name.clone(),
+                shutdown_trigger: self.ups.shutdown_trigger,
+                battery_percent: self.ups.battery_percent,
+                on_battery_seconds: self.ups.on_battery_seconds,
+                graceful_vm_timeout_seconds: self.ups.graceful_vm_timeout_seconds,
+            },
+            smart_selftests: ExportSmartSelfTests {
+                enabled: self.smart_selftests.enabled,
+                short_run_at: self.smart_selftests.short_run_at.clone(),
+                long_run_at: self.smart_selftests.long_run_at.clone(),
+                skip_standby: self.smart_selftests.skip_standby,
+                skip_during_scrub: self.smart_selftests.skip_during_scrub,
             },
             dr: ExportDr {
                 enabled: self.dr.enabled,
@@ -284,6 +574,8 @@ impl Seed {
         NodeSettings {
             version: SCHEMA_VERSION,
             buddy,
+            ups: UpsSettings::default(),
+            smart_selftests: SmartSelfTestSettings::default(),
             dr: DrSettings::default(),
         }
     }
@@ -369,6 +661,9 @@ pub struct Store {
     /// compares it so a retry cannot re-apply a snapshot an admin has replaced
     /// (or re-enable receive after a disable).
     generation: AtomicU64,
+    /// UPS-section writes only. Kept apart from `generation` (Buddy's CAS
+    /// token) so an unrelated save cannot invalidate a Buddy writer.
+    ups_generation: AtomicU64,
     loaded: AtomicBool,
     load_error: Mutex<Option<String>>,
 }
@@ -408,6 +703,7 @@ impl Store {
                 ..Default::default()
             }),
             generation: AtomicU64::new(0),
+            ups_generation: AtomicU64::new(0),
             loaded: AtomicBool::new(path.is_empty()),
             load_error: Mutex::new(None),
         };
@@ -470,12 +766,128 @@ impl Store {
         self.inner.lock().unwrap().buddy.clone()
     }
 
+    pub fn ups(&self) -> UpsSettings {
+        self.inner.lock().unwrap().ups.clone()
+    }
+
+    /// Replace the UPS section. The caller supplies the credential flag
+    /// (server-owned) because only the credential write can change the Secret.
+    /// Validate the whole UPS section without writing anything. The caller
+    /// runs this before touching the credential Secret, so a rejected PUT
+    /// changes nothing.
+    pub fn validate_ups(&self, mut ups: UpsSettings) -> Result<UpsSettings, UpsValidationError> {
+        ups.normalize()?;
+        Ok(ups)
+    }
+
+    /// Replace the UPS section of an already-normalized value.
+    ///
+    /// The UPS section has its own write generation (see [`Self::ups_generation`])
+    /// and deliberately does **not** bump the Buddy CAS generation: that token
+    /// belongs to Buddy writers, and an unrelated UPS save must not make a
+    /// concurrent Buddy reconcile look stale.
+    pub fn update_ups(&self, ups: UpsSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let ups = self.validate_ups(ups).map_err(|e| e.0)?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.ups = ups;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        self.ups_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The UPS-section write generation, independent of the Buddy CAS token.
+    pub fn ups_generation(&self) -> u64 {
+        self.ups_generation.load(Ordering::SeqCst)
+    }
+
+    /// Record whether the credential Secret currently has a username/password.
+    /// Set by the settings handler after the Secret write, never by a PUT body.
+    pub fn set_ups_credentials_set(&self, set: bool) -> Result<(), String> {
+        self.require_loaded()?;
+        let mut current = self.inner.lock().unwrap();
+        if current.ups.credentials_set == set {
+            return Ok(());
+        }
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.ups.credentials_set = set;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        self.ups_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The current write generation, for compare-and-set writers.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Replace the Buddy section. The write is atomic and happens before the
+    /// in-memory value is swapped, so a failed write never makes memory ahead
+    /// of disk.
+    pub fn update_buddy(&self, buddy: BuddySettings) -> Result<(), String> {
+        self.update_buddy_if(None, buddy)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Replace the Buddy section only when no writer has changed it since
+    /// `expected_generation` (or unconditionally when it is `None`).
+    ///
+    /// One lock covers normalize, persist and publish, so concurrent writers
+    /// cannot leave disk and memory disagreeing. A stale generation is refused
+    /// before anything is written, which lets the startup reconciler stop rather
+    /// than re-enable a setting an admin just disabled.
+    pub fn update_buddy_if(
+        &self,
+        expected_generation: Option<u64>,
+        mut buddy: BuddySettings,
+    ) -> Result<(), UpdateError> {
+        self.require_loaded().map_err(UpdateError::Failed)?;
+        normalize(&mut buddy, &self.host_root, &self.mount_root);
+        let mut current = self.inner.lock().unwrap();
+        if let Some(expected) = expected_generation {
+            if self.generation() != expected {
+                return Err(UpdateError::Stale);
+            }
+        }
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.buddy = buddy;
+        self.save_locked(&candidate).map_err(UpdateError::Failed)?;
+        *current = candidate;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn smart_selftests(&self) -> SmartSelfTestSettings {
+        self.inner.lock().unwrap().smart_selftests.clone()
+    }
+
+    /// Replace the SMART self-test section. Validation runs before anything is
+    /// written, so a bad `runAt` never reaches the file. This deliberately does
+    /// NOT bump `generation`: that counter is Buddy's compare-and-set token, and
+    /// changing it would abort the startup Buddy reconcile (`reconcile_startup`)
+    /// for an unrelated schedule save.
+    pub fn update_smart_selftests(&self, settings: SmartSelfTestSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let settings = settings.normalize()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.smart_selftests = settings;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
     pub fn dr(&self) -> DrSettings {
         self.inner.lock().unwrap().dr.clone()
     }
 
-    /// Replace the DR section, leaving Buddy untouched. Trims and normalizes
-    /// the target lists so a reordered save is not a semantic change.
     /// Apply the client-writable schedule/target fields of `update` onto the
     /// current section **inside the lock**, leaving run state (`lastRun`,
     /// `nextRun`, `lastResult`, ...) and the escrow acknowledgements alone. A
@@ -569,48 +981,6 @@ impl Store {
         }
         self.save_locked(&candidate)?;
         *current = candidate;
-        Ok(())
-    }
-
-    /// The current write generation, for compare-and-set writers.
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    /// Replace the Buddy section. The write is atomic and happens before the
-    /// in-memory value is swapped, so a failed write never makes memory ahead
-    /// of disk.
-    pub fn update_buddy(&self, buddy: BuddySettings) -> Result<(), String> {
-        self.update_buddy_if(None, buddy)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Replace the Buddy section only when no writer has changed it since
-    /// `expected_generation` (or unconditionally when it is `None`).
-    ///
-    /// One lock covers normalize, persist and publish, so concurrent writers
-    /// cannot leave disk and memory disagreeing. A stale generation is refused
-    /// before anything is written, which lets the startup reconciler stop rather
-    /// than re-enable a setting an admin just disabled.
-    pub fn update_buddy_if(
-        &self,
-        expected_generation: Option<u64>,
-        mut buddy: BuddySettings,
-    ) -> Result<(), UpdateError> {
-        self.require_loaded().map_err(UpdateError::Failed)?;
-        normalize(&mut buddy, &self.host_root, &self.mount_root);
-        let mut current = self.inner.lock().unwrap();
-        if let Some(expected) = expected_generation {
-            if self.generation() != expected {
-                return Err(UpdateError::Stale);
-            }
-        }
-        let mut candidate = current.clone();
-        candidate.version = SCHEMA_VERSION;
-        candidate.buddy = buddy;
-        self.save_locked(&candidate).map_err(UpdateError::Failed)?;
-        *current = candidate;
-        self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -799,11 +1169,23 @@ fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
     let migrated = match version {
         0 if has_buddy => value,
         0 => migrate_v0(value),
-        1 | 2 => value,
+        // Each newer section is defaulted, so an older document loads as the
+        // current version: v1 is v2 minus the SMART self-tests, v2 is v3 minus
+        // the UPS client and v3 is v4 minus the DR config-backup section.
+        // `load` backs the original up before rewriting it, and a future
+        // version (`N+1`) is already refused above.
+        1..=SCHEMA_VERSION => value,
         other => return Err(format!("unsupported schema version {other}")),
     };
     let mut settings: NodeSettings =
         serde_json::from_value(migrated).map_err(|e| format!("invalid document: {e}"))?;
+    // A section that arrived from a v1 (or hand-repaired) document is filled
+    // with the current defaults; a bad stored `runAt` is normalized when it
+    // parses and otherwise left for the scheduler to refuse, rather than
+    // failing the whole load.
+    if let Ok(normalized) = settings.smart_selftests.normalize() {
+        settings.smart_selftests = normalized;
+    }
     settings.version = SCHEMA_VERSION;
     Ok(settings)
 }
@@ -927,6 +1309,67 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_document_gains_the_smart_selftest_section_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        // A v1 document (no smartSelfTests) must load with the defaults and be
+        // migrated to v2 with a backup.
+        std::fs::write(
+            &path,
+            br#"{"version": 1, "buddy": {"receiveEnabled": false, "receiveDataset": "", "receiveHostPath": "", "receivePath": ""}}"#,
+        )
+        .unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        let smart = store.smart_selftests();
+        assert!(smart.enabled);
+        assert!(smart.skip_standby);
+        assert_eq!(smart.short_run_at, "Sun 02:00");
+        assert_eq!(smart.long_run_at, "1 03:00");
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert_eq!(rewritten["smartSelfTests"]["shortRunAt"], "Sun 02:00");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 1, "a migrated v1 document must be copied aside");
+    }
+
+    #[test]
+    fn updating_smart_selftests_refuses_a_bad_run_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.smart_selftests();
+        let bad = SmartSelfTestSettings {
+            short_run_at: "Funday 02:00".into(),
+            ..before.clone()
+        };
+        assert!(store.update_smart_selftests(bad).is_err());
+        assert_eq!(
+            store.smart_selftests(),
+            before,
+            "a refused save changes nothing"
+        );
+
+        let good = SmartSelfTestSettings {
+            enabled: false,
+            short_run_at: "Mon 04:30".into(),
+            long_run_at: "15 05:00".into(),
+            skip_standby: false,
+            skip_during_scrub: false,
+        };
+        store.update_smart_selftests(good.clone()).unwrap();
+        assert_eq!(store.smart_selftests(), good);
+        // The exported projection carries the same values.
+        let export = store.get().export();
+        assert_eq!(export.smart_selftests.short_run_at, "Mon 04:30");
+        assert!(!export.smart_selftests.skip_standby);
+    }
+
+    #[test]
     fn a_versionless_current_shape_is_kept_and_backed_up() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node-settings.json");
@@ -951,7 +1394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_document_migrates_to_v2_with_an_empty_dr_section() {
+    fn a_v1_document_migrates_to_v4_with_an_empty_dr_section() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node-settings.json");
         std::fs::write(
@@ -970,7 +1413,7 @@ mod tests {
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(rewritten["version"], SCHEMA_VERSION);
-        assert!(rewritten["dr"].is_object(), "v2 writes the dr section");
+        assert!(rewritten["dr"].is_object(), "v4 writes the dr section");
     }
 
     #[test]
@@ -1316,6 +1759,28 @@ mod tests {
     }
 
     #[test]
+    fn a_smart_selftest_save_does_not_bump_the_buddy_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.generation();
+        store
+            .update_smart_selftests(SmartSelfTestSettings {
+                enabled: false,
+                short_run_at: "Mon 04:30".into(),
+                long_run_at: "15 05:00".into(),
+                skip_standby: false,
+                skip_during_scrub: true,
+            })
+            .unwrap();
+        assert_eq!(
+            store.generation(),
+            before,
+            "a SMART save must not invalidate the Buddy reconcile token"
+        );
+        assert_eq!(store.smart_selftests().short_run_at, "Mon 04:30");
+    }
+
+    #[test]
     fn a_stale_generation_cannot_re_enable_after_a_disable() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(&dir);
@@ -1407,6 +1872,109 @@ mod tests {
             "an installer-profile upgrade reset a UI-enabled Buddy receive"
         );
         assert_eq!(reloaded.buddy().receive_dataset, "tank/naslos-buddy");
+    }
+
+    #[test]
+    fn a_v2_smart_document_migrates_to_v3_with_a_disabled_ups_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        // A #339 document: v2 with the SMART loop present, no UPS section.
+        let original = br#"{"version": 2, "buddy": {"receiveEnabled": true, "receiveDataset": "tank/naslos-buddy", "receiveHostPath": "/var/mnt/tank/naslos-buddy", "receivePath": "/pools/tank/naslos-buddy"}, "smartSelfTests": {"enabled": false, "shortRunAt": "Mon 04:00", "longRunAt": "2 05:00", "skipStandby": false, "skipDuringScrub": true}}"#;
+        std::fs::write(&path, original).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        // Both existing sections survive.
+        assert!(store.buddy().receive_enabled);
+        assert!(!store.get().smart_selftests.enabled);
+        assert_eq!(store.get().smart_selftests.short_run_at, "Mon 04:00");
+        // UPS is added disabled.
+        assert!(!store.ups().enabled);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert_eq!(rewritten["ups"]["enabled"], false);
+        assert_eq!(rewritten["smartSelfTests"]["shortRunAt"], "Mon 04:00");
+    }
+
+    #[test]
+    fn a_v1_document_migrates_to_v3_with_disabled_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = br#"{"version": 1, "buddy": {"receiveEnabled": true, "receiveDataset": "tank/naslos-buddy", "receiveHostPath": "/var/mnt/tank/naslos-buddy", "receivePath": "/pools/tank/naslos-buddy"}}"#;
+        std::fs::write(&path, original).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        assert!(store.buddy().receive_enabled, "v1 Buddy must survive");
+        // The UPS section is added disabled, never enabled by a migration.
+        let ups = store.ups();
+        assert!(!ups.enabled);
+        assert_eq!(ups.port, 3493);
+        assert_eq!(ups.battery_percent, 20);
+        assert_eq!(ups.on_battery_seconds, 300);
+        // The SMART self-test section (v2) is also defaulted on.
+        assert!(store.get().smart_selftests.enabled);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert_eq!(rewritten["ups"]["enabled"], false);
+        assert_eq!(rewritten["smartSelfTests"]["enabled"], true);
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(backups.len(), 1, "a v1→v3 rewrite must be backed up");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn a_v2_document_round_trips_the_ups_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let mut ups = UpsSettings {
+            enabled: true,
+            host: "ups.lan".into(),
+            port: 3493,
+            ups_name: "nas".into(),
+            credentials_set: true,
+            shutdown_trigger: ShutdownTrigger::SecondsOnBattery,
+            battery_percent: 25,
+            on_battery_seconds: 120,
+            graceful_vm_timeout_seconds: 60,
+        };
+        store.update_ups(ups.clone()).unwrap();
+        let reloaded = open_store(&dir);
+        assert!(reloaded.loaded());
+        let loaded = reloaded.ups();
+        // Credentials are server-owned: they survive as a flag, never a value.
+        assert!(loaded.credentials_set);
+        assert_eq!(loaded.host, "ups.lan");
+        assert_eq!(loaded.shutdown_trigger, ShutdownTrigger::SecondsOnBattery);
+        assert_eq!(loaded.battery_percent, 25);
+
+        // Validation is enforced on the write path.
+        ups.battery_percent = 100;
+        assert!(store.update_ups(ups).is_err());
+    }
+
+    #[test]
+    fn the_ups_export_carries_no_credential_signal() {
+        let store = open_store(&tempfile::tempdir().unwrap());
+        store
+            .update_ups(UpsSettings {
+                enabled: true,
+                host: "ups.lan".into(),
+                ups_name: "nas".into(),
+                credentials_set: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let export = serde_json::to_value(store.get().export()).unwrap();
+        assert_eq!(export["ups"]["host"], "ups.lan");
+        assert!(export["ups"].get("credentialsSet").is_none());
+        assert!(export["ups"].get("username").is_none());
+        assert!(export["ups"].get("password").is_none());
     }
 
     #[test]

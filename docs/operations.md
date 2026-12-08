@@ -477,19 +477,38 @@ bytes), and clears one.
   `zfs userspace -Hp -n -o type,name,used,quota <dataset>` should show the id
   with the quota in bytes.
 
+## UPS power management
+
+The optional network NUT client watches an external UPS and shuts the node down
+gracefully before the battery runs out (FR-UPS, [ups.md](ups.md)). It is off
+until an admin enables it on the **UPS** settings panel and sets
+`networkPolicy.upsCIDR` so the API pod may reach the UPS host on TCP 3493.
+
+- **On battery / low battery / comms lost** each alert once per outage through
+  every enabled channel; they re-arm only after utility power returns.
+- **Shutdown policy:** either a battery-percent floor or a continuous
+  on-battery duration. When reached, the node gracefully stops VMs, force-stops
+  survivors after the bounded window, scales app workloads down, flushes host
+  writes and powers off through Talos. It never exports a pool.
+- **Power returns early:** if utility power comes back while the sequence is
+  still stopping VMs, it is cancelled and the stopped VMs are restarted.
+- **Egress resets on a web upgrade:** `networkPolicy.upsCIDR` is operator
+  chart config, not an installer key, so keep it in the operator's profile to
+  retain UPS egress across upgrades (see [deployment.md](deployment.md)).
+- **Credentials** are write-only and live in the `naslos-ups-credentials`
+  Secret; they are never in the settings JSON or the config export.
+
 ## Disk health
 
 **Disks → Disk Health** (`/disks/health`) shows every whole disk with its SMART
 health and, for pool members, the ZFS vdev state and read/write/cksum counters.
-It is read-only and refreshes every 60 s.
+Health reads are read-only and standby-safe; the page refreshes every 60 s.
 
 - **SMART unavailable / standby** is normal on virtio disks (the VM), USB
   bridges and some RAID controllers, and for a disk that was asleep when polled.
-  The ZFS half remains visible; the page never wakes a sleeping disk.
+  The ZFS half remains visible; a health read never wakes a sleeping disk.
 - **FAILED** or a vdev `FAULTED`/`OFFLINE`/`UNAVAIL`/`REMOVED` is an error
   notification (`disk_failure`). Replace the disk, then let the pool resilver.
-  Do not run a destructive SMART self-test on a disk that holds the only copy of
-  data.
 - **Temperature above 55 °C** or **wear at/above 80 %** is a warning
   (`zfs_health`). Both thresholds are chart values
   (`diskHealth.temperatureWarningC`, `diskHealth.wearWarningPercent`).
@@ -499,6 +518,31 @@ It is read-only and refreshes every 60 s.
 - The agent image bundles a pinned static `smartctl` and mounts the host `/sys`
   read-only. `SMARTCTL_BIN=""` (or `agent.smartctl.enabled=false`) disables
   SMART while keeping the ZFS page.
+
+### Scheduled self-tests
+
+Disk Health also runs SMART self-tests (FR-DHK-07): a **short** test weekly and
+a **long** test monthly per disk, both editable in the "Scheduled self-tests"
+card at the top of the page. The schedule, the enable switch and the two guards
+are stored in the API-owned node settings, so they survive a web upgrade.
+
+- **Guards.** By default a test does not start while any pool is scrubbing or
+  resilvering (the `Skip during scrub/resilver` toggle can turn that off), and it
+  never overlaps a test already running on the same disk. A disk in standby
+  is skipped by default (`Skip disks in standby`); clear it only if you accept
+  spinning a parked drive up.
+- **Catch-up.** After downtime the scheduler runs a missed test once, not once
+  per missed period, so a node that was off for a month does not burst a queue of
+  tests.
+- **Results.** Each row shows the last short and long result with its time, and a
+  running test shows a progress marker. A completed failure is an error alert
+  (`smart_selftest_failed`) sent once; a later passing test clears the latch.
+- **Run now.** "Run short" / "Run long" start a test immediately (subject to the
+  scrub/resilver guard). The device path is validated by the agent; the kind is
+  fixed, so nothing the page sends can reach `smartctl` as a free-form argument.
+
+Do not run a long self-test on a disk that holds the only copy of data during a
+rebuild: the test competes for the device and the pool is already stressed.
 
 If the page shows `SMART is unavailable on this node`, check the agent pod logs
 for a smartctl error and confirm the image contains `/app/smartctl`. A real
@@ -525,18 +569,46 @@ The node runs OpenZFS 2.4.4, which supports RAIDZ expansion:
 - Capacity grows only as the reflow completes; a nearly full pool can take
   longer.
 
-### Hot spare — NOT auto-activated on this node
+### Hot spare — API auto-replace (ZED substitute)
 
 `zpool add <pool> spare <disk>` adds a hot spare to the `spares` group and
 `zpool remove <pool> <disk>` removes an idle one. The `siderolabs/zfs`
 extension **ships the `zed` binary but no service starts it**: `talosctl ls
 /usr/local/sbin` lists `zed`, yet only `ext-zfs-service` runs (its `zfs-service`
 process just imports pools at boot and exports them at shutdown), and neither
-`talosctl processes` nor `talosctl services` shows any ZED. With no ZED running,
-nothing acts on a `statechange` event, so a spare is **never activated
-automatically** when a disk fails.
+`talosctl processes` nor `talosctl services` shows any ZED. Nothing consumes ZED
+events, so the API health watcher is the substitute: on a pool that opted in it
+consumes an `AVAIL` spare for a faulted leaf.
 
-Consequently replace the failed disk by hand after a failure:
+The opt-in is a user property on the pool root dataset, so it travels with the
+pool:
+
+| Value | Meaning |
+| --- | --- |
+| `on` | The watcher may auto-replace a `FAULTED`/`UNAVAIL`/`REMOVED` leaf with an `AVAIL` spare |
+| `off` or absent | Manual replacement only (every pool created before this release) |
+
+A pool created by this release is written `naslos:spare-autoreplace=on` at
+create. Change it from the pool page toggle or with the API:
+
+```bash
+# read / set the per-pool opt-in (admin; the PUT is audited)
+GET /api/volumes/zfs/<pool>/spare-autoreplace
+PUT /api/volumes/zfs/<pool>/spare-autoreplace  {"enabled": true}
+```
+
+The watcher is deliberately conservative and acts only when **all** hold:
+
+- the faulted leaf was seen in **two consecutive** checks (a blip on one poll
+  does nothing, and a recovered disk resets the count);
+- no scrub or resilver is running on the pool;
+- the vdev has no prior activation latch (a persisted, versioned
+  `spare-autoreplace.json` beside the other API state), so a vdev is acted on
+  at most once — a failed `zpool replace` alerts once and is not retried;
+- an `AVAIL` spare exists; when several do, the lowest vdev path is picked.
+
+Each attempt sends one alert and writes one audit entry (`zfs.spare_autoreplace`).
+If the pool has no opted-in spare, replace the failed disk by hand:
 
 ```bash
 # in the agent pod, on the node
@@ -547,9 +619,9 @@ zpool replace <pool> <failed-disk> <spare>
 To confirm the state on a node: `talosctl get extensions` shows the `zfs`
 extension (2.4.4), `talosctl ls /usr/local/sbin` shows `zed`, and
 `talosctl processes` / `talosctl services` show only `ext-zfs-service` — no
-`zed` process. Do not describe a spare as automatic failover on this platform.
-A spare marked `INUSE` in `zpool status` is serving a failed disk and cannot be
-removed until that disk is replaced.
+`zed` process. Auto-replace is the API watcher's job, not ZED's. A spare marked
+`INUSE` in `zpool status` is serving a failed disk and cannot be removed until
+that disk is replaced.
 
 ### Special (metadata) vdev
 

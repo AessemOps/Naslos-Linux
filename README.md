@@ -24,8 +24,9 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
 
 ## Why Naslos
 
-- **Storage first.** Pools, datasets, zvols, snapshots, scrubs, SMART health,
-  local replication, and dataset encryption, all driven from the UI or the API.
+- **Storage first.** Pools, datasets, zvols, snapshots, scrubs, SMART health and
+  scheduled self-tests, local replication, and dataset encryption, all driven
+  from the UI or the API.
 - **A real identity layer.** Authelia SSO over OpenLDAP, 2FA for admins, Samba
   password sync, per-request roles, and a hash-chained audit log.
 - **Apps that route themselves.** Install from a git-backed catalog and the app
@@ -45,9 +46,11 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   OpenZFS's reporting name; `posixacl` is an input alias — `atime=off`), and
   discovery of pools already on disk via `zpool import`.
 - **Grow or repair a pool without rebuilding it.** Widen a RAIDZ vdev by one
-  disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare (manual
-  replacement only — the extension ships `zed` but starts no ZED service),
-  replace a failed disk, take a member offline/online, and attach/detach a
+  disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare with
+  optional **auto-replace** (the extension ships `zed` but starts no ZED
+  service, so the API watcher consumes an `AVAIL` spare for a faulted disk on
+  an opted-in pool — two consecutive checks, never during a scrub/resilver,
+  never twice), replace a failed disk, take a member offline/online, and attach/detach a
   mirror leg from the pool page, with live scrub/resilver progress and the pool
   name typed for destructive actions. Add a mirrored special (metadata) vdev
   with a `special_small_blocks` dataset option, and add or remove a separate
@@ -92,8 +95,18 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   on failures, restore it through the config import flow, and track an escrow
   checklist for the identity/KEK and recovery material (see
   [docs/disaster-recovery.md](docs/disaster-recovery.md)).
-- **Disk health.** Per-disk SMART (read-only, standby-safe) plus ZFS vdev state
-  and error counters, with temperature and wear threshold alerts.
+- **Disk health.** Per-disk SMART (read-only health reads, standby-safe) plus
+  ZFS vdev state and error counters, with temperature and wear threshold alerts.
+  Scheduled weekly short / monthly long SMART self-tests run per disk (editable,
+  never during a scrub or resilver), show their last result in the page, and
+  alert once on failure.
+- **UPS power management.** A network NUT client watches an external UPS over
+  TCP 3493 and shuts the node down gracefully — stop VMs, scale apps down,
+  flush and power off through Talos — on a battery-percent or on-battery-time
+  policy, with on-battery/low-battery/comms-lost alerts and a cancel when power
+  returns. There is no USB handling and no privileged pod; the UPS host is an
+  API-owned setting and egress is opt-in with `networkPolicy.upsCIDR` (see
+  [docs/ups.md](docs/ups.md)).
 - **Per-user and per-group quotas.** Limit how much a directory user or group
   can store in a dataset from the pool page, listing per-id usage and setting or
   clearing a quota. Talos has no NSS/LDAP, so quotas are stored and read by

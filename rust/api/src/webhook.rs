@@ -38,6 +38,13 @@ pub struct Settings {
     /// bearer token.
     #[serde(rename = "allowInsecureHttp", default)]
     pub allow_insecure_http: bool,
+    /// Notification-settings schema version (see
+    /// [`crate::notifications::SETTINGS_VERSION`]).
+    #[serde(default)]
+    pub version: u32,
+    /// Introduced event ids already offered to this channel.
+    #[serde(rename = "eventDefaultsApplied", default)]
+    pub event_defaults_applied: Vec<String>,
 }
 
 impl Default for Settings {
@@ -53,10 +60,19 @@ impl Default for Settings {
                 crate::notifications::EVENT_QUOTA.to_string(),
                 crate::notifications::EVENT_SCRUB_ERROR.to_string(),
                 crate::notifications::EVENT_JOB_FAILURE.to_string(),
+                crate::notifications::EVENT_SMART_SELFTEST_FAILED.to_string(),
+                crate::notifications::EVENT_UPS_ON_BATTERY.to_string(),
+                crate::notifications::EVENT_UPS_LOW_BATTERY.to_string(),
+                crate::notifications::EVENT_UPS_SHUTDOWN.to_string(),
+                crate::notifications::EVENT_UPS_COMMS_LOST.to_string(),
+                crate::notifications::EVENT_UPS_POWER_RESTORED.to_string(),
+                crate::notifications::EVENT_UPS_SHUTDOWN_FAILED.to_string(),
                 crate::notifications::EVENT_BACKUP_FAILURE.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
+            version: crate::notifications::SETTINGS_VERSION,
+            event_defaults_applied: crate::notifications::default_offered_events(),
         }
     }
 }
@@ -209,7 +225,17 @@ impl Manager {
         let Ok(data) = std::fs::read(&self.config_path) else {
             return;
         };
-        if let Ok(settings) = serde_json::from_slice::<Settings>(&data) {
+        if let Ok(mut settings) = serde_json::from_slice::<Settings>(&data) {
+            let changed = crate::notifications::migrate_event_defaults(
+                &mut settings.enabled_events,
+                &mut settings.event_defaults_applied,
+            ) || settings.version != crate::notifications::SETTINGS_VERSION;
+            settings.version = crate::notifications::SETTINGS_VERSION;
+            if changed {
+                if let Err(e) = self.save(&settings) {
+                    tracing::warn!("could not persist the migrated webhook events: {e}");
+                }
+            }
             *self.settings.lock().unwrap() = settings;
         }
     }
@@ -248,6 +274,9 @@ impl Manager {
             Some(v) => v.to_string(),
             None => guard.auth_token.clone(),
         };
+        // Server-owned migration state: never taken from a request body.
+        settings.version = crate::notifications::SETTINGS_VERSION;
+        settings.event_defaults_applied = guard.event_defaults_applied.clone();
         self.save(&settings)?;
         *guard = settings;
         Ok(())
@@ -681,6 +710,7 @@ mod tests {
             enabled_events: vec![EVENT_DISK_FAILURE.to_string()],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
+            ..Default::default()
         };
         let (_dir, webhook) = temp_manager(Some(&blocked));
         let ntfy = crate::notifications::Manager::new("");

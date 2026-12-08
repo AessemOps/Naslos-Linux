@@ -146,6 +146,11 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/system/version", ADMIN),
     route!("GET", "/api/system/settings", ADMIN),
     route!("PUT", "/api/system/settings", ADMIN),
+    route!("POST", "/api/system/ups/test", ADMIN),
+    route!("POST", "/api/system/ups/cancel", ADMIN),
+    // The dashboard UPS card is shown to every signed-in user; the status is
+    // secret-free (no host, port or credential) so it is baseline-readable.
+    route!("GET", "/api/system/ups/status", BASELINE),
     route!("GET", "/api/system/config/export", ADMIN),
     route!("POST", "/api/system/config/import", ADMIN),
     route!("POST", "/api/system/dr/backup", ADMIN),
@@ -160,6 +165,7 @@ pub static ROUTES: &[RouteRule] = &[
     // Disks and pools.
     route!("GET", "/api/disks", ADMIN),
     route!("GET", "/api/disks/health", ADMIN),
+    route!("POST", "/api/disks/selftest", ADMIN),
     route!("POST", "/api/disks/recommend", ADMIN),
     route!("GET", "/api/volumes/zfs", ADMIN),
     route!("POST", "/api/volumes/zfs", ADMIN),
@@ -171,6 +177,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/volumes/zfs/{pool}/raidz/expand", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/spares", ADMIN),
     route!("DELETE", "/api/volumes/zfs/{pool}/spares", ADMIN),
+    route!("GET", "/api/volumes/zfs/{pool}/spare-autoreplace", ADMIN),
+    route!("PUT", "/api/volumes/zfs/{pool}/spare-autoreplace", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/special", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/replace", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/offline", ADMIN),

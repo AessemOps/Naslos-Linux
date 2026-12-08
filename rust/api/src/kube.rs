@@ -327,6 +327,66 @@ impl Client {
         .map(|_| ())
     }
 
+    /// Scale a labelled workload set to `replicas` (FR-UPS-04 app scale-down).
+    /// Uses `kubectl scale --current-replicas`-free form: every matched object
+    /// is set explicitly, and a missing kind or an empty match is not an error
+    /// (the app may be chart-managed or already gone).
+    pub async fn scale_labeled(
+        &self,
+        namespace: &str,
+        kind: &str,
+        selector: &str,
+        replicas: u32,
+    ) -> Result<(), String> {
+        self.run(
+            &[
+                "scale".into(),
+                kind.into(),
+                "-n".into(),
+                namespace.into(),
+                "-l".into(),
+                selector.into(),
+                "--replicas".into(),
+                replicas.to_string(),
+            ],
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The replica count of the first workload matching a label selector, or
+    /// `None` when none matches. Used by the UPS scale-down to record the
+    /// prior count for a faithful restore.
+    pub async fn replicas(
+        &self,
+        namespace: &str,
+        kind: &str,
+        selector: &str,
+    ) -> Result<Option<u32>, String> {
+        let out = self
+            .run(
+                &[
+                    "get".into(),
+                    kind.into(),
+                    "-n".into(),
+                    namespace.into(),
+                    "-l".into(),
+                    selector.into(),
+                    "-o".into(),
+                    "jsonpath={.items[*].spec.replicas}".into(),
+                ],
+                None,
+            )
+            .await?;
+        // Any workload with replicas > 0 means the set is running; take the max
+        // so a multi-workload app restores its largest prior count.
+        Ok(out
+            .split_whitespace()
+            .filter_map(|v| v.parse::<u32>().ok())
+            .max())
+    }
+
     /// Write a Secret's string data (server-side apply).
     pub async fn write_secret(
         &self,

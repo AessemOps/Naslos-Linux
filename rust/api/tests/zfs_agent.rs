@@ -171,12 +171,17 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
         alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
+        spare_autoreplace: std::sync::Arc::new(naslos_api::spare_autoreplace::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        ups: std::sync::Arc::new(naslos_api::ups::Runtime::new(
+            naslos_api::node_settings::UpsSettings::default(),
+        )),
+        smart_selftests: std::sync::Arc::new(naslos_api::smart_selftest_schedule::Store::new("")),
         buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(
@@ -364,12 +369,17 @@ async fn no_agent_configured_is_502() {
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
         alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
+        spare_autoreplace: std::sync::Arc::new(naslos_api::spare_autoreplace::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        ups: std::sync::Arc::new(naslos_api::ups::Runtime::new(
+            naslos_api::node_settings::UpsSettings::default(),
+        )),
+        smart_selftests: std::sync::Arc::new(naslos_api::smart_selftest_schedule::Store::new("")),
         buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(
@@ -1215,12 +1225,17 @@ async fn zvols_without_an_agent_are_502() {
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
         alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
+        spare_autoreplace: std::sync::Arc::new(naslos_api::spare_autoreplace::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             std::sync::Arc::new(naslos_api::network::UnavailableNode),
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        ups: std::sync::Arc::new(naslos_api::ups::Runtime::new(
+            naslos_api::node_settings::UpsSettings::default(),
+        )),
+        smart_selftests: std::sync::Arc::new(naslos_api::smart_selftest_schedule::Store::new("")),
         buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: std::sync::Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),
         buddy_schedules: std::sync::Arc::new(

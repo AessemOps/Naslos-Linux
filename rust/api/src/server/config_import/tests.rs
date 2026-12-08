@@ -1292,3 +1292,43 @@ fn a_reordered_or_repeated_cloud_destination_set_is_the_same_schedule() {
         vec!["destinations".to_string()]
     );
 }
+
+#[test]
+fn node_settings_skip_report_tracks_guard_changes_and_is_labelled() {
+    let state = AppState::for_test("test-secret");
+    let mut document = parse(base_doc());
+
+    // No nodeSettings section: nothing to skip.
+    assert!(plan_node_settings(&document, &state).is_empty());
+
+    // A SMART-only difference (a flipped guard) must be detected and labelled.
+    let mut smart = json!({
+        "enabled": true,
+        "shortRunAt": "Sun 02:00",
+        "longRunAt": "1 03:00",
+        "skipStandby": false,
+        "skipDuringScrub": true
+    });
+    document.node_settings =
+        Some(serde_json::from_value(json!({ "buddy": {}, "smartSelfTests": smart })).unwrap());
+    let skips = plan_node_settings(&document, &state);
+    assert_eq!(skips.len(), 1, "{skips:?}");
+    assert_eq!(skips[0].entry, "smartSelfTests");
+
+    // A SMART section identical to the store's defaults reports nothing.
+    smart["skipStandby"] = json!(true);
+    document.node_settings =
+        Some(serde_json::from_value(json!({ "buddy": {}, "smartSelfTests": smart })).unwrap());
+    assert!(plan_node_settings(&document, &state).is_empty());
+
+    // A Buddy difference is labelled "buddy".
+    document.node_settings = Some(
+        serde_json::from_value(json!({
+            "buddy": { "receiveEnabled": true, "receiveDataset": "" },
+            "smartSelfTests": { "enabled": true, "shortRunAt": "Sun 02:00", "longRunAt": "1 03:00", "skipStandby": true, "skipDuringScrub": true }
+        }))
+        .unwrap(),
+    );
+    let skips = plan_node_settings(&document, &state);
+    assert!(skips.iter().any(|skip| skip.entry == "buddy"), "{skips:?}");
+}

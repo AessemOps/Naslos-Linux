@@ -13,6 +13,7 @@
     { href: '/shares', title: 'Shares', detail: 'SMB and NFS exports', icon: 'folder' },
     { href: '/notifications', title: 'Notifications', detail: 'ntfy alerts and thresholds', icon: 'bell' },
     { href: '/settings/network', title: 'Network', detail: 'Links, addressing, MTU and DNS', icon: 'network' },
+    { href: '/settings/ups', title: 'UPS', detail: 'Network NUT client and shutdown policy', icon: 'battery' },
     { href: '/dns', title: 'Dynamic DNS', detail: 'Providers and records', icon: 'earth' },
     { href: '/domains', title: 'Domains & TLS', detail: 'Base domains and certificates', icon: 'lock' },
     { href: '/pools', title: 'Pools', detail: 'ZFS pools and datasets', icon: 'database' },

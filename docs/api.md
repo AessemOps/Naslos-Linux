@@ -204,7 +204,8 @@ are in-memory (a restart abandons a running job; the app record and
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/api/disks` | Discovered disks from Talos (`talosctl get discoveredvolumes`) |
-| GET | `/api/disks/health` | Per-disk SMART + ZFS health: Talos inventory merged with the agent's `smartctl` and `zpool status` data. `smartctlAvailable:false` is a normal 200 (virtio/USB/RAID); see FR-DHK |
+| GET | `/api/disks/health` | Per-disk SMART + ZFS health: Talos inventory merged with the agent's `smartctl` and `zpool status` data. `smartctlAvailable:false` is a normal 200 (virtio/USB/RAID); each disk may carry a `selfTest` block (last short/long result, running test) after the scheduler runs; see FR-DHK |
+| POST | `/api/disks/selftest` | Run a SMART short/long self-test now: `{device, kind}`. Refused (`409`) when the disk already has a pending test or a scrub/resilver is running (per the node setting); the agent validates the device path (FR-DHK-07) |
 | POST | `/api/disks/recommend` | `{disks:[...]}` → `VolumeAdvisor` topology recommendation |
 | GET | `/api/volumes/zfs` | List ZFS pools via `naslos-agent` (`agent.ListPools`). Each pool carries `fragmentation_percent` when ZFS reports it (FR-RPT-05); the field is absent otherwise, never a synthesized zero |
 | POST | `/api/volumes/zfs` | Create pool `{name, topology, disks, options, wipeConfirmed}` via `naslos-agent` (validated: ZFS-safe name, non-empty disks, known topology; a disk with an existing filesystem needs `wipeConfirmed`, a `zfs_member` disk is refused). `encryption`/`keyformat`/`keylocation` are refused before any disk is wiped; a follow-up property failure returns `201 {partial:true, warnings, repair}` with the pool left in place |
@@ -215,8 +216,10 @@ are in-memory (a restart abandons a running job; the app record and
 | POST | `/api/volumes/zfs/import` | Import: `{"name":"tank"}` for one pool, `{"all":true}` for every importable pool. The agent imports with `-N`, remaps stored mountpoints to `/var/mnt/<pool>/…`, and mounts deliberately. `force:true` requires `confirm` equal to the name (or `all`) and is never implied. A missing/malformed body is a 400, never an implicit import-all |
 | POST | `/api/volumes/zfs/{name}/devices` | Attach disks: `{disks, topology, force, wipeConfirmed}` → `zpool add`. Refuses a disk already in any pool (even with `force`), a disk holding a ZFS label, a non-`/dev` path, an unknown disk, and too few disks for the topology (FR-STO-08). A disk with another filesystem signature needs `wipeConfirmed`. |
 | POST | `/api/volumes/zfs/{name}/raidz/expand` | Attach ONE whole disk to an existing top-level RAIDZ vdev (`zpool attach`; FR-STO-12): `{vdev?, disk, confirm, force?}`. `vdev` names a `raidzN-M` from the pool's status; when omitted the pool's only RAIDZ vdev is selected (refused when the pool has none or several). `confirm` MUST repeat the `disk` path because a RAIDZ expansion cannot be undone. `409` while a scrub, resilver or another expansion runs (FR-STO-12) |
-| POST | `/api/volumes/zfs/{name}/spares` | Add a hot spare (`zpool add <pool> spare <disk>`; FR-STO-13): `{disk, force?}`. The response carries `autoActivated:false`: the `siderolabs/zfs` extension ships `zed` but no service starts it, so the spare is **not** failed over automatically; use the replace route (FR-STO-16) to consume it |
+| POST | `/api/volumes/zfs/{name}/spares` | Add a hot spare (`zpool add <pool> spare <disk>`; FR-STO-13): `{disk, force?}`. The response carries `autoActivated:false` because adding a spare does not itself activate one; the API health watcher consumes an `AVAIL` spare only on a pool that opted into `spare-autoreplace` (below). Use the replace route (FR-STO-16) to consume it by hand |
 | DELETE | `/api/volumes/zfs/{name}/spares?disk=<path>` | Remove an idle hot spare (`zpool remove`; FR-STO-13). A path that is not a spare, and a spare currently `INUSE` for a failed disk, are refused |
+| GET | `/api/volumes/zfs/{name}/spare-autoreplace` | Read the per-pool hot-spare auto-activation opt-in (`naslos:spare-autoreplace`; FR-STO-13, admin): `{pool, property, enabled}`. A pool with no property (every pool predating this release) reports `enabled:false` |
+| PUT | `/api/volumes/zfs/{name}/spare-autoreplace` | Set the opt-in (`{enabled:boolean}` → `zfs set naslos:spare-autoreplace=on|off`; FR-STO-13, admin, audited): `{pool, property, enabled}`. When on, the health watcher replaces a `FAULTED`/`UNAVAIL`/`REMOVED` leaf with an `AVAIL` spare after two consecutive faulted checks, never during a scrub/resilver and never twice for one vdev; each attempt alerts once and writes an audit entry |
 | POST | `/api/volumes/zfs/{name}/special` | Add a mirrored special (metadata) vdev (`zpool add <pool> special mirror <d1> <d2>`; FR-STO-14): `{disks:[d1,d2], confirm?}`. Exactly two disks are required. `confirm` MUST equal the pool name when the data vdevs tolerate more than one failure (the mirror tolerates only one). On a RAIDZ pool the special vdev can never be removed and losing it loses the pool |
 | POST | `/api/volumes/zfs/{name}/log` | Add one disk as a separate log (SLOG/ZIL) vdev (`zpool add <pool> log <disk>`; FR-STO-15): `{disk, force?}`. The disk must be an absolute `/dev` path, must belong to no active or exported pool and must not be mounted/held. A pool has at most one logs group (a second add is `400`), and the call is `409` while a RAIDZ expansion or scrub/resilver runs. Losing the SLOG costs write performance only: ZFS falls back to the main vdevs |
 | DELETE | `/api/volumes/zfs/{name}/log?disk=<path>` | Remove a plain (unmirrored) log vdev (`zpool remove`; FR-STO-15). `disk` accepts the `/dev/...` path or the bare node the health response printed (`sdf`). A path that is not a top-level `logs` member and a whole `mirror-N` log group are refused (a mirrored log is replaced, not removed) |
@@ -563,9 +566,12 @@ migration snapshot, and datasets created after it are not removed.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Audited |
-| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset. The agent validates it (exists, mounted, unencrypted) and the API writes only under that dataset; a registered app dataset or a share path is refused with `409` naming the owner. The candidate mountpoint is reserved in the dataset registry before the agent chowns it, so a concurrent registration cannot land on it (released on failure). Audited |
-| GET | `/api/buddy/status` | Owner view: free space, peers, stored backups (503 until a receive dataset is configured) |
+| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Carries a secret-free `ups` section (target, policy, `credentialsSet` flag and the live `status`) — never a username or password — and `smartSelfTests` (scheduler switch, `shortRunAt`/`longRunAt`, standby/scrub guards, per-disk last results). Audited |
+| PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset, update the UPS section (`enabled`, `host`, `port`, `upsName`, shutdown policy, graceful VM timeout), and/or update `smartSelfTests`. Every supplied section is validated before any is applied, so a combined body that 400s changes nothing. Buddy: the agent validates the dataset (exists, mounted, unencrypted) and the API writes only under it; a registered app dataset or a share path is refused with `409` naming the owner. UPS credentials are supplied as `username`/`password` on this body only, written to the `naslos-ups-credentials` Secret (never echoed, never in the export); `username`+`password` must arrive together, an empty password clears them, and the body is validated before the Secret is written. Self-test: a bad `shortRunAt`/`longRunAt` is a `400`. Audited |
+| POST | `/api/system/ups/test` | Admin: connect to a NUT server and read its variables. A JSON body (`host`, `port`, `upsName`, optional `username`/`password`) probes the **unsaved form** values, validated with the same rule as a save; an empty body probes the saved target. `400` on an invalid target or partial credentials, `502` on a connection/authentication failure; success returns `{connected,status,batteryPercent,runtimeSeconds,onBattery,lowBattery}`. A probe never changes a setting and never drives the shutdown policy. Audited |
+| GET | `/api/system/ups/status` | Baseline-readable (dashboard card): secret-free UPS status (`enabled`, `configured`, `connected`, `status`, `batteryPercent`, `runtimeSeconds`, `onBattery`, `lowBattery`, `phase`, `shuttingDown`, `lastError`, `updatedAt`) |
+| POST | `/api/system/ups/cancel` | Admin: abort a live shutdown and run the restore path (stops the sequence at any stage before power-off). `409` when no shutdown is in progress; `{status:"shutdown cancelled"}` on success. Audited |
+| GET | `/api/buddy/status` | Owner view: free space, peers, stored backups. When receive is configured but currently refused (for example a seeded path under a share), it stays `503` but names the cause in `receiveRefusedReason` |
 | GET, POST, DELETE | `/api/buddy/peers` | List / authorize / revoke peer keys (authenticated session required) |
 | GET, POST | `/api/buddy/identity` | This instance's public key / create it (`replace` to overwrite) |
 | POST | `/api/buddy/send` | Back a dataset up: `202 {"jobId","status":"started"}` immediately; the send runs under a server-owned context |
@@ -1026,6 +1032,8 @@ rule, client configuration).
 | POST | `/api/v1/pools` | Create pool `{name, topology, disks, options}` |
 | GET | `/api/v1/pools/{name}` | Structured health data (device tree, IO stats, scan, errors) |
 | GET | `/api/v1/disks/health` | Per-whole-disk SMART (read-only, `-n standby`) + ZFS vdev state/errors. Requires the agent bearer token; SMART unavailable is a 200 with `smartctlAvailable:false` |
+| POST | `/api/v1/disks/selftest` | Start a SMART self-test: `{device, kind:"short"\|"long", skipStandby?}`. The device is validated as an existing whole disk and the kind is a closed enum; a standby disk with `skipStandby` returns `{started:false, skippedStandby:true}` (FR-DHK-07) |
+| GET | `/api/v1/disks/selftest?device=<path>` | Read the self-test log (`smartctl -l selftest -j`): `{available, inProgress, remainingPercent?, entries:[{kind,status,passed,hours?,result}], message}` (FR-DHK-07) |
 | DELETE | `/api/v1/pools/{name}` | Destroy pool; the agent requires `confirm=<name>` |
 | GET | `/api/v1/pools/import` | List pools available for import (`zpool import` dry-run) |
 | POST | `/api/v1/pools/import` | Import pool(s): `{"name":"tank"}` or `{"all":true}`; `force:true` requires `confirm` equal to the name (or `all`). Always `zpool import -N`, then remap + mount |
@@ -1162,6 +1170,15 @@ Disk-health controls:
 | `DISK_HEALTH_ENABLED` | `true` | Emit per-disk SMART/ZFS notifications (the page still works when false) |
 | `DISK_HEALTH_TEMPERATURE_C` | `55` | Warning threshold for a disk temperature above this value |
 | `DISK_HEALTH_WEAR_PERCENT` | `80` | Warning threshold for wear at/above this percentage |
+
+Self-test scheduler (API): the weekly/monthly cadence and guards are edited from
+Disk Health and stored in the API-owned node settings, not an env var. The
+scheduler's own knobs are:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SMART_SELFTEST_STATE` | `/var/lib/naslos/smart-selftest.json` | Per-disk scheduler state (last results, running test) |
+| `SMART_SELFTEST_INTERVAL_SECONDS` | `900` | How often the scheduler checks for a due test |
 
 Agent-side SMART controls:
 

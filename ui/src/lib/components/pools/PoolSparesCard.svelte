@@ -1,7 +1,9 @@
 <script lang="ts">
   // Hot spares (FR-STO-13). A spare is listed with its state so an operator
-  // can remove an idle one. It is NOT auto-activated: no ZED service runs on
-  // this platform, so a failed disk must be replaced by hand.
+  // can remove an idle one. Talos ships the ZED binary but starts no ZED
+  // service; auto-activation is done by the API health watcher only when the
+  // pool opted in (`naslos:spare-autoreplace=on`), which the toggle below
+  // controls.
   import { createEventDispatcher } from 'svelte';
   import Button from '$lib/components/Button.svelte';
 
@@ -13,10 +15,14 @@
   export let spares: Spare[] = [];
   export let poolName = '';
   export let busy = false;
+  // The pool's auto-replace opt-in, or `null` until it is loaded.
+  export let autoReplace: boolean | null = null;
+  // True while the toggle's PUT is in flight.
+  export let autoReplaceBusy = false;
 
   export let onAdd: () => void = () => {};
 
-  const dispatch = createEventDispatcher<{ remove: Spare }>();
+  const dispatch = createEventDispatcher<{ remove: Spare; autoReplace: boolean }>();
 
   function inUse(spare: Spare): boolean {
     return spare.state.toUpperCase() === 'INUSE';
@@ -28,11 +34,35 @@
     <h2 class="text-xl font-bold">Hot spares</h2>
     <Button variant="secondary" size="sm" on:click={onAdd}>Add Hot Spare</Button>
   </div>
+
+  <div class="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-naslos-dark p-3">
+    <div>
+      <div class="font-medium">Auto-replace failed disks</div>
+      <p class="mt-1 text-xs text-gray-400">
+        When on, the API health watcher consumes an available spare for a disk
+        it sees <strong>FAULTED</strong>, <strong>UNAVAIL</strong> or
+        <strong>REMOVED</strong> on two consecutive checks. It never acts during a
+        running resilver or scrub, and never twice for the same disk. New pools
+        default on; existing pools default off.
+      </p>
+    </div>
+    <label class="inline-flex cursor-pointer items-center gap-2">
+      <input
+        type="checkbox"
+        class="h-5 w-5"
+        aria-label="Auto-replace failed disks with a hot spare"
+        checked={autoReplace === true}
+        disabled={busy || autoReplaceBusy || autoReplace === null}
+        on:change={(e) => dispatch('autoReplace', e.currentTarget.checked)}
+      />
+      <span class="text-sm">{autoReplace === null ? 'loading…' : autoReplace ? 'On' : 'Off'}</span>
+    </label>
+  </div>
+
   <p class="mb-3 text-xs text-gray-500">
-    A spare is a standby disk in the pool. The <code class="font-mono text-xs">siderolabs/zfs</code>
-    extension ships the ZED binary but starts no ZED service, so a spare is
-    <strong>not activated automatically</strong>: use the <strong>Replace disk</strong>
-    action on the failed vdev's row to consume it.
+    A spare is a standby disk in the pool. A spare consumed by auto-replace shows
+    as <span class="font-mono text-xs">INUSE</span>; without a spare, use the
+    <strong>Replace disk</strong> action on the failed vdev's row.
   </p>
 
   {#if spares.length === 0}

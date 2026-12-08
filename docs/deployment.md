@@ -100,6 +100,14 @@
 - **Datasets for apps.** `apps.datasets` publishes the host datasets root
   (default `/var/mnt`) as a static RWX `naslos-datasets` PV/PVC that baseline
   apps mount, because PSA `baseline` forbids `hostPath` in `naslos-apps`.
+- **UPS NUT client egress (FR-UPS-05).** The optional network NUT client
+  (see [ups.md](ups.md)) needs `networkPolicy.upsCIDR` set to the UPS host's
+  CIDR (`/32` for a single host); the default empty value emits **no** egress,
+  so a saved UPS target cannot connect. This is operator chart config, not an
+  installer key (D1 keeps the installer override set at its eight keys): a web
+  upgrade re-renders values, so the CIDR resets to empty unless it is in the
+  operator's profile/values overlay. Keep it there to retain UPS egress across
+  upgrades.
 
 
 ## Images
@@ -687,19 +695,19 @@ printf 'NASLOS_ADMIN_USER=admin\nNASLOS_ADMIN_PASSWORD=%s\nNASLOS_TOTP_SECRET=%s
   '<password>' '<base32 secret>' > .env.playwright.local
 chmod 600 .env.playwright.local
 
-PLAYWRIGHT_BASE_URL=https://naslos.local \
-NASLOS_RECEIVER_URL=http://naslos-api.naslos.svc.cluster.local:8080 \
-  npx playwright test
+PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 ```
 
 - `NASLOS_TOTP_SECRET` is the base32 secret behind the enrolment QR; without it
   the suite cannot authenticate. `NASLOS_TOTP_CODE` works for a single run only.
   Authelia refuses a code it has already accepted, so a second run inside the
   same 30 s window waits for the next one and retries.
-- `NASLOS_RECEIVER_URL` matters for the two self-send tests: a page-driven send
-  targets the browser origin, and the API pod cannot resolve `naslos.local`
-  (mDNS is not in cluster DNS), so point it at the in-cluster API. On a network
-  with a real DNS record for the appliance it can be omitted.
+- The two self-send tests target the in-cluster API
+  (`http://naslos-api.naslos.svc.cluster.local:8080`) by default, because the
+  API pod cannot resolve `naslos.local` (mDNS is not in cluster DNS).
+  `NASLOS_RECEIVER_URL` overrides it; `NASLOS_RECEIVER_URL=origin` targets the
+  browser origin instead, for a network with a real DNS record for the
+  appliance.
 - The suite **mutates the live instance**: it creates and deletes users, groups,
   shares and datasets, writes and removes buddy schedules, and performs real
   self-sends. Run it on a maintenance window, not on a system you cannot afford
