@@ -302,6 +302,7 @@ fn state_with_agent_and_kube(
         smtp: std::sync::Arc::new(naslos_api::smtp::Manager::new("")),
         syslog: std::sync::Arc::new(naslos_api::syslog::Manager::new("")),
         alert_policy: std::sync::Arc::new(naslos_api::alert_policy::Store::new("")),
+        spare_autoreplace: std::sync::Arc::new(naslos_api::spare_autoreplace::Store::new("")),
         network: naslos_api::network::Manager::new(
             "",
             Arc::new(naslos_api::network::UnavailableNode),

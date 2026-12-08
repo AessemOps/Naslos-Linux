@@ -389,6 +389,7 @@ pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
             }
             evaluate_capacity(state, &pools).await;
             evaluate_scrubs(state, &pools).await;
+            evaluate_spare_autoreplace(state, &pools).await;
             evaluate_quotas(state).await;
         }
     }
@@ -534,6 +535,182 @@ async fn evaluate_scrubs(state: &AppState, pools: &[Pool]) {
                     pool.name, detail, pool.name
                 ),
                 SEVERITY_ERROR,
+            )
+            .await;
+        }
+    }
+}
+
+/// Write one system audit entry for a spare auto-activation attempt. The audit
+/// log is best-effort here: the replacement already happened (or failed), so a
+/// degraded log must not abort the watcher.
+async fn audit_spare_autoreplace(
+    state: &AppState,
+    pool: &str,
+    vdev: &crate::spare_autoreplace::FaultedLeaf,
+    spare: &crate::spare_autoreplace::AvailableSpare,
+    ok: bool,
+    detail: &str,
+) {
+    let pending = crate::audit::Pending::system(
+        "api",
+        "zfs.spare_autoreplace",
+        Some(pool.to_string()),
+        serde_json::json!({
+            "pool": pool,
+            "vdev": vdev.name,
+            "vdevGroup": vdev.vdev,
+            "spare": spare.name,
+            "ok": ok,
+            "error": detail,
+        }),
+    );
+    let status = if ok { 200 } else { 500 };
+    if let Err(e) = state.audit.record_once_async(&pending, status).await {
+        tracing::warn!("could not audit the spare auto-activation: {e}");
+    }
+}
+
+/// Evaluate hot-spare auto-activation for every pool (FR-STO-13, D4).
+///
+/// All pools are evaluated against one state snapshot and the state is
+/// persisted once per pass, so a pass over pool B never prunes pool A's
+/// counters. The decision lives in [`crate::spare_autoreplace::decide`]; this
+/// function also:
+/// - distinguishes a genuine opt-in read (incl. a 404 from an old agent, which
+///   reads OFF) from a transient failure (skip the pool, keep its counters);
+/// - writes an `attempting` latch **before** the destructive replace, so a
+///   crash cannot re-activate the vdev, and refuses to replace at all when the
+///   latch cannot be persisted (fail closed);
+/// - sends one alert and one audit entry per attempt, and never retries a
+///   failed replace.
+async fn evaluate_spare_autoreplace(state: &AppState, pools: &[Pool]) {
+    let Some(agent) = &state.agent else {
+        return;
+    };
+    if state.spare_autoreplace.poisoned() {
+        tracing::warn!(
+            "spare auto-replace state has a newer schema; skipping auto-activation this pass"
+        );
+        return;
+    }
+    let mut current = state.spare_autoreplace.state();
+
+    // Drop state for pools that no longer exist (only from a full-pass view).
+    let live: std::collections::BTreeSet<String> = pools.iter().map(|p| p.name.clone()).collect();
+    let pruned = crate::spare_autoreplace::prune_missing_pools(&current, &live);
+    if pruned != current {
+        if let Err(e) = state.spare_autoreplace.set_state(pruned.clone()) {
+            tracing::warn!("could not persist the spare auto-replace prune: {e}");
+            return;
+        }
+        current = pruned;
+    }
+
+    for pool in pools {
+        let enabled = match agent.spare_autoreplace(&pool.name).await {
+            Ok(flag) => flag.enabled,
+            Err(e) if e.status == 404 => {
+                // An agent that predates the route: the pool is unsupported and
+                // reads OFF. This is not a transient failure.
+                tracing::debug!(
+                    "agent has no spare-autoreplace route for pool {}; treating it as off: {e}",
+                    pool.name
+                );
+                false
+            }
+            Err(e) => {
+                // Transient: log it and skip the pool so its two-pass counter is
+                // preserved rather than reset to "off".
+                tracing::warn!(
+                    "could not read the spare-autoreplace opt-in for pool {}: {e}; skipping this pass",
+                    pool.name
+                );
+                continue;
+            }
+        };
+        let Ok(health) = agent.pool_health(&pool.name).await else {
+            continue;
+        };
+        let (decision, next) =
+            crate::spare_autoreplace::decide(&pool.name, &health, enabled, &current);
+        if next != current {
+            if let Err(e) = state.spare_autoreplace.set_state(next.clone()) {
+                tracing::warn!("could not persist spare auto-replace state: {e}");
+                return;
+            }
+            current = next;
+        }
+        let crate::spare_autoreplace::Decision::Activate { vdev, spare } = decision else {
+            continue;
+        };
+
+        // Durability-before-action: persist an `attempting` latch first. If it
+        // cannot be written we must NOT replace — a failure to persist would
+        // otherwise retry the destructive call on the next tick.
+        let attempting =
+            crate::spare_autoreplace::record_attempting(&current, &pool.name, &vdev, &spare.name);
+        if let Err(e) = state.spare_autoreplace.set_state(attempting.clone()) {
+            tracing::warn!(
+                "could not persist the spare auto-replace latch for {}: {e}; refusing to replace",
+                vdev.name
+            );
+            continue;
+        }
+        current = attempting;
+
+        let result = agent
+            .replace_pool_disk(&pool.name, &vdev.name, &spare.name, false)
+            .await;
+        let (ok, detail) = match &result {
+            Ok(()) => (true, String::new()),
+            Err(e) => (false, e.to_string()),
+        };
+        let attempted = crate::spare_autoreplace::record_attempt(
+            &current,
+            &pool.name,
+            &vdev,
+            &spare.name,
+            ok,
+            detail.as_str(),
+        );
+        if let Err(e) = state.spare_autoreplace.set_state(attempted.clone()) {
+            // The `attempting` latch is already durable, so the failure alert
+            // still holds and the next tick will not retry.
+            tracing::warn!("could not persist the spare auto-replace result latch: {e}");
+        }
+        current = attempted;
+        audit_spare_autoreplace(state, &pool.name, &vdev, &spare, ok, &detail).await;
+
+        let (event, severity) = (EVENT_DISK_FAILURE, SEVERITY_ERROR);
+        if ok {
+            send(
+                state,
+                event,
+                &format!(
+                    "ZFS pool {}: hot spare {} is replacing failed disk {}",
+                    pool.name, spare.name, vdev.name
+                ),
+                &format!(
+                    "Pool {} opted into sparing auto-activation. The faulted disk {} (vdev {}) was confirmed on two consecutive checks, and spare {} was consumed via `zpool replace`. A resilver is now running; monitor it with `zpool status {}`.",
+                    pool.name, vdev.name, vdev.vdev, spare.name, pool.name
+                ),
+                severity,
+            )
+            .await;
+        } else {
+            send(
+                state,
+                event,
+                &format!(
+                    "ZFS pool {}: could not activate hot spare {} for {}",
+                    pool.name, spare.name, vdev.name
+                ),
+                &format!(
+                    "Pool {} tried to replace the faulted disk {} with spare {} and the command failed: {}. It will not be retried automatically; replace the disk by hand.",
+                    pool.name, vdev.name, spare.name, detail
+                ),
+                SEVERITY_CRITICAL,
             )
             .await;
         }

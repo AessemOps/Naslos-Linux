@@ -15,6 +15,23 @@ use crate::zfs::validation::{ZfsError, ZfsResult};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// The per-pool opt-in for hot-spare auto-activation (FR-STO-13, D4). It lives
+/// as a user property on the pool root dataset so it travels with the pool.
+/// A pool created by this release gets `on` written at create; a pool that
+/// predates it has no property and reads as OFF, so auto-activation is never
+/// enabled implicitly on an existing pool.
+pub const SPARE_AUTOREPLACE_PROPERTY: &str = "naslos:spare-autoreplace";
+
+/// Interpret the stored `naslos:spare-autoreplace` value. `on`/`true`/`yes`/`1`
+/// (case-insensitive) is enabled; absent or anything else is OFF, so a pool
+/// that predates this release reads as OFF.
+pub fn parse_spare_autoreplace(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("on") | Some("true") | Some("yes") | Some("1")
+    )
+}
+
 /// ZFS best-practice dataset options for Talos.
 ///
 /// `acltype` is set to `posix` (the value OpenZFS 2.x stores and reports);
@@ -478,6 +495,23 @@ impl ZfsClient {
             );
         }
 
+        // New pools default to spare auto-activation ON (FR-STO-13, D4). The
+        // property travels with the pool; an existing pool that predates this
+        // release has no property and therefore stays OFF until an admin opts
+        // in.
+        let spare_setting = format!("{SPARE_AUTOREPLACE_PROPERTY}=on");
+        if let Err(e) = self
+            .host_exec(ZFS_BIN, &args(&["set", &spare_setting, &cfg.name]))
+            .await
+        {
+            record_pool_failure(
+                &mut report,
+                "enabling spare auto-replace",
+                format!("{}: {}", e.output.trim(), e.message),
+                format!("zfs set {spare_setting} {}", cfg.name),
+            );
+        }
+
         if !cache.is_empty() {
             if let Err(e) = self
                 .host_exec(ZPOOL_BIN, &args(&["add", &cfg.name, "cache", &cache]))
@@ -516,6 +550,53 @@ impl ZfsClient {
                 e.message
             ))),
         }
+    }
+
+    /// Read the `naslos:spare-autoreplace` user property off the pool root
+    /// dataset (FR-STO-13). Returns `None` when the property is absent (an
+    /// existing pool created before this release reads as OFF), and the raw
+    /// stored string otherwise. `zfs get -H -o value` prints `-` for an unset
+    /// user property on some versions, so that is normalized to `None` too.
+    pub async fn spare_autoreplace_property(&self, pool: &str) -> ZfsResult<Option<String>> {
+        validate_pool_name(pool)?;
+        let out = self
+            .host_exec(
+                ZFS_BIN,
+                &args(&["get", "-H", "-o", "value", SPARE_AUTOREPLACE_PROPERTY, pool]),
+            )
+            .await
+            .map_err(|e| {
+                ZfsError::Other(format!(
+                    "reading {SPARE_AUTOREPLACE_PROPERTY} on {pool}: {}: {}",
+                    e.output.trim(),
+                    e.message
+                ))
+            })?;
+        let value = out.trim();
+        if value.is_empty() || value == "-" || value.eq_ignore_ascii_case("none") {
+            Ok(None)
+        } else {
+            Ok(Some(value.to_string()))
+        }
+    }
+
+    /// Persist `naslos:spare-autoreplace=<on|off>` on the pool root dataset
+    /// (FR-STO-13). Only `on`/`off` are accepted; anything else is refused
+    /// before it reaches `zfs set`.
+    pub async fn set_spare_autoreplace_property(&self, pool: &str, enabled: bool) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let value = if enabled { "on" } else { "off" };
+        let setting = format!("{SPARE_AUTOREPLACE_PROPERTY}={value}");
+        self.host_exec(ZFS_BIN, &args(&["set", &setting, pool]))
+            .await
+            .map_err(|e| {
+                ZfsError::Other(format!(
+                    "setting {setting} on {pool}: {}: {}",
+                    e.output.trim(),
+                    e.message
+                ))
+            })?;
+        Ok(())
     }
 
     /// Pools that can be imported but are not active (`zpool import` dry run).

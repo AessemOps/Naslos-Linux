@@ -348,16 +348,59 @@ Requirement IDs are stable: never renumber, only deprecate.
   bare node `zpool status` prints), MUST apply the FR-STO-08 disk guards, and
   MUST expose the spares and the `special` vdev as their own fields on the
   pool status model (the data `config` tree stays free of group rows).
-  **No ZED service runs on this node**
-  (the `siderolabs/zfs` extension ships the `zed` binary, but only
-  `ext-zfs-service` — which imports pools — runs, so nothing consumes ZED
-  events), so a spare MUST NOT be advertised as auto-activated: the UI and the API response MUST
-  say the spare is not activated automatically and that a failed disk is
-  replaced manually with `zpool replace`. Auto-failover MUST NOT be claimed
-  without evidence. *(tests: `zfs::topology::tests::spare_members_*`,
+  **No ZED service runs on this node** (the `siderolabs/zfs` extension ships
+  the `zed` binary, but only `ext-zfs-service` — which imports pools — runs, so
+  nothing consumes ZED events). The API MUST therefore substitute for ZED:
+  the health watcher MUST auto-activate a spare **only** when the pool opts in
+  via the user property `naslos:spare-autoreplace=on` on the pool root
+  dataset, and MUST leave a pool without the property (every pool that predates
+  this release) OFF. A pool created by this release MUST default the property
+  ON. Activation MUST run `zpool replace` through the agent and MUST meet all
+  of these guards, failing safe rather than acting:
+  - the FAULTED leaf (or a leaf in `UNAVAIL`/`REMOVED`, treated as faulted)
+    MUST be seen in **two consecutive** watcher passes for the same vdev path
+    before any replacement; a recovered vdev MUST reset the count;
+  - nothing MUST be activated while a resilver or scrub is in progress;
+  - a vdev MUST be activated at most once: a persisted latch (versioned JSON,
+    atomic write, migrate on load, fail closed on a newer schema) MUST record
+    the attempt, and a failed `zpool replace` MUST alert once and MUST NOT be
+    retried on a later pass;
+  - one `AVAIL` spare MUST be chosen deterministically (lowest vdev path) when
+    several are available;
+  - a successful activation and a failed one MUST each send exactly one alert
+    and write one audit entry.
+  The API MUST expose the opt-in as `GET`/`PUT
+  `/api/volumes/zfs/{pool}/spare-autoreplace` (admin; the PUT is audited) and the UI MUST
+  offer a toggle on the pool page. Without an activated spare or opt-in, the UI
+  and the API response MUST still say a failed disk is replaced manually with
+  `zpool replace`; auto-failover MUST NOT be claimed without evidence.
+  *(tests: `zfs::topology::tests::spare_members_*`,
   `zfs::topology::tests::an_in_use_spare_is_detected_across_dev_aliases`,
   `zfs_agent::remove_spare_only_removes_a_real_idle_spare`,
-  `zfs_agent::remove_spare_refuses_an_in_use_spare_by_dev_path`)*
+  `zfs_agent::remove_spare_refuses_an_in_use_spare_by_dev_path`,
+  `zfs_agent::create_pool_enables_spare_autoreplace_by_default`,
+  `zfs_agent::spare_autoreplace_property_reads_absent_and_set`,
+  `spare_autoreplace::tests::a_healthy_pool_reports_no_fault`,
+  `spare_autoreplace::tests::first_pass_waits_for_confirmation`,
+  `spare_autoreplace::tests::second_pass_activates`,
+  `spare_autoreplace::tests::resilver_blocks_activation_and_preserves_counter`,
+  `spare_autoreplace::tests::already_latched_vdev_never_activates_again`,
+  `spare_autoreplace::tests::a_second_pool_does_not_reset_the_first_pools_counter`,
+  `spare_autoreplace::tests::a_latched_leaf_does_not_block_a_second_faulted_vdev`,
+  `spare_autoreplace::tests::attempting_latch_survives_a_crash_before_the_result`,
+  `spare_autoreplace::tests::prune_missing_pools_drops_only_absent_pools`,
+  `spare_autoreplace::tests::spare_pick_is_deterministic`,
+  `spare_autoreplace::tests::property_parsing_defaults_off`,
+  `spare_autoreplace::tests::newer_schema_fails_closed`,
+  `spare_autoreplace::two_passes_activate_once_then_stop`,
+  `spare_autoreplace::an_opted_out_pool_never_activates`,
+  `spare_autoreplace::a_running_scrub_blocks_activation`,
+  `spare_autoreplace::a_failed_replace_is_latched_and_not_retried`,
+  `spare_autoreplace::a_second_pool_does_not_reset_the_first_pools_activation`,
+  `spare_autoreplace::a_transient_optin_error_skips_the_pool_without_activating`,
+  `zfs_pool_topology::spare_autoreplace_put_forwards_to_the_agent`,
+  `zfs_pool_topology::spare_autoreplace_unknown_pool_is_404_not_400`,
+  `http_contract::spare_autoreplace_put_requires_enabled`)*
 - **FR-STO-14** — A pool MAY be given a mirrored **special (metadata) vdev**
   (`zpool add <pool> special mirror <d1> <d2>`). Only a mirror of exactly two
   disks MUST be accepted; a single-disk special vdev MUST be refused. When the
@@ -3529,7 +3572,8 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
 | `/api/volumes/zfs/import` | POST | Import existing pool |
 | `/api/volumes/zfs/{pool}` | GET, DELETE | Pool health / destroy |
 | `/api/volumes/zfs/{pool}/raidz/expand` | POST | Attach one disk to a RAIDZ vdev (`?confirm=<disk>` in the body; `409` while a scrub/resilver/expansion runs) (FR-STO-12) |
-| `/api/volumes/zfs/{pool}/spares` | POST, DELETE | Add / remove (`?disk=`) a hot spare (not auto-activated: no ZED service) (FR-STO-13) |
+| `/api/volumes/zfs/{pool}/spares` | POST, DELETE | Add / remove (`?disk=`) a hot spare (FR-STO-13) |
+| `/api/volumes/zfs/{pool}/spare-autoreplace` | GET, PUT | Read / set (`{enabled}`) the per-pool hot-spare auto-activation opt-in (`naslos:spare-autoreplace`); new pools default on, existing pools read off (FR-STO-13) |
 | `/api/volumes/zfs/{pool}/special` | POST | Add a mirrored special vdev (two disks; typed confirm on RAIDZ2/3) (FR-STO-14) |
 | `/api/volumes/zfs/{pool}/log` | POST, DELETE | Add (`{disk}`) / remove (`?disk=`) a separate log (SLOG/ZIL) vdev; one logs group, `409` during a RAIDZ expansion (FR-STO-15) |
 | `/api/volumes/zfs/{pool}/scrub` | POST | Start a scrub now (`202`; `409` when a scrub/resilver is running) (FR-STO-11) |
