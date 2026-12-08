@@ -5,6 +5,7 @@
   import Skeleton from './Skeleton.svelte';
   import CpuDetails from './dashboard/CpuDetails.svelte';
   import HistoryCard from './dashboard/HistoryCard.svelte';
+  import UpsCard from './dashboard/UpsCard.svelte';
   import PoolsCard from './dashboard/PoolsCard.svelte';
   import StatCard from './dashboard/StatCard.svelte';
   import SystemInfoCard from './dashboard/SystemInfoCard.svelte';
@@ -206,6 +207,7 @@
   {/if}
 
   <div class="mt-6 space-y-6">
+    <UpsCard />
     <HistoryCard />
     <CpuDetails cpu={data.cpu} />
     <PoolsCard pools={data.zfs?.pools ?? []} onDeleted={loadDashboard} />

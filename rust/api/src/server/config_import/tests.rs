@@ -1299,7 +1299,7 @@ fn node_settings_skip_report_tracks_guard_changes_and_is_labelled() {
     let mut document = parse(base_doc());
 
     // No nodeSettings section: nothing to skip.
-    assert!(plan_node_settings(&document, &state).is_none());
+    assert!(plan_node_settings(&document, &state).is_empty());
 
     // A SMART-only difference (a flipped guard) must be detected and labelled.
     let mut smart = json!({
@@ -1311,14 +1311,15 @@ fn node_settings_skip_report_tracks_guard_changes_and_is_labelled() {
     });
     document.node_settings =
         Some(serde_json::from_value(json!({ "buddy": {}, "smartSelfTests": smart })).unwrap());
-    let skip = plan_node_settings(&document, &state).expect("a guard change must be reported");
-    assert_eq!(skip.entry, "smartSelfTests");
+    let skips = plan_node_settings(&document, &state);
+    assert_eq!(skips.len(), 1, "{skips:?}");
+    assert_eq!(skips[0].entry, "smartSelfTests");
 
     // A SMART section identical to the store's defaults reports nothing.
     smart["skipStandby"] = json!(true);
     document.node_settings =
         Some(serde_json::from_value(json!({ "buddy": {}, "smartSelfTests": smart })).unwrap());
-    assert!(plan_node_settings(&document, &state).is_none());
+    assert!(plan_node_settings(&document, &state).is_empty());
 
     // A Buddy difference is labelled "buddy".
     document.node_settings = Some(
@@ -1328,6 +1329,6 @@ fn node_settings_skip_report_tracks_guard_changes_and_is_labelled() {
         }))
         .unwrap(),
     );
-    let skip = plan_node_settings(&document, &state).expect("a buddy change must be reported");
-    assert_eq!(skip.entry, "buddy");
+    let skips = plan_node_settings(&document, &state);
+    assert!(skips.iter().any(|skip| skip.entry == "buddy"), "{skips:?}");
 }

@@ -50,13 +50,28 @@ offers exactly these, and the API only emits these.
 | `job_failure` | A local replication, scheduled snapshot/scrub or app install/upgrade/uninstall job failed (FR-ALT-13). Buddy and cloud failures use `backup_failure` instead |
 | `smart_selftest_failed` | A scheduled or run-now SMART self-test completed with a failure (FR-DHK-07). Alerts once per distinct failed result; a later passing test clears the latch |
 | `audit` | The append-only audit log entered the degraded state; mutating API requests are refused until an operator repairs it. Also sent directly to ntfy as critical |
+| `ups_on_battery` | The UPS lost utility power. Also used for an ordinary recovery notice at `info` |
+| `ups_low_battery` | The UPS reports a low battery during an outage |
+| `ups_comms_lost` | The NUT server stopped answering during an outage |
+| `ups_shutdown` | The configured shutdown policy fired and the node is preparing to power off |
+| `ups_power_restored` | A triggered shutdown was cancelled because utility power returned |
+| `ups_shutdown_failed` | The Talos power-off failed; the API retries with backoff |
 
-The new default `enabledEvents` also includes `capacity`, `quota`, `scrub_error`,
-`job_failure` and `smart_selftest_failed`; an existing settings file keeps its
-saved list until the operator edits it. On an upgraded node the new
-`smart_selftest_failed` event is therefore not enabled until the operator opens
-**Settings → Notifications**, ticks it in the channel's event picker, and saves
-(the picker lists every event id, so no hand-editing is needed).
+### New events on upgraded installs
+
+A saved channel file stores `enabledEvents` verbatim, so a newly-added default
+event would never fire on an install that predates it. Each channel therefore
+carries a `version` and an `eventDefaultsApplied` record. On load, every event
+in `notifications::INTRODUCED_EVENTS` that the record does not already list is
+appended once and recorded, then the file is rewritten. Because the id stays
+recorded, an operator who later removes it is never re-subscribed: the opt-out
+sticks. Adding a new default-on event is one entry in `INTRODUCED_EVENTS`; no
+per-channel change is needed. This covers both `smart_selftest_failed` (#339)
+and the six `ups_*` events.
+
+The new default `enabledEvents` also includes `capacity`, `quota`,
+`scrub_error`, `job_failure`, `smart_selftest_failed` and the six `ups_*`
+events.
 
 ## Capacity and quota alerts
 

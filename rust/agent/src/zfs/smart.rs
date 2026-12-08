@@ -1329,10 +1329,25 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let client = SmartClient::new(dir.path(), script, Duration::from_secs(5), 1);
-        let result = client
-            .start_self_test("/dev/sda", SelfTestKind::Short, true)
-            .await
-            .unwrap();
+        // A sibling test can hold the just-written script open for a moment,
+        // so exec may transiently fail with ETXTBSY; retry rather than flake.
+        let mut result = None;
+        for _ in 0..20 {
+            match client
+                .start_self_test("/dev/sda", SelfTestKind::Short, true)
+                .await
+            {
+                Ok(value) => {
+                    result = Some(value);
+                    break;
+                }
+                Err(e) if e.contains("Text file busy") => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        let result = result.expect("smartctl script stayed busy");
         assert!(!result.started);
         assert!(result.skipped_standby);
     }

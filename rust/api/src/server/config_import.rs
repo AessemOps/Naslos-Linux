@@ -217,8 +217,37 @@ pub struct EnvRecord {
 pub struct NodeSettingsRecord {
     #[serde(default)]
     pub buddy: NodeSettingsBuddyRecord,
+    /// Secret-free UPS settings (FR-UPS). Accepted so an export round-trips;
+    /// applying them needs the credential Secret, so the importer reports them
+    /// as a skip like Buddy.
+    #[serde(default)]
+    pub ups: Option<UpsRecord>,
     #[serde(default, rename = "smartSelfTests")]
     pub smart_selftests: Option<NodeSettingsSmartSelfTestRecord>,
+}
+
+/// The secret-free UPS projection an export carries. It never holds a
+/// username or password, so the importer cannot and must not restore
+/// credentials from an export.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpsRecord {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub ups_name: String,
+    #[serde(default)]
+    pub shutdown_trigger: crate::node_settings::ShutdownTrigger,
+    #[serde(default)]
+    pub battery_percent: u8,
+    #[serde(default)]
+    pub on_battery_seconds: u64,
+    #[serde(default)]
+    pub graceful_vm_timeout_seconds: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -369,7 +398,7 @@ struct Plan {
     domains: Vec<DomainPlan>,
     datasets: Vec<DatasetPlan>,
     apps: Vec<SkipReport>,
-    node_settings: Option<SkipReport>,
+    node_settings: Vec<SkipReport>,
     warnings: Vec<String>,
     structural_only: bool,
 }
@@ -1730,40 +1759,63 @@ fn plan_domains(
     plans
 }
 
-fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Option<SkipReport> {
-    let record = document.node_settings.as_ref()?;
-    let current = state.node_settings.buddy();
-    let buddy_changed = record.buddy.receive_enabled != current.receive_enabled
-        || record.buddy.receive_dataset != current.receive_dataset;
-    // The SMART self-test section is API-owned too; report it as skipped rather
-    // than silently applying it (it is a node setting, not a declarative record).
-    // Every field is compared, including the two guards.
-    let smart_changed = record
-        .smart_selftests
-        .as_ref()
-        .map(|smart| {
-            let current = state.node_settings.smart_selftests();
-            smart.enabled != current.enabled
-                || smart.short_run_at != current.short_run_at
-                || smart.long_run_at != current.long_run_at
-                || smart.skip_standby != current.skip_standby
-                || smart.skip_during_scrub != current.skip_during_scrub
-        })
-        .unwrap_or(false);
-    if !buddy_changed && !smart_changed {
-        return None;
-    }
-    // Label the report for the section that actually differs.
-    let entry = if buddy_changed {
-        "buddy"
-    } else {
-        "smartSelfTests"
+fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Vec<SkipReport> {
+    let Some(record) = document.node_settings.as_ref() else {
+        return Vec::new();
     };
-    Some(SkipReport {
-        entry: entry.to_string(),
-        reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import (the agent validates the receive dataset)"
-            .to_string(),
-    })
+    let mut skips = Vec::new();
+    let current = state.node_settings.buddy();
+    if record.buddy.receive_enabled != current.receive_enabled
+        || record.buddy.receive_dataset != current.receive_dataset
+    {
+        skips.push(SkipReport {
+            entry: "buddy".to_string(),
+            reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import (the agent validates the receive dataset)"
+                .to_string(),
+        });
+    }
+    // UPS settings are declarative (no secret), but applying them goes through
+    // the same API-owned path so the runtime and the network policy stay in
+    // sync. Credentials are never in the export, so an import can never
+    // restore them.
+    if let Some(ups) = &record.ups {
+        let current = state.node_settings.ups();
+        let differs = ups.enabled != current.enabled
+            || ups.host != current.host
+            || (ups.port != 0 && ups.port != current.port)
+            || ups.ups_name != current.ups_name
+            || ups.shutdown_trigger != current.shutdown_trigger
+            || (ups.battery_percent != 0 && ups.battery_percent != current.battery_percent)
+            || (ups.on_battery_seconds != 0
+                && ups.on_battery_seconds != current.on_battery_seconds)
+            || (ups.graceful_vm_timeout_seconds != 0
+                && ups.graceful_vm_timeout_seconds != current.graceful_vm_timeout_seconds);
+        if differs {
+            skips.push(SkipReport {
+                entry: "ups".to_string(),
+                reason: "UPS settings are API-owned and the credentials are never in an export; apply them with PUT /api/system/settings (including the Secret) after the import"
+                    .to_string(),
+            });
+        }
+    }
+    // The SMART self-test section is API-owned too; report it as skipped rather
+    // than silently applying it. Every field is compared, including the guards.
+    if let Some(smart) = record.smart_selftests.as_ref() {
+        let current = state.node_settings.smart_selftests();
+        let differs = smart.enabled != current.enabled
+            || smart.short_run_at != current.short_run_at
+            || smart.long_run_at != current.long_run_at
+            || smart.skip_standby != current.skip_standby
+            || smart.skip_during_scrub != current.skip_during_scrub;
+        if differs {
+            skips.push(SkipReport {
+                entry: "smartSelfTests".to_string(),
+                reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import"
+                    .to_string(),
+            });
+        }
+    }
+    skips
 }
 
 async fn plan_datasets(
@@ -2744,10 +2796,12 @@ fn build_report(plan: &Plan, schema_version: u32, dry_run: bool) -> ImportReport
     );
 
     let mut node_settings = SectionReport::default();
-    if let Some(skip) = &plan.node_settings {
+    for skip in &plan.node_settings {
         node_settings.skipped.push(skip.clone());
+    }
+    if !plan.node_settings.is_empty() {
         node_settings.notes.push(
-            "node settings are API-owned and are not applied by config import; use PUT /api/system/settings to choose the Buddy receive dataset"
+            "node settings are API-owned and are not applied by config import; use PUT /api/system/settings to choose the Buddy receive dataset and the UPS target (credentials are never in an export)"
                 .to_string(),
         );
     }

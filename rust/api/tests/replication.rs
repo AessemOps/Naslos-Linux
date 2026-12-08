@@ -309,6 +309,9 @@ fn state_with_agent_and_kube(
         ),
         datasets_registry: Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        ups: std::sync::Arc::new(naslos_api::ups::Runtime::new(
+            naslos_api::node_settings::UpsSettings::default(),
+        )),
         smart_selftests: std::sync::Arc::new(naslos_api::smart_selftest_schedule::Store::new("")),
         buddy: std::sync::Arc::new(naslos_api::server::buddy::BuddyManager::new(None)),
         buddy_jobs: Arc::new(naslos_api::server::buddy_send::BuddyJobManager::new()),

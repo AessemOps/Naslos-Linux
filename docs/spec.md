@@ -3540,6 +3540,121 @@ coverage in FR-AUD-03/10 and are marked `[OPEN]` below.
   `mcp_mutations_fail_closed_when_audit_is_degraded`; receiver mutations
   refuse with 503 while the audit log is degraded)*
 
+- **FR-BUD-25** — A configured Buddy receive dataset that overlaps a share or
+  a registered app dataset MUST be refused with a visible reason, not a silent
+  `503`: `GET /api/system/settings` MUST carry `buddy.receiveRefusedReason` and
+  `GET /api/buddy/status` MUST name the same reason while it is refused. The
+  UI MUST show a warning and prompt for another dataset. The settings read MUST
+  NOT mutate anything and MUST stay silent when the share/registry stores did
+  not load (never a false all-clear). *(tests:
+  `the_seeded_share_backed_path_reports_the_refusal_reason`,
+  `a_path_outside_every_share_is_not_refused`,
+  `settings_surface_a_refused_buddy_receive_reason`,
+  `a_combined_body_with_a_bad_ups_section_does_not_apply_buddy`)*
+
+### 3.18 UPS power management (`FR-UPS`)
+
+D2: a **network** NUT client only. The API talks to an existing `upsd` over
+TCP 3493; there is no USB handling and no new privileged pod. See
+[ups.md](ups.md).
+
+- **FR-UPS-01** — The UPS target MUST be API-owned node settings (D1), not Helm
+  installer keys: `GET|PUT /api/system/settings` carries a `ups` section with
+  `enabled`, `host`, `port` (default 3493), `upsName`, the shutdown policy and
+  the graceful VM-stop timeout. A rejected `PUT` MUST change nothing: every
+  supplied section is validated before any is applied (including a combined
+  Buddy+UPS body) and before the credential Secret is written. Settings MUST be
+  admin-only and audited, MUST
+  survive a web upgrade (they live in the API-owned store, not chart values),
+  and MUST be included in the config export **without any credential**.
+  Credentials MUST be stored only in the `naslos-ups-credentials` Kubernetes
+  Secret, MUST never appear in the settings JSON or the export, and the
+  export's `backupGaps` MUST name them. A schema bump that adds the section
+  MUST migrate an older document on load (UPS disabled by default) and back the
+  original up first. *(`node_settings` tests
+  `a_v1_document_migrates_to_v2_with_a_disabled_ups_section`,
+  `a_v2_document_round_trips_the_ups_section`,
+  `the_ups_export_carries_no_credential_signal`; route test
+  `ups_settings_round_trip_and_the_test_endpoint_needs_a_target`)*
+- **FR-UPS-02** — The API MUST poll the NUT server with a minimal, bounded NUT
+  TCP client (`LIST VAR`, `LOGIN` only when credentials are set), parse the
+  `VAR` lines, and expose a `POST /api/system/ups/test` probe and a
+  secret-free live status for the dashboard card. The client MUST cap the
+  response size and total exchange time, MUST require a completed
+  `END LIST VAR` (a truncated response is an error, never a reading), and MUST
+  treat a malformed `battery.charge` (NaN, negative, non-numeric) as unknown,
+  never 0%. Polls are keyed to the UPS section only: an unrelated node-settings
+  write MUST NOT reset a live machine. *(tests:
+  `parses_var_lines_and_quoted_values`,
+  `parses_a_whole_list_var_body`,
+  `status_tokens_are_parsed_independently_of_order`,
+  `a_truncated_list_var_is_an_error_not_a_reading`,
+  `a_complete_list_var_is_a_reading`,
+  `a_malformed_charge_reads_as_unknown_not_zero`,
+  `an_unrelated_settings_save_does_not_reset_a_shutdown`)*
+- **FR-UPS-03** — On-battery, low-battery and comms-lost alerts MUST be raised
+  through every enabled channel with transition hysteresis: one alert per
+  outage, re-armed only after utility power returns. *(tests:
+  `battery_percent_threshold_triggers_once_and_alerts_with_hysteresis`,
+  `a_cancel_clears_the_outage_latches_so_a_new_outage_alerts_again`,
+  `comms_lost_alerts_once_per_outage`)*
+- **FR-UPS-04** — When the configured shutdown policy (a battery-percent floor
+  OR a continuous on-battery duration) is reached, the API MUST run a bounded
+  sequence — gracefully stop VMs through vmd, force-stop any survivor after the
+  graceful window, scale app workloads down, flush host writes, then power the
+  node off through Talos — and MUST NEVER run `zpool export`. The sequence MUST
+  be a testable state machine with an injectable clock. Utility power returning
+  before the node has powered off MUST cancel it, at any stage before `Done`,
+  and restore exactly what it changed: the VMs it stopped and the app workloads
+  it scaled (to their recorded prior replica counts, and only when the
+  scale-down ran). That restore record MUST be persisted (`UPS_SHUTDOWN_RECORD`,
+  default `/var/lib/naslos/ups-shutdown.json`) so a restart mid-outage can still
+  cancel and restore precisely those workloads. Only a positive `OL` (with no
+  `OB`) counts as power restored. An admin MUST be able to abort a live sequence (`POST
+  /api/system/ups/cancel`, admin + audited) and disabling the client MUST abort
+  it too, so no path leaves a frozen half-shutdown. Every abort reason (admin
+  cancel, client disable, power restored) MUST share one abort/restore path that
+  queues the VM restarts and app restore and emits the reason-specific notice;
+  a partial restore MUST persist only the failed workloads (atomically) and
+  delete the record when nothing remains. Disarming the policy depends on the
+  reason: a **manual cancel or client disable** MUST leave the policy disarmed
+  until the UPS reports a positive `OL` again (a policy change while still on
+  battery MUST NOT re-arm it, so a cancel is not undone on the next poll while
+  the battery is still below the threshold), while a **power-return abort**
+  leaves the policy armed because the `OL` reading that caused it is itself the
+  re-arm, so a renewed outage still shuts the node down. A cancel that restores
+  a persisted record from a previous process follows the same rule for its
+  reason, and the record MUST be deleted only after the restore succeeds.
+  Ordinary outage recovery
+  (no shutdown triggered) MUST NOT claim a cancellation. A failed Talos
+  power-off MUST be retried with backoff and alerted, not latched. *(tests:
+  `seconds_on_battery_trigger_uses_elapsed_time`,
+  `power_return_requests_a_cancel_before_the_shutdown_point`,
+  `bounded_graceful_stop_then_force_then_shutdown`,
+  `all_vms_stopping_early_skips_the_force_stop`,
+  `a_cancel_after_the_app_scale_down_restores_the_apps`,
+  `a_talos_stage_cancel_is_still_possible`,
+  `a_manual_cancel_suppresses_the_trigger_until_power_returns`,
+  `a_policy_change_while_on_battery_keeps_the_suppression`,
+  `a_cancel_during_graceful_vms_still_restores_a_persisted_record`,
+  `a_power_return_with_a_persisted_record_restores_and_clears_after`,
+  `every_abort_reason_routes_through_one_restore_path`,
+  `a_partial_restore_persists_only_the_failed_workloads`,
+  `shutting_down_clears_in_the_same_tick_as_a_successful_restore`,
+  `a_momentary_restore_does_not_disable_future_shutdowns`,
+  `shutting_down_stays_visible_after_a_tick_with_a_persisted_record`,
+  `a_merge_never_overwrites_a_recorded_prior_count_with_zero`,
+  `an_explicit_abort_reports_whether_scale_down_ran`,
+  `an_ambiguous_status_does_not_cancel_a_shutdown`,
+  `a_failed_talos_power_off_retries_and_stays_cancellable`,
+  `the_cancel_route_refuses_when_no_shutdown_is_active`)*
+- **FR-UPS-05** — Network egress to the NUT host MUST be explicit: the chart
+  value `networkPolicy.upsCIDR` (default empty = no egress) MUST render an API
+  egress NetworkPolicy on TCP 3493. It is operator chart config, not an
+  installer key, so a web upgrade that re-renders values without the operator's
+  profile resets it; this limitation MUST be documented. *(test: `helm template`
+  render with `networkPolicy.upsCIDR` set; `helm lint` on both overlays)*
+
 ---
 
 ## 4. API contracts (normative)

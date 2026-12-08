@@ -1154,6 +1154,17 @@ networkPolicy:
   # CLOUD_PRIVATE_CIDRS address allowlist.
   cloudEgress: true
   cloudEgressCIDRs: []
+  # Network NUT client (FR-UPS-01/05). The API polls an existing `upsd` over
+  # TCP 3493 (D2: no USB, no privileged pod). Empty means NO egress to a UPS
+  # host, so the UPS settings page can save a target but the poll cannot
+  # connect until this is set. Accepts a CIDR or a single host address as
+  # /32; the API itself re-checks the target (loopback/metadata refused).
+  # This is operator chart config, not an installer key: it is NOT part of the
+  # installer contract, so a web upgrade that re-renders values without the
+  # operator profile resets it to empty. Set it in the operator's values
+  # overlay/profile to keep it across upgrades (documented in
+  # docs/deployment.md and docs/ups.md).
+  upsCIDR: ""
   # [{cidr: "192.168.1.50/32", port: 9000}] for a LAN MinIO or other private
   # S3 gateway. Plaintext http additionally needs the destination's
   # allowInsecureHttp acknowledgement; public endpoints must be HTTPS:443.

@@ -8,6 +8,7 @@
       receiveDataset: string;
       receivePath: string;
       configured: boolean;
+      receiveRefusedReason?: string | null;
       poolHostRoot: string;
     };
   }
@@ -31,6 +32,7 @@
   let enabled = false;
   let dataset = '';
   let currentPath = '';
+  let refusedReason = '';
   let poolRoot = '/var/mnt';
   let datasets: ZfsDataset[] = [];
 
@@ -70,6 +72,7 @@
       enabled = settings.buddy.receiveEnabled;
       dataset = settings.buddy.receiveDataset;
       currentPath = settings.buddy.receivePath;
+      refusedReason = settings.buddy.receiveRefusedReason || '';
       poolRoot = settings.buddy.poolHostRoot || '/var/mnt';
       settingsLoaded = true;
     } else {
@@ -101,6 +104,7 @@
       enabled = settings.buddy.receiveEnabled;
       dataset = settings.buddy.receiveDataset;
       currentPath = settings.buddy.receivePath;
+      refusedReason = settings.buddy.receiveRefusedReason || '';
       saved = enabled ? 'Buddy receive enabled.' : 'Buddy receive disabled.';
       dispatch('changed');
     } catch (e) {
@@ -151,6 +155,17 @@
         {/each}
       </select>
     </label>
+
+    {#if enabled && refusedReason}
+      <div class="callout callout-bad mb-3" role="alert">
+        <p class="font-medium">Buddy receive is refused for the saved dataset.</p>
+        <p class="mt-1 text-sm">{refusedReason}</p>
+        <p class="mt-1 text-sm">
+          Pick a different mounted, unencrypted dataset that is not shared or
+          used by an app, then save again.
+        </p>
+      </div>
+    {/if}
 
     {#if enabled && dataset && !eligible.some((d) => d.name === dataset)}
       <p class="mb-3 text-sm text-amber-400">
