@@ -48,10 +48,39 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   is under the `AppsFiles` share, so the new FR-ENC-09/`buddy_store_conflict`
   isolation rule refuses it and the reconciler leaves receive off (503) until an
   admin picks another dataset. The capture is correct (the old Helm path was
-  share-backed); the operator just has to re-pick once. Roadmap finding F1:
-  the UI warning with the refusal reason is in flight on `feature/ups-nut`.
+  share-backed); the operator just has to re-pick once. Roadmap finding F1 is
+  fixed in 0.7.81: Receive settings shows the refusal reason and prompts for
+  another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.7.81` (2026-12-08) — **the rest of the 1.0 P0 wave.** Hot-spare
+    auto-activation (FR-STO-13, D4): the health watcher replaces a two-pass
+    FAULTED/UNAVAIL leaf with an AVAIL spare, opt-in per pool in a
+    `naslos:spare-autoreplace` ZFS property (new pools on, existing off), never
+    during a resilver/scrub, latch written before the destructive replace and
+    fail-closed on a newer state file (#341). Scheduled SMART self-tests
+    (FR-DHK-07, rewritten): weekly short and monthly long per disk, settings in
+    the node-settings store, run/read through the agent, skipped in standby and
+    during a scrub/resilver by default, results in Disk health, alerts once on
+    failure (#339). Network NUT client (FR-UPS, D2): pure in-tree client,
+    settings + credential Secret, polling with on-battery/low-battery/comms-lost
+    alerts, a bounded shutdown sequence (graceful VM stop → force → scale apps →
+    sync → Talos power-off) that a manual cancel, disabling the client or
+    power returning aborts with a real restore of what it stopped, and an
+    explicit NUT egress CIDR (#340). Scheduled sealed DR config backups
+    (FR-CFG-08): the secret-free export sealed with the cloud/Buddy key
+    hierarchy to a cloud destination and/or Buddy peers with retention, restore
+    through import dry-run/apply, manual-neutral failure hysteresis, and an
+    escrow checklist (#342). Buddy receive now shows the refusal reason when a
+    seeded dataset is share-backed instead of silently 503-ing (F1, #340); the
+    Playwright self-send specs target the in-cluster Service by default (F2,
+    #337); `AI_Handoff.md` pruned with the older narratives archived (F4, #338).
+    The node-settings schema is v4 (buddy + smart + ups + dr) and a load-time
+    migration offers every event introduced in this release to existing
+    notification channels once. **Not yet drilled on the node** (test-only
+    build): the storage, SMART, UPS and DR live drills are pending (throwaway
+    file-backed pool, NUT `dummy-ups`, fresh-install restore), and Playwright
+    on the release is pending.
   - `0.7.80` (2026-12-06) — live-drill fix on top of 0.7.79: a failed
     `/api/datasets` load no longer blanks the whole Backups page, so the
     fail-closed Receive settings card renders with Save disabled instead of
@@ -108,18 +137,19 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release:** `v0.7.80` (2026-12-06), deployed (revision 89), pack
-  attached with every image digest-pinned. The update check reports `0.7.80`
-  as current and latest.
+- **Latest release:** `v0.7.81` (2026-12-08) — the 1.0 P0 wave completion — is
+  the release in flight; the tag and install are pending owner approval. The
+  deployed node still runs `v0.7.80` (revision 89), and its update check
+  reports `0.7.80` as current until the 0.7.81 pack is published.
 
 ### Open items
 
-- **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79 and are
-  drilled. Wave 2 is in flight as Agent Manager worktree sessions:
-  `feature/zfs-spare-activate` (3), `feature/smart-selftests` (5) and
-  `feature/ups-nut` (6, with the F1 Buddy seed warning). Queued:
-  `feature/dataset-lifecycle` (7, after 3 merges) and `feature/dr-config-backup`
-  (10). The coordinator runs live drills and Playwright one PR at a time.
+- **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
+  (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) merged for 0.7.81
+  but **not yet drilled on the node**. Item 7 (dataset lifecycle) is in flight
+  as `feature/dataset-lifecycle`. After the 0.7.81 install: run the storage,
+  SMART, UPS (`dummy-ups`) and DR restore drills and the Playwright suite, one
+  at a time; the coordinator owns those.
 - **Accepted 1.0 limitation (F3):** the API's fixed RW `/pools` mount carries
   share group 10000, so the API can write every share dataset
   (docs/buddy-backup.md). List it as a known limitation in the 1.0 release
