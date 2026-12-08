@@ -117,6 +117,10 @@ impl Server {
                 post(handlers::pool_spare_post).delete(handlers::pool_spare_delete),
             )
             .route(
+                "/api/v1/pools/{pool}/spare-autoreplace",
+                get(handlers::pool_spare_autoreplace_get).put(handlers::pool_spare_autoreplace_put),
+            )
+            .route(
                 "/api/v1/pools/{pool}/special",
                 post(handlers::pool_special_post),
             )

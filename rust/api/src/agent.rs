@@ -295,6 +295,13 @@ pub struct PoolHealth {
     pub scan_status: Option<PoolScan>,
 }
 
+/// The pool's `naslos:spare-autoreplace` opt-in (FR-STO-13).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PoolAutoReplace {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 /// The `scan:` block of `zpool status` (mirrors the agent's `PoolScan`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolScan {
@@ -912,6 +919,34 @@ impl Client {
                 &format!("/api/v1/pools/{pool}/spares"),
             )
             .json(&serde_json::json!({ "disk": disk })),
+        )
+        .await
+    }
+
+    /// Read a pool's `naslos:spare-autoreplace` opt-in (FR-STO-13).
+    pub async fn spare_autoreplace(&self, pool: &str) -> Result<PoolAutoReplace, AgentError> {
+        let value: serde_json::Value = self
+            .do_json(self.request(
+                reqwest::Method::GET,
+                &format!("/api/v1/pools/{pool}/spare-autoreplace"),
+            ))
+            .await?;
+        Ok(PoolAutoReplace {
+            enabled: value
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    /// Set a pool's `naslos:spare-autoreplace` opt-in (FR-STO-13).
+    pub async fn set_spare_autoreplace(&self, pool: &str, enabled: bool) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::PUT,
+                &format!("/api/v1/pools/{pool}/spare-autoreplace"),
+            )
+            .json(&serde_json::json!({ "enabled": enabled })),
         )
         .await
     }

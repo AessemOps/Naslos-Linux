@@ -98,6 +98,8 @@ pub struct AppState {
     pub syslog: Arc<crate::syslog::Manager>,
     /// Capacity/quota alert policy and its persisted fired state (FR-ALT-10/11/12).
     pub alert_policy: Arc<crate::alert_policy::Store>,
+    /// Hot-spare auto-activation counters and latches (FR-STO-13, D4).
+    pub spare_autoreplace: Arc<crate::spare_autoreplace::Store>,
     /// The day-2 host network change manager (FR-NET).
     pub network: Arc<crate::network::Manager>,
     /// The operator-registered datasets an app may mount (D3/F1).
@@ -319,6 +321,7 @@ impl AppState {
             smtp: Arc::new(crate::smtp::Manager::from_env()),
             syslog: Arc::new(crate::syslog::Manager::from_env()),
             alert_policy: Arc::new(crate::alert_policy::Store::from_env()),
+            spare_autoreplace: Arc::new(crate::spare_autoreplace::Store::from_env()),
             network,
             datasets_registry,
             node_settings: node_settings.clone(),
@@ -386,6 +389,7 @@ impl AppState {
             smtp: Arc::new(crate::smtp::Manager::new("")),
             syslog: Arc::new(crate::syslog::Manager::new("")),
             alert_policy: Arc::new(crate::alert_policy::Store::new("")),
+            spare_autoreplace: Arc::new(crate::spare_autoreplace::Store::new("")),
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
             node_settings: Arc::new(crate::node_settings::Store::new("")),

@@ -48,6 +48,7 @@ pub mod server;
 pub mod shares;
 pub mod smart_selftest_schedule;
 pub mod smtp;
+pub mod spare_autoreplace;
 pub mod state;
 pub mod syslog;
 pub mod system;

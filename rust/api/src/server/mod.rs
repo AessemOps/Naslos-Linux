@@ -182,6 +182,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
             post(zfs::pool_spares_post).delete(zfs::pool_spares_delete),
         )
         .route(
+            "/api/volumes/zfs/{pool}/spare-autoreplace",
+            get(zfs::pool_spare_autoreplace_get).put(zfs::pool_spare_autoreplace_put),
+        )
+        .route(
             "/api/volumes/zfs/{pool}/special",
             post(zfs::pool_special_post),
         )
@@ -821,6 +825,14 @@ mod tests {
             (
                 axum::http::Method::POST,
                 "/api/volumes/zfs/tank/detach".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/volumes/zfs/tank/spare-autoreplace".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/volumes/zfs/tank/spare-autoreplace".to_string(),
             ),
         ] {
             out.push((method, path));

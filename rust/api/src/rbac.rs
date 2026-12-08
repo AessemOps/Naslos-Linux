@@ -168,6 +168,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/volumes/zfs/{pool}/raidz/expand", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/spares", ADMIN),
     route!("DELETE", "/api/volumes/zfs/{pool}/spares", ADMIN),
+    route!("GET", "/api/volumes/zfs/{pool}/spare-autoreplace", ADMIN),
+    route!("PUT", "/api/volumes/zfs/{pool}/spare-autoreplace", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/special", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/replace", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/offline", ADMIN),
