@@ -57,6 +57,12 @@ pub struct Settings {
     pub enabled_events: Vec<EventType>,
     #[serde(rename = "minSeverity", default)]
     pub min_severity: Severity,
+    /// Notification-settings schema version.
+    #[serde(default)]
+    pub version: u32,
+    /// Introduced event ids already offered to this channel.
+    #[serde(rename = "eventDefaultsApplied", default)]
+    pub event_defaults_applied: Vec<String>,
 }
 
 impl Default for Settings {
@@ -75,8 +81,16 @@ impl Default for Settings {
                 crate::notifications::EVENT_SCRUB_ERROR.to_string(),
                 crate::notifications::EVENT_JOB_FAILURE.to_string(),
                 crate::notifications::EVENT_SMART_SELFTEST_FAILED.to_string(),
+                crate::notifications::EVENT_UPS_ON_BATTERY.to_string(),
+                crate::notifications::EVENT_UPS_LOW_BATTERY.to_string(),
+                crate::notifications::EVENT_UPS_SHUTDOWN.to_string(),
+                crate::notifications::EVENT_UPS_COMMS_LOST.to_string(),
+                crate::notifications::EVENT_UPS_POWER_RESTORED.to_string(),
+                crate::notifications::EVENT_UPS_SHUTDOWN_FAILED.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
+            version: crate::notifications::SETTINGS_VERSION,
+            event_defaults_applied: crate::notifications::default_offered_events(),
         }
     }
 }
@@ -288,6 +302,16 @@ impl Manager {
             // the target again, so a hand-edited file cannot reach a
             // loopback/metadata address.
             if normalize_settings(&mut settings).is_ok() {
+                let changed = crate::notifications::migrate_event_defaults(
+                    &mut settings.enabled_events,
+                    &mut settings.event_defaults_applied,
+                ) || settings.version != crate::notifications::SETTINGS_VERSION;
+                settings.version = crate::notifications::SETTINGS_VERSION;
+                if changed {
+                    if let Err(e) = self.save(&settings) {
+                        tracing::warn!("could not persist the migrated syslog events: {e}");
+                    }
+                }
                 *self.settings.lock().unwrap() = settings;
             } else {
                 tracing::warn!("ignoring a malformed syslog alert configuration file");
@@ -311,6 +335,10 @@ impl Manager {
     /// Update settings. A rejected target leaves the previous settings intact.
     pub fn update_settings(&self, mut settings: Settings) -> Result<(), String> {
         normalize_settings(&mut settings)?;
+        // Server-owned migration state: never taken from a request body.
+        settings.version = crate::notifications::SETTINGS_VERSION;
+        settings.event_defaults_applied =
+            self.settings.lock().unwrap().event_defaults_applied.clone();
         validate_settings(&settings)?;
         self.save(&settings)?;
         *self.settings.lock().unwrap() = settings;

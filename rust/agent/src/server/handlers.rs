@@ -2194,6 +2194,20 @@ pub async fn disk_usage() -> Response {
     )
 }
 
+/// `POST /api/v1/system/sync` — flush the host filesystems before a UPS
+/// power-off (FR-UPS-04).
+///
+/// The agent shares the host kernel, so `sync(2)` flushes the page cache for
+/// every mounted host filesystem. This is deliberately not a host binary call
+/// (a minimal Talos root need not ship `sync`), and it never exports a pool:
+/// Talos owns the pool lifecycle across a power-off.
+pub async fn system_sync() -> Response {
+    // SAFETY: `sync(2)` takes no arguments and cannot fail in a way that is
+    // reportable here; it is the same call `sync` runs.
+    unsafe { libc::sync() };
+    json_response(StatusCode::OK, &json!({ "status": "synced" }))
+}
+
 /// `GET /api/v1/disks/health` — SMART per whole disk merged with the ZFS vdev
 /// state. SMART being unavailable is a normal 200: the VM's virtio disks have
 /// no SMART, and the page must still show the ZFS half.

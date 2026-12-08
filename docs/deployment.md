@@ -100,6 +100,14 @@
 - **Datasets for apps.** `apps.datasets` publishes the host datasets root
   (default `/var/mnt`) as a static RWX `naslos-datasets` PV/PVC that baseline
   apps mount, because PSA `baseline` forbids `hostPath` in `naslos-apps`.
+- **UPS NUT client egress (FR-UPS-05).** The optional network NUT client
+  (see [ups.md](ups.md)) needs `networkPolicy.upsCIDR` set to the UPS host's
+  CIDR (`/32` for a single host); the default empty value emits **no** egress,
+  so a saved UPS target cannot connect. This is operator chart config, not an
+  installer key (D1 keeps the installer override set at its eight keys): a web
+  upgrade re-renders values, so the CIDR resets to empty unless it is in the
+  operator's profile/values overlay. Keep it there to retain UPS egress across
+  upgrades.
 
 
 ## Images

@@ -55,6 +55,9 @@ pub async fn notifications_put(State(state): State<Arc<AppState>>, body: Body) -
         allow_insecure_http: req
             .allow_insecure_http
             .unwrap_or(existing.allow_insecure_http),
+        // Server-owned migration state, carried from the stored settings.
+        version: crate::notifications::SETTINGS_VERSION,
+        event_defaults_applied: existing.event_defaults_applied.clone(),
     };
     // Validate against the effective settings (including a kept token), so a
     // plaintext URL without an acknowledgement is a client error.
@@ -156,6 +159,8 @@ pub async fn webhook_put(State(state): State<Arc<AppState>>, body: Body) -> Resp
         allow_insecure_http: req
             .allow_insecure_http
             .unwrap_or(existing.allow_insecure_http),
+        version: crate::notifications::SETTINGS_VERSION,
+        event_defaults_applied: existing.event_defaults_applied.clone(),
     };
     // Validate against the effective settings (including a kept token).
     let mut effective = settings.clone();
@@ -293,6 +298,8 @@ pub async fn smtp_put(State(state): State<Arc<AppState>>, body: Body) -> Respons
         to: req.to,
         enabled_events: req.enabled_events,
         min_severity: req.min_severity,
+        version: crate::notifications::SETTINGS_VERSION,
+        event_defaults_applied: state.smtp.get_settings().event_defaults_applied.clone(),
     };
     // A bad target/TLS/credential combination or severity is a client error;
     // a failed write is not.
@@ -405,6 +412,8 @@ pub async fn syslog_put(State(state): State<Arc<AppState>>, body: Body) -> Respo
         facility: req.facility,
         enabled_events: req.enabled_events,
         min_severity: req.min_severity,
+        version: crate::notifications::SETTINGS_VERSION,
+        event_defaults_applied: state.syslog.get_settings().event_defaults_applied.clone(),
     };
     let validated = syslog::normalize_settings(&mut settings)
         .and_then(|()| syslog::validate_settings(&settings));

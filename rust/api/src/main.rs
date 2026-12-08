@@ -182,6 +182,13 @@ async fn main() {
         });
     }
 
+    // Network NUT client (FR-UPS): poll the UPS, alert on transitions and run
+    // the injectable shutdown sequence. A disabled setting polls nothing.
+    {
+        let ups_state = state.clone();
+        tokio::spawn(async move { naslos_api::ups_runtime::run(ups_state).await });
+    }
+
     // Buddy receive is API-owned (D1): revalidate the saved dataset through the
     // agent and rebuild the receiver with the live mountpoint after a restart.
     {
