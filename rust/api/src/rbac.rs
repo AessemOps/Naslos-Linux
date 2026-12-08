@@ -156,6 +156,7 @@ pub static ROUTES: &[RouteRule] = &[
     // Disks and pools.
     route!("GET", "/api/disks", ADMIN),
     route!("GET", "/api/disks/health", ADMIN),
+    route!("POST", "/api/disks/selftest", ADMIN),
     route!("POST", "/api/disks/recommend", ADMIN),
     route!("GET", "/api/volumes/zfs", ADMIN),
     route!("POST", "/api/volumes/zfs", ADMIN),

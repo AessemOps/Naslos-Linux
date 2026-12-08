@@ -24,8 +24,9 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
 
 ## Why Naslos
 
-- **Storage first.** Pools, datasets, zvols, snapshots, scrubs, SMART health,
-  local replication, and dataset encryption, all driven from the UI or the API.
+- **Storage first.** Pools, datasets, zvols, snapshots, scrubs, SMART health and
+  scheduled self-tests, local replication, and dataset encryption, all driven
+  from the UI or the API.
 - **A real identity layer.** Authelia SSO over OpenLDAP, 2FA for admins, Samba
   password sync, per-request roles, and a hash-chained audit log.
 - **Apps that route themselves.** Install from a git-backed catalog and the app
@@ -89,8 +90,11 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   node. The receive dataset is chosen in the UI and validated through the
   agent; receive settings are API-owned and survive a web upgrade (see
   [docs/buddy-backup.md](docs/buddy-backup.md)).
-- **Disk health.** Per-disk SMART (read-only, standby-safe) plus ZFS vdev state
-  and error counters, with temperature and wear threshold alerts.
+- **Disk health.** Per-disk SMART (read-only health reads, standby-safe) plus
+  ZFS vdev state and error counters, with temperature and wear threshold alerts.
+  Scheduled weekly short / monthly long SMART self-tests run per disk (editable,
+  never during a scrub or resilver), show their last result in the page, and
+  alert once on failure.
 - **Per-user and per-group quotas.** Limit how much a directory user or group
   can store in a dataset from the pool page, listing per-id usage and setting or
   clearing a quota. Talos has no NSS/LDAP, so quotas are stored and read by

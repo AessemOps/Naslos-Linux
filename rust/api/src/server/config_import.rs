@@ -217,6 +217,8 @@ pub struct EnvRecord {
 pub struct NodeSettingsRecord {
     #[serde(default)]
     pub buddy: NodeSettingsBuddyRecord,
+    #[serde(default, rename = "smartSelfTests")]
+    pub smart_selftests: Option<NodeSettingsSmartSelfTestRecord>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -226,6 +228,21 @@ pub struct NodeSettingsBuddyRecord {
     pub receive_enabled: bool,
     #[serde(default)]
     pub receive_dataset: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsSmartSelfTestRecord {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub short_run_at: String,
+    #[serde(default)]
+    pub long_run_at: String,
+    #[serde(default)]
+    pub skip_standby: bool,
+    #[serde(default)]
+    pub skip_during_scrub: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1716,13 +1733,34 @@ fn plan_domains(
 fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Option<SkipReport> {
     let record = document.node_settings.as_ref()?;
     let current = state.node_settings.buddy();
-    if record.buddy.receive_enabled == current.receive_enabled
-        && record.buddy.receive_dataset == current.receive_dataset
-    {
+    let buddy_changed = record.buddy.receive_enabled != current.receive_enabled
+        || record.buddy.receive_dataset != current.receive_dataset;
+    // The SMART self-test section is API-owned too; report it as skipped rather
+    // than silently applying it (it is a node setting, not a declarative record).
+    // Every field is compared, including the two guards.
+    let smart_changed = record
+        .smart_selftests
+        .as_ref()
+        .map(|smart| {
+            let current = state.node_settings.smart_selftests();
+            smart.enabled != current.enabled
+                || smart.short_run_at != current.short_run_at
+                || smart.long_run_at != current.long_run_at
+                || smart.skip_standby != current.skip_standby
+                || smart.skip_during_scrub != current.skip_during_scrub
+        })
+        .unwrap_or(false);
+    if !buddy_changed && !smart_changed {
         return None;
     }
+    // Label the report for the section that actually differs.
+    let entry = if buddy_changed {
+        "buddy"
+    } else {
+        "smartSelfTests"
+    };
     Some(SkipReport {
-        entry: "buddy".to_string(),
+        entry: entry.to_string(),
         reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import (the agent validates the receive dataset)"
             .to_string(),
     })

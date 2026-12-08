@@ -2252,3 +2252,67 @@ pub async fn disks_health(State(state): State<Arc<AppState>>) -> Response {
         },
     )
 }
+
+/// `POST /api/v1/disks/selftest` — start a SMART self-test.
+///
+/// The kind is a closed enum and the device is validated as an existing whole
+/// disk; a caller can never supply a free-form `smartctl` argument. A sleeping
+/// disk is skipped by default (`skipStandby:true`) so the scheduler does not
+/// spin up a parked drive.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelfTestRequest {
+    device: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default = "default_skip_standby")]
+    skip_standby: bool,
+}
+
+fn default_skip_standby() -> bool {
+    true
+}
+
+pub async fn disks_selftest_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let req: SelfTestRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let Some(kind) = crate::zfs::SelfTestKind::parse(&req.kind) else {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "kind must be \"short\" or \"long\"",
+        );
+    };
+    let Some(smart) = state.smart.as_ref() else {
+        return write_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SMART is not available on this node",
+        );
+    };
+    match smart
+        .start_self_test(&req.device, kind, req.skip_standby)
+        .await
+    {
+        Ok(result) => json_response(StatusCode::OK, &result),
+        Err(message) => write_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+/// `GET /api/v1/disks/selftest?device=/dev/sda` — read the self-test log.
+pub async fn disks_selftest_get(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<QueryMap>,
+) -> Response {
+    let device = query.get("device").map(String::as_str).unwrap_or("");
+    let Some(smart) = state.smart.as_ref() else {
+        return write_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SMART is not available on this node",
+        );
+    };
+    match smart.self_test_log(device).await {
+        Ok(log) => json_response(StatusCode::OK, &log),
+        Err(message) => write_error(StatusCode::BAD_REQUEST, message),
+    }
+}

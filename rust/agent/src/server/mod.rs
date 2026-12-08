@@ -154,6 +154,13 @@ impl Server {
             )
             .route("/api/v1/system/disk", get(handlers::disk_usage))
             .route("/api/v1/disks/health", get(handlers::disks_health))
+            // SMART self-tests (FR-DHK-07). The device is validated as a whole
+            // disk and the kind is a closed enum; start is a host mutation whose
+            // result is read back from the self-test log.
+            .route(
+                "/api/v1/disks/selftest",
+                get(handlers::disks_selftest_get).post(handlers::disks_selftest_post),
+            )
             // Buddy Backup: validate a receive dataset and hand its root to the
             // API user. Narrow and idempotent; it never creates or destroys.
             .route("/api/v1/buddy/store", post(handlers::buddy_store_post))

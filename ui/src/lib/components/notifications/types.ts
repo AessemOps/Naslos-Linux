@@ -68,6 +68,7 @@ export const eventTypes: EventType[] = [
   { id: 'backup_failure', label: 'Backup Failure' },
   { id: 'backup_success', label: 'Backup Success' },
   { id: 'job_failure', label: 'Job Failure' },
+  { id: 'smart_selftest_failed', label: 'SMART Self-Test Failed' },
   { id: 'vm_failed', label: 'VM Failed to Start' },
   { id: 'vm_exited_unexpected', label: 'VM Unexpected Exit' }
 ];

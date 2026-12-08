@@ -20,6 +20,8 @@ pub const EVENT_SCRUB_ERROR: &str = "scrub_error";
 /// A local replication or app-lifecycle job failed (FR-ALT-13). Buddy and
 /// cloud backup jobs already emit `backup_failure`.
 pub const EVENT_JOB_FAILURE: &str = "job_failure";
+/// A scheduled SMART self-test (short or long) failed (FR-DHK-07).
+pub const EVENT_SMART_SELFTEST_FAILED: &str = "smart_selftest_failed";
 /// The event name used by a channel's manual test action. It is not routable.
 pub const EVENT_TEST: &str = "test";
 
@@ -67,6 +69,7 @@ impl Default for Settings {
                 EVENT_QUOTA.to_string(),
                 EVENT_SCRUB_ERROR.to_string(),
                 EVENT_JOB_FAILURE.to_string(),
+                EVENT_SMART_SELFTEST_FAILED.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,

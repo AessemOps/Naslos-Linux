@@ -481,15 +481,13 @@ bytes), and clears one.
 
 **Disks → Disk Health** (`/disks/health`) shows every whole disk with its SMART
 health and, for pool members, the ZFS vdev state and read/write/cksum counters.
-It is read-only and refreshes every 60 s.
+Health reads are read-only and standby-safe; the page refreshes every 60 s.
 
 - **SMART unavailable / standby** is normal on virtio disks (the VM), USB
   bridges and some RAID controllers, and for a disk that was asleep when polled.
-  The ZFS half remains visible; the page never wakes a sleeping disk.
+  The ZFS half remains visible; a health read never wakes a sleeping disk.
 - **FAILED** or a vdev `FAULTED`/`OFFLINE`/`UNAVAIL`/`REMOVED` is an error
   notification (`disk_failure`). Replace the disk, then let the pool resilver.
-  Do not run a destructive SMART self-test on a disk that holds the only copy of
-  data.
 - **Temperature above 55 °C** or **wear at/above 80 %** is a warning
   (`zfs_health`). Both thresholds are chart values
   (`diskHealth.temperatureWarningC`, `diskHealth.wearWarningPercent`).
@@ -499,6 +497,31 @@ It is read-only and refreshes every 60 s.
 - The agent image bundles a pinned static `smartctl` and mounts the host `/sys`
   read-only. `SMARTCTL_BIN=""` (or `agent.smartctl.enabled=false`) disables
   SMART while keeping the ZFS page.
+
+### Scheduled self-tests
+
+Disk Health also runs SMART self-tests (FR-DHK-07): a **short** test weekly and
+a **long** test monthly per disk, both editable in the "Scheduled self-tests"
+card at the top of the page. The schedule, the enable switch and the two guards
+are stored in the API-owned node settings, so they survive a web upgrade.
+
+- **Guards.** By default a test does not start while any pool is scrubbing or
+  resilvering (the `Skip during scrub/resilver` toggle can turn that off), and it
+  never overlaps a test already running on the same disk. A disk in standby
+  is skipped by default (`Skip disks in standby`); clear it only if you accept
+  spinning a parked drive up.
+- **Catch-up.** After downtime the scheduler runs a missed test once, not once
+  per missed period, so a node that was off for a month does not burst a queue of
+  tests.
+- **Results.** Each row shows the last short and long result with its time, and a
+  running test shows a progress marker. A completed failure is an error alert
+  (`smart_selftest_failed`) sent once; a later passing test clears the latch.
+- **Run now.** "Run short" / "Run long" start a test immediately (subject to the
+  scrub/resilver guard). The device path is validated by the agent; the kind is
+  fixed, so nothing the page sends can reach `smartctl` as a free-form argument.
+
+Do not run a long self-test on a disk that holds the only copy of data during a
+rebuild: the test competes for the device and the pool is already stressed.
 
 If the page shows `SMART is unavailable on this node`, check the agent pod logs
 for a smartctl error and confirm the image contains `/app/smartctl`. A real
