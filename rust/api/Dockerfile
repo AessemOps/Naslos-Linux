@@ -27,7 +27,7 @@ COPY rust/vmd/src vmd/src
 RUN touch agent/src/lib.rs agent/src/main.rs api/src/lib.rs api/src/main.rs vmd/src/lib.rs vmd/src/main.rs \
     && cargo build --release --locked --package naslos-api
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 # Pinned to the versions the repo runs against (node Talos v1.14.7, K8s v1.37,
 # Helm v4.3). `git` powers the chart-repository cache; `openssh-client` is for
