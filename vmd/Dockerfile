@@ -13,7 +13,7 @@
 # a dynamically linked binary built on 13 fails on 12 with
 # "version `GLIBC_2.38' not found". Pin the bookworm variant so the binary only
 # requires the runtime's glibc.
-FROM rust:1.100-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
+FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 
 WORKDIR /build
 COPY rust/Cargo.toml Cargo.toml
