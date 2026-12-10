@@ -155,6 +155,11 @@ The full transitive tree is pinned in
 | Authelia | 0.11.22 | Apache-2.0 | https://github.com/authelia/authelia |
 | cert-manager | v1.18.2 | Apache-2.0 | https://github.com/cert-manager/cert-manager |
 
+The vendored Authelia archive is unmodified except that its `values.schema.json`
+remote `$ref`s to `https://charts.authelia.com/definitions.json` are inlined by
+[`scripts/inline-authelia-schema.py`](scripts/inline-authelia-schema.py), so
+`helm lint`/`install`/`upgrade` no longer depend on that external endpoint.
+
 Vendored into the install pack (`bootstrap/cert-manager/`, copied to the pack by
 `scripts/build-install-pack.sh`): the cert-manager CRD manifest rendered from
 the chart above, and the standalone OVH solver chart.
