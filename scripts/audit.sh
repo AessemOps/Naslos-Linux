@@ -376,6 +376,22 @@ PY
 
 check_build_integrity() {
   ok=1
+  # The vendored Authelia schema must resolve offline: `helm dependency update`
+  # re-downloads the upstream archive, so the Makefile re-inlines the committed
+  # definitions snapshot. Guard the artifact here so a refresh cannot silently
+  # reintroduce the external $ref that made lint/install flaky.
+  if ! python3 - "$root/charts/naslos/charts/authelia-0.11.22.tgz" <<'PY'
+import json, sys, tarfile
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    name = next(m.name for m in t.getmembers() if m.name.endswith("values.schema.json"))
+    schema = json.load(t.extractfile(name))
+text = json.dumps(schema)
+if "charts.authelia.com" in text:
+    sys.exit(1)
+if not schema.get("definitions"):
+    sys.exit(1)
+PY
+  then ok=0; fi
   grep -q 'KUBECTL_SHA256' "$root/rust/api/Dockerfile" || ok=0
   grep -q 'HELM_SHA256' "$root/rust/api/Dockerfile" || ok=0
   grep -q 'TALOSCTL_SHA256' "$root/rust/api/Dockerfile" || ok=0

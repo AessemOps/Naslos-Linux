@@ -22,6 +22,11 @@ Usage (run once per Authelia chart bump, then commit the repacked tgz):
         --chart charts/naslos/charts/authelia-0.11.22.tgz \
         --definitions-url https://charts.authelia.com/definitions.json
 
+    # or, without network, from the committed snapshot the Makefile uses:
+    python3 scripts/inline-authelia-schema.py \
+        --chart charts/naslos/charts/authelia-0.11.22.tgz \
+        --definitions-file scripts/data/authelia-0.11.22-definitions.json
+
 Verify offline:
 
     HTTPS_PROXY=http://127.0.0.1:9 helm lint charts/naslos \
@@ -63,12 +68,24 @@ def rewrite(node: object, prefix: str, definitions: dict, missing: list[str]) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chart", required=True)
-    parser.add_argument("--definitions-url", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--definitions-url")
+    source.add_argument(
+        "--definitions-file",
+        help="a committed snapshot of the definitions JSON, used offline",
+    )
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
-    prefix = args.definitions_url + "#/definitions/"
-    definitions = fetch(args.definitions_url)["definitions"]
+    if args.definitions_file:
+        with open(args.definitions_file, encoding="utf-8") as handle:
+            definitions = json.load(handle)["definitions"]
+        # The archive's $refs all point at the canonical URL, so the prefix is
+        # fixed regardless of where the snapshot came from.
+        prefix = "https://charts.authelia.com/definitions.json#/definitions/"
+    else:
+        prefix = args.definitions_url + "#/definitions/"
+        definitions = fetch(args.definitions_url)["definitions"]
 
     with tarfile.open(args.chart, "r:gz") as archive:
         members = archive.getmembers()
