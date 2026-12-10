@@ -93,7 +93,7 @@ openldap:
   # LDAPS-only listening (LDAP_TLS_ENFORCE; no plaintext ldap:///).
   # In-tree placeholder: a released pack rewrites this to a digest-pinned
   # reference via scripts/pin-installer-values.py.
-  image: ghcr.io/aessemops/naslos-openldap:0.7.81@sha256:29b83dbd52a1f19585a8544dd365783c3f6f395458869a437a1d2b2f9f3caa49
+  image: ghcr.io/aessemops/naslos-openldap:0.7.81
   # OpenLDAP host is the service name for internal cluster references.
   host: naslos-openldap
   # No bindPassword here. The chart reads the service password from the
