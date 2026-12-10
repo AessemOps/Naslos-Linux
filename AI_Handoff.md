@@ -49,10 +49,21 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   isolation rule refuses it and the reconciler leaves receive off (503) until an
   admin picks another dataset. The capture is correct (the old Helm path was
   share-backed); the operator just has to re-pick once. Roadmap finding F1 is
-  fixed in 0.7.82: Receive settings shows the refusal reason and prompts for
+  fixed in 0.7.83: Receive settings shows the refusal reason and prompts for
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.7.83` (2026-12-10) — **live-drill fixes for the 0.7.82 wave.** Two
+    defects the 0.7.82 drills found on the node: `smartctl -j -l selftest`
+    nests the ATA table under `ata_smart_self_test_log.standard.table`, so a
+    real ATA result never finalized (it sat pending to the 2-hour stale window
+    and no failure could alert) — the parser now reads both shapes (#359); and
+    the API's `BUDDY_KEK` env was gated on `buddy.enabled`, which the installer
+    profile ships false, so Buddy send and the DR config backup failed with
+    `no KEK` while receive worked — the env is always wired from the KEK Secret
+    (`optional: true`) and `scripts/audit.sh` asserts it renders with
+    `buddy.enabled=false` (#359). Docs record the Buddy peer source scope
+    (`naslos-dr-config`) a DR target needs.
   - `0.7.82` (2026-12-08) — **the rest of the 1.0 P0 wave.** Hot-spare
     auto-activation (FR-STO-13, D4): the health watcher replaces a two-pass
     FAULTED/UNAVAIL leaf with an AVAIL spare, opt-in per pool in a
@@ -140,9 +151,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **Latest release:** `v0.7.82` (2026-12-10), published with
   `naslos-install-pack-0.7.82.tar.gz` (+ `.sha256`) attached and every image
   digest-pinned in the pack; the installer rebuild dispatch succeeded. The node
-  overlay `values-vm.yaml` carries the release digests (pin PR #357). The
-  deployed node still runs `v0.7.80` (revision 89) — the 0.7.82 install is the
-  remaining step, owner-approved deploys only. The 0.7.81 tag was abandoned
+  overlay `values-vm.yaml` carries the 0.7.82 digests (pin PR #357). The node
+  deployed 0.7.82 (revision 90) and the drills there found the two 0.7.83
+  defects above; `v0.7.83` is the fix release to install next. The 0.7.81 tag was abandoned
   after its first run published `:0.7.81` image tags and then failed `pack` on
   a stale openldap digest; a published tag cannot be moved, so the version was
   bumped instead, and those `:0.7.81` image tags are orphaned (no pack, no git
@@ -151,11 +162,22 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 ### Open items
 
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
-  (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) merged for 0.7.82
-  but **not yet drilled on the node**. Item 7 (dataset lifecycle) is in flight
-  as `feature/dataset-lifecycle`. After the 0.7.82 install: run the storage,
-  SMART, UPS (`dummy-ups`) and DR restore drills and the Playwright suite, one
-  at a time; the coordinator owns those.
+  (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82.
+  Item 7 (dataset lifecycle) is in flight as `feature/dataset-lifecycle`.
+- **0.7.82 drill results (2026-12-10):** spare auto-activation — the flag
+  GET/PUT and pool property work, and a file-backed mirror UNAVAIL leaf with an
+  AVAIL spare was detected on the second pass and attempted once (a `failed`
+  latch, one audit entry, no retry storm); the replace was refused because a
+  file spare is not a `/dev` whole disk (the agent guard), so a real-disk
+  activation is **not** proven — no free disk on the node. SMART — standby skip
+  works, an override started a short test, and the result never finalized
+  (defect, fixed in 0.7.83). UPS — settings/validation/test-connection and
+  comms-loss safety (no shutdown on an unreachable server) work; a full NUT
+  protocol drill is **blocked**: no NUT host, and a hostNetwork responder is not
+  reachable from pods (Talos host firewall). DR — the Buddy source scope was
+  refused until the peer allowed `naslos-dr-config`, then failed on the missing
+  KEK (defect, fixed in 0.7.83). Re-run the SMART finalize, DR backup/restore
+  and Playwright after installing 0.7.83.
 - **Accepted 1.0 limitation (F3):** the API's fixed RW `/pools` mount carries
   share group 10000, so the API can write every share dataset
   (docs/buddy-backup.md). List it as a known limitation in the 1.0 release
@@ -171,14 +193,14 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **Legacy shared-namespace apps** still hold the wildcard TLS Secret; move
   them to per-app namespaces (release hygiene).
 
-- **`ssh-key` 0.7.0 stable (moved off the rc in 0.7.82):** pinned to `=0.7.0`,
+- **`ssh-key` 0.7.0 stable (moved off the rc in 0.7.83):** pinned to `=0.7.0`,
   which still clears RUSTSEC-2026-0620 (`curve25519-dalek` 5.1.0).
   `rust/api/tests/buddy_interop.rs` proves OpenSSH compatibility against
   `ssh-keygen` and a 0.6-written Buddy identity (docs/buddy-backup.md §2.2).
   `rustls` 0.23.48 deprecates `crypto::ring::default_provider` (no post-quantum
   key exchange); the API/vmd provider installs are marked `#[allow(deprecated)]`
   deliberately (local TLS, ring still the installed provider). Moving those to
-  `aws_lc_rs` is a follow-up, not a 0.7.82 change.
+  `aws_lc_rs` is a follow-up, not a 0.7.83 change.
 - **Design only, not implemented:** GPU support (`docs/gpu.md`, Intel/AMD and
   NVIDIA; needs a new Talos schematic and a lockstep installer release) and the
   VM LAN bridge (`docs/vm-lan-bridge.md`, FR-VMT-04; lockout risk on the
@@ -451,7 +473,7 @@ sh scripts/audit.sh
     ldap3 string; shipped in 0.7.61). Any future LDAP-serving component that caches a
     connection needs the same reconnect-on-error behavior.
 23. **A capability the installer profile disables must still reach the API.**
-    Found in the 0.7.82 drills: the chart injected `BUDDY_KEK` only when
+    Found in the 0.7.83 drills: the chart injected `BUDDY_KEK` only when
     `buddy.enabled` was true, and the installer profile ships it false, so on
     that profile Buddy send and the DR config backup failed with `no KEK` even
     though receive worked (API-owned state). The env is now always wired from
@@ -468,7 +490,7 @@ sh scripts/audit.sh
 25. **The SMART ATA self-test log is nested.** `smartctl -j -l selftest` puts
     the ATA table under `ata_smart_self_test_log.standard.table` (not
     `.table`), and there is no top-level progress string. 0.7.83 parses both
-    shapes; the 0.7.82 build read an empty table, so an ATA result never
+    shapes; the 0.7.83 build read an empty table, so an ATA result never
     finalized and sat `pending` until the 2-hour stale window (the fixture had
     used the wrong shape).
 

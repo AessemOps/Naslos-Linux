@@ -258,6 +258,13 @@ cert-manager-webhook-ovh:
 # ownership metadata (their values are preserved by the chart's lookup guards).
 install: crds
 	$(HELM) dependency update $(CHART_DIR)
+	# Offline schema: `helm dependency update` re-downloads the upstream Authelia
+	# chart, whose values.schema.json references an external definitions URL that
+	# Helm fetches at render time (a flaky, rate-limited endpoint). Re-inline the
+	# committed definitions snapshot so lint/install/upgrade stay deterministic.
+	python3 scripts/inline-authelia-schema.py \
+		--chart $(CHART_DIR)/charts/authelia-0.11.22.tgz \
+		--definitions-file scripts/data/authelia-0.11.22-definitions.json
 	$(HELM) upgrade --install naslos $(CHART_DIR) -n naslos --create-namespace \
 		--skip-crds \
 		--server-side=true \
@@ -297,6 +304,13 @@ install-vm-preflight:
 # a Domain's Issuer can be reconciled immediately.
 install-vm: crds cert-manager cert-manager-webhook-ovh local-path naslos-talosconfig install-vm-preflight
 	$(HELM) dependency update $(CHART_DIR)
+	# Offline schema: `helm dependency update` re-downloads the upstream Authelia
+	# chart, whose values.schema.json references an external definitions URL that
+	# Helm fetches at render time (a flaky, rate-limited endpoint). Re-inline the
+	# committed definitions snapshot so lint/install/upgrade stay deterministic.
+	python3 scripts/inline-authelia-schema.py \
+		--chart $(CHART_DIR)/charts/authelia-0.11.22.tgz \
+		--definitions-file scripts/data/authelia-0.11.22-definitions.json
 	# One-time migration: Authelia moved from a DaemonSet to a StatefulSet (the
 	# API restarts it by deleting the deterministic pod naslos-authelia-0 for the
 	# runtime SSO promotion). Remove the old DaemonSet before the upgrade so the
