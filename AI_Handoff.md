@@ -137,12 +137,16 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release:** `v0.7.82` is the release in flight (the in-flight 0.7.81
-  tag was abandoned after its first run published `:0.7.81` image tags and then
-  failed `pack` on a stale openldap digest; a published tag cannot be moved, so
-  the version was bumped instead). The deployed node still runs `v0.7.80`
-  (revision 89), and its update check reports `0.7.80` as current until the
-  0.7.82 pack is published.
+- **Latest release:** `v0.7.82` (2026-12-10), published with
+  `naslos-install-pack-0.7.82.tar.gz` (+ `.sha256`) attached and every image
+  digest-pinned in the pack; the installer rebuild dispatch succeeded. The node
+  overlay `values-vm.yaml` carries the release digests (pin PR #357). The
+  deployed node still runs `v0.7.80` (revision 89) — the 0.7.82 install is the
+  remaining step, owner-approved deploys only. The 0.7.81 tag was abandoned
+  after its first run published `:0.7.81` image tags and then failed `pack` on
+  a stale openldap digest; a published tag cannot be moved, so the version was
+  bumped instead, and those `:0.7.81` image tags are orphaned (no pack, no git
+  tag, no GitHub release).
 
 ### Open items
 
