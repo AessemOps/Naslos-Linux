@@ -31,6 +31,14 @@ Settings → **Backups** → **Disaster recovery** configures:
 - one or more **cloud destinations** (an existing S3-compatible destination);
 - optionally one or more **Buddy receivers** (buddy base URLs).
 
+A Buddy target is a base URL, and the receiving peer authorizes this node's
+key for the source name `naslos-dr-config` (the same zero-knowledge envelope as
+a normal Buddy backup). On the receiver, that name must be inside the peer's
+`allowedSources` (for example `["naslos/", "naslos-dr-config"]`), or the push is
+refused with `not allowed to write naslos-dr-config`; the built-in self peer
+created by an earlier drill only allows `naslos/`, so widen it before enabling a
+Buddy DR target.
+
 The schedule and targets are stored in the API-owned node settings
 (`dr` section, schema v2). Enabling validates the cadence, the `keep` range
 (1..=100), at least one target and every named cloud destination **before**

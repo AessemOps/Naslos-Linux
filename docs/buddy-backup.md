@@ -99,9 +99,12 @@ use by `buddyctl identity`:
   volume, an arbitrary-file-read in the API, the admin terminal) can both
   impersonate the sender to every buddy *and* decrypt every backup. File
   permissions are `0600`, which is not the same as at-rest encryption.
-- **The KEK is in a Secret by default.** With `buddy.enabled=true` the chart
-  generates `naslos-buddy-kek` (or uses `buddy.kekSecret` if you set one) and
-  mounts it as `BUDDY_KEK`. The generated Secret carries
+- **The KEK is in a Secret by default.** The chart generates
+  `naslos-buddy-kek` (or uses `buddy.kekSecret` if you set one) and always
+  mounts it as `BUDDY_KEK` (optional, so a node without the Secret still starts
+  and falls back to the identity file's `kek`). The env is deliberately **not**
+  gated on `buddy.enabled`: the installer profile ships `buddy.enabled=false`,
+  and gating it broke sending and the DR config backup on those nodes. The generated Secret carries
   `helm.sh/resource-policy: keep`, so `helm uninstall` does not delete the key
   that unwraps the received chunks; back it up out of band and remove it
   explicitly when you really mean to destroy the backup store. When

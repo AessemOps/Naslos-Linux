@@ -355,6 +355,14 @@ for required in ("ldap-bind", "tmp"):
 # (the rootfs is read-only); the chart backs AUDIT_DIR with an emptyDir.
 env = {e["name"]: e for e in spec["containers"][0].get("env", [])}
 assert "AUDIT_DIR" in env, "AUDIT_DIR env missing"
+# PF-M14 must not regress into a Helm gate: the sender KEK feeds the API even
+# with buddy.enabled=false, because the installer profile ships it false while
+# Buddy send / DR still need the key (only the Secret is feature-gated).
+kek = env.get("BUDDY_KEK", {}).get("valueFrom", {}).get("secretKeyRef", {})
+assert kek.get("name", "").endswith("naslos-buddy-kek"), (
+    "BUDDY_KEK must be wired from the KEK Secret even with buddy.enabled=false"
+)
+assert kek.get("optional") is True, "BUDDY_KEK must be optional"
 audit_mounts = [
     m for c in spec.get("containers", [])
     for m in c.get("volumeMounts", []) if m["name"] == "audit"
