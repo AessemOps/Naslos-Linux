@@ -133,6 +133,7 @@ impl Server {
 /// 0.23 panics at the first config build when it must guess — the released
 /// 0.4.1 binary died exactly there. `install_default` is idempotent.
 pub fn ensure_crypto_provider() {
+    #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

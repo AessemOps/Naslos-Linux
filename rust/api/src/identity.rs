@@ -589,6 +589,7 @@ fn build_tls_config(
     server_name: &str,
     ca_cert_path: &str,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
+    #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     if !ca_cert_path.is_empty() {

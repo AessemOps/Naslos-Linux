@@ -325,6 +325,7 @@ impl Client {
         if self.ca_file.trim().is_empty() {
             return Err("VMD_CA_FILE is required for the https console tunnel".to_string());
         }
+        #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
         let _ = rustls::crypto::ring::default_provider().install_default();
         let pem = std::fs::read(&self.ca_file)
             .map_err(|e| format!("reading the vmd CA {}: {e}", self.ca_file))?;

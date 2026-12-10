@@ -165,11 +165,14 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **Legacy shared-namespace apps** still hold the wildcard TLS Secret; move
   them to per-app namespaces (release hygiene).
 
-- **`ssh-key` 0.7 release candidate (in 0.7.74, #307):** `ssh-key` is pinned to
-  `=0.7.0-rc.12` to clear RUSTSEC-2026-0620 (`curve25519-dalek` 5.1.0).
+- **`ssh-key` 0.7.0 stable (moved off the rc in 0.7.81):** pinned to `=0.7.0`,
+  which still clears RUSTSEC-2026-0620 (`curve25519-dalek` 5.1.0).
   `rust/api/tests/buddy_interop.rs` proves OpenSSH compatibility against
-  `ssh-keygen` and a 0.6-written Buddy identity. Move to `ssh-key` 0.7 stable
-  when released (docs/buddy-backup.md §2.2). No advisory ignore added.
+  `ssh-keygen` and a 0.6-written Buddy identity (docs/buddy-backup.md §2.2).
+  `rustls` 0.23.48 deprecates `crypto::ring::default_provider` (no post-quantum
+  key exchange); the API/vmd provider installs are marked `#[allow(deprecated)]`
+  deliberately (local TLS, ring still the installed provider). Moving those to
+  `aws_lc_rs` is a follow-up, not a 0.7.81 change.
 - **Design only, not implemented:** GPU support (`docs/gpu.md`, Intel/AMD and
   NVIDIA; needs a new Talos schematic and a lockstep installer release) and the
   VM LAN bridge (`docs/vm-lan-bridge.md`, FR-VMT-04; lockout risk on the

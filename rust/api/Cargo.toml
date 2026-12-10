@@ -48,7 +48,7 @@ libc = "0.2"
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 # Exact pin: rmcp has a churny API surface and the MCP protocol surface it
 # exposes to clients moves with it (plan: naslos-mcp-server).
-rmcp = { version = "=3.12.0", default-features = false, features = [
+rmcp = { version = "=3.12.1", default-features = false, features = [
     "server",
     "transport-streamable-http-server",
 ] }
@@ -66,7 +66,7 @@ sha1 = "0.11"
 # pins curve25519-dalek 4.x and is affected by RUSTSEC-2026-0620 (fixed only in
 # curve25519-dalek >= 5.1.0). 0.7 on ed25519-dalek 3 is wire-compatible for the
 # OpenSSH Ed25519 identities we read/write. Track the 0.7 stable release.
-ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["ed25519", "alloc", "rand_core", "std"] }
+ssh-key = { version = "=0.7.0", default-features = false, features = ["ed25519", "alloc", "rand_core", "std"] }
 sha2 = "0.11"
 tempfile = "3"
 serde_json = "1"
