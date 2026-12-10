@@ -792,23 +792,6 @@ fn derive_progress(
     standard.unwrap_or((false, None))
 }
 
-/// Extract an optional `{value,string,remaining_percent}` ATA `standard` block.
-fn ata_standard_progress(ata: &Value) -> (bool, Option<u8>) {
-    let Some(standard) = ata.get("standard") else {
-        return (false, None);
-    };
-    let text = standard
-        .get("string")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let remaining = standard
-        .get("remaining_percent")
-        .and_then(Value::as_u64)
-        .and_then(|p| u8::try_from(p).ok());
-    (text.contains("in progress"), remaining)
-}
-
 /// Parse `smartctl -j -l selftest`. Both ATA (`ata_smart_self_test_log`) and
 /// NVMe (`nvme_self_test_log`) documents are accepted. A missing log is data,
 /// not a command failure.
@@ -874,18 +857,22 @@ pub fn parse_self_test_log(stdout: &str) -> SelfTestLog {
         return log;
     }
 
-    // ATA: `table` of entries, newest first; a running test is the newest entry
-    // whose status is "in progress" (and its own `remaining_percent`).
+    // ATA: `table` of entries, newest first. smartctl 7.x nests the table under
+    // `ata_smart_self_test_log.standard.table`; older/other builds put it
+    // directly under `ata_smart_self_test_log.table`. A running test is the
+    // newest entry whose status is "in progress" (with its `remaining_percent`).
     if let Some(ata) = json.get("ata_smart_self_test_log") {
-        if let Some(table) = ata.get("table").and_then(Value::as_array) {
+        let table = ata
+            .get("table")
+            .or_else(|| ata.get("standard").and_then(|s| s.get("table")));
+        if let Some(table) = table.and_then(Value::as_array) {
             for entry in table.iter().take(MAX_SELFTEST_ENTRIES) {
                 if let Some(parsed) = parse_self_test_entry(entry) {
                     log.entries.push(parsed);
                 }
             }
         }
-        let (in_progress, remaining) =
-            derive_progress(&log.entries, Some(ata_standard_progress(ata)));
+        let (in_progress, remaining) = derive_progress(&log.entries, None);
         log.in_progress = in_progress;
         if in_progress {
             log.remaining_percent = remaining;
@@ -1077,31 +1064,53 @@ mod tests {
 
     // ---- Self-test log parsing and argument validation (FR-DHK-07) ---------
 
-    // Real `smartctl -j -l selftest` output (ATA). The log object has only
-    // `standard` and `table`; a running test is a `table` entry whose status is
-    // "Self-test routine in progress". No top-level `in_progress`.
+    // Real `smartctl 7.5 -j -l selftest` output (ATA): the table is nested
+    // under `ata_smart_self_test_log.standard.table`, and the `standard` object
+    // also holds `revision`/`count`, not a progress string. A running test is a
+    // table entry whose status is "Self-test routine in progress".
     const ATA_SELFTEST: &str = r#"{
       "smartctl": {"exit_status": 0, "messages": []},
-      "device": {"name": "/dev/sda", "type": "ata"},
+      "device": {"name": "/dev/sda", "type": "sat", "protocol": "ATA"},
       "ata_smart_self_test_log": {
-        "standard": {"value": 2, "string": "Self-test routine recommended polling time: ( 2) minutes."},
-        "table": [
-          {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 12345},
-          {"type": {"value": 2, "string": "Extended offline"}, "status": {"value": 65, "string": "Completed: read failure"}, "lifetime_hours": 12000},
-          {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 11000}
-        ]
+        "standard": {
+          "revision": 1,
+          "table": [
+            {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 12345},
+            {"type": {"value": 2, "string": "Extended offline"}, "status": {"value": 65, "string": "Completed: read failure"}, "lifetime_hours": 12000},
+            {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 11000}
+          ],
+          "count": 3,
+          "error_count_total": 0,
+          "error_count_outdated": 0
+        }
       }
     }"#;
 
-    // A running ATA test: the newest table entry is "in progress" and carries
-    // its own remaining_percent.
+    // A running ATA test: the newest `standard.table` entry is "in progress"
+    // and carries its own remaining_percent.
     const ATA_SELFTEST_RUNNING: &str = r#"{
       "smartctl": {"exit_status": 0},
-      "device": {"name": "/dev/sda", "type": "ata"},
+      "device": {"name": "/dev/sda", "type": "sat", "protocol": "ATA"},
+      "ata_smart_self_test_log": {
+        "standard": {
+          "revision": 1,
+          "table": [
+            {"type": {"value": 2, "string": "Extended offline"}, "status": {"value": 249, "string": "Self-test routine in progress"}, "remaining_percent": 70, "lifetime_hours": 13000},
+            {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 12900}
+          ],
+          "count": 2
+        }
+      }
+    }"#;
+
+    // The older/alternative shape some builds emit (table directly under the
+    // log object) must keep parsing.
+    const ATA_SELFTEST_FLAT: &str = r#"{
+      "smartctl": {"exit_status": 0},
+      "device": {"name": "/dev/sdb", "type": "ata"},
       "ata_smart_self_test_log": {
         "table": [
-          {"type": {"value": 2, "string": "Extended offline"}, "status": {"value": 249, "string": "Self-test routine in progress"}, "remaining_percent": 70, "lifetime_hours": 13000},
-          {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 12900}
+          {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error"}, "lifetime_hours": 500}
         ]
       }
     }"#;
@@ -1173,6 +1182,16 @@ mod tests {
         assert_eq!(log.remaining_percent, Some(70));
         assert_eq!(log.entries[0].status, "in progress");
         assert_eq!(log.entries[0].kind, "long");
+    }
+
+    #[test]
+    fn parses_the_flat_ata_table_shape() {
+        let log = parse_self_test_log(ATA_SELFTEST_FLAT);
+        assert!(log.available);
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].kind, "short");
+        assert!(log.entries[0].passed);
+        assert!(!log.in_progress);
     }
 
     #[test]

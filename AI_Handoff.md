@@ -450,6 +450,27 @@ sh scripts/audit.sh
     restart. The classifier now matches `channel closed` (test asserts the exact
     ldap3 string; shipped in 0.7.61). Any future LDAP-serving component that caches a
     connection needs the same reconnect-on-error behavior.
+23. **A capability the installer profile disables must still reach the API.**
+    Found in the 0.7.82 drills: the chart injected `BUDDY_KEK` only when
+    `buddy.enabled` was true, and the installer profile ships it false, so on
+    that profile Buddy send and the DR config backup failed with `no KEK` even
+    though receive worked (API-owned state). The env is now always wired from
+    the KEK Secret with `optional: true` (a missing Secret falls back to the
+    identity's `kek`), and `scripts/audit.sh` asserts it renders with
+    `buddy.enabled=false`. When a feature's on/off moves to node settings,
+    move its *plumbing* out of the Helm gate in the same change.
+24. **A Buddy peer scopes sources, and the DR source is separate.** The DR push
+    writes the source `naslos-dr-config`, so the receiving peer's
+    `allowedSources` must include it (e.g. `["naslos/", "naslos-dr-config"]`);
+    a peer that only allows `naslos/` refuses with `not allowed to write
+    naslos-dr-config`. The self peer from an earlier drill only allowed
+    `naslos/`.
+25. **The SMART ATA self-test log is nested.** `smartctl -j -l selftest` puts
+    the ATA table under `ata_smart_self_test_log.standard.table` (not
+    `.table`), and there is no top-level progress string. 0.7.83 parses both
+    shapes; the 0.7.82 build read an empty table, so an ATA result never
+    finalized and sat `pending` until the 2-hour stale window (the fixture had
+    used the wrong shape).
 
 ## History
 

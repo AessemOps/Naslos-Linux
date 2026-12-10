@@ -637,18 +637,22 @@ spec:
                   name: {{ .Values.buddy.enrollTokenSecret | default "naslos-buddy" }}
                   key: enrollToken
             {{- end }}
-            {{- if .Values.buddy.enabled }}
             # PF-M14: take the key-encryption key from a Secret instead of the
-            # identity file. The KEK belongs to the sender identity, so it stays
-            # gated on buddy.enabled (the chart only creates the Secret then);
-            # receiving does not need it, and rendering a new KEK beside an
-            # existing identity file would fail closed (FR-BUD-18).
+            # identity file. This is ALWAYS wired, not gated on buddy.enabled:
+            # the sender (Buddy send and the DR config backup) needs the KEK,
+            # and the installer profile ships buddy.enabled=false, so gating it
+            # here broke sending on every installer-profile node (the UI can
+            # enable Buddy receive later, which is API-owned state). `optional`
+            # keeps the pod starting when no KEK Secret exists yet: the API then
+            # falls back to the identity file's `kek` field, and a node with an
+            # existing identity is never given a fresh KEK it would reject
+            # (FR-BUD-18).
             - name: BUDDY_KEK
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.buddy.kekSecret | default "naslos-buddy-kek" }}
                   key: {{ .Values.buddy.kekSecretKey | default "kek" }}
-            {{- end }}
+                  optional: true
             {{- if .Values.api.ldapCA.secretName }}
             - name: LDAP_CA_CERT
               value: /var/run/secrets/ldap.ca/ca.crt
