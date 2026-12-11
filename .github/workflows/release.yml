@@ -119,6 +119,56 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
+      - name: Refuse a release with stale overlay digests
+        env:
+          PUBLISH: ${{ steps.version.outputs.publish }}
+        run: |
+          set -euo pipefail
+          # The release commit clears the node overlay's digests; the pack pins
+          # them and a follow-up PR records them. If a real release still carries
+          # a digest it is almost always the *previous* version's (the version
+          # fields were bumped but not the digests), which the pack job only
+          # catches after the mutable :version images are already published,
+          # forcing a version bump. Fail here, before any image is pushed.
+          if [ "$PUBLISH" != "true" ]; then
+            echo "release guard: dry run, overlay digests are not required to be empty"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import sys
+          import yaml
+
+          vm = yaml.safe_load(open("charts/naslos/values-vm.yaml", encoding="utf-8"))
+          images = {
+              "api": vm["api"]["image"],
+              "agent": vm["agent"]["image"],
+              "ui": vm["ui"]["image"],
+              "samba": vm["shares"]["smb"]["image"],
+              "nfs": vm["shares"]["nfs"]["image"],
+              "terminal": vm["terminal"]["image"],
+              "vmd": vm["virt"]["image"],
+              "openldap": vm["openldap"],
+          }
+          stale = []
+          for component, image in images.items():
+              if component == "openldap":
+                  value = str(image.get("image") or "")
+              else:
+                  value = str(image.get("digest") or "")
+              if "sha256:" in value:
+                  stale.append(component)
+          if stale:
+              print(
+                  "release guard: values-vm.yaml still pins digests for "
+                  + ", ".join(stale)
+                  + "; a release commit must clear them (the pack pins the digests, "
+                  "and the follow-up pin PR records them after the images publish)",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print("release guard: values-vm carries no stale overlay digests")
+          PY
+
   images:
     needs: [guard, image-matrix]
     runs-on: ubuntu-latest
