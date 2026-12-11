@@ -53,6 +53,11 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.7.86` (2026-12-11) — **Playwright/a11y fixes from the 0.7.85 run**
+    (136 passed / 5 failed / 29 skipped). The DR escrow checkboxes on
+    `/backups` had no accessible label (axe `label`); three API tests expected
+    400 for an intentionally-404 unknown pool, and the Settings hub locator
+    matched the new UPS card too. Fix the labels and the expectations.
   - `0.7.85` (2026-12-11) — **live-drill fixes for the 0.7.82 wave** (also cut
     as 0.7.83/0.7.84; 0.7.83 was abandoned because its release commit kept the
     0.7.82 overlay digests and the pack job caught the mismatch only after the
@@ -161,7 +166,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   overlay `values-vm.yaml` carried the 0.7.82 digests (pin PR #357). The node
   deployed 0.7.82 (revision 90), then 0.7.84 (revision 91) with the SMART/KEK
   fixes; the drills there verified SMART finalization and found the DR
-  payload-kind defect. `v0.7.85` is the fix release in flight (digests are
+  payload-kind defect. `v0.7.86` is the fix release in flight (digests are
   recorded by its follow-up pin PR). The 0.7.81 tag was abandoned
   after its first run published `:0.7.81` image tags and then failed `pack` on
   a stale openldap digest; a published tag cannot be moved, so the version was
@@ -188,8 +193,8 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   reachable from pods (Talos host firewall). DR — the Buddy source scope was
   refused until the peer allowed `naslos-dr-config`, then failed on the missing
   KEK (fixed in 0.7.84) and then on the receiver rejecting the
-  `naslos-config` kind (fixed in 0.7.85). Re-run the DR backup/restore and the
-  Playwright suite after installing 0.7.85.
+  `naslos-config` kind (fixed in 0.7.86). Re-run the DR backup/restore and the
+  Playwright suite after installing 0.7.86.
 - **Accepted 1.0 limitation (F3):** the API's fixed RW `/pools` mount carries
   share group 10000, so the API can write every share dataset
   (docs/buddy-backup.md). List it as a known limitation in the 1.0 release
@@ -205,14 +210,14 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **Legacy shared-namespace apps** still hold the wildcard TLS Secret; move
   them to per-app namespaces (release hygiene).
 
-- **`ssh-key` 0.7.0 stable (moved off the rc in 0.7.85):** pinned to `=0.7.0`,
+- **`ssh-key` 0.7.0 stable (moved off the rc in 0.7.86):** pinned to `=0.7.0`,
   which still clears RUSTSEC-2026-0620 (`curve25519-dalek` 5.1.0).
   `rust/api/tests/buddy_interop.rs` proves OpenSSH compatibility against
   `ssh-keygen` and a 0.6-written Buddy identity (docs/buddy-backup.md §2.2).
   `rustls` 0.23.48 deprecates `crypto::ring::default_provider` (no post-quantum
   key exchange); the API/vmd provider installs are marked `#[allow(deprecated)]`
   deliberately (local TLS, ring still the installed provider). Moving those to
-  `aws_lc_rs` is a follow-up, not a 0.7.85 change.
+  `aws_lc_rs` is a follow-up, not a 0.7.86 change.
 - **Design only, not implemented:** GPU support (`docs/gpu.md`, Intel/AMD and
   NVIDIA; needs a new Talos schematic and a lockstep installer release) and the
   VM LAN bridge (`docs/vm-lan-bridge.md`, FR-VMT-04; lockout risk on the
@@ -485,7 +490,7 @@ sh scripts/audit.sh
     ldap3 string; shipped in 0.7.61). Any future LDAP-serving component that caches a
     connection needs the same reconnect-on-error behavior.
 23. **A capability the installer profile disables must still reach the API.**
-    Found in the 0.7.85 drills: the chart injected `BUDDY_KEK` only when
+    Found in the 0.7.86 drills: the chart injected `BUDDY_KEK` only when
     `buddy.enabled` was true, and the installer profile ships it false, so on
     that profile Buddy send and the DR config backup failed with `no KEK` even
     though receive worked (API-owned state). The env is now always wired from
@@ -501,8 +506,8 @@ sh scripts/audit.sh
     `naslos/`.
 25. **The SMART ATA self-test log is nested.** `smartctl -j -l selftest` puts
     the ATA table under `ata_smart_self_test_log.standard.table` (not
-    `.table`), and there is no top-level progress string. 0.7.85 parses both
-    shapes; the 0.7.85 build read an empty table, so an ATA result never
+    `.table`), and there is no top-level progress string. 0.7.86 parses both
+    shapes; the 0.7.86 build read an empty table, so an ATA result never
     finalized and sat `pending` until the 2-hour stale window (the fixture had
     used the wrong shape).
 
