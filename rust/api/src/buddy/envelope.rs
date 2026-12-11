@@ -387,7 +387,13 @@ pub fn go_json_escape(json: &str) -> Vec<u8> {
 
 /// Check the sender-controlled parts of a manifest the receiver can validate.
 pub fn validate_manifest_shape(m: &Manifest) -> Result<(), String> {
-    if m.kind != "zfs-send" && m.kind != "tar" && m.kind != "raw" {
+    // `naslos-config` is the sealed disaster-recovery config export (FR-CFG-08).
+    // The sender and receiver must agree on this list: a kind the sender pushes
+    // but the receiver rejects fails every DR backup to a Buddy target.
+    if !matches!(
+        m.kind.as_str(),
+        "zfs-send" | "tar" | "raw" | "naslos-config"
+    ) {
         return Err(format!("unsupported payload kind {:?}", m.kind));
     }
     if m.chunk_plain_size != CHUNK_PLAIN_SIZE as i64 {
@@ -488,6 +494,15 @@ mod tests {
         let mut bad = m.clone();
         bad.chain = "tampered".to_string();
         assert!(bad.verify_signature(&id.public_key).is_err());
+    }
+
+    #[test]
+    fn manifest_shape_accepts_the_dr_config_kind() {
+        // FR-CFG-08: the DR config backup is sealed and pushed with this kind;
+        // the receiver must accept it or every Buddy DR target fails.
+        let mut m = sample_manifest();
+        m.kind = "naslos-config".to_string();
+        validate_manifest_shape(&m).unwrap();
     }
 
     #[test]
