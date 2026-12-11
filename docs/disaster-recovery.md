@@ -32,7 +32,8 @@ Settings → **Backups** → **Disaster recovery** configures:
 - optionally one or more **Buddy receivers** (buddy base URLs).
 
 A Buddy target is a base URL, and the receiving peer authorizes this node's
-key for the source name `naslos-dr-config` (the same zero-knowledge envelope as
+key for the source name `naslos-dr-config` (the sealed payload's kind is
+`naslos-config`, which a receiver running the same release accepts) (the same zero-knowledge envelope as
 a normal Buddy backup). On the receiver, that name must be inside the peer's
 `allowedSources` (for example `["naslos/", "naslos-dr-config"]`), or the push is
 refused with `not allowed to write naslos-dr-config`; the built-in self peer
