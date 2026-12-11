@@ -105,7 +105,10 @@ def main() -> int:
     payloads[schema_name] = json.dumps(schema, indent=2, sort_keys=True).encode()
 
     out = args.out or args.chart
-    fd, tmp = tempfile.mkstemp(suffix=".tgz")
+    # Create the temp file beside the destination: `os.replace` is atomic only
+    # within a filesystem, and /tmp is often a different device from the repo
+    # (EXDEV otherwise).
+    fd, tmp = tempfile.mkstemp(suffix=".tgz", dir=os.path.dirname(os.path.abspath(out)))
     os.close(fd)
     with tarfile.open(tmp, "w:gz") as archive:
         for member in members:
