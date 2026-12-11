@@ -60,39 +60,39 @@ pub const INTRODUCED_EVENTS: &[IntroducedEvent] = &[
     // release; an upgraded install must gain every one.
     IntroducedEvent {
         id: EVENT_SMART_SELFTEST_FAILED,
-        release: "0.7.84",
+        release: "0.7.85",
     },
-    // All six UPS events are new in 0.7.84; a 0.7.80 install must gain every
+    // All six UPS events are new in 0.7.85; a 0.7.80 install must gain every
     // one, not just the two the first draft listed, or the on-battery,
     // low-battery, shutdown and comms-lost alerts would never fire.
     IntroducedEvent {
         id: EVENT_UPS_ON_BATTERY,
-        release: "0.7.84",
+        release: "0.7.85",
     },
     IntroducedEvent {
         id: EVENT_UPS_LOW_BATTERY,
-        release: "0.7.84",
+        release: "0.7.85",
     },
     IntroducedEvent {
         id: EVENT_UPS_SHUTDOWN,
-        release: "0.7.84",
+        release: "0.7.85",
     },
     IntroducedEvent {
         id: EVENT_UPS_COMMS_LOST,
-        release: "0.7.84",
+        release: "0.7.85",
     },
     IntroducedEvent {
         id: EVENT_UPS_POWER_RESTORED,
-        release: "0.7.84",
+        release: "0.7.85",
     },
     IntroducedEvent {
         id: EVENT_UPS_SHUTDOWN_FAILED,
-        release: "0.7.84",
+        release: "0.7.85",
     },
     // The disaster-recovery scheduled config-backup failure (FR-CFG-08).
     IntroducedEvent {
         id: EVENT_BACKUP_FAILURE,
-        release: "0.7.84",
+        release: "0.7.85",
     },
 ];
 
