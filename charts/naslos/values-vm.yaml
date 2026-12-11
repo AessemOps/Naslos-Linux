@@ -24,10 +24,10 @@
 api:
   image:
     repository: ghcr.io/aessemops/naslos-api
-    # v0.7.84 release image (NAT-only VM networking; per-namespace app status);
+    # v0.7.85 release image (NAT-only VM networking; per-namespace app status);
     # the digest is the pin that actually gets pulled (FR-INSTALL-13).
-    tag: "0.7.84"
-    digest: "sha256:8ff04358694a13560cf366e00ad54a3af517a39f1d951d9f0b49f76e523b2447"
+    tag: "0.7.85"
+    digest: ""
   # The API manages the node via the Talos API; without this it crashes at
   # startup with "Failed to create Talos client: failed to determine
   # endpoints". Create the secret first:
@@ -45,35 +45,35 @@ api:
 agent:
   image:
     repository: ghcr.io/aessemops/naslos-agent
-    # v0.7.84 release image; the follow-up pin commit records the digest (FR-INSTALL-13).
-    tag: "0.7.84"
-    digest: "sha256:a8dc94dc17d530ae77a5d174b3b344a43f7707e9f5d50043f5060a26ab12e9be"
+    # v0.7.85 release image; the follow-up pin commit records the digest (FR-INSTALL-13).
+    tag: "0.7.85"
+    digest: ""
 ui:
   image:
     repository: ghcr.io/aessemops/naslos-ui
-    # v0.7.84 release image; the digest is the pin (FR-INSTALL-13).
-    tag: "0.7.84"
-    digest: "sha256:60aea04c85b72e94538fc12f401dc55abdcb179068fd7f336d56a6db09f5e5f3"
+    # v0.7.85 release image; the digest is the pin (FR-INSTALL-13).
+    tag: "0.7.85"
+    digest: ""
 # Share services (SMB + NFS) for the single-node VM.
 shares:
   smb:
     image:
       repository: ghcr.io/aessemops/naslos-samba
-      tag: "0.7.84"
-      digest: "sha256:03064c78e1d728598626f59e49bbb05f35f5df39c1ac087d4d2c0b1f04920375"
+      tag: "0.7.85"
+      digest: ""
   nfs:
     image:
       repository: ghcr.io/aessemops/naslos-nfs
       # The NFS image needs CAP_SYS_RESOURCE for PR_SET_IO_FLUSHER (added in
       # nfs-daemonset.yaml); with that, Ganesha 6.5 starts with the same
       # rendered ganesha.conf as 4.x.
-      tag: "0.7.84"
-      digest: "sha256:17c217461a992bf2adddce3135d65f5e628251c1a2da87ee9d031fbb93af0be3"
+      tag: "0.7.85"
+      digest: ""
 terminal:
   image:
     repository: ghcr.io/aessemops/naslos-terminal
-    tag: "0.7.84"
-    digest: "sha256:294c273d2e5797140877cbfce4707183a5fdfe91f6e52c6c9b097b909b89fa77"
+    tag: "0.7.85"
+    digest: ""
 # Virtual machines (FR-VMT). The vmd image fixes the startup panic (an
 # explicit rustls crypto provider), so the supervisor is enabled and pinned
 # to the release image (NAS-022); the API env wiring and /api/virt/* go
@@ -82,18 +82,18 @@ virt:
   enabled: true
   image:
     repository: ghcr.io/aessemops/naslos-vmd
-    # v0.7.84 release image (NAT-only networking; keeps the supervisor fixes).
+    # v0.7.85 release image (NAT-only networking; keeps the supervisor fixes).
     # Built with the bookworm builder since 0.7.62: the earlier images linked
     # against Debian 13's glibc 2.41 and crash-looped on this Debian 12 runtime
     # with "GLIBC_2.38 not found".
-    tag: "0.7.84"
-    digest: "sha256:f8076e87e3d133a86ca40f77eddc3c80925b4a190b92987f9fdc2aeed0ed4db8"
+    tag: "0.7.85"
+    digest: ""
 openldap:
   # Debian 13 / slapd 2.6.10 with /var/run/slapd created in the image and
   # LDAPS-only listening (LDAP_TLS_ENFORCE; no plaintext ldap:///).
   # In-tree placeholder: a released pack rewrites this to a digest-pinned
   # reference via scripts/pin-installer-values.py.
-  image: ghcr.io/aessemops/naslos-openldap:0.7.84@sha256:150594d0c557a42c596f5384a61b7bb514764433257552903fdb9bace00aa626
+  image: ghcr.io/aessemops/naslos-openldap:0.7.85
   # OpenLDAP host is the service name for internal cluster references.
   host: naslos-openldap
   # No bindPassword here. The chart reads the service password from the
@@ -270,8 +270,8 @@ ovhWebhook:
 # SA/RBAC/Job resources render. Keep these in step with the deployed release.
 release:
   profile: installer
-  naslosVersion: "0.7.84"
-  chartVersion: "0.7.84"
+  naslosVersion: "0.7.85"
+  chartVersion: "0.7.85"
   talosVersion: "v1.14.7"
   kubernetesVersion: "v1.37.0"
   schematicId: "4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c"
