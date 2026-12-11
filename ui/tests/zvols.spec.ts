@@ -110,12 +110,12 @@ test('zvol creation is validated before anything reaches ZFS', async ({ request 
       body: { pool: pool.name, name: 'x', size: '1G', options: { volblocksize: '3000' } },
       want: 'volblocksize'
     },
-    { body: { pool: 'nosuchpool123', name: 'x', size: '1G' }, want: 'not found' }
+    { body: { pool: 'nosuchpool123', name: 'x', size: '1G' }, want: 'not found', status: 404 }
   ];
 
   for (const tc of cases) {
     const res = await request.post('/api/zvols', { data: tc.body });
-    expect(res.status(), JSON.stringify(tc.body)).toBe(400);
+    expect(res.status(), JSON.stringify(tc.body)).toBe(tc.status ?? 400);
     expect(await res.text()).toContain(tc.want);
   }
 
