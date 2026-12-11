@@ -460,19 +460,21 @@
       </p>
       <ul class="space-y-1.5">
         {#each settings?.escrow ?? [] as item (item.id)}
-          <li class="flex items-start gap-2 text-sm">
-            <input
-              type="checkbox"
-              class="checkbox mt-0.5"
-              checked={Boolean(item.acknowledgedAt)}
-              on:change={(e) => setAck(item, e.currentTarget.checked)}
-            />
-            <span>
-              {item.label}
-              {#if item.acknowledgedAt}
-                <span class="text-xs text-green-300">— acknowledged {fmtTime(item.acknowledgedAt)}</span>
-              {/if}
-            </span>
+          <li>
+            <label class="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                class="checkbox mt-0.5"
+                checked={Boolean(item.acknowledgedAt)}
+                on:change={(e) => setAck(item, e.currentTarget.checked)}
+              />
+              <span>
+                {item.label}
+                {#if item.acknowledgedAt}
+                  <span class="text-xs text-green-300">— acknowledged {fmtTime(item.acknowledgedAt)}</span>
+                {/if}
+              </span>
+            </label>
           </li>
         {/each}
       </ul>

@@ -94,7 +94,7 @@ test('dataset creation is validated before anything reaches ZFS', async ({ reque
   const pool = await firstPool(request);
 
   const cases = [
-    { body: { pool: 'nosuchpool123', name: 'x' }, want: 'not found' },
+    { body: { pool: 'nosuchpool123', name: 'x' }, want: 'not found', status: 404 },
     { body: { pool: pool.name, name: '../escape' }, want: 'invalid dataset name' },
     { body: { pool: pool.name, name: '' }, want: 'required' },
     { body: { pool: pool.name, name: 'x@snap' }, want: 'snapshot' },
@@ -105,7 +105,7 @@ test('dataset creation is validated before anything reaches ZFS', async ({ reque
 
   for (const tc of cases) {
     const res = await request.post('/api/datasets', { data: tc.body });
-    expect(res.status(), JSON.stringify(tc.body)).toBe(400);
+    expect(res.status(), JSON.stringify(tc.body)).toBe(tc.status ?? 400);
     expect(await res.text()).toContain(tc.want);
   }
 });
@@ -139,7 +139,7 @@ test('adding drives is refused for disks the pool already owns', async ({ reques
   const unknownPool = await request.post('/api/volumes/zfs/nosuchpool123/devices', {
     data: { disks: ['/dev/vdb'], topology: 'single' }
   });
-  expect(unknownPool.status()).toBe(400);
+  expect(unknownPool.status()).toBe(404);
   expect(await unknownPool.text()).toContain('not found');
 
   // Nothing may have changed on the pool.

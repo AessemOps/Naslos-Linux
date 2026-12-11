@@ -57,7 +57,7 @@ test.describe('network settings', () => {
 
   test('the Settings hub card navigates to the network page', async ({ page }) => {
     await page.goto('/settings');
-    await page.getByRole('link', { name: /Network/ }).click();
+    await page.getByRole('link', { name: /^Network/ }).click();
     await expect(page).toHaveURL(/\/settings\/network$/);
     await expect(page.getByRole('heading', { name: 'Network' })).toBeVisible();
   });
