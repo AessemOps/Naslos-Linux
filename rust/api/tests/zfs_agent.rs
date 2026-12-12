@@ -996,10 +996,11 @@ async fn snapshot_schedule_falls_back_when_an_old_agent_ignores_the_field() {
 }
 
 #[tokio::test]
-async fn snapshot_schedule_removes_the_untagged_snapshot_when_ownership_is_unprovable() {
+async fn snapshot_schedule_removes_a_proven_untagged_snapshot() {
     let created = Arc::new(std::sync::Mutex::new(Value::Null));
     let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let created_post = created.clone();
+    let created_get = created.clone();
     let deleted_delete = deleted.clone();
 
     let app =
@@ -1024,7 +1025,19 @@ async fn snapshot_schedule_removes_the_untagged_snapshot_when_ownership_is_unpro
             )
             .route(
                 "/api/v1/snapshot-properties/{*dataset}",
-                get(|| async { Json(json!([])) }).put(|| async {
+                get(move || {
+                    let name = created_get
+                        .lock()
+                        .unwrap()
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    async move {
+                        Json(json!([{ "path": format!("tank/data@{name}"), "schedule": "" }]))
+                    }
+                })
+                .put(|| async {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({ "error": "property write failed" })),
@@ -1066,11 +1079,187 @@ async fn snapshot_schedule_removes_the_untagged_snapshot_when_ownership_is_unpro
     assert_eq!(
         deleted.lock().unwrap().clone(),
         vec![format!("tank/data@{name}")],
-        "the untagged snapshot is removed once"
+        "a snapshot proven untagged is removed once"
     );
     let saved = state.storage_schedules.get("snaptest").unwrap();
     assert_eq!(saved.last_result, "failed");
-    assert!(saved.last_error.contains("untagged snapshot was removed"));
+    assert!(saved.last_error.contains("removed untagged snapshot"));
+}
+
+#[tokio::test]
+async fn snapshot_schedule_never_deletes_when_the_ownership_read_fails() {
+    let posts = Arc::new(std::sync::Mutex::new(0usize));
+    let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let posts_post = posts.clone();
+    let deleted_delete = deleted.clone();
+
+    let app =
+        Router::new()
+            .route(
+                "/api/v1/snapshots/{*dataset}",
+                post(move || {
+                    *posts_post.lock().unwrap() += 1;
+                    async move { Json(json!({ "status": "snapshot created" })) }
+                })
+                .delete(
+                    move |Path(dataset): Path<String>,
+                          Query(query): Query<HashMap<String, String>>| async move {
+                        let name = query.get("name").cloned().unwrap_or_default();
+                        deleted_delete
+                            .lock()
+                            .unwrap()
+                            .push(format!("{dataset}@{name}"));
+                        Json(json!({ "status": "snapshot destroyed" }))
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/snapshot-properties/{*dataset}",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "metadata read failed" })),
+                    )
+                }),
+            );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = state_with_agent(&format!("http://{addr}"));
+    let now = chrono::Utc::now();
+    state
+        .storage_schedules
+        .put(StorageSchedule {
+            id: "snaptest".to_string(),
+            kind: ScheduleKind::Snapshot,
+            target: "tank/data".to_string(),
+            cadence: Cadence::Daily,
+            run_at: "02:30".to_string(),
+            recursive: false,
+            enabled: true,
+            next_run: Some(now - chrono::Duration::seconds(1)),
+            ..Default::default()
+        })
+        .unwrap();
+
+    run_due_schedules(&state, now).await;
+    run_due_schedules(&state, now).await;
+
+    assert!(
+        deleted.lock().unwrap().is_empty(),
+        "an unprovable read must not delete the recovery point"
+    );
+    assert_eq!(
+        *posts.lock().unwrap(),
+        1,
+        "the ownership failure is non-retryable"
+    );
+    let saved = state.storage_schedules.get("snaptest").unwrap();
+    assert_eq!(saved.last_result, "failed");
+    assert!(saved.last_error.contains("left in place"));
+}
+
+#[tokio::test]
+async fn recursive_schedule_removes_every_proven_untagged_descendant_once() {
+    let posts = Arc::new(std::sync::Mutex::new(0usize));
+    let recursive = Arc::new(std::sync::Mutex::new(false));
+    let created_name = Arc::new(std::sync::Mutex::new(String::new()));
+    let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let posts_post = posts.clone();
+    let recursive_post = recursive.clone();
+    let created_post = created_name.clone();
+    let deleted_delete = deleted.clone();
+    let created_get = created_name.clone();
+
+    let app =
+        Router::new()
+            .route(
+                "/api/v1/snapshots/{*dataset}",
+                post(move |Json(body): Json<Value>| {
+                    *posts_post.lock().unwrap() += 1;
+                    *recursive_post.lock().unwrap() = body
+                        .get("recursive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    *created_post.lock().unwrap() = body
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    async move { Json(json!({ "status": "snapshot created" })) }
+                })
+                .delete(
+                    move |Path(dataset): Path<String>,
+                          Query(query): Query<HashMap<String, String>>| async move {
+                        let name = query.get("name").cloned().unwrap_or_default();
+                        deleted_delete
+                            .lock()
+                            .unwrap()
+                            .push(format!("{dataset}@{name}"));
+                        Json(json!({ "status": "snapshot destroyed" }))
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/snapshot-properties/{*dataset}",
+                get(move || {
+                    let name = created_get.lock().unwrap().clone();
+                    async move {
+                        Json(json!([
+                            { "path": format!("tank/data@{name}"), "schedule": "" },
+                            { "path": format!("tank/data/child@{name}"), "schedule": "" }
+                        ]))
+                    }
+                })
+                .put(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "property write failed" })),
+                    )
+                }),
+            );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = state_with_agent(&format!("http://{addr}"));
+    let now = chrono::Utc::now();
+    state
+        .storage_schedules
+        .put(StorageSchedule {
+            id: "snaptest".to_string(),
+            kind: ScheduleKind::Snapshot,
+            target: "tank/data".to_string(),
+            cadence: Cadence::Daily,
+            run_at: "02:30".to_string(),
+            recursive: true,
+            enabled: true,
+            next_run: Some(now - chrono::Duration::seconds(1)),
+            ..Default::default()
+        })
+        .unwrap();
+
+    run_due_schedules(&state, now).await;
+    run_due_schedules(&state, now).await;
+
+    assert!(*recursive.lock().unwrap(), "the recursive flag is sent");
+    assert_eq!(
+        *posts.lock().unwrap(),
+        1,
+        "the recursive ownership failure is non-retryable"
+    );
+    assert_eq!(
+        deleted.lock().unwrap().len(),
+        2,
+        "root and descendant untagged snapshots are removed"
+    );
+    let saved = state.storage_schedules.get("snaptest").unwrap();
+    assert_eq!(saved.last_result, "failed");
 }
 
 // ---- zvols ---------------------------------------------------------------

@@ -2117,64 +2117,137 @@ impl Client {
         .await?;
         // An older agent ignores the unknown `schedule` field and creates an
         // untagged snapshot (serde default). Verify the ownership property and
-        // fall back to the old two-step write instead of leaking a snapshot.
-        let snapshot_path = format!("{dataset}@{name}");
-        let recorded = || async {
-            self.snapshot_schedules(dataset).await.map(|entries| {
-                entries
-                    .iter()
-                    .any(|entry| entry.path == snapshot_path && entry.schedule == schedule)
-            })
+        // fall back to the old two-step write. Destructive cleanup runs only
+        // when a successful read proves a snapshot has no schedule property
+        // (FR-STO-10/19): a transient read error must never delete a valid
+        // recovery point.
+        let snapshot_name = name.to_string();
+        let created = |entries: &[SnapshotSchedule]| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .path
+                        .rsplit_once('@')
+                        .map(|(_, snap)| snap == snapshot_name.as_str())
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
         };
-        match recorded().await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
+        let all_owned = |entries: &[SnapshotSchedule]| {
+            let owned = created(entries);
+            !owned.is_empty() && owned.iter().all(|entry| entry.schedule == schedule)
+        };
+
+        let entries = match self.snapshot_schedules(dataset).await {
+            Ok(entries) => entries,
             Err(e) => {
-                return Err(self
-                    .ownership_failed(dataset, name, schedule, e.to_string())
-                    .await);
+                return Err(AgentError {
+                    status: 409,
+                    message: format!(
+                        "agent created {dataset}@{name} but ownership cannot be verified: {e}; the snapshot was left in place"
+                    ),
+                });
             }
+        };
+        if all_owned(&entries) {
+            return Ok(());
         }
+
         if let Err(e) = self
             .set_snapshot_schedule(dataset, name, schedule, recursive)
             .await
         {
-            return Err(self
-                .ownership_failed(dataset, name, schedule, e.to_string())
-                .await);
+            let cleanup = self.cleanup_proven_untagged(dataset, name, schedule).await;
+            return Err(AgentError {
+                status: 409,
+                message: format!(
+                    "agent created {dataset}@{name} but the fallback property write failed: {e}; {cleanup}"
+                ),
+            });
         }
-        match recorded().await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(self
-                .ownership_failed(dataset, name, schedule, "property read back empty".into())
-                .await),
-            Err(e) => Err(self
-                .ownership_failed(dataset, name, schedule, e.to_string())
-                .await),
-        }
-    }
-
-    /// The create happened but ownership cannot be proven. Best-effort remove
-    /// the untagged snapshot and return a **non-retryable** 409 so a scheduler
-    /// retry cannot accumulate one leak per tick (FR-STO-10).
-    async fn ownership_failed(
-        &self,
-        dataset: &str,
-        name: &str,
-        schedule: &str,
-        reason: String,
-    ) -> AgentError {
-        let cleanup = self.destroy_snapshot(dataset, name).await;
-        let cleanup = match cleanup {
-            Ok(()) => "the untagged snapshot was removed".to_string(),
-            Err(e) => format!("removing the untagged snapshot failed: {e}"),
+        let entries = match self.snapshot_schedules(dataset).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                return Err(AgentError {
+                    status: 409,
+                    message: format!(
+                        "agent tagged {dataset}@{name} but ownership cannot be verified: {e}; snapshots were left in place"
+                    ),
+                });
+            }
         };
-        AgentError {
+        let owned = created(&entries);
+        if owned.is_empty() {
+            let cleanup = self.cleanup_proven_untagged(dataset, name, schedule).await;
+            return Err(AgentError {
+                status: 409,
+                message: format!(
+                    "agent created {dataset}@{name} but the ownership property is missing; {cleanup}"
+                ),
+            });
+        }
+        if owned.iter().all(|entry| entry.schedule == schedule) {
+            return Ok(());
+        }
+        let cleanup = self.cleanup_proven_untagged(dataset, name, schedule).await;
+        Err(AgentError {
             status: 409,
             message: format!(
-                "agent created {dataset}@{name} but did not record schedule {schedule:?}: {reason}; {cleanup}"
+                "agent tagged only part of the recursive run for {dataset}@{name}; {cleanup}"
             ),
+        })
+    }
+
+    /// Best-effort removal of the just-created snapshots that a **successful**
+    /// metadata read proves have no owner (`user:naslos:schedule` absent).
+    /// Only paths whose snapshot name matches this run are touched; a failed
+    /// read deletes nothing. Returns a human-readable cleanup outcome.
+    async fn cleanup_proven_untagged(&self, dataset: &str, name: &str, schedule: &str) -> String {
+        let entries = match self.snapshot_schedules(dataset).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                return format!("ownership could not be re-read ({e}), so no snapshot was removed");
+            }
+        };
+        let untagged: Vec<String> = entries
+            .iter()
+            .filter(|entry| {
+                entry.schedule.is_empty()
+                    && entry
+                        .path
+                        .rsplit_once('@')
+                        .map(|(_, snap)| snap == name)
+                        .unwrap_or(false)
+            })
+            .map(|entry| entry.path.clone())
+            .collect();
+        if untagged.is_empty() {
+            return format!(
+                "no snapshot without owner {schedule:?} was found; nothing was removed"
+            );
         }
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        for path in untagged {
+            let Some((owner, snap)) = path.rsplit_once('@') else {
+                continue;
+            };
+            match self.destroy_snapshot(owner, snap).await {
+                Ok(()) => removed.push(path),
+                Err(e) => failed.push(format!("{path}: {e}")),
+            }
+        }
+        let mut outcome = if removed.is_empty() {
+            "no untagged snapshot could be removed".to_string()
+        } else {
+            format!("removed untagged snapshot(s): {}", removed.join(", "))
+        };
+        if !failed.is_empty() {
+            outcome.push_str(&format!("; failed: {}", failed.join(", ")));
+        }
+        outcome
     }
 
     /// Every snapshot path under a dataset (`pool/ds@snap`), in creation order.
