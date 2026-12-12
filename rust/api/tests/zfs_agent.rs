@@ -918,6 +918,83 @@ async fn snapshot_schedule_tags_atomically_and_records_a_create_failure() {
     );
 }
 
+#[tokio::test]
+async fn snapshot_schedule_falls_back_when_an_old_agent_ignores_the_field() {
+    let created = Arc::new(std::sync::Mutex::new(Value::Null));
+    let tagged = Arc::new(std::sync::Mutex::new(Value::Null));
+    let seen = Arc::new(std::sync::Mutex::new(false));
+    let created_post = created.clone();
+    let tagged_put = tagged.clone();
+    let observed_put = seen.clone();
+
+    let observed_get = seen.clone();
+    let created_get = created.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/snapshots/{*dataset}",
+            post(move |Json(body): Json<Value>| {
+                *created_post.lock().unwrap() = body;
+                async move { Json(json!({ "status": "snapshot created" })) }
+            }),
+        )
+        .route(
+            "/api/v1/snapshot-properties/{*dataset}",
+            get(move || {
+                let body = if *observed_get.lock().unwrap() {
+                    let name = created_get
+                        .lock()
+                        .unwrap()
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    json!([{ "path": format!("tank/data@{name}"), "schedule": "snaptest" }])
+                } else {
+                    json!([])
+                };
+                async move { Json(body) }
+            })
+            .put(move |Json(body): Json<Value>| {
+                *tagged_put.lock().unwrap() = body;
+                *observed_put.lock().unwrap() = true;
+                async move { StatusCode::OK }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = state_with_agent(&format!("http://{addr}"));
+    let now = chrono::Utc::now();
+    state
+        .storage_schedules
+        .put(StorageSchedule {
+            id: "snaptest".to_string(),
+            kind: ScheduleKind::Snapshot,
+            target: "tank/data".to_string(),
+            cadence: Cadence::Daily,
+            run_at: "02:30".to_string(),
+            recursive: false,
+            enabled: true,
+            next_run: Some(now - chrono::Duration::seconds(1)),
+            ..Default::default()
+        })
+        .unwrap();
+
+    run_due_schedules(&state, now).await;
+
+    assert_eq!(created.lock().unwrap()["schedule"], "snaptest");
+    let tagged = tagged.lock().unwrap().clone();
+    assert_eq!(tagged["schedule"], "snaptest", "fallback property write");
+    assert_eq!(tagged["recursive"], false);
+    assert_eq!(
+        state.storage_schedules.get("snaptest").unwrap().last_result,
+        "ok"
+    );
+}
+
 // ---- zvols ---------------------------------------------------------------
 
 async fn record_zvol_request(

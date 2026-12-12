@@ -2114,7 +2114,35 @@ impl Client {
                     "schedule": schedule
                 })),
         )
-        .await
+        .await?;
+        // An older agent ignores the unknown `schedule` field and creates an
+        // untagged snapshot (serde default). Verify the ownership property and
+        // fall back to the old two-step write instead of leaking a snapshot.
+        let snapshot_path = format!("{dataset}@{name}");
+        if self
+            .snapshot_schedules(dataset)
+            .await?
+            .iter()
+            .any(|entry| entry.path == snapshot_path && entry.schedule == schedule)
+        {
+            return Ok(());
+        }
+        self.set_snapshot_schedule(dataset, name, schedule, recursive)
+            .await?;
+        if self
+            .snapshot_schedules(dataset)
+            .await?
+            .iter()
+            .any(|entry| entry.path == snapshot_path && entry.schedule == schedule)
+        {
+            return Ok(());
+        }
+        Err(AgentError {
+            status: 500,
+            message: format!(
+                "agent created {snapshot_path} but did not record schedule {schedule:?}; the snapshot may be untagged"
+            ),
+        })
     }
 
     /// Every snapshot path under a dataset (`pool/ds@snap`), in creation order.
@@ -2264,7 +2292,8 @@ impl Client {
     /// still refuses when a newer snapshot is schedule-owned, held or cloned.
     /// Used by the VM restore and Buddy recovery paths.
     pub async fn rollback_snapshot(&self, dataset: &str, name: &str) -> Result<(), AgentError> {
-        self.rollback_snapshot_checked(dataset, name, true).await
+        self.rollback_snapshot_checked(dataset, name, true, true)
+            .await
     }
 
     /// Roll a dataset back, choosing explicitly whether newer snapshots may be
@@ -2276,15 +2305,19 @@ impl Client {
         dataset: &str,
         name: &str,
         destroy_newer: bool,
+        acknowledge_writers: bool,
     ) -> Result<(), AgentError> {
         // The VM restore route calls this directly; the agent also locks, but
         // the API-side lock keeps its check-then-act sequence ordered too.
         let _guard = crate::server::zfs::lock_dataset(dataset).await;
         let path = format!("/api/v1/rollback/{}", escape_dataset_path(dataset));
-        self.do_empty(
-            self.mutation_request(reqwest::Method::POST, &path)
-                .json(&serde_json::json!({ "name": name, "destroyNewer": destroy_newer })),
-        )
+        self.do_empty(self.mutation_request(reqwest::Method::POST, &path).json(
+            &serde_json::json!({
+                "name": name,
+                "destroyNewer": destroy_newer,
+                "acknowledgeWriters": acknowledge_writers
+            }),
+        ))
         .await
     }
 

@@ -667,7 +667,7 @@ impl ZfsClient {
         expected_guid: Option<&str>,
     ) -> ZfsResult<()> {
         validate_dataset_path(name)?;
-        let _guard = self.lock_dataset_mutation(name).await;
+        let _guards = self.lock_dataset_chain(name).await;
 
         // A volume and a filesystem can share a name; only the filesystem API
         // may destroy a filesystem, and only `/api/zvols` may destroy a volume.
@@ -995,7 +995,7 @@ impl ZfsClient {
         if let Some(schedule) = schedule {
             validate_schedule_id(schedule)?;
         }
-        let _guard = self.lock_dataset_mutation(dataset).await;
+        let _guards = self.lock_dataset_chain(dataset).await;
         let name = format!("{dataset}@{snap_name}");
         let mut argv = vec!["snapshot".to_string()];
         if recursive {
@@ -1024,6 +1024,7 @@ impl ZfsClient {
     pub async fn destroy_snapshot(&self, dataset: &str, snap_name: &str) -> ZfsResult<()> {
         validate_dataset_path(dataset)?;
         super::backup::validate_snapshot_name(snap_name)?;
+        let _guards = self.lock_dataset_chain(dataset).await;
         let name = format!("{dataset}@{snap_name}");
         if let Some(reason) = self.snapshot_destroy_blocker(&name).await? {
             return Err(conflict!(
@@ -1171,7 +1172,7 @@ impl ZfsClient {
                 target
             ));
         }
-        let _guard = self.lock_dataset_mutation(target).await;
+        let _guards = self.lock_dataset_chain(target).await;
         let path = format!("{dataset}@{snap_name}");
         match self
             .host_exec(ZFS_BIN, &strings(&["clone", &path, target]))
@@ -1189,7 +1190,33 @@ impl ZfsClient {
     /// origin snapshot.
     pub async fn promote_dataset(&self, dataset: &str) -> ZfsResult<()> {
         validate_dataset_path(dataset)?;
-        let _guard = self.lock_dataset_mutation(dataset).await;
+        let _guards = self.lock_dataset_chain(dataset).await;
+        let out = self
+            .host_exec(
+                ZFS_BIN,
+                &strings(&["list", "-H", "-o", "origin,encryption", dataset]),
+            )
+            .await
+            .map_err(|e| {
+                ZfsError::Other(format!(
+                    "reading the clone origin of {dataset}: {}: {}",
+                    e.output.trim(),
+                    e.message
+                ))
+            })?;
+        let mut fields = out.trim().split('\t');
+        let origin = fields.next().unwrap_or("-");
+        let encryption = fields.next().unwrap_or("-");
+        if origin.is_empty() || origin == "-" {
+            return Err(conflict!(
+                "dataset {dataset} is not a clone; only a dataset created by `clone` can be promoted"
+            ));
+        }
+        if !encryption.is_empty() && encryption != "-" && encryption != "off" {
+            return Err(conflict!(
+                "dataset {dataset} is encrypted; promoting it would move the encryption root before the key Secret can be migrated, so the agent refuses"
+            ));
+        }
         match self
             .host_exec(ZFS_BIN, &strings(&["promote", dataset]))
             .await
@@ -1211,7 +1238,7 @@ impl ZfsClient {
     ) -> ZfsResult<()> {
         validate_dataset_path(dataset)?;
         validate_dataset_update_options(options)?;
-        let _guard = self.lock_dataset_mutation(dataset).await;
+        let _guards = self.lock_dataset_chain(dataset).await;
         let mut pairs: Vec<(&String, &String)> = options.iter().collect();
         pairs.sort_by(|a, b| a.0.cmp(b.0));
         let mut argv = vec!["set".to_string()];
@@ -1445,7 +1472,7 @@ impl ZfsClient {
         validate_dataset_path(dataset)?;
         super::backup::validate_snapshot_name(snap_name)?;
         validate_schedule_id(schedule)?;
-        let _guard = self.lock_dataset_mutation(dataset).await;
+        let _guards = self.lock_dataset_chain(dataset).await;
         let property = format!("{SNAPSHOT_SCHEDULE_PROPERTY}={schedule}");
 
         if !recursive {
@@ -1528,7 +1555,7 @@ impl ZfsClient {
     ) -> ZfsResult<()> {
         validate_dataset_path(dataset)?;
         super::backup::validate_snapshot_name(snap_name)?;
-        let _guard = self.lock_dataset_mutation(dataset).await;
+        let _guards = self.lock_dataset_chain(dataset).await;
         let name = format!("{dataset}@{snap_name}");
 
         let details = self.snapshot_details(dataset).await?;
@@ -1861,6 +1888,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ancestor_chain_lock_blocks_recursive_and_descendant_writers() {
+        let zfs = client(std::sync::Arc::new(ScriptedRunner::default()));
+        let guards = zfs.lock_dataset_chain("tank/data/child").await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                zfs.lock_dataset_mutation("tank/data"),
+            )
+            .await
+            .is_err(),
+            "the parent must be locked by the descendant chain"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                zfs.lock_dataset_chain("tank"),
+            )
+            .await
+            .is_err(),
+            "the recursive root must be locked by the descendant chain"
+        );
+        drop(guards);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                zfs.lock_dataset_mutation("tank/data"),
+            )
+            .await
+            .is_ok(),
+            "the lock is released with the chain guards"
+        );
+    }
+
+    #[tokio::test]
     async fn scheduled_snapshot_tags_atomically_in_one_command() {
         let runner = std::sync::Arc::new(ScriptedRunner::default());
         let zfs = client(runner.clone());
@@ -2029,7 +2090,10 @@ mod tests {
 
     #[tokio::test]
     async fn clone_and_promote_validate_and_build_argv() {
-        let runner = std::sync::Arc::new(ScriptedRunner::default());
+        let runner = std::sync::Arc::new(ScriptedRunner::new(vec![(
+            "list",
+            Ok("tank/data@s1\t-\n".to_string()),
+        )]));
         let zfs = client(runner.clone());
         zfs.clone_snapshot("tank/data", "s1", "tank/data-clone")
             .await
@@ -2041,6 +2105,7 @@ mod tests {
             runner.command_lines(),
             vec![
                 format!("{ZFS_BIN} clone tank/data@s1 tank/data-clone"),
+                format!("{ZFS_BIN} list -H -o origin,encryption tank/data-clone"),
                 format!("{ZFS_BIN} promote tank/data-clone"),
             ]
         );
@@ -2055,6 +2120,39 @@ mod tests {
             .clone_snapshot("tank/data", "s1", "/tank/escape")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn promote_refuses_a_non_clone_and_an_encrypted_clone() {
+        let runner = std::sync::Arc::new(ScriptedRunner::new(vec![(
+            "list",
+            Ok("-\t-\n".to_string()),
+        )]));
+        let zfs = client(runner.clone());
+        let err = zfs
+            .promote_dataset("tank/data")
+            .await
+            .expect_err("a non-clone must be refused");
+        assert!(err.to_string().contains("not a clone"), "{err}");
+        assert!(!runner
+            .command_lines()
+            .iter()
+            .any(|line| line.contains("promote")));
+
+        let runner = std::sync::Arc::new(ScriptedRunner::new(vec![(
+            "list",
+            Ok("tank/data@s1\taes-256-gcm\n".to_string()),
+        )]));
+        let zfs = client(runner.clone());
+        let err = zfs
+            .promote_dataset("tank/data")
+            .await
+            .expect_err("an encrypted clone must be refused");
+        assert!(err.to_string().contains("encrypted"), "{err}");
+        assert!(!runner
+            .command_lines()
+            .iter()
+            .any(|line| line.contains("promote")));
     }
 
     #[tokio::test]

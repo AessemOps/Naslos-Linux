@@ -2499,9 +2499,6 @@ pub async fn datasets_snapshots_delete(
     if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
         return resp;
     }
-    if let Err(resp) = require_lifecycle_unblocked(&state, &client, &name).await {
-        return resp;
-    }
     match client.destroy_snapshot(&name, &snapshot).await {
         Ok(()) => {
             tracing::info!("destroyed snapshot {}", logsafe::field(&full));
@@ -2595,6 +2592,10 @@ struct RollbackDatasetBody {
     confirm: String,
     #[serde(default, rename = "destroyNewer")]
     destroy_newer: bool,
+    /// Explicit acknowledgement that an enabled share currently serves the
+    /// dataset (FR-STO-19). Without it a rollback on a shared dataset is 409.
+    #[serde(default, rename = "acknowledgeWriters")]
+    acknowledge_writers: bool,
 }
 
 /// `POST /api/datasets/{name}/rollback` — typed-confirmation rollback
@@ -2625,13 +2626,20 @@ pub async fn datasets_rollback_post(
     if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
         return resp;
     }
-    if let Err(resp) = require_lifecycle_unblocked(&state, &client, &name).await {
+    if let Err(resp) =
+        require_rollback_writers(&state, &client, &name, req.acknowledge_writers).await
+    {
         return resp;
     }
     // `rollback_snapshot_checked` owns the per-dataset API lock; taking it
     // here too would deadlock on the non-reentrant mutex.
     match client
-        .rollback_snapshot_checked(&name, &req.snapshot, req.destroy_newer)
+        .rollback_snapshot_checked(
+            &name,
+            &req.snapshot,
+            req.destroy_newer,
+            req.acknowledge_writers,
+        )
         .await
     {
         Ok(()) => {
@@ -2647,7 +2655,8 @@ pub async fn datasets_rollback_post(
                     "status": "rolled back",
                     "name": name,
                     "snapshot": req.snapshot,
-                    "destroyNewer": req.destroy_newer
+                    "destroyNewer": req.destroy_newer,
+                    "acknowledgeWriters": req.acknowledge_writers
                 }),
             )
         }
@@ -2661,6 +2670,28 @@ struct CloneDatasetBody {
     snapshot: String,
     #[serde(default)]
     target: String,
+}
+
+/// Whether a dataset **or zvol** already uses `name`. `list_datasets` is
+/// filesystem-only, so a zvol target would otherwise reach `zfs clone` and be
+/// reported as a redacted agent failure instead of a conflict.
+async fn dataset_or_zvol_exists(
+    client: &crate::agent::Client,
+    name: &str,
+) -> Result<bool, crate::agent::AgentError> {
+    if client
+        .list_datasets()
+        .await?
+        .iter()
+        .any(|dataset| dataset.name == name)
+    {
+        return Ok(true);
+    }
+    Ok(client
+        .list_zvols()
+        .await?
+        .iter()
+        .any(|zvol| zvol.name == name))
 }
 
 /// `POST /api/datasets/{name}/clone` — clone a snapshot to a new dataset in
@@ -2687,14 +2718,14 @@ pub async fn datasets_clone_post(
     // Refuse an existing target before taking locks: `zfs clone` would fail
     // with a redacted 500, and a same-name target is already rejected by
     // `validate_clone_target` (locking it twice would deadlock).
-    match client.list_datasets().await {
-        Ok(datasets) if datasets.iter().any(|dataset| dataset.name == req.target) => {
+    match dataset_or_zvol_exists(&client, &req.target).await {
+        Ok(true) => {
             return json(
                 StatusCode::CONFLICT,
                 serde_json::json!({ "error": format!("clone target {:?} already exists", req.target) }),
             );
         }
-        Ok(_) => {}
+        Ok(false) => {}
         Err(e) => return write_agent_error(&e),
     }
     let (first, second) = if name <= req.target {
@@ -2704,6 +2735,18 @@ pub async fn datasets_clone_post(
     };
     let _first = lock_dataset(first).await;
     let _second = lock_dataset(second).await;
+    // Re-check under the target lock: another writer may have created it
+    // between the preflight and this point.
+    match dataset_or_zvol_exists(&client, &req.target).await {
+        Ok(true) => {
+            return json(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": format!("clone target {:?} already exists", req.target) }),
+            );
+        }
+        Ok(false) => {}
+        Err(e) => return write_agent_error(&e),
+    }
     if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
         return resp;
     }
@@ -2764,7 +2807,7 @@ pub async fn datasets_promote_post(
     if !dataset.encryption.is_empty() && dataset.encryption != "off" && dataset.encryption != "-" {
         return json(
             StatusCode::CONFLICT,
-            serde_json::json!({ "error": format!("dataset {name} is encrypted; promoting it would move the encryption root before the key Secret can be migrated. Destroy and re-clone from an unencrypted parent, or promote it manually with the key migration steps in docs/dataset-encryption.md") }),
+            serde_json::json!({ "error": format!("dataset {name} is encrypted; promoting it would move the encryption root before the key Secret can be migrated. Keep it as a clone until Secret migration ships, or destroy and re-clone from an unencrypted parent (see docs/dataset-encryption.md)") }),
         );
     }
     match client.promote_dataset(&name).await {
@@ -3958,28 +4001,146 @@ pub(crate) fn dataset_consumer_conflict(
     Ok(())
 }
 
-/// Refuse a destroy while any live consumer owns the dataset. Only a job that
-/// is still writing blocks: finished jobs remain in the bounded history for
-/// the UI, but a completed replication must not freeze both datasets forever.
-/// Reuse the destroy/VM consumer guard for a rollback or snapshot destroy.
-/// A running VM, a mounted app, a served share or a running replication/cloud
-/// job means the dataset has live writers that a rollback would corrupt.
+/// A VM dataset path's VM name (`<pool>/vms/<name>`), if any.
+fn vm_name_from_dataset(name: &str) -> Option<&str> {
+    name.strip_prefix(&format!(
+        "{}/vms/",
+        name.split('/').next().unwrap_or_default()
+    ))
+    .and_then(|rest| rest.split('/').next())
+    .filter(|vm| !vm.is_empty())
+}
+
+/// Rollback only needs to refuse **live writers** (FR-STO-19):
+/// - a running VM (unknown supervisor state fails closed) points at the VM
+///   snapshot-restore route instead;
+/// - a running replication or cloud job always refuses;
+/// - an enabled, unlocked share serving the dataset needs the operator's
+///   explicit `acknowledgeWriters:true` acknowledgement, so a ransomware
+///   recovery is still possible without first reconfiguring shares.
+///
+/// Disabled/locked shares are not writers. Snapshot destruction does not call
+/// this guard: deleting a recovery point cannot corrupt live data.
 #[allow(clippy::result_large_err)]
-async fn require_lifecycle_unblocked(
+async fn require_rollback_writers(
     state: &AppState,
     client: &crate::agent::Client,
     name: &str,
+    acknowledge: bool,
 ) -> Result<(), Response> {
+    if let Some(owner) = vm_dataset_owner(state, name) {
+        let vm_name = vm_name_from_dataset(name);
+        if let Some(vm_name) = vm_name {
+            if let Some(vmd) = state.vmd.as_ref() {
+                match vmd.vms_live().await {
+                    Ok(live) => {
+                        if live
+                            .iter()
+                            .any(|entry| entry.name == vm_name && entry.state != "stopped")
+                        {
+                            return Err(json(
+                                StatusCode::CONFLICT,
+                                serde_json::json!({ "error": format!(
+                                    "dataset {name} belongs to a running VM; restore through /api/virt/vms/{vm_name}/snapshots/{{snapshot}}/restore instead"
+                                )}),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(json(
+                            StatusCode::CONFLICT,
+                            serde_json::json!({ "error": format!(
+                                "cannot verify that VM {vm_name:?} is stopped before a rollback: {e}; use /api/virt/vms/{vm_name}/snapshots/{{snapshot}}/restore"
+                            )}),
+                        ));
+                    }
+                }
+            } else {
+                return Err(json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({ "error": format!(
+                        "dataset {name} belongs to {owner}, but no VM supervisor is configured; use /api/virt/vms/{vm_name}/snapshots/{{snapshot}}/restore"
+                    )}),
+                ));
+            }
+        } else {
+            return Err(json(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": format!(
+                    "dataset {name} is part of {owner}; use /api/virt/vms instead"
+                )}),
+            ));
+        }
+    }
+
+    for job in state.replication_jobs.list() {
+        if !job.is_running() {
+            continue;
+        }
+        if paths_overlap(job.destination(), name) || paths_overlap(job.source(), name) {
+            return Err(json(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": format!(
+                    "dataset {name} is being written by replication job {} ({} -> {}); wait for it to finish or cancel the job",
+                    job.id(),
+                    job.source(),
+                    job.destination()
+                )}),
+            ));
+        }
+    }
+    if let Some(cloud) = state.cloud.as_ref() {
+        if let Some(job) = cloud.jobs.running_dataset_overlaps(name) {
+            return Err(json(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": format!(
+                    "dataset {name} is being used by cloud {} job {} ({}); wait for it to finish or cancel the job",
+                    job.kind.as_str(),
+                    job.id,
+                    job.dataset
+                )}),
+            ));
+        }
+    }
+
     let datasets = match client.list_datasets().await {
         Ok(datasets) => datasets,
         Err(e) => return Err(write_agent_error(&e)),
     };
-    if let Err((status, message)) = require_destroy_unblocked(state, name, &datasets) {
-        return Err(json(status, serde_json::json!({ "error": message })));
+    let mountpoints = subtree_mountpoints(&datasets, name);
+    let shares = state.shares.lock().unwrap();
+    if !shares.loaded() {
+        return Err(json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "the share configuration is not loaded; refusing a rollback without proving no enabled share serves the dataset" }),
+        ));
+    }
+    for share in shares.list() {
+        if !share.enabled || share.locked {
+            continue;
+        }
+        if mountpoints
+            .iter()
+            .any(|mp| paths_overlap(mp, share.path.trim_end_matches('/')))
+        {
+            if acknowledge {
+                break;
+            }
+            return Err(json(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": format!(
+                    "dataset {name} is served by enabled share {:?}; stop/disabling the share or retry with acknowledgeWriters:true to roll back anyway",
+                    share.name
+                )}),
+            ));
+        }
     }
     Ok(())
 }
 
+/// Refuse a destroy while any live consumer owns the dataset. Only a job that
+/// is still writing blocks: finished jobs remain in the bounded history for
+/// the UI, but a completed replication must not freeze both datasets forever.
 fn require_destroy_unblocked(
     state: &AppState,
     name: &str,
@@ -5449,6 +5610,29 @@ mod tests {
         (format!("http://{addr}"), calls)
     }
 
+    /// A fake agent with no datasets and one zvol target.
+    async fn zvol_target_agent(zvol: &str) -> String {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+        let zvol = zvol.to_string();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/datasets",
+                get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v1/zvols",
+                get(move || {
+                    let zvol = zvol.clone();
+                    async move { axum::Json(serde_json::json!([{ "name": zvol }])) }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
     fn state_with_agent(url: &str) -> Arc<AppState> {
         let mut state = AppState::for_test("test-secret");
         state.agent = Some(Arc::new(
@@ -5668,6 +5852,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clone_target_check_includes_zvols() {
+        let url = zvol_target_agent("tank/data-zvol").await;
+        let client = crate::agent::Client::new(&url, "", "").expect("client");
+        assert!(
+            dataset_or_zvol_exists(&client, "tank/data-zvol")
+                .await
+                .expect("listing"),
+            "a zvol target must be detected"
+        );
+        assert!(!dataset_or_zvol_exists(&client, "tank/free")
+            .await
+            .expect("listing"));
+    }
+
+    #[tokio::test]
     async fn clone_refuses_the_source_name_and_an_existing_target() {
         let (url, calls) = lifecycle_agent(
             serde_json::json!([plain_ds("tank/data"), plain_ds("tank/taken")]),
@@ -5694,6 +5893,107 @@ mod tests {
             calls.lock().unwrap().is_empty(),
             "no clone must reach the agent"
         );
+    }
+
+    fn rollback_body(snapshot: &str, acknowledge: bool) -> Body {
+        Body::from(format!(
+            r#"{{"snapshot":"{snapshot}","confirm":"{snapshot}","acknowledgeWriters":{acknowledge}}}"#
+        ))
+    }
+
+    #[tokio::test]
+    async fn rollback_requires_acknowledgement_for_an_enabled_share() {
+        let (url, _calls) = lifecycle_agent(
+            serde_json::json!([plain_ds("tank/data")]),
+            serde_json::json!([]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+        state
+            .shares
+            .lock()
+            .unwrap()
+            .create(&crate::shares::CreateShareRequest {
+                name: "media".to_string(),
+                path: "/var/mnt/tank/data".to_string(),
+                enabled: Some(true),
+                ..Default::default()
+            })
+            .expect("share");
+
+        let refused = datasets_rollback_post(
+            State(state.clone()),
+            Path("tank/data".to_string()),
+            rollback_body("s1", false),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("acknowledgeWriters"));
+
+        let accepted = datasets_rollback_post(
+            State(state.clone()),
+            Path("tank/data".to_string()),
+            rollback_body("s1", true),
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+
+        // Snapshot deletion has no live-writer risk and does not use the guard.
+        let deleted = datasets_snapshots_delete(
+            State(state),
+            Path(("tank/data".to_string(), "s1".to_string())),
+            Query(HashMap::from([(
+                "confirm".to_string(),
+                "tank/data@s1".to_string(),
+            )])),
+        )
+        .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_a_running_replication_job() {
+        let (url, calls) = lifecycle_agent(
+            serde_json::json!([plain_ds("tank/data")]),
+            serde_json::json!([]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+        state
+            .replication_jobs
+            .remember_running_for_test("tank/data", "tank/backup");
+        let response = datasets_rollback_post(
+            State(state),
+            Path("tank/data".to_string()),
+            rollback_body("s1", true),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_a_vm_dataset_without_a_supervisor() {
+        let (url, _calls) = lifecycle_agent(
+            serde_json::json!([plain_ds("tank/vms/alpha")]),
+            serde_json::json!([]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+        let response = datasets_rollback_post(
+            State(state),
+            Path("tank/vms/alpha".to_string()),
+            rollback_body("s1", true),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("snapshots"));
     }
 
     #[tokio::test]
