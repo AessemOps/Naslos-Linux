@@ -282,11 +282,12 @@ Requirement IDs are stable: never renumber, only deprecate.
   name `naslos-%Y-%m-%d_%H-%M-%S` and MUST record the owning schedule in the
   snapshot's `user:naslos:schedule=<id>` user property **atomically in the same
   `zfs snapshot -o user:naslos:schedule=<id>` call** (every descendant
-  snapshot of a recursive run). There is never a created-but-untagged window;
-  if the atomic create fails, the run records `failed` and creates nothing. A
-  rolling upgrade against an older agent verifies the property after create and
-  falls back to the property write, failing the run if ownership still cannot
-  be proven. Retention MUST delete only snapshots whose
+  snapshot of a recursive run). A current agent has no created-but-untagged
+  window; if the atomic create fails, the run records `failed` and creates
+  nothing. A rolling upgrade against an older agent verifies the property after
+  create and falls back to the property write; if ownership still cannot be
+  proven, the run best-effort removes the just-created snapshot and records a
+  non-retryable failure so a 60 s retry cannot accumulate leaks. Retention MUST delete only snapshots whose
   property equals that schedule's id, keeping the newest N per dataset; a
   user-created snapshot (no property) or another schedule's snapshot MUST NEVER
   be removed. For one release after the 0.6.0 rename, retention MUST also treat
@@ -310,7 +311,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   `a_transient_failure_retries_then_records_a_failure_after_the_window`,
   `snapshot_schedule_tags_atomically_and_records_a_create_failure`,
   `snapshot_schedule_falls_back_when_an_old_agent_ignores_the_field`,
-  `scheduled_snapshot_tags_atomically_in_one_command`)*
+  `scheduled_snapshot_tags_atomically_in_one_command`,
+  `snapshot_schedule_removes_the_untagged_snapshot_when_ownership_is_unprovable`)*
 - **FR-STO-11** — Each pool MUST support an optional scrub schedule (kind
   `scrub`, daily or weekly only) and a manual "scrub now"
   (`POST /api/volumes/zfs/{pool}/scrub`). The manual route MUST answer `409`
@@ -605,9 +607,11 @@ Requirement IDs are stable: never renumber, only deprecate.
   only **live writers**: a running VM (or an unverifiable supervisor) is `409`
   pointing at the VM snapshot-restore route; a running replication or cloud job
   is `409`; an enabled, unlocked share serving the dataset is `409` unless the
-  request carries `acknowledgeWriters:true`, so a ransomware recovery remains
-  possible without reconfiguring shares. Disabled/locked shares and apps are
-  not writers for rollback. Snapshot destruction carries no live-writer risk
+  request carries `acknowledgeWriters:true`; a registry dataset with
+  `attachedTo` is `409` unless the same acknowledgement is given, and the route
+  fails closed when the registry is not loaded. This keeps a ransomware
+  recovery possible without reconfiguring shares or stopping an app. Disabled
+  and locked shares are not writers. Snapshot destruction carries no live-writer risk
   and MUST NOT use this guard. Protected snapshots are those carrying
   `user:naslos:schedule`, a hold or a
   ZFS clone; replication/Buddy snapshots are not part of that predicate and
@@ -619,6 +623,7 @@ Requirement IDs are stable: never renumber, only deprecate.
   `server::zfs::tests::rollback_handler_completes_without_deadlock`,
   `server::zfs::tests::rollback_requires_acknowledgement_for_an_enabled_share`,
   `server::zfs::tests::rollback_refuses_a_running_replication_job`,
+  `server::zfs::tests::rollback_requires_acknowledgement_for_an_attached_app`,
   `server::zfs::tests::rollback_refuses_a_vm_dataset_without_a_supervisor`,
   `server::zfs::tests::snapshot_destroy_and_rollback_require_the_typed_confirmation`,
   `rbac::tests::dataset_lifecycle_routes_are_admin_only`)*

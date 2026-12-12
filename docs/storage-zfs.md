@@ -297,7 +297,7 @@ except the existing collection routes:
 | `POST /api/datasets/{name}/snapshots` | Create a manual snapshot `{name}` |
 | `DELETE /api/datasets/{name}/snapshots/{snapshot}?confirm=<dataset>@<snapshot>` | Destroy one snapshot after typing the full `dataset@snapshot`; refused while a hold or clone exists |
 | `POST …/snapshots/{snapshot}/hold`, `…/release` | Add or remove a validated hold tag `{tag}` |
-| `POST /api/datasets/{name}/rollback` | `{snapshot, confirm:<exact snapshot name>, destroyNewer?}` |
+| `POST /api/datasets/{name}/rollback` | `{snapshot, confirm:<exact snapshot name>, destroyNewer?, acknowledgeWriters?}` |
 | `POST /api/datasets/{name}/clone` | `{snapshot, target}`: a new dataset in the same pool |
 | `POST /api/datasets/{name}/promote` | Promote a clone so it no longer depends on the origin snapshot |
 
@@ -319,9 +319,10 @@ retention point or a holder's recovery point. The VM restore and Buddy
 recovery callers keep the old `-r` behaviour explicitly. A rollback refuses
 only live writers: a running VM (or an unverifiable supervisor) points at the
 VM snapshot-restore route, a running replication/cloud job is always refused,
-and an enabled serving share needs explicit `acknowledgeWriters:true` (disabled
-or locked shares are not writers). Snapshot destruction does not use this
-guard, because removing a recovery point cannot corrupt live data.
+and an enabled serving share or app-attached registry dataset needs explicit
+`acknowledgeWriters:true` (disabled or locked shares are not writers; an
+unloaded registry fails closed). Snapshot destruction does not use this guard,
+because removing a recovery point cannot corrupt live data.
 
 **Protection coverage is the schedule property, holds and the ZFS `clones`
 property only.** Replication snapshots (`naslos-rep-…`) and Buddy send/restore
@@ -352,9 +353,10 @@ clone with an actionable message; see
   rest are disabled with an explanatory `lastError`. Every run creates
   `naslos-YYYY-MM-DD_HH-MM-SS` (UTC, the `vfs_shadow_copy2` format) and records
   the owning schedule in each snapshot's `user:naslos:schedule` property in the
-  same `zfs snapshot -o` call, so there is no untagged window. An older agent
-  that ignores the field is verified and falls back to the property write, and
-  the run fails if ownership cannot be proven. Retention deletes only snapshots
+  same `zfs snapshot -o` call, so a current agent has no untagged window. An
+  older agent that ignores the field is verified and falls back to the property
+  write; if ownership still cannot be proven, the run best-effort removes the
+  snapshot and records a non-retryable failure. Retention deletes only snapshots
   whose
   property matches that schedule's id, keeping the newest N per dataset.
   User-created snapshots are never touched. For one release after 0.6.0,
@@ -456,7 +458,7 @@ reaches ZFS:
 | A zvol is refused (409) and only deletes through `/api/zvols`; a VM dataset (`<pool>/vms/…`), an app-attached registered dataset, or a replication source/destination is refused (409) naming the owner | Destroying a backing dataset must not silently break a VM, app, or running replica |
 | The share guard matches component boundaries in both directions (dataset inside a share path or a share path inside the dataset) and fails closed when the share store is not loaded | A parent dataset destroy must not remove a child that a share serves, and a corrupt share store must not be read as "no shares" |
 | The destroy is bound to the dataset GUID the API listed and the path is re-validated immediately before the call; a busy dataset returns 409 naming the consumer | A name that was destroyed and recreated in between must not be destroyed by mistake, and a failed destroy must leave the mountpoint/canmount intact |
-| Create, destroy, zvol create/destroy, receive and rollback are serialized per dataset name in both the API and the agent | Two mutations of one name must not interleave |
+| Dataset mutations are serialized in the API per dataset name, and in the agent by the whole ancestor chain (root → leaf) | A recursive snapshot on a parent and a rollback on a child must not interleave |
 | A pool create accepts no `encryption`/`keyformat`/`keylocation` (create-only properties); a follow-up property failure returns a structured partial report with repair commands | A pool must not be left half-configured with no way to see it |
 
 The UI's dataset form only asks for what matters (name, compression, quota) and

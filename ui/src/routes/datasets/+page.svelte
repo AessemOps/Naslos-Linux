@@ -879,7 +879,7 @@
         </label>
         <label class="flex cursor-pointer items-start gap-3 text-sm">
           <input type="checkbox" class="mt-1" bind:checked={rollbackAcknowledgeWriters} />
-          <span>Acknowledge active shares (acknowledgeWriters)</span>
+          <span>Acknowledge active shares/apps (acknowledgeWriters)</span>
         </label>
         <div class="flex justify-end gap-2">
           <Button variant="secondary" on:click={() => (rollbackTarget = null)}>Cancel</Button>
