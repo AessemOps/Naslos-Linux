@@ -415,6 +415,21 @@ therefore treats a locked root as unserviceable:
   treated as a disaster-recovery snapshot. A lost raw key Secret, or a lost
   passphrase, makes the data unrecoverable.
 
+## Promoting encrypted clones
+
+`zfs promote <clone>` moves the ZFS encryption root to the promoted dataset.
+The API's key custody names the Secret after the encryption root
+(`naslos-keys/<root>`) and annotates it with the root GUID
+(`dataset_encryption.rs`), so a promote of an encrypted clone would leave the
+Secret named for the old root. The next boot/unlock would then fail with "key
+Secret is missing" even though ZFS and the Secret still hold the same key.
+
+For 1.0 `POST /api/datasets/{name}/promote` **refuses an encrypted clone**
+with an actionable `409` (destroy and re-clone from an unencrypted parent, or
+promote manually with the documented key migration). A ZFS promote that moves
+an encryption root MUST migrate the Secret name and annotation atomically
+before the route is enabled. **[OPEN]** — Secret migration on promote.
+
 ## Open work for full implementation
 
 | Area | Requirement | Status / remaining work |

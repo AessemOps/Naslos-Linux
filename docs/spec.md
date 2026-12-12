@@ -572,11 +572,18 @@ Requirement IDs are stable: never renumber, only deprecate.
   clear reason while the snapshot has any hold **or** clone (the agent checks
   both before building the command line). Hold tags MUST be validated (non-empty,
   no leading `-`, no whitespace/control) and are the only tag surface. Every
-  route MUST be admin-only and audited. *(tests:
+  route MUST be admin-only and audited. A snapshot listing MUST remain
+  readable for a locked encrypted dataset (no key is needed to read snapshot
+  metadata); only mutations run the locked-dataset preflight. *(tests:
   `zfs::dataset::tests::destroy_snapshot_refuses_holds_and_clones`,
   `zfs::dataset::tests::hold_and_release_build_argv`,
+  `zfs::dataset::tests::hold_rows_keep_a_tag_with_spaces_and_a_real_tag_named_tag`,
+  `zfs::dataset::tests::a_failed_holds_read_is_an_error_not_an_empty_list`,
   `zfs::dataset::tests::snapshot_details_read_sizes_holds_schedule_and_clones`,
+  `zfs::dataset::tests::snapshot_order_uses_createtxg_when_creation_ties`,
   `server::zfs::tests::hold_tags_cannot_look_like_options`,
+  `server::zfs::tests::snapshot_destroy_and_rollback_require_the_typed_confirmation`,
+  `server::zfs::tests::locked_dataset_snapshots_are_listable`,
   `rbac::tests::dataset_lifecycle_routes_are_admin_only`)*
 - **FR-STO-19** — A dataset rollback MUST require typed confirmation equal to
   the exact snapshot name and MUST be refused when newer snapshots exist unless
@@ -588,10 +595,18 @@ Requirement IDs are stable: never renumber, only deprecate.
   `destroyNewer` is false, run plain `zfs rollback` so no newer snapshot can be
   removed. The legacy VM/Buddy callers explicitly request the old
   `zfs rollback -r` behaviour and remain subject to the protection refusal.
-  The route MUST be admin-only and audited. *(tests:
+  The route MUST be admin-only and audited, MUST NOT acquire the per-dataset
+  lock twice (the client owns it and the handler does not), and MUST reuse the
+  destroy/VM consumer guard (running VM, app, share, replication/cloud job).
+  Protected snapshots are those carrying `user:naslos:schedule`, a hold or a
+  ZFS clone; replication/Buddy snapshots are not part of that predicate and
+  the limitation is documented in `docs/storage-zfs.md`. *(tests:
   `zfs::dataset::tests::rollback_refuses_newer_snapshots_without_destroy_newer`,
   `zfs::dataset::tests::rollback_refuses_schedule_owned_held_or_cloned_newer_snapshots`,
   `zfs::dataset::tests::rollback_with_destroy_newer_runs_dash_r`,
+  `zfs::dataset::tests::scheduled_snapshot_tags_atomically_in_one_command`,
+  `server::zfs::tests::rollback_handler_completes_without_deadlock`,
+  `server::zfs::tests::snapshot_destroy_and_rollback_require_the_typed_confirmation`,
   `rbac::tests::dataset_lifecycle_routes_are_admin_only`)*
 - **FR-STO-20** — A snapshot MUST be cloneable to a new dataset in the **same
   pool**, and a clone MUST be promotable. The target MUST be a validated new
@@ -600,9 +615,16 @@ Requirement IDs are stable: never renumber, only deprecate.
   to another pool. A snapshot that has clones MUST NOT be destroyable until the
   clone is promoted or destroyed (FR-STO-18). Clone and promote MUST be
   admin-only and audited, and all names MUST reach `zfs clone`/`zfs promote` as
-  argv elements. *(tests:
+  argv elements. The source name itself and any existing target MUST be refused
+  before the agent call (`400`/`409`), and promote MUST refuse a dataset with no
+  `origin` (not a clone). Promoting an encrypted clone MUST be refused with an
+  actionable message until the key Secret name/annotation migration ships
+  (documented in `docs/dataset-encryption.md`); the encryption root must never
+  move ahead of its Secret. *(tests:
   `zfs::dataset::tests::clone_and_promote_validate_and_build_argv`,
   `server::zfs::tests::clone_target_must_be_a_new_name_in_the_same_pool`,
+  `server::zfs::tests::clone_refuses_the_source_name_and_an_existing_target`,
+  `server::zfs::tests::promote_refuses_a_non_clone_and_an_encrypted_clone`,
   `zfs::dataset::tests::destroy_snapshot_refuses_holds_and_clones`,
   `rbac::tests::dataset_lifecycle_routes_are_admin_only`)*
 
@@ -3937,7 +3959,7 @@ operator and read-only users receive `403` on owner routes.
 | `/api/v1/pools/{name}` | GET, DELETE | Status/iostat / destroy |
 | `/api/v1/pools/{pool}/scrub` | POST | Start `zpool scrub <validated pool>` (FR-STO-11) |
 | `/api/v1/disks/health` | GET | Per-disk SMART + ZFS health (FR-DHK) |
-| `/api/v1/datasets/{pool}` | GET, POST, PUT | List / create datasets / set the allow-listed editable properties (`{options}`, FR-STO-17) |
+| `/api/v1/datasets/{dataset}` | GET, POST, PUT | List / create datasets / set the allow-listed editable properties (`{options}`, FR-STO-17) |
 | `/api/v1/snapshots/{pool}` | GET, POST, DELETE | List (add `?paths=true` for full `dataset@snap` paths) / create (optional `recursive`) / destroy one snapshot (`?name=`) (FR-STO-10). A destroy is refused while the snapshot has a hold or clone (FR-STO-18/20) |
 | `/api/v1/snapshot-details/{dataset}` | GET | Snapshots with exact `used`/`refer` bytes, holds, clones and `user:naslos:schedule` ownership (FR-STO-18/19) |
 | `/api/v1/snapshot-holds` | POST, DELETE | Hold (`{dataset,name,tag}`) / release (`?dataset=&name=&tag=`) a snapshot; the tag is validated and argv-only (FR-STO-18) |

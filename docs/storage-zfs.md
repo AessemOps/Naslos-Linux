@@ -303,7 +303,11 @@ except the existing collection routes:
 
 The agent validates every value again and builds argv-only `zfs set`,
 `zfs snapshot`, `zfs hold`/`release`, `zfs clone`, `zfs promote` and
-`zfs rollback` commands; the API never shells out. Every route is admin-only
+`zfs rollback` commands; the API never shells out. A scheduled snapshot is
+created **and tagged in one** `zfs snapshot -o user:naslos:schedule=<id>` call
+while holding the dataset mutation lock, so a rollback can never observe a
+newer untagged snapshot or destroy one created between its pre-check and the
+actual `zfs rollback`. Every route is admin-only
 and audited. A locked encrypted dataset (FR-ENC-09) is refused with the same
 unlock hint shares and apps use.
 
@@ -312,7 +316,25 @@ Rollback uses the existing VM/Buddy `zfs rollback` path. Without
 with it, a newer snapshot that is schedule-owned, held or cloned is still
 refused and listed, so a rollback can never silently drop a schedule's
 retention point or a holder's recovery point. The VM restore and Buddy
-recovery callers keep the old `-r` behaviour explicitly.
+recovery callers keep the old `-r` behaviour explicitly. A rollback and a
+snapshot destroy reuse the destroy/VM consumer guard: a running VM, a served
+share, an attached app, or a running replication/cloud job is refused rather
+than rolled back underneath its writer.
+
+**Protection coverage is the schedule property, holds and the ZFS `clones`
+property only.** Replication snapshots (`naslos-rep-…`) and Buddy send/restore
+snapshots are identified by name/convention, not by `user:naslos:schedule`, so
+`destroyNewer:true` can remove an incremental replication base or a Buddy
+recovery point. Do not use `destroyNewer` on a dataset that is a replication
+source/destination or a Buddy send/restore target; the default
+(`destroyNewer:false`) refuses any newer snapshot and is safe. Tagging those
+snapshots for the same predicate is tracked as follow-up work.
+
+**Encrypted datasets cannot be promoted.** `zfs promote` moves the encryption
+root, but the dataset key Secret is still named and annotated for the old root,
+so unlock after reboot would fail. The API refuses promote for an encrypted
+clone with an actionable message; see
+[dataset-encryption.md](dataset-encryption.md#promoting-encrypted-clones).
 
 ### Scheduled snapshots and scrubs (FR-STO-10/11)
 

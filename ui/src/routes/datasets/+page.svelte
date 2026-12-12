@@ -4,6 +4,7 @@
   import AsyncState from '$lib/components/AsyncState.svelte';
   import Button from '$lib/components/Button.svelte';
   import FormField from '$lib/components/FormField.svelte';
+  import Modal from '$lib/components/Modal.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
   import { confirmAction } from '$lib/stores/confirm';
 
@@ -22,6 +23,11 @@
     mounted: boolean;
     encryption?: string;
     keystatus?: string;
+  }
+
+  interface SnapshotTarget {
+    dataset: string;
+    snapshot: SnapshotDetail;
   }
 
   interface SnapshotDetail {
@@ -71,14 +77,14 @@
   let propSpecial = '';
   let propSnapdir = '';
 
-  let holdTarget: SnapshotDetail | null = null;
+  let holdTarget: SnapshotTarget | null = null;
   let holdTag = '';
-  let destroyTarget: SnapshotDetail | null = null;
+  let destroyTarget: SnapshotTarget | null = null;
   let destroyConfirm = '';
-  let rollbackTarget: SnapshotDetail | null = null;
+  let rollbackTarget: SnapshotTarget | null = null;
   let rollbackConfirm = '';
   let rollbackDestroyNewer = false;
-  let cloneTarget: SnapshotDetail | null = null;
+  let cloneTarget: SnapshotTarget | null = null;
   let cloneName = '';
 
   $: available = zfs
@@ -91,8 +97,20 @@
 
   $: selectedZfs = zfs.find((d) => d.name === lifecycleDataset);
 
-  function encodedDataset(): string {
-    return encodeURIComponent(lifecycleDataset);
+  function encoded(name: string): string {
+    return encodeURIComponent(name);
+  }
+
+  function closeDialogs() {
+    holdTarget = null;
+    destroyTarget = null;
+    rollbackTarget = null;
+    cloneTarget = null;
+    destroyConfirm = '';
+    rollbackConfirm = '';
+    rollbackDestroyNewer = false;
+    holdTag = '';
+    cloneName = '';
   }
 
   function formatBytes(value: number): string {
@@ -233,7 +251,7 @@
     }
     snapshotsLoading = true;
     try {
-      const data = await api<SnapshotDetail[]>(`/api/datasets/${encodedDataset()}/snapshots`);
+      const data = await api<SnapshotDetail[]>(`/api/datasets/${encoded(lifecycleDataset)}/snapshots`);
       snapshots = Array.isArray(data) ? data : [];
       snapshotsError = '';
     } catch (e) {
@@ -248,6 +266,7 @@
     lifecycleError = '';
     lifecycleSuccess = '';
     propertiesOpen = false;
+    closeDialogs();
     await loadSnapshots();
   }
 
@@ -277,7 +296,7 @@
     }
     lifecycleBusy = 'properties';
     try {
-      await api(`/api/datasets/${encodedDataset()}`, {
+      await api(`/api/datasets/${encoded(lifecycleDataset)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ options })
@@ -308,7 +327,7 @@
     }
     lifecycleBusy = 'create-snapshot';
     try {
-      await api(`/api/datasets/${encodedDataset()}/snapshots`, {
+      await api(`/api/datasets/${encoded(lifecycleDataset)}/snapshots`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: snapshotName.trim() })
@@ -326,17 +345,17 @@
   async function submitHold() {
     if (!holdTarget || !holdTag.trim()) return;
     clearLifecycleMessages();
-    lifecycleBusy = `hold:${holdTarget.name}`;
+    lifecycleBusy = `hold:${holdTarget.snapshot.name}`;
     try {
       await api(
-        `/api/datasets/${encodedDataset()}/snapshots/${encodeURIComponent(holdTarget.name)}/hold`,
+        `/api/datasets/${encoded(holdTarget.dataset)}/snapshots/${encodeURIComponent(holdTarget.snapshot.name)}/hold`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ tag: holdTag.trim() })
         }
       );
-      lifecycleSuccess = `Held ${holdTarget.path} (${holdTag.trim()}).`;
+      lifecycleSuccess = `Held ${holdTarget.snapshot.path} (${holdTag.trim()}).`;
       holdTarget = null;
       holdTag = '';
       await loadSnapshots();
@@ -352,7 +371,7 @@
     lifecycleBusy = `release:${snapshot.name}:${tag}`;
     try {
       await api(
-        `/api/datasets/${encodedDataset()}/snapshots/${encodeURIComponent(snapshot.name)}/release`,
+        `/api/datasets/${encoded(lifecycleDataset)}/snapshots/${encodeURIComponent(snapshot.name)}/release`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -370,16 +389,16 @@
 
   async function destroySnapshot() {
     if (!destroyTarget) return;
-    const full = `${lifecycleDataset}@${destroyTarget.name}`;
+    const full = `${destroyTarget.dataset}@${destroyTarget.snapshot.name}`;
     if (destroyConfirm !== full) {
       lifecycleError = `Type ${full} to confirm.`;
       return;
     }
     clearLifecycleMessages();
-    lifecycleBusy = `destroy:${destroyTarget.name}`;
+    lifecycleBusy = `destroy:${destroyTarget.snapshot.name}`;
     try {
       await api(
-        `/api/datasets/${encodedDataset()}/snapshots/${encodeURIComponent(destroyTarget.name)}?confirm=${encodeURIComponent(full)}`,
+        `/api/datasets/${encoded(destroyTarget.dataset)}/snapshots/${encodeURIComponent(destroyTarget.snapshot.name)}?confirm=${encodeURIComponent(full)}`,
         { method: 'DELETE' }
       );
       lifecycleSuccess = `Destroyed ${full}.`;
@@ -395,23 +414,23 @@
 
   async function rollbackSnapshot() {
     if (!rollbackTarget) return;
-    if (rollbackConfirm !== rollbackTarget.name) {
-      lifecycleError = `Type ${rollbackTarget.name} to confirm.`;
+    if (rollbackConfirm !== rollbackTarget.snapshot.name) {
+      lifecycleError = `Type ${rollbackTarget.snapshot.name} to confirm.`;
       return;
     }
     clearLifecycleMessages();
-    lifecycleBusy = `rollback:${rollbackTarget.name}`;
+    lifecycleBusy = `rollback:${rollbackTarget.snapshot.name}`;
     try {
-      await api(`/api/datasets/${encodedDataset()}/rollback`, {
+      await api(`/api/datasets/${encoded(rollbackTarget.dataset)}/rollback`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          snapshot: rollbackTarget.name,
+          snapshot: rollbackTarget.snapshot.name,
           confirm: rollbackConfirm,
           destroyNewer: rollbackDestroyNewer
         })
       });
-      lifecycleSuccess = `Rolled ${lifecycleDataset} back to ${rollbackTarget.name}.`;
+      lifecycleSuccess = `Rolled ${rollbackTarget.dataset} back to ${rollbackTarget.snapshot.name}.`;
       rollbackTarget = null;
       rollbackConfirm = '';
       rollbackDestroyNewer = false;
@@ -426,15 +445,15 @@
   async function cloneSnapshot() {
     if (!cloneTarget || !cloneName.trim()) return;
     clearLifecycleMessages();
-    lifecycleBusy = `clone:${cloneTarget.name}`;
+    lifecycleBusy = `clone:${cloneTarget.snapshot.name}`;
     try {
-      const target = `${lifecycleDataset.split('/')[0]}/${cloneName.trim()}`;
-      await api(`/api/datasets/${encodedDataset()}/clone`, {
+      const target = `${cloneTarget.dataset.split('/')[0]}/${cloneName.trim()}`;
+      await api(`/api/datasets/${encoded(cloneTarget.dataset)}/clone`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ snapshot: cloneTarget.name, target })
+        body: JSON.stringify({ snapshot: cloneTarget.snapshot.name, target })
       });
-      lifecycleSuccess = `Cloned ${cloneTarget.name} to ${target}.`;
+      lifecycleSuccess = `Cloned ${cloneTarget.snapshot.name} to ${target}.`;
       cloneTarget = null;
       cloneName = '';
       await loadDatasets();
@@ -451,7 +470,7 @@
     if (!lifecycleDataset) return;
     lifecycleBusy = 'promote';
     try {
-      await api(`/api/datasets/${encodedDataset()}/promote`, { method: 'POST' });
+      await api(`/api/datasets/${encoded(lifecycleDataset)}/promote`, { method: 'POST' });
       lifecycleSuccess = `Promoted ${lifecycleDataset}.`;
       await loadDatasets();
       await loadSnapshots();
@@ -571,7 +590,7 @@
                     <Button
                       variant="secondary"
                       on:click={() => {
-                        holdTarget = snapshot;
+                        holdTarget = { dataset: lifecycleDataset, snapshot };
                         holdTag = '';
                         clearLifecycleMessages();
                       }}
@@ -590,7 +609,7 @@
                     <Button
                       variant="secondary"
                       on:click={() => {
-                        cloneTarget = snapshot;
+                        cloneTarget = { dataset: lifecycleDataset, snapshot };
                         cloneName = '';
                         clearLifecycleMessages();
                       }}
@@ -600,7 +619,7 @@
                     <Button
                       variant="secondary"
                       on:click={() => {
-                        rollbackTarget = snapshot;
+                        rollbackTarget = { dataset: lifecycleDataset, snapshot };
                         rollbackConfirm = '';
                         rollbackDestroyNewer = false;
                         clearLifecycleMessages();
@@ -611,7 +630,7 @@
                     <Button
                       variant="danger"
                       on:click={() => {
-                        destroyTarget = snapshot;
+                        destroyTarget = { dataset: lifecycleDataset, snapshot };
                         destroyConfirm = '';
                         clearLifecycleMessages();
                       }}
@@ -737,163 +756,159 @@
   </AsyncState>
 
   {#if propertiesOpen}
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true">
-      <div class="card w-full max-w-2xl">
-        <h2 class="mb-4 text-xl font-bold">Edit {lifecycleDataset}</h2>
-        <form class="space-y-4" on:submit|preventDefault={saveProperties}>
-          <div class="grid gap-4 md:grid-cols-2">
-            <FormField label="Compression" id="prop-compression">
-              <select id="prop-compression" class="input w-full" bind:value={propCompression}>
-                <option value="">Unchanged</option>
-                {#each ['lz4', 'zstd', 'zstd-fast', 'gzip', 'off'] as option (option)}
-                  <option value={option}>{option}</option>
-                {/each}
-              </select>
-            </FormField>
-            <FormField label="Recordsize" id="prop-recordsize" hint="For example 1M.">
-              <input id="prop-recordsize" class="input w-full" bind:value={propRecordsize} />
-            </FormField>
-            <FormField label="Atime" id="prop-atime">
-              <select id="prop-atime" class="input w-full" bind:value={propAtime}>
-                <option value="">Unchanged</option>
-                <option value="on">on</option>
-                <option value="off">off</option>
-              </select>
-            </FormField>
-            <FormField label="Snapdir" id="prop-snapdir">
-              <select id="prop-snapdir" class="input w-full" bind:value={propSnapdir}>
-                <option value="">Unchanged</option>
-                <option value="hidden">hidden</option>
-                <option value="visible">visible</option>
-              </select>
-            </FormField>
-            <FormField label="Quota" id="prop-quota" hint="A size such as 500G, or none.">
-              <input id="prop-quota" class="input w-full" bind:value={propQuota} />
-            </FormField>
-            <FormField label="Refquota" id="prop-refquota" hint="A size such as 500G, or none.">
-              <input id="prop-refquota" class="input w-full" bind:value={propRefquota} />
-            </FormField>
-            <FormField label="Reservation" id="prop-reservation" hint="A size, or none.">
-              <input id="prop-reservation" class="input w-full" bind:value={propReservation} />
-            </FormField>
-            <FormField label="Special small blocks" id="prop-special" hint="0/none or a power of two from 512 to 1M.">
-              <input id="prop-special" class="input w-full" bind:value={propSpecial} />
-            </FormField>
-          </div>
-          <div class="flex justify-end gap-2">
-            <Button variant="secondary" on:click={() => (propertiesOpen = false)}>Cancel</Button>
-            <Button type="submit" loading={lifecycleBusy === 'properties'}>Save properties</Button>
-          </div>
-        </form>
-      </div>
-    </div>
+    <Modal title={`Edit ${lifecycleDataset}`} size="lg" onClose={() => (propertiesOpen = false)}>
+      <form class="space-y-4" on:submit|preventDefault={saveProperties}>
+        <div class="grid gap-4 md:grid-cols-2">
+          <FormField label="Compression" id="prop-compression">
+            <select id="prop-compression" class="input w-full" bind:value={propCompression}>
+              <option value="">Unchanged</option>
+              {#each ['lz4', 'zstd', 'zstd-fast', 'gzip', 'off'] as option (option)}
+                <option value={option}>{option}</option>
+              {/each}
+            </select>
+          </FormField>
+          <FormField label="Recordsize" id="prop-recordsize" hint="For example 1M.">
+            <input id="prop-recordsize" class="input w-full" bind:value={propRecordsize} />
+          </FormField>
+          <FormField label="Atime" id="prop-atime">
+            <select id="prop-atime" class="input w-full" bind:value={propAtime}>
+              <option value="">Unchanged</option>
+              <option value="on">on</option>
+              <option value="off">off</option>
+            </select>
+          </FormField>
+          <FormField label="Snapdir" id="prop-snapdir">
+            <select id="prop-snapdir" class="input w-full" bind:value={propSnapdir}>
+              <option value="">Unchanged</option>
+              <option value="hidden">hidden</option>
+              <option value="visible">visible</option>
+            </select>
+          </FormField>
+          <FormField label="Quota" id="prop-quota" hint="A size such as 500G, or none.">
+            <input id="prop-quota" class="input w-full" bind:value={propQuota} />
+          </FormField>
+          <FormField label="Refquota" id="prop-refquota" hint="A size such as 500G, or none.">
+            <input id="prop-refquota" class="input w-full" bind:value={propRefquota} />
+          </FormField>
+          <FormField label="Reservation" id="prop-reservation" hint="A size, or none.">
+            <input id="prop-reservation" class="input w-full" bind:value={propReservation} />
+          </FormField>
+          <FormField
+            label="Special small blocks"
+            id="prop-special"
+            hint="0/none or a power of two from 512 to 1M."
+          >
+            <input id="prop-special" class="input w-full" bind:value={propSpecial} />
+          </FormField>
+        </div>
+        <div class="flex justify-end gap-2">
+          <Button variant="secondary" on:click={() => (propertiesOpen = false)}>Cancel</Button>
+          <Button type="submit" loading={lifecycleBusy === 'properties'}>Save properties</Button>
+        </div>
+      </form>
+    </Modal>
   {/if}
 
   {#if holdTarget}
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true">
-      <div class="card w-full max-w-md">
-        <h2 class="mb-2 text-xl font-bold">Hold {holdTarget.name}</h2>
-        <p class="mb-4 text-sm text-gray-400">
-          A held snapshot cannot be destroyed or silently removed by a rollback
-          until the tag is released.
-        </p>
-        <form class="space-y-4" on:submit|preventDefault={submitHold}>
-          <FormField label="Hold tag" id="hold-tag" required>
-            <input id="hold-tag" class="input w-full" bind:value={holdTag} placeholder="manual-keep" />
-          </FormField>
-          <div class="flex justify-end gap-2">
-            <Button variant="secondary" on:click={() => (holdTarget = null)}>Cancel</Button>
-            <Button type="submit" loading={lifecycleBusy === `hold:${holdTarget.name}`}>Apply hold</Button>
-          </div>
-        </form>
-      </div>
-    </div>
+    <Modal title={`Hold ${holdTarget.snapshot.name}`} onClose={() => (holdTarget = null)}>
+      <p class="mb-4 text-sm text-gray-400">
+        A held snapshot cannot be destroyed or silently removed by a rollback
+        until the tag is released.
+      </p>
+      <form class="space-y-4" on:submit|preventDefault={submitHold}>
+        <FormField label="Hold tag" id="hold-tag" required>
+          <input id="hold-tag" class="input w-full" bind:value={holdTag} placeholder="manual-keep" />
+        </FormField>
+        <div class="flex justify-end gap-2">
+          <Button variant="secondary" on:click={() => (holdTarget = null)}>Cancel</Button>
+          <Button type="submit" loading={lifecycleBusy === `hold:${holdTarget.snapshot.name}`}>
+            Apply hold
+          </Button>
+        </div>
+      </form>
+    </Modal>
   {/if}
 
   {#if destroyTarget}
-    {@const full = `${lifecycleDataset}@${destroyTarget.name}`}
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true">
-      <div class="card w-full max-w-md">
-        <h2 class="mb-2 text-xl font-bold">Destroy {full}?</h2>
-        <p class="mb-4 text-sm text-gray-400">
-          This cannot be undone. A snapshot with a hold or clone is refused.
-        </p>
-        {#if lifecycleError}<div role="alert" class="callout callout-bad mb-2">{lifecycleError}</div>{/if}
-        <form class="space-y-4" on:submit|preventDefault={destroySnapshot}>
-          <label class="block text-sm" for="destroy-confirm">Type {full} to confirm</label>
-          <input id="destroy-confirm" class="input w-full" bind:value={destroyConfirm} />
-          <div class="flex justify-end gap-2">
-            <Button variant="secondary" on:click={() => (destroyTarget = null)}>Cancel</Button>
-            <Button
-              type="submit"
-              variant="danger"
-              loading={lifecycleBusy === `destroy:${destroyTarget.name}`}
-              disabled={destroyConfirm !== full}
-            >
-              Destroy snapshot
-            </Button>
-          </div>
-        </form>
-      </div>
-    </div>
+    {@const full = `${destroyTarget.dataset}@${destroyTarget.snapshot.name}`}
+    <Modal title={`Destroy ${full}?`} onClose={() => (destroyTarget = null)}>
+      <p class="mb-4 text-sm text-gray-400">
+        This cannot be undone. A snapshot with a hold or clone is refused.
+      </p>
+      {#if lifecycleError}<div role="alert" class="callout callout-bad mb-2">{lifecycleError}</div>{/if}
+      <form class="space-y-4" on:submit|preventDefault={destroySnapshot}>
+        <label class="block text-sm" for="destroy-confirm">Type {full} to confirm</label>
+        <input id="destroy-confirm" class="input w-full" bind:value={destroyConfirm} />
+        <div class="flex justify-end gap-2">
+          <Button variant="secondary" on:click={() => (destroyTarget = null)}>Cancel</Button>
+          <Button
+            type="submit"
+            variant="danger"
+            loading={lifecycleBusy === `destroy:${destroyTarget.snapshot.name}`}
+            disabled={destroyConfirm !== full}
+          >
+            Destroy snapshot
+          </Button>
+        </div>
+      </form>
+    </Modal>
   {/if}
 
   {#if rollbackTarget}
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true">
-      <div class="card w-full max-w-md">
-        <h2 class="mb-2 text-xl font-bold">Roll back {lifecycleDataset} to {rollbackTarget.name}?</h2>
-        <p class="mb-4 text-sm text-gray-400">
-          Data written after this snapshot is lost. Newer snapshots are refused
-          unless “Delete newer snapshots” is checked, and schedule-owned, held or
-          cloned snapshots are never deleted silently.
-        </p>
-        {#if lifecycleError}<div role="alert" class="callout callout-bad mb-2">{lifecycleError}</div>{/if}
-        <form class="space-y-4" on:submit|preventDefault={rollbackSnapshot}>
-          <label class="block text-sm" for="rollback-confirm">Type the snapshot name to confirm</label>
-          <input id="rollback-confirm" class="input w-full" bind:value={rollbackConfirm} />
-          <label class="flex cursor-pointer items-start gap-3 text-sm">
-            <input type="checkbox" class="mt-1" bind:checked={rollbackDestroyNewer} />
-            <span>Delete newer snapshots (destroyNewer)</span>
-          </label>
-          <div class="flex justify-end gap-2">
-            <Button variant="secondary" on:click={() => (rollbackTarget = null)}>Cancel</Button>
-            <Button
-              type="submit"
-              variant="danger"
-              loading={lifecycleBusy === `rollback:${rollbackTarget.name}`}
-              disabled={rollbackConfirm !== rollbackTarget.name}
-            >
-              Roll back
-            </Button>
-          </div>
-        </form>
-      </div>
-    </div>
+    <Modal
+      title={`Roll back ${rollbackTarget.dataset} to ${rollbackTarget.snapshot.name}?`}
+      onClose={() => (rollbackTarget = null)}
+    >
+      <p class="mb-4 text-sm text-gray-400">
+        Data written after this snapshot is lost. Newer snapshots are refused
+        unless “Delete newer snapshots” is checked, and schedule-owned, held or
+        cloned snapshots are never deleted silently.
+      </p>
+      {#if lifecycleError}<div role="alert" class="callout callout-bad mb-2">{lifecycleError}</div>{/if}
+      <form class="space-y-4" on:submit|preventDefault={rollbackSnapshot}>
+        <label class="block text-sm" for="rollback-confirm">Type the snapshot name to confirm</label>
+        <input id="rollback-confirm" class="input w-full" bind:value={rollbackConfirm} />
+        <label class="flex cursor-pointer items-start gap-3 text-sm">
+          <input type="checkbox" class="mt-1" bind:checked={rollbackDestroyNewer} />
+          <span>Delete newer snapshots (destroyNewer)</span>
+        </label>
+        <div class="flex justify-end gap-2">
+          <Button variant="secondary" on:click={() => (rollbackTarget = null)}>Cancel</Button>
+          <Button
+            type="submit"
+            variant="danger"
+            loading={lifecycleBusy === `rollback:${rollbackTarget.snapshot.name}`}
+            disabled={rollbackConfirm !== rollbackTarget.snapshot.name}
+          >
+            Roll back
+          </Button>
+        </div>
+      </form>
+    </Modal>
   {/if}
 
   {#if cloneTarget}
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true">
-      <div class="card w-full max-w-md">
-        <h2 class="mb-2 text-xl font-bold">Clone {cloneTarget.name}</h2>
-        <p class="mb-4 text-sm text-gray-400">
-          Creates a new dataset in the same pool. Promote the clone to detach it
-          from the origin snapshot.
-        </p>
-        <form class="space-y-4" on:submit|preventDefault={cloneSnapshot}>
-          <FormField
-            label="New dataset name"
-            id="clone-target"
-            required
-            hint={`Created as ${lifecycleDataset.split('/')[0]}/<name>`}
-          >
-            <input id="clone-target" class="input w-full" bind:value={cloneName} />
-          </FormField>
-          <div class="flex justify-end gap-2">
-            <Button variant="secondary" on:click={() => (cloneTarget = null)}>Cancel</Button>
-            <Button type="submit" loading={lifecycleBusy === `clone:${cloneTarget.name}`}>Clone snapshot</Button>
-          </div>
-        </form>
-      </div>
-    </div>
+    <Modal title={`Clone ${cloneTarget.snapshot.name}`} onClose={() => (cloneTarget = null)}>
+      <p class="mb-4 text-sm text-gray-400">
+        Creates a new dataset in the same pool. Promote the clone to detach it
+        from the origin snapshot.
+      </p>
+      <form class="space-y-4" on:submit|preventDefault={cloneSnapshot}>
+        <FormField
+          label="New dataset name"
+          id="clone-target"
+          required
+          hint={`Created as ${cloneTarget.dataset.split('/')[0]}/<name>`}
+        >
+          <input id="clone-target" class="input w-full" bind:value={cloneName} />
+        </FormField>
+        <div class="flex justify-end gap-2">
+          <Button variant="secondary" on:click={() => (cloneTarget = null)}>Cancel</Button>
+          <Button type="submit" loading={lifecycleBusy === `clone:${cloneTarget.snapshot.name}`}>
+            Clone snapshot
+          </Button>
+        </div>
+      </form>
+    </Modal>
   {/if}
 </div>

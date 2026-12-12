@@ -8,7 +8,9 @@ async function firstPool(request: any): Promise<{ name: string }> {
   const res = await request.get('/api/volumes/zfs');
   expect(res.ok(), await res.text()).toBeTruthy();
   const pools = await res.json();
-  expect(Array.isArray(pools) && pools.length > 0, 'no pool to test against').toBeTruthy();
+  if (!Array.isArray(pools) || pools.length === 0) {
+    test.skip(true, 'no pool to test against');
+  }
   return pools[0];
 }
 
@@ -73,6 +75,7 @@ test('dataset properties, snapshots, holds, clone and promote work from the data
   const full = await createDataset(request, pool.name, name);
   const cloneName = `e2e-ds-${suffix}-clone`;
   const cloneFull = `${pool}/${cloneName}`;
+  let promoted = false;
 
   try {
     await page.goto('/datasets');
@@ -134,14 +137,30 @@ test('dataset properties, snapshots, holds, clone and promote work from the data
     await expect(cloneDialog).toBeHidden({ timeout: 20_000 });
     await expect(page.getByRole('status')).toContainText(`Cloned e2e-source to ${cloneFull}`);
 
+    // A snapshot with a clone cannot be destroyed (FR-STO-20).
+    await sourceRow.getByRole('button', { name: 'Destroy', exact: true }).click();
+    const clonedDestroy = page.locator('.fixed.inset-0');
+    const sourceFull = `${full}@e2e-source`;
+    await clonedDestroy.getByLabel(`Type ${sourceFull} to confirm`).fill(sourceFull);
+    await clonedDestroy.getByRole('button', { name: 'Destroy snapshot' }).click();
+    await expect(clonedDestroy.getByRole('alert')).toContainText('clone', { timeout: 20_000 });
+    await clonedDestroy.getByRole('button', { name: 'Cancel' }).click();
+
     await page.getByLabel('Dataset', { exact: true }).selectOption(cloneFull);
     await page.getByRole('button', { name: 'Promote dataset' }).click();
     await expect(page.getByRole('status')).toContainText(`Promoted ${cloneFull}`, { timeout: 20_000 });
+    promoted = true;
   } finally {
     // After a promote the source depends on the clone, so destroy the source
-    // first (the reverse would be refused by ZFS).
-    await cleanup(request, full);
-    await destroyDataset(request, cloneFull);
+    // first. Before a promote the clone still depends on the source's snapshot,
+    // so the clone must go first.
+    if (promoted) {
+      await cleanup(request, full);
+      await destroyDataset(request, cloneFull);
+    } else {
+      await destroyDataset(request, cloneFull);
+      await cleanup(request, full);
+    }
   }
 });
 
@@ -154,13 +173,26 @@ test('rollback refuses newer held snapshots and never deletes them silently', as
   try {
     await createSnapshot(request, full, 's-old');
     await createSnapshot(request, full, 's-new');
-    await hold(request, full, 's-new', 'e2e-hold');
 
     await page.goto('/datasets');
     await page.getByLabel('Dataset', { exact: true }).selectOption(full);
     const oldRow = page.getByTestId('dataset-snapshot').filter({ hasText: 's-old' });
-    await oldRow.getByRole('button', { name: 'Rollback', exact: true }).click();
 
+    // Plain newer-snapshot refusal: destroyNewer is not checked.
+    await oldRow.getByRole('button', { name: 'Rollback', exact: true }).click();
+    const newerDialog = page.locator('.fixed.inset-0');
+    await expect(newerDialog.getByRole('heading', { name: `Roll back ${full} to s-old?` })).toBeVisible();
+    await newerDialog.getByLabel('Type the snapshot name to confirm').fill('s-old');
+    await newerDialog.getByRole('button', { name: 'Roll back' }).click();
+    await expect(newerDialog.getByRole('alert')).toContainText('newer snapshot', { timeout: 20_000 });
+    await newerDialog.getByRole('button', { name: 'Cancel' }).click();
+
+    // A held newer snapshot is refused even with destroyNewer checked.
+    await hold(request, full, 's-new', 'e2e-hold');
+    await page.reload();
+    await page.getByLabel('Dataset', { exact: true }).selectOption(full);
+    const heldOldRow = page.getByTestId('dataset-snapshot').filter({ hasText: 's-old' });
+    await heldOldRow.getByRole('button', { name: 'Rollback', exact: true }).click();
     const dialog = page.locator('.fixed.inset-0');
     await expect(dialog.getByRole('heading', { name: `Roll back ${full} to s-old?` })).toBeVisible();
     await dialog.getByLabel('Type the snapshot name to confirm').fill('s-old');
@@ -175,7 +207,7 @@ test('rollback refuses newer held snapshots and never deletes them silently', as
     await newRow.getByRole('button', { name: 'Release e2e-hold' }).click();
     await expect(newRow.getByText('Hold e2e-hold')).toBeHidden({ timeout: 20_000 });
 
-    await oldRow.getByRole('button', { name: 'Rollback', exact: true }).click();
+    await heldOldRow.getByRole('button', { name: 'Rollback', exact: true }).click();
     const retry = page.locator('.fixed.inset-0');
     await retry.getByLabel('Type the snapshot name to confirm').fill('s-old');
     await retry.getByRole('checkbox', { name: /Delete newer snapshots/ }).check();
