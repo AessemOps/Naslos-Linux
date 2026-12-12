@@ -284,6 +284,36 @@ Snapshots that should appear as SMB previous versions must be named
 `naslos-YYYY-MM-DD_HH-MM-SS` (UTC); scheduled snapshots use that format, and
 see [shares.md](shares.md#shadow-copies-previous-versions).
 
+### Dataset lifecycle (FR-STO-17…20)
+
+`Datasets` (`/datasets`) edits and snapshots an existing dataset. The API routes
+take the full `pool/name` in a single path segment (URL-encode `/` as `%2F`),
+except the existing collection routes:
+
+| Route | Operation |
+| --- | --- |
+| `PUT /api/datasets/{name}` | Set `compression`, `recordsize`, `atime`, `quota`, `refquota`, `reservation`, `special_small_blocks`, `snapdir`. Nothing else is accepted; create-only properties (`encryption`, key material, `mountpoint`, `canmount`) cannot be edited |
+| `GET /api/datasets/{name}/snapshots` | List snapshots with `creation`, exact `usedBytes`/`referencedBytes`, `holds`, `schedule`/`scheduleOwned` and `clones` |
+| `POST /api/datasets/{name}/snapshots` | Create a manual snapshot `{name}` |
+| `DELETE /api/datasets/{name}/snapshots/{snapshot}?confirm=<dataset>@<snapshot>` | Destroy one snapshot after typing the full `dataset@snapshot`; refused while a hold or clone exists |
+| `POST …/snapshots/{snapshot}/hold`, `…/release` | Add or remove a validated hold tag `{tag}` |
+| `POST /api/datasets/{name}/rollback` | `{snapshot, confirm:<exact snapshot name>, destroyNewer?}` |
+| `POST /api/datasets/{name}/clone` | `{snapshot, target}`: a new dataset in the same pool |
+| `POST /api/datasets/{name}/promote` | Promote a clone so it no longer depends on the origin snapshot |
+
+The agent validates every value again and builds argv-only `zfs set`,
+`zfs snapshot`, `zfs hold`/`release`, `zfs clone`, `zfs promote` and
+`zfs rollback` commands; the API never shells out. Every route is admin-only
+and audited. A locked encrypted dataset (FR-ENC-09) is refused with the same
+unlock hint shares and apps use.
+
+Rollback uses the existing VM/Buddy `zfs rollback` path. Without
+`destroyNewer:true` it refuses when a newer snapshot exists and names them;
+with it, a newer snapshot that is schedule-owned, held or cloned is still
+refused and listed, so a rollback can never silently drop a schedule's
+retention point or a holder's recovery point. The VM restore and Buddy
+recovery callers keep the old `-r` behaviour explicitly.
+
 ### Scheduled snapshots and scrubs (FR-STO-10/11)
 
 `Pools → <pool>` owns the maintenance schedules:

@@ -89,6 +89,36 @@ pub struct Dataset {
     pub refquota_bytes: Option<u64>,
 }
 
+/// A dataset snapshot with the metadata the lifecycle UI and the rollback
+/// guard need (FR-STO-18/19).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDetail {
+    /// Short snapshot name (the part after `@`).
+    pub name: String,
+    /// Full `dataset@snap` path.
+    pub path: String,
+    /// Creation time in Unix seconds (`zfs list -p`).
+    pub creation: i64,
+    #[serde(rename = "usedBytes")]
+    pub used_bytes: i64,
+    #[serde(rename = "referencedBytes")]
+    pub referenced_bytes: i64,
+    /// Hold tags on this snapshot, sorted.
+    #[serde(default)]
+    pub holds: Vec<String>,
+    /// The owning storage schedule (`user:naslos:schedule`), empty for a user
+    /// snapshot or one not created by the scheduler.
+    #[serde(default)]
+    pub schedule: String,
+    /// Whether a storage schedule owns the snapshot (FR-STO-10).
+    #[serde(rename = "scheduleOwned")]
+    pub schedule_owned: bool,
+    /// Datasets cloned from this snapshot (`zfs get clones`); a snapshot with
+    /// a clone cannot be destroyed until the clone is promoted or destroyed.
+    #[serde(default)]
+    pub clones: Vec<String>,
+}
+
 /// A prepared Buddy Backup receive dataset (`POST /api/v1/buddy/store`).
 ///
 /// The API maps `relative` (the dataset mountpoint relative to `/var/mnt`)

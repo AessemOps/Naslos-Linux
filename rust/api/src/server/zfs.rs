@@ -387,6 +387,108 @@ pub fn validate_dataset_create_options(options: &HashMap<String, String>) -> Res
     Ok(())
 }
 
+/// The properties a dataset edit may change (FR-STO-17). They sit beside the
+/// create allow-list above and deliberately exclude create-only properties
+/// (encryption, key material, mountpoint, canmount, …).
+pub const DATASET_UPDATE_PROPERTIES: &[&str] = &[
+    "compression",
+    "recordsize",
+    "atime",
+    "quota",
+    "refquota",
+    "reservation",
+    "special_small_blocks",
+    "snapdir",
+];
+
+/// Validate a dataset property edit against the same rules the create path
+/// uses, plus `refquota`, `reservation` and `snapdir`. Unknown keys are
+/// refused, never passed to `zfs set`.
+pub fn validate_dataset_update_options(options: &HashMap<String, String>) -> Result<(), String> {
+    if options.is_empty() {
+        return Err("no dataset properties to set".into());
+    }
+    for (key, raw) in options {
+        if !DATASET_UPDATE_PROPERTIES.contains(&key.as_str()) {
+            return Err(format!(
+                "unsupported dataset property {key:?}: allowed properties are {}",
+                DATASET_UPDATE_PROPERTIES.join(", ")
+            ));
+        }
+        let value = raw.trim();
+        match key.as_str() {
+            "compression" => {
+                if !valid_compression(value) {
+                    return Err(format!("unsupported compression {value:?}"));
+                }
+            }
+            "recordsize" => {
+                if !matches_size(value) {
+                    return Err(format!("invalid recordsize {value:?}"));
+                }
+            }
+            "atime" => {
+                if value != "on" && value != "off" {
+                    return Err("atime must be on or off".into());
+                }
+            }
+            "quota" | "refquota" | "reservation" => {
+                if !value.is_empty() && value != "none" && !matches_size(value) {
+                    return Err(format!(
+                        "invalid {key} {value:?}: use a size such as 500G, or none"
+                    ));
+                }
+            }
+            "special_small_blocks" => validate_special_small_blocks(value)?,
+            "snapdir" => {
+                if value != "hidden" && value != "visible" {
+                    return Err("snapdir must be hidden or visible".into());
+                }
+            }
+            _ => unreachable!("the allow-list was checked above"),
+        }
+    }
+    Ok(())
+}
+
+/// Validate a snapshot hold tag before it becomes an argv element.
+pub fn validate_hold_tag(tag: &str) -> Result<(), String> {
+    if tag.is_empty() {
+        return Err("hold tag is required".into());
+    }
+    if tag.len() > 128 {
+        return Err("hold tag must be 128 characters or fewer".into());
+    }
+    if tag.starts_with('-') {
+        return Err(format!("hold tag {tag:?} must not start with '-'"));
+    }
+    if tag.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "hold tag {tag:?} must not contain whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a clone target: a new dataset in the same pool, strict component
+/// charset (never a path that lets ZFS place it elsewhere).
+pub fn validate_clone_target(source: &str, target: &str) -> Result<(), String> {
+    validate_dataset_path(source)?;
+    validate_dataset_path(target)?;
+    let source_pool = source.split('/').next().unwrap_or_default();
+    let target_pool = target.split('/').next().unwrap_or_default();
+    if source_pool.is_empty() || source_pool != target_pool {
+        return Err(format!(
+            "clone target {target:?} must be in the same pool as {source:?}"
+        ));
+    }
+    let rest = target
+        .strip_prefix(&format!("{source_pool}/"))
+        .unwrap_or_default();
+    validate_dataset_name(rest)?;
+    Ok(())
+}
+
 /// `special_small_blocks` (FR-STO-14): `0`/`none` or a power of two from 512
 /// bytes to 1 MiB. Mirrors the agent so a bad value is refused with a 400
 /// before the agent is called.
@@ -2202,6 +2304,399 @@ pub async fn datasets_get(State(state): State<Arc<AppState>>) -> Response {
     };
     match client.list_datasets().await {
         Ok(datasets) => json(StatusCode::OK, serde_json::to_value(datasets).unwrap()),
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// Validate a dataset path, its pool, existence and lock state before any
+/// lifecycle mutation. Mirrors the share/app locked-dataset preflight
+/// (FR-ENC-09): a locked dataset is refused with an actionable message and a
+/// dataset that cannot be verified is never mutated blind.
+#[allow(clippy::result_large_err)]
+async fn require_mutable_dataset(
+    state: &AppState,
+    client: &crate::agent::Client,
+    name: &str,
+) -> Result<(), Response> {
+    if let Err(e) = validate_dataset_path(name) {
+        return Err(bad_request(&e));
+    }
+    let pool = name.split('/').next().unwrap_or_default();
+    require_pool(state, pool).await?;
+    let datasets = match client.list_datasets().await {
+        Ok(datasets) => datasets,
+        Err(e) => return Err(write_agent_error(&e)),
+    };
+    let Some(dataset) = datasets.iter().find(|dataset| dataset.name == name) else {
+        return Err(json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": format!("dataset {name:?} not found") }),
+        ));
+    };
+    if crate::dataset_encryption::dataset_is_locked(dataset) {
+        return Err(bad_request(&format!(
+            "dataset {name} is encrypted and locked. Unlock it (Encryption → Unlock) before changing it; ZFS cannot change a locked dataset"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+struct UpdateDatasetBody {
+    #[serde(default)]
+    options: HashMap<String, String>,
+}
+
+/// `PUT /api/datasets/{name}` — edit the allow-listed dataset properties
+/// (FR-STO-17). Admin-only, audited as an unsafe request.
+pub async fn datasets_put(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    body: Body,
+) -> Response {
+    let req: UpdateDatasetBody = match read_json(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_dataset_update_options(&req.options) {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    let _guard = lock_dataset(&name).await;
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client.update_dataset_properties(&name, &req.options).await {
+        Ok(()) => {
+            tracing::info!("updated dataset properties for {}", logsafe::field(&name));
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "dataset properties updated", "name": name }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `GET /api/datasets/{name}/snapshots` — snapshots with exact sizes, holds,
+/// clones and schedule ownership (FR-STO-18/19).
+pub async fn datasets_snapshots_get(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client.snapshot_details(&name).await {
+        Ok(details) => json(StatusCode::OK, serde_json::to_value(details).unwrap()),
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CreateSnapshotBody {
+    #[serde(default)]
+    name: String,
+}
+
+/// `POST /api/datasets/{name}/snapshots` — create a manual snapshot
+/// (FR-STO-18).
+pub async fn datasets_snapshots_post(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    body: Body,
+) -> Response {
+    let req: CreateSnapshotBody = match read_json(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_snapshot_name(&req.name) {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    let _guard = lock_dataset(&name).await;
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client.create_snapshot(&name, &req.name).await {
+        Ok(()) => {
+            tracing::info!(
+                "created snapshot {}@{}",
+                logsafe::field(&name),
+                logsafe::field(&req.name)
+            );
+            json(
+                StatusCode::CREATED,
+                serde_json::json!({ "status": "snapshot created", "name": name, "snapshot": req.name }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `DELETE /api/datasets/{name}/snapshots/{snapshot}?confirm=<dataset@snap>` —
+/// destroy one snapshot. A hold or clone is refused by the agent with a clear
+/// reason (FR-STO-20).
+pub async fn datasets_snapshots_delete(
+    State(state): State<Arc<AppState>>,
+    Path((name, snapshot)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(e) = validate_snapshot_name(&snapshot) {
+        return bad_request(&e);
+    }
+    let full = format!("{name}@{snapshot}");
+    if query.get("confirm").map(String::as_str) != Some(full.as_str()) {
+        return bad_request(&format!("destroying a snapshot requires confirm={full}"));
+    }
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    let _guard = lock_dataset(&name).await;
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client.destroy_snapshot(&name, &snapshot).await {
+        Ok(()) => {
+            tracing::info!("destroyed snapshot {}", logsafe::field(&full));
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "snapshot destroyed", "name": name, "snapshot": snapshot }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SnapshotTagBody {
+    #[serde(default)]
+    tag: String,
+}
+
+/// `POST /api/datasets/{name}/snapshots/{snapshot}/hold` — hold a snapshot
+/// (FR-STO-18).
+pub async fn datasets_snapshot_hold_post(
+    State(state): State<Arc<AppState>>,
+    Path((name, snapshot)): Path<(String, String)>,
+    body: Body,
+) -> Response {
+    let req: SnapshotTagBody = match read_json(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_hold_tag(&req.tag) {
+        return bad_request(&e);
+    }
+    if let Err(e) = validate_snapshot_name(&snapshot) {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    let _guard = lock_dataset(&name).await;
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client.hold_snapshot(&name, &snapshot, &req.tag).await {
+        Ok(()) => json(
+            StatusCode::OK,
+            serde_json::json!({ "status": "snapshot held", "name": name, "snapshot": snapshot, "tag": req.tag }),
+        ),
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `POST /api/datasets/{name}/snapshots/{snapshot}/release` — release a hold.
+pub async fn datasets_snapshot_release_post(
+    State(state): State<Arc<AppState>>,
+    Path((name, snapshot)): Path<(String, String)>,
+    body: Body,
+) -> Response {
+    let req: SnapshotTagBody = match read_json(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_hold_tag(&req.tag) {
+        return bad_request(&e);
+    }
+    if let Err(e) = validate_snapshot_name(&snapshot) {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    let _guard = lock_dataset(&name).await;
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client.release_snapshot(&name, &snapshot, &req.tag).await {
+        Ok(()) => json(
+            StatusCode::OK,
+            serde_json::json!({ "status": "snapshot released", "name": name, "snapshot": snapshot, "tag": req.tag }),
+        ),
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct RollbackDatasetBody {
+    #[serde(default)]
+    snapshot: String,
+    #[serde(default)]
+    confirm: String,
+    #[serde(default, rename = "destroyNewer")]
+    destroy_newer: bool,
+}
+
+/// `POST /api/datasets/{name}/rollback` — typed-confirmation rollback
+/// (FR-STO-19). The agent refuses newer schedule-owned/held/cloned snapshots
+/// even when `destroyNewer` is set.
+pub async fn datasets_rollback_post(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    body: Body,
+) -> Response {
+    let req: RollbackDatasetBody = match read_json(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_snapshot_name(&req.snapshot) {
+        return bad_request(&e);
+    }
+    if req.confirm != req.snapshot {
+        return bad_request(&format!(
+            "rolling back requires confirm={} (the exact snapshot name)",
+            req.snapshot
+        ));
+    }
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    let _guard = lock_dataset(&name).await;
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client
+        .rollback_snapshot_checked(&name, &req.snapshot, req.destroy_newer)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "rolled back {} to snapshot {} (destroyNewer={})",
+                logsafe::field(&name),
+                logsafe::field(&req.snapshot),
+                req.destroy_newer
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "rolled back",
+                    "name": name,
+                    "snapshot": req.snapshot,
+                    "destroyNewer": req.destroy_newer
+                }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CloneDatasetBody {
+    #[serde(default)]
+    snapshot: String,
+    #[serde(default)]
+    target: String,
+}
+
+/// `POST /api/datasets/{name}/clone` — clone a snapshot to a new dataset in
+/// the same pool (FR-STO-20).
+pub async fn datasets_clone_post(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    body: Body,
+) -> Response {
+    let req: CloneDatasetBody = match read_json(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_snapshot_name(&req.snapshot) {
+        return bad_request(&e);
+    }
+    if let Err(e) = validate_clone_target(&name, &req.target) {
+        return bad_request(&e);
+    }
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    let (first, second) = if name <= req.target {
+        (&name, &req.target)
+    } else {
+        (&req.target, &name)
+    };
+    let _first = lock_dataset(first).await;
+    let _second = lock_dataset(second).await;
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client
+        .clone_snapshot(&name, &req.snapshot, &req.target)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "cloned {}@{} to {}",
+                logsafe::field(&name),
+                logsafe::field(&req.snapshot),
+                logsafe::field(&req.target)
+            );
+            json(
+                StatusCode::CREATED,
+                serde_json::json!({ "status": "clone created", "name": name, "snapshot": req.snapshot, "target": req.target }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `POST /api/datasets/{name}/promote` — promote a clone dataset
+/// (FR-STO-20).
+pub async fn datasets_promote_post(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    let client = match agent(&state) {
+        Ok(client) => client,
+        Err(resp) => return resp,
+    };
+    let _guard = lock_dataset(&name).await;
+    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    match client.promote_dataset(&name).await {
+        Ok(()) => {
+            tracing::info!("promoted clone dataset {}", logsafe::field(&name));
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "clone promoted", "name": name }),
+            )
+        }
         Err(e) => write_agent_error(&e),
     }
 }
@@ -4646,5 +5141,183 @@ mod tests {
             "different names must not block each other"
         );
         drop(guard);
+    }
+
+    #[test]
+    fn dataset_update_rejects_unknown_and_invalid_properties() {
+        let mut ok = HashMap::new();
+        ok.insert("compression".to_string(), "zstd".to_string());
+        ok.insert("atime".to_string(), "on".to_string());
+        ok.insert("quota".to_string(), "none".to_string());
+        ok.insert("refquota".to_string(), "500G".to_string());
+        ok.insert("reservation".to_string(), "10G".to_string());
+        ok.insert("recordsize".to_string(), "1M".to_string());
+        ok.insert("special_small_blocks".to_string(), "32K".to_string());
+        ok.insert("snapdir".to_string(), "hidden".to_string());
+        validate_dataset_update_options(&ok).expect("the allow-list is accepted");
+
+        for (key, value) in [
+            ("mountpoint", "/"),
+            ("encryption", "aes-256-gcm"),
+            ("recordsize", "huge"),
+            ("atime", "yes"),
+            ("snapdir", "sometimes"),
+            ("refquota", "lots"),
+        ] {
+            let bad = HashMap::from([(key.to_string(), value.to_string())]);
+            assert!(
+                validate_dataset_update_options(&bad).is_err(),
+                "{key}={value} must be refused"
+            );
+        }
+        assert!(validate_dataset_update_options(&HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn clone_target_must_be_a_new_name_in_the_same_pool() {
+        validate_clone_target("tank/data", "tank/data-clone").expect("same pool target");
+        validate_clone_target("tank/data", "tank/nested/data-clone").expect("nested target");
+        for target in [
+            "other/data-clone",
+            "/tank/escape",
+            "tank/../escape",
+            "tank/.system",
+            "tank/data@snap",
+            "tank/",
+        ] {
+            assert!(
+                validate_clone_target("tank/data", target).is_err(),
+                "{target} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn hold_tags_cannot_look_like_options() {
+        for ok in ["keep", "naslos-hold_1", "a.b:c+d"] {
+            validate_hold_tag(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in ["", "-force", "has space", "line\nbreak"] {
+            assert!(validate_hold_tag(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    /// A fake agent for the dataset preflight: one pool and the supplied
+    /// dataset listing.
+    async fn lifecycle_agent(datasets: serde_json::Value) -> String {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/pools",
+                get(|| async {
+                    axum::Json(serde_json::json!([{
+                        "name": "tank",
+                        "size": "1T",
+                        "alloc": "0",
+                        "free": "1T",
+                        "health": "ONLINE"
+                    }]))
+                }),
+            )
+            .route(
+                "/api/v1/datasets",
+                get(move || {
+                    let datasets = datasets.clone();
+                    async move { axum::Json(datasets) }
+                }),
+            )
+            .route(
+                "/api/v1/datasets/{*rest}",
+                axum::routing::put(|| async {
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({ "status": "ok" })),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn dataset_mutations_refuse_a_locked_encrypted_dataset() {
+        let url = lifecycle_agent(serde_json::json!([
+            {
+                "name": "tank/enc",
+                "mountpoint": "/var/mnt/tank/enc",
+                "encryption": "aes-256-gcm",
+                "keystatus": "unavailable",
+                "encryptionRoot": "tank/enc"
+            }
+        ]))
+        .await;
+        let mut state = AppState::for_test("test-secret");
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&url, "", "").expect("client"),
+        ));
+        let client = state.agent.clone().unwrap();
+        let state = Arc::new(state);
+
+        let response = require_mutable_dataset(&state, &client, "tank/enc")
+            .await
+            .expect_err("locked datasets are refused");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("locked"), "{body}");
+        assert!(body.contains("Unlock"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn dataset_property_mutations_are_audited() {
+        use crate::auth::UserInfo;
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::middleware;
+        use axum::routing::put;
+        use tower::ServiceExt;
+
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = axum::Router::new()
+            .route("/api/datasets/{name}", put(datasets_put))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::audit::middleware,
+            ))
+            .with_state(state.clone());
+
+        let mut request = Request::builder()
+            .method(axum::http::Method::PUT)
+            .uri("/api/datasets/tank%2Fdata")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"options":{"mountpoint":"/"}}"#))
+            .unwrap();
+        request.extensions_mut().insert(Arc::new(UserInfo {
+            username: "boss".to_string(),
+            groups: vec!["naslos_admins".to_string()],
+            email: String::new(),
+            display_name: String::new(),
+        }));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let records = state
+            .audit
+            .query(&crate::audit::AuditQuery::default())
+            .expect("audit query")
+            .records;
+        assert_eq!(records.len(), 2, "begin + end: {records:?}");
+        assert_eq!(records[0]["action"]["phase"], "begin");
+        assert_eq!(records[0]["action"]["name"], "datasets.update");
+        assert_eq!(records[0]["action"]["target"], "tank%2Fdata");
+        assert_eq!(records[1]["action"]["phase"], "end");
+        assert_eq!(records[1]["outcome"]["httpStatus"], 400);
     }
 }

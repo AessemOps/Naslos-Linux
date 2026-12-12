@@ -206,6 +206,7 @@ impl Server {
                 "/api/v1/datasets/{*rest}",
                 get(handlers::datasets_get)
                     .post(handlers::datasets_post)
+                    .put(handlers::dataset_properties_put)
                     .delete(handlers::datasets_delete),
             )
             .route(
@@ -225,6 +226,22 @@ impl Server {
             .route(
                 "/api/v1/snapshot-properties/{*dataset}",
                 get(handlers::snapshot_properties_get).put(handlers::snapshot_properties_put),
+            )
+            .route(
+                "/api/v1/snapshot-details/{*dataset}",
+                get(handlers::snapshot_details_get),
+            )
+            .route(
+                "/api/v1/snapshot-holds",
+                post(handlers::snapshot_hold_post).delete(handlers::snapshot_release_delete),
+            )
+            .route(
+                "/api/v1/snapshot-clone",
+                post(handlers::snapshot_clone_post),
+            )
+            .route(
+                "/api/v1/dataset-promote",
+                post(handlers::dataset_promote_post),
             )
             // Per-user / per-group quotas, addressed by numeric POSIX id
             // (FR-QUO). Names are resolved by the API; the agent has no NSS.

@@ -272,6 +272,34 @@ fn owner_routes() -> Router<Arc<AppState>> {
                 .put(quotas::quotas_put)
                 .delete(quotas::quotas_delete),
         )
+        // Dataset lifecycle (FR-STO-17…20). A dataset name contains `/`, so
+        // clients URL-encode it into the single `{name}` segment (`%2F`).
+        .route("/api/datasets/{name}", put(zfs::datasets_put))
+        .route(
+            "/api/datasets/{name}/snapshots",
+            get(zfs::datasets_snapshots_get).post(zfs::datasets_snapshots_post),
+        )
+        .route(
+            "/api/datasets/{name}/snapshots/{snapshot}",
+            axum::routing::delete(zfs::datasets_snapshots_delete),
+        )
+        .route(
+            "/api/datasets/{name}/snapshots/{snapshot}/hold",
+            post(zfs::datasets_snapshot_hold_post),
+        )
+        .route(
+            "/api/datasets/{name}/snapshots/{snapshot}/release",
+            post(zfs::datasets_snapshot_release_post),
+        )
+        .route(
+            "/api/datasets/{name}/rollback",
+            post(zfs::datasets_rollback_post),
+        )
+        .route("/api/datasets/{name}/clone", post(zfs::datasets_clone_post))
+        .route(
+            "/api/datasets/{name}/promote",
+            post(zfs::datasets_promote_post),
+        )
         .route(
             "/api/zvols",
             get(zfs::zvols_get)
@@ -836,6 +864,42 @@ mod tests {
             (
                 axum::http::Method::DELETE,
                 "/api/datasets/quotas?dataset=tank%2Fdata&kind=user&name=mcp-probe".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/datasets/tank%2Fdata".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/datasets/tank%2Fdata/snapshots".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/datasets/tank%2Fdata/snapshots".to_string(),
+            ),
+            (
+                axum::http::Method::DELETE,
+                "/api/datasets/tank%2Fdata/snapshots/mcp-probe".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/datasets/tank%2Fdata/snapshots/mcp-probe/hold".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/datasets/tank%2Fdata/snapshots/mcp-probe/release".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/datasets/tank%2Fdata/rollback".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/datasets/tank%2Fdata/clone".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/datasets/tank%2Fdata/promote".to_string(),
             ),
             (axum::http::Method::PUT, "/api/account/password".to_string()),
             (

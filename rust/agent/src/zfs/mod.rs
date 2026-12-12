@@ -27,7 +27,7 @@ pub use smart::{
 };
 pub use types::{
     BuddyStore, Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice,
-    PoolExpand, PoolHealth, PoolIOStats, PoolScan, SendStreamOptions, SnapshotInfo,
+    PoolExpand, PoolHealth, PoolIOStats, PoolScan, SendStreamOptions, SnapshotDetail, SnapshotInfo,
     SnapshotSchedule, ZfsDiskHealth, Zvol,
 };
 pub use validation::{ZfsError, ZfsResult};
