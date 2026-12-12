@@ -4108,6 +4108,38 @@ async fn require_rollback_writers(
         Err(e) => return Err(write_agent_error(&e)),
     };
     let mountpoints = subtree_mountpoints(&datasets, name);
+
+    // A registry dataset attached to an app has a mounted pod that is a live
+    // writer (FR-STO-19). Like an enabled share, this is an acknowledgement,
+    // not a hard block, so ransomware recovery remains possible.
+    let registry = &state.datasets_registry;
+    if !registry.loaded() {
+        return Err(json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "the dataset registry is not loaded; refusing a rollback without proving no app has the dataset mounted" }),
+        ));
+    }
+    for dataset in registry.list() {
+        if dataset.attached_to.is_empty() {
+            continue;
+        }
+        if mountpoints
+            .iter()
+            .any(|mp| paths_overlap(mp, dataset.host_path.trim_end_matches('/')))
+        {
+            if acknowledge {
+                break;
+            }
+            return Err(json(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": format!(
+                    "dataset {name} is attached to app(s) {}; stop the app or retry with acknowledgeWriters:true to roll back anyway",
+                    dataset.attached_to.join(", ")
+                )}),
+            ));
+        }
+    }
+
     let shares = state.shares.lock().unwrap();
     if !shares.loaded() {
         return Err(json(
@@ -5952,6 +5984,51 @@ mod tests {
         )
         .await;
         assert_eq!(deleted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rollback_requires_acknowledgement_for_an_attached_app() {
+        let (url, _calls) = lifecycle_agent(
+            serde_json::json!([plain_ds("tank/data")]),
+            serde_json::json!([]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+        state
+            .datasets_registry
+            .add(crate::datasets::ManagedDataset {
+                name: "media".to_string(),
+                host_path: "/var/mnt/tank/data".to_string(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            })
+            .expect("registry entry");
+        state
+            .datasets_registry
+            .attach("media", "sonarr")
+            .expect("attach app");
+
+        let refused = datasets_rollback_post(
+            State(state.clone()),
+            Path("tank/data".to_string()),
+            rollback_body("s1", false),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("sonarr"));
+
+        let accepted = datasets_rollback_post(
+            State(state),
+            Path("tank/data".to_string()),
+            rollback_body("s1", true),
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::OK);
     }
 
     #[tokio::test]
