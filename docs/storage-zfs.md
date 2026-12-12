@@ -316,10 +316,12 @@ Rollback uses the existing VM/Buddy `zfs rollback` path. Without
 with it, a newer snapshot that is schedule-owned, held or cloned is still
 refused and listed, so a rollback can never silently drop a schedule's
 retention point or a holder's recovery point. The VM restore and Buddy
-recovery callers keep the old `-r` behaviour explicitly. A rollback and a
-snapshot destroy reuse the destroy/VM consumer guard: a running VM, a served
-share, an attached app, or a running replication/cloud job is refused rather
-than rolled back underneath its writer.
+recovery callers keep the old `-r` behaviour explicitly. A rollback refuses
+only live writers: a running VM (or an unverifiable supervisor) points at the
+VM snapshot-restore route, a running replication/cloud job is always refused,
+and an enabled serving share needs explicit `acknowledgeWriters:true` (disabled
+or locked shares are not writers). Snapshot destruction does not use this
+guard, because removing a recovery point cannot corrupt live data.
 
 **Protection coverage is the schedule property, holds and the ZFS `clones`
 property only.** Replication snapshots (`naslos-rep-…`) and Buddy send/restore
@@ -349,9 +351,11 @@ clone with an actionable message; see
   schedules is migrated on load: the first in id order stays enabled and the
   rest are disabled with an explanatory `lastError`. Every run creates
   `naslos-YYYY-MM-DD_HH-MM-SS` (UTC, the `vfs_shadow_copy2` format) and records
-  the owning schedule in each snapshot's `user:naslos:schedule` property; if
-  that property write fails, the run removes the snapshots it just created
-  instead of leaking an untagged name. Retention deletes only snapshots whose
+  the owning schedule in each snapshot's `user:naslos:schedule` property in the
+  same `zfs snapshot -o` call, so there is no untagged window. An older agent
+  that ignores the field is verified and falls back to the property write, and
+  the run fails if ownership cannot be proven. Retention deletes only snapshots
+  whose
   property matches that schedule's id, keeping the newest N per dataset.
   User-created snapshots are never touched. For one release after 0.6.0,
   property-less legacy `naslos-auto-<schedule>-…` names are still recognised as

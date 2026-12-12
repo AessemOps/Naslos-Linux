@@ -280,12 +280,13 @@ Requirement IDs are stable: never renumber, only deprecate.
   collides nor blocks their updates. Every run MUST
   create the snapshot through the agent with the shadow-copy-compatible UTC
   name `naslos-%Y-%m-%d_%H-%M-%S` and MUST record the owning schedule in the
-  snapshot's `user:naslos:schedule=<id>` user property (every descendant
-  snapshot of a recursive run). If recording that property fails after the
-  snapshot was created, the run MUST remove the snapshot(s) it just created
-  (all matching descendant snapshots for a recursive run) and record `failed`
-  with the cleanup outcome, so an untagged shadow-copy name cannot accumulate.
-  Retention MUST delete only snapshots whose
+  snapshot's `user:naslos:schedule=<id>` user property **atomically in the same
+  `zfs snapshot -o user:naslos:schedule=<id>` call** (every descendant
+  snapshot of a recursive run). There is never a created-but-untagged window;
+  if the atomic create fails, the run records `failed` and creates nothing. A
+  rolling upgrade against an older agent verifies the property after create and
+  falls back to the property write, failing the run if ownership still cannot
+  be proven. Retention MUST delete only snapshots whose
   property equals that schedule's id, keeping the newest N per dataset; a
   user-created snapshot (no property) or another schedule's snapshot MUST NEVER
   be removed. For one release after the 0.6.0 rename, retention MUST also treat
@@ -306,7 +307,10 @@ Requirement IDs are stable: never renumber, only deprecate.
   `loading_disables_preexisting_overlapping_schedules`,
   `legacy_060_prefix_matches_the_captured_release_fixture`,
   `a_corrupt_store_is_preserved_and_refuses_mutations`,
-  `a_transient_failure_retries_then_records_a_failure_after_the_window`)*
+  `a_transient_failure_retries_then_records_a_failure_after_the_window`,
+  `snapshot_schedule_tags_atomically_and_records_a_create_failure`,
+  `snapshot_schedule_falls_back_when_an_old_agent_ignores_the_field`,
+  `scheduled_snapshot_tags_atomically_in_one_command`)*
 - **FR-STO-11** — Each pool MUST support an optional scrub schedule (kind
   `scrub`, daily or weekly only) and a manual "scrub now"
   (`POST /api/volumes/zfs/{pool}/scrub`). The manual route MUST answer `409`
@@ -583,6 +587,7 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs::dataset::tests::snapshot_order_uses_createtxg_when_creation_ties`,
   `server::zfs::tests::hold_tags_cannot_look_like_options`,
   `server::zfs::tests::snapshot_destroy_and_rollback_require_the_typed_confirmation`,
+  `server::zfs::tests::rollback_requires_acknowledgement_for_an_enabled_share`,
   `server::zfs::tests::locked_dataset_snapshots_are_listable`,
   `rbac::tests::dataset_lifecycle_routes_are_admin_only`)*
 - **FR-STO-19** — A dataset rollback MUST require typed confirmation equal to
@@ -596,9 +601,15 @@ Requirement IDs are stable: never renumber, only deprecate.
   removed. The legacy VM/Buddy callers explicitly request the old
   `zfs rollback -r` behaviour and remain subject to the protection refusal.
   The route MUST be admin-only and audited, MUST NOT acquire the per-dataset
-  lock twice (the client owns it and the handler does not), and MUST reuse the
-  destroy/VM consumer guard (running VM, app, share, replication/cloud job).
-  Protected snapshots are those carrying `user:naslos:schedule`, a hold or a
+  lock twice (the client owns it and the handler does not), and MUST refuse
+  only **live writers**: a running VM (or an unverifiable supervisor) is `409`
+  pointing at the VM snapshot-restore route; a running replication or cloud job
+  is `409`; an enabled, unlocked share serving the dataset is `409` unless the
+  request carries `acknowledgeWriters:true`, so a ransomware recovery remains
+  possible without reconfiguring shares. Disabled/locked shares and apps are
+  not writers for rollback. Snapshot destruction carries no live-writer risk
+  and MUST NOT use this guard. Protected snapshots are those carrying
+  `user:naslos:schedule`, a hold or a
   ZFS clone; replication/Buddy snapshots are not part of that predicate and
   the limitation is documented in `docs/storage-zfs.md`. *(tests:
   `zfs::dataset::tests::rollback_refuses_newer_snapshots_without_destroy_newer`,
@@ -606,6 +617,9 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs::dataset::tests::rollback_with_destroy_newer_runs_dash_r`,
   `zfs::dataset::tests::scheduled_snapshot_tags_atomically_in_one_command`,
   `server::zfs::tests::rollback_handler_completes_without_deadlock`,
+  `server::zfs::tests::rollback_requires_acknowledgement_for_an_enabled_share`,
+  `server::zfs::tests::rollback_refuses_a_running_replication_job`,
+  `server::zfs::tests::rollback_refuses_a_vm_dataset_without_a_supervisor`,
   `server::zfs::tests::snapshot_destroy_and_rollback_require_the_typed_confirmation`,
   `rbac::tests::dataset_lifecycle_routes_are_admin_only`)*
 - **FR-STO-20** — A snapshot MUST be cloneable to a new dataset in the **same
@@ -624,7 +638,9 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs::dataset::tests::clone_and_promote_validate_and_build_argv`,
   `server::zfs::tests::clone_target_must_be_a_new_name_in_the_same_pool`,
   `server::zfs::tests::clone_refuses_the_source_name_and_an_existing_target`,
+  `server::zfs::tests::clone_target_check_includes_zvols`,
   `server::zfs::tests::promote_refuses_a_non_clone_and_an_encrypted_clone`,
+  `zfs::dataset::tests::promote_refuses_a_non_clone_and_an_encrypted_clone`,
   `zfs::dataset::tests::destroy_snapshot_refuses_holds_and_clones`,
   `rbac::tests::dataset_lifecycle_routes_are_admin_only`)*
 
@@ -3959,7 +3975,8 @@ operator and read-only users receive `403` on owner routes.
 | `/api/v1/pools/{name}` | GET, DELETE | Status/iostat / destroy |
 | `/api/v1/pools/{pool}/scrub` | POST | Start `zpool scrub <validated pool>` (FR-STO-11) |
 | `/api/v1/disks/health` | GET | Per-disk SMART + ZFS health (FR-DHK) |
-| `/api/v1/datasets/{dataset}` | GET, POST, PUT | List / create datasets / set the allow-listed editable properties (`{options}`, FR-STO-17) |
+| `/api/v1/datasets/{pool}` | GET, POST | List / create datasets |
+| `/api/v1/datasets/{dataset}` | PUT | Set the allow-listed editable properties (`{options}`, FR-STO-17) |
 | `/api/v1/snapshots/{pool}` | GET, POST, DELETE | List (add `?paths=true` for full `dataset@snap` paths) / create (optional `recursive`) / destroy one snapshot (`?name=`) (FR-STO-10). A destroy is refused while the snapshot has a hold or clone (FR-STO-18/20) |
 | `/api/v1/snapshot-details/{dataset}` | GET | Snapshots with exact `used`/`refer` bytes, holds, clones and `user:naslos:schedule` ownership (FR-STO-18/19) |
 | `/api/v1/snapshot-holds` | POST, DELETE | Hold (`{dataset,name,tag}`) / release (`?dataset=&name=&tag=`) a snapshot; the tag is validated and argv-only (FR-STO-18) |
