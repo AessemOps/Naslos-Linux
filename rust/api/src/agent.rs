@@ -2121,17 +2121,24 @@ impl Client {
         // when a successful read proves a snapshot has no schedule property
         // (FR-STO-10/19): a transient read error must never delete a valid
         // recovery point.
+        let exact_path = format!("{dataset}@{name}");
         let snapshot_name = name.to_string();
+        // A non-recursive run owns exactly `dataset@name`. A recursive run owns
+        // every descendant with this snapshot name. Never match a sibling's
+        // snapshot that happens to share the same second-derived name.
+        let in_run = |path: &str| {
+            if recursive {
+                path.rsplit_once('@')
+                    .map(|(_, snap)| snap == snapshot_name.as_str())
+                    .unwrap_or(false)
+            } else {
+                path == exact_path
+            }
+        };
         let created = |entries: &[SnapshotSchedule]| {
             entries
                 .iter()
-                .filter(|entry| {
-                    entry
-                        .path
-                        .rsplit_once('@')
-                        .map(|(_, snap)| snap == snapshot_name.as_str())
-                        .unwrap_or(false)
-                })
+                .filter(|entry| in_run(&entry.path))
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -2159,7 +2166,9 @@ impl Client {
             .set_snapshot_schedule(dataset, name, schedule, recursive)
             .await
         {
-            let cleanup = self.cleanup_proven_untagged(dataset, name, schedule).await;
+            let cleanup = self
+                .cleanup_proven_untagged(dataset, name, schedule, recursive)
+                .await;
             return Err(AgentError {
                 status: 409,
                 message: format!(
@@ -2180,7 +2189,9 @@ impl Client {
         };
         let owned = created(&entries);
         if owned.is_empty() {
-            let cleanup = self.cleanup_proven_untagged(dataset, name, schedule).await;
+            let cleanup = self
+                .cleanup_proven_untagged(dataset, name, schedule, recursive)
+                .await;
             return Err(AgentError {
                 status: 409,
                 message: format!(
@@ -2191,7 +2202,9 @@ impl Client {
         if owned.iter().all(|entry| entry.schedule == schedule) {
             return Ok(());
         }
-        let cleanup = self.cleanup_proven_untagged(dataset, name, schedule).await;
+        let cleanup = self
+            .cleanup_proven_untagged(dataset, name, schedule, recursive)
+            .await;
         Err(AgentError {
             status: 409,
             message: format!(
@@ -2204,22 +2217,35 @@ impl Client {
     /// metadata read proves have no owner (`user:naslos:schedule` absent).
     /// Only paths whose snapshot name matches this run are touched; a failed
     /// read deletes nothing. Returns a human-readable cleanup outcome.
-    async fn cleanup_proven_untagged(&self, dataset: &str, name: &str, schedule: &str) -> String {
+    async fn cleanup_proven_untagged(
+        &self,
+        dataset: &str,
+        name: &str,
+        schedule: &str,
+        recursive: bool,
+    ) -> String {
         let entries = match self.snapshot_schedules(dataset).await {
             Ok(entries) => entries,
             Err(e) => {
                 return format!("ownership could not be re-read ({e}), so no snapshot was removed");
             }
         };
+        let exact_path = format!("{dataset}@{name}");
         let untagged: Vec<String> = entries
             .iter()
             .filter(|entry| {
-                entry.schedule.is_empty()
-                    && entry
+                if !entry.schedule.is_empty() {
+                    return false;
+                }
+                if recursive {
+                    entry
                         .path
                         .rsplit_once('@')
                         .map(|(_, snap)| snap == name)
                         .unwrap_or(false)
+                } else {
+                    entry.path == exact_path
+                }
             })
             .map(|entry| entry.path.clone())
             .collect();

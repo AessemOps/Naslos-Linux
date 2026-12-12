@@ -1262,6 +1262,118 @@ async fn recursive_schedule_removes_every_proven_untagged_descendant_once() {
     assert_eq!(saved.last_result, "failed");
 }
 
+#[tokio::test]
+async fn non_recursive_parent_and_child_schedules_do_not_claim_each_others_snapshot() {
+    let names = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let names_post = names.clone();
+    let names_get = names.clone();
+    let deleted_delete = deleted.clone();
+
+    let app =
+        Router::new()
+            .route(
+                "/api/v1/snapshots/{*dataset}",
+                post(
+                    move |Path(dataset): Path<String>, Json(body): Json<Value>| {
+                        let name = body
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        names_post.lock().unwrap().insert(dataset, name);
+                        async move { Json(json!({ "status": "snapshot created" })) }
+                    },
+                )
+                .delete(
+                    move |Path(dataset): Path<String>,
+                          Query(query): Query<HashMap<String, String>>| async move {
+                        let name = query.get("name").cloned().unwrap_or_default();
+                        deleted_delete
+                            .lock()
+                            .unwrap()
+                            .push(format!("{dataset}@{name}"));
+                        Json(json!({ "status": "snapshot destroyed" }))
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/snapshot-properties/{*dataset}",
+                get(move |Path(dataset): Path<String>| {
+                    let names = names_get.lock().unwrap().clone();
+                    async move {
+                        if dataset == "tank/data" {
+                            // Both schedules name their snapshot from the same
+                            // second, so the child path looks like a descendant of
+                            // this run. Only an exact non-recursive match may
+                            // claim `tank/data@name`.
+                            let name = names
+                                .get("tank/data")
+                                .cloned()
+                                .unwrap_or_else(|| "naslos-collision".to_string());
+                            Json(json!([
+                                { "path": format!("tank/data@{name}"), "schedule": "parent" },
+                                { "path": format!("tank/data/child@{name}"), "schedule": "child" }
+                            ]))
+                        } else {
+                            let name = names
+                                .get("tank/data/child")
+                                .cloned()
+                                .unwrap_or_else(|| "naslos-collision".to_string());
+                            Json(json!([
+                                { "path": format!("tank/data/child@{name}"), "schedule": "child" }
+                            ]))
+                        }
+                    }
+                })
+                .put(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "unexpected property write" })),
+                    )
+                }),
+            );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = state_with_agent(&format!("http://{addr}"));
+    let now = chrono::Utc::now();
+    for (id, target) in [("parent", "tank/data"), ("child", "tank/data/child")] {
+        state
+            .storage_schedules
+            .put(StorageSchedule {
+                id: id.to_string(),
+                kind: ScheduleKind::Snapshot,
+                target: target.to_string(),
+                cadence: Cadence::Daily,
+                run_at: "02:30".to_string(),
+                recursive: false,
+                enabled: true,
+                next_run: Some(now - chrono::Duration::seconds(1)),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    run_due_schedules(&state, now).await;
+
+    assert!(
+        deleted.lock().unwrap().is_empty(),
+        "a healthy sibling snapshot must never be removed"
+    );
+    assert_eq!(
+        state.storage_schedules.get("parent").unwrap().last_result,
+        "ok"
+    );
+    assert_eq!(
+        state.storage_schedules.get("child").unwrap().last_result,
+        "ok"
+    );
+}
+
 // ---- zvols ---------------------------------------------------------------
 
 async fn record_zvol_request(

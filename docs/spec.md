@@ -318,7 +318,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   `scheduled_snapshot_tags_atomically_in_one_command`,
   `snapshot_schedule_removes_a_proven_untagged_snapshot`,
   `snapshot_schedule_never_deletes_when_the_ownership_read_fails`,
-  `recursive_schedule_removes_every_proven_untagged_descendant_once`)*
+  `recursive_schedule_removes_every_proven_untagged_descendant_once`,
+  `non_recursive_parent_and_child_schedules_do_not_claim_each_others_snapshot`)*
 - **FR-STO-11** — Each pool MUST support an optional scrub schedule (kind
   `scrub`, daily or weekly only) and a manual "scrub now"
   (`POST /api/volumes/zfs/{pool}/scrub`). The manual route MUST answer `409`
