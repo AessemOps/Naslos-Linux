@@ -1175,9 +1175,9 @@ impl ZfsClient {
                     "-t",
                     "snapshot",
                     "-o",
-                    "name,creation,used,refer,clones,user:naslos:schedule",
+                    "name,creation,createtxg,used,refer,clones,user:naslos:schedule",
                     "-s",
-                    "createtxg",
+                    "creation",
                     dataset,
                 ]),
             )
@@ -1187,13 +1187,15 @@ impl ZfsClient {
             Err(e) => return Err(ZfsError::Other(format!("listing snapshots: {}", e.message))),
         };
 
-        let mut details: Vec<SnapshotDetail> = out
+        // `creation` is second-granular; `createtxg` is the exact transaction
+        // order, so sort by it in Rust after a stable `zfs list` read.
+        let mut rows: Vec<(i64, SnapshotDetail)> = out
             .lines()
             .map(str::trim_end)
             .filter(|line| !line.is_empty())
             .filter_map(|line| {
                 let fields: Vec<&str> = line.split('\t').collect();
-                if fields.len() < 6 {
+                if fields.len() < 7 {
                     return None;
                 }
                 let path = fields[0].to_string();
@@ -1201,28 +1203,34 @@ impl ZfsClient {
                     .split_once('@')
                     .map(|(_, snap)| snap.to_string())
                     .unwrap_or_else(|| path.clone());
-                let schedule = fields[5].trim();
+                let schedule = fields[6].trim();
                 let schedule = if schedule == "-" { "" } else { schedule };
-                let clones: Vec<String> = fields[4]
+                let clones: Vec<String> = fields[5]
                     .trim()
                     .split(',')
                     .map(str::trim)
                     .filter(|value| !value.is_empty() && *value != "-" && *value != "none")
                     .map(str::to_string)
                     .collect();
-                Some(SnapshotDetail {
-                    name,
-                    path,
-                    creation: fields[1].trim().parse().unwrap_or(0),
-                    used_bytes: fields[2].trim().parse().unwrap_or(0),
-                    referenced_bytes: fields[3].trim().parse().unwrap_or(0),
-                    holds: Vec::new(),
-                    schedule: schedule.to_string(),
-                    schedule_owned: !schedule.is_empty(),
-                    clones,
-                })
+                let createtxg = fields[2].trim().parse().unwrap_or(0);
+                Some((
+                    createtxg,
+                    SnapshotDetail {
+                        name,
+                        path,
+                        creation: fields[1].trim().parse().unwrap_or(0),
+                        used_bytes: fields[3].trim().parse().unwrap_or(0),
+                        referenced_bytes: fields[4].trim().parse().unwrap_or(0),
+                        holds: Vec::new(),
+                        schedule: schedule.to_string(),
+                        schedule_owned: !schedule.is_empty(),
+                        clones,
+                    },
+                ))
             })
             .collect();
+        rows.sort_by_key(|(txg, _)| *txg);
+        let mut details: Vec<SnapshotDetail> = rows.into_iter().map(|(_, detail)| detail).collect();
 
         if details.is_empty() {
             return Ok(details);
@@ -1774,8 +1782,8 @@ mod tests {
 
     fn snapshot_rows() -> String {
         snapshot_listing(&[
-            "tank/data@s1\t100\t1K\t512\t-\t-",
-            "tank/data@s2\t200\t2K\t1K\t-\t-",
+            "tank/data@s1\t100\t1\t1K\t512\t-\t-",
+            "tank/data@s2\t200\t2\t2K\t1K\t-\t-",
         ])
     }
 
@@ -1800,8 +1808,8 @@ mod tests {
     #[tokio::test]
     async fn rollback_refuses_schedule_owned_held_or_cloned_newer_snapshots() {
         let rows = snapshot_listing(&[
-            "tank/data@s1\t100\t1K\t512\t-\t-",
-            "tank/data@s2\t200\t2K\t1K\t-\tschedule-1",
+            "tank/data@s1\t100\t1\t1K\t512\t-\t-",
+            "tank/data@s2\t200\t2\t2K\t1K\t-\tschedule-1",
         ]);
         let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
             ("list", Ok(rows)),
@@ -1816,8 +1824,8 @@ mod tests {
         assert!(err.to_string().contains("tank/data@s2"), "{err}");
 
         let rows = snapshot_listing(&[
-            "tank/data@s1\t100\t1K\t512\t-\t-",
-            "tank/data@s2\t200\t2K\t1K\t-\t-",
+            "tank/data@s1\t100\t1\t1K\t512\t-\t-",
+            "tank/data@s2\t200\t2\t2K\t1K\t-\t-",
         ]);
         let holds = "TAG                  TIMESTAMP           NAME\nrelease-hold         2026-12-12 12:00    tank/data@s2\n";
         let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
@@ -1944,8 +1952,8 @@ mod tests {
     #[tokio::test]
     async fn snapshot_details_read_sizes_holds_schedule_and_clones() {
         let rows = snapshot_listing(&[
-            "tank/data@s1\t100\t1024\t512\t-\t-",
-            "tank/data@s2\t200\t2048\t1024\ttank/data-clone\tschedule-1",
+            "tank/data@s1\t100\t1\t1024\t512\t-\t-",
+            "tank/data@s2\t200\t2\t2048\t1024\ttank/data-clone\tschedule-1",
         ]);
         let holds =
             "TAG      TIMESTAMP            NAME\nauto     2026-12-12 12:00    tank/data@s2\n";

@@ -422,7 +422,7 @@ async fn rollback_route_matches_multi_segment_dataset_paths() {
     // The rollback preflight lists the snapshot (and its holds) before the
     // rollback command; the last response is the rollback itself.
     let runner = Arc::new(FakeRunner::new(&[
-        "Data/vms/e2e-vmd-drill@drill-snap\t100\t1024\t1024\t-\t-",
+        "Data/vms/e2e-vmd-drill@drill-snap\t100\t1\t1024\t1024\t-\t-",
         "",
         "",
     ]));
