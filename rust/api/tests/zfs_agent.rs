@@ -995,6 +995,84 @@ async fn snapshot_schedule_falls_back_when_an_old_agent_ignores_the_field() {
     );
 }
 
+#[tokio::test]
+async fn snapshot_schedule_removes_the_untagged_snapshot_when_ownership_is_unprovable() {
+    let created = Arc::new(std::sync::Mutex::new(Value::Null));
+    let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let created_post = created.clone();
+    let deleted_delete = deleted.clone();
+
+    let app =
+        Router::new()
+            .route(
+                "/api/v1/snapshots/{*dataset}",
+                post(move |Json(body): Json<Value>| {
+                    *created_post.lock().unwrap() = body;
+                    async move { Json(json!({ "status": "snapshot created" })) }
+                })
+                .delete(
+                    move |Path(dataset): Path<String>,
+                          Query(query): Query<HashMap<String, String>>| async move {
+                        let name = query.get("name").cloned().unwrap_or_default();
+                        deleted_delete
+                            .lock()
+                            .unwrap()
+                            .push(format!("{dataset}@{name}"));
+                        Json(json!({ "status": "snapshot destroyed" }))
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/snapshot-properties/{*dataset}",
+                get(|| async { Json(json!([])) }).put(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "property write failed" })),
+                    )
+                }),
+            );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = state_with_agent(&format!("http://{addr}"));
+    let now = chrono::Utc::now();
+    state
+        .storage_schedules
+        .put(StorageSchedule {
+            id: "snaptest".to_string(),
+            kind: ScheduleKind::Snapshot,
+            target: "tank/data".to_string(),
+            cadence: Cadence::Daily,
+            run_at: "02:30".to_string(),
+            recursive: false,
+            enabled: true,
+            next_run: Some(now - chrono::Duration::seconds(1)),
+            ..Default::default()
+        })
+        .unwrap();
+
+    run_due_schedules(&state, now).await;
+
+    let name = created
+        .lock()
+        .unwrap()
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        deleted.lock().unwrap().clone(),
+        vec![format!("tank/data@{name}")],
+        "the untagged snapshot is removed once"
+    );
+    let saved = state.storage_schedules.get("snaptest").unwrap();
+    assert_eq!(saved.last_result, "failed");
+    assert!(saved.last_error.contains("untagged snapshot was removed"));
+}
+
 // ---- zvols ---------------------------------------------------------------
 
 async fn record_zvol_request(

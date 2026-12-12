@@ -2119,30 +2119,62 @@ impl Client {
         // untagged snapshot (serde default). Verify the ownership property and
         // fall back to the old two-step write instead of leaking a snapshot.
         let snapshot_path = format!("{dataset}@{name}");
-        if self
-            .snapshot_schedules(dataset)
-            .await?
-            .iter()
-            .any(|entry| entry.path == snapshot_path && entry.schedule == schedule)
-        {
-            return Ok(());
+        let recorded = || async {
+            self.snapshot_schedules(dataset).await.map(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.path == snapshot_path && entry.schedule == schedule)
+            })
+        };
+        match recorded().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                return Err(self
+                    .ownership_failed(dataset, name, schedule, e.to_string())
+                    .await);
+            }
         }
-        self.set_snapshot_schedule(dataset, name, schedule, recursive)
-            .await?;
-        if self
-            .snapshot_schedules(dataset)
-            .await?
-            .iter()
-            .any(|entry| entry.path == snapshot_path && entry.schedule == schedule)
+        if let Err(e) = self
+            .set_snapshot_schedule(dataset, name, schedule, recursive)
+            .await
         {
-            return Ok(());
+            return Err(self
+                .ownership_failed(dataset, name, schedule, e.to_string())
+                .await);
         }
-        Err(AgentError {
-            status: 500,
+        match recorded().await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self
+                .ownership_failed(dataset, name, schedule, "property read back empty".into())
+                .await),
+            Err(e) => Err(self
+                .ownership_failed(dataset, name, schedule, e.to_string())
+                .await),
+        }
+    }
+
+    /// The create happened but ownership cannot be proven. Best-effort remove
+    /// the untagged snapshot and return a **non-retryable** 409 so a scheduler
+    /// retry cannot accumulate one leak per tick (FR-STO-10).
+    async fn ownership_failed(
+        &self,
+        dataset: &str,
+        name: &str,
+        schedule: &str,
+        reason: String,
+    ) -> AgentError {
+        let cleanup = self.destroy_snapshot(dataset, name).await;
+        let cleanup = match cleanup {
+            Ok(()) => "the untagged snapshot was removed".to_string(),
+            Err(e) => format!("removing the untagged snapshot failed: {e}"),
+        };
+        AgentError {
+            status: 409,
             message: format!(
-                "agent created {snapshot_path} but did not record schedule {schedule:?}; the snapshot may be untagged"
+                "agent created {dataset}@{name} but did not record schedule {schedule:?}: {reason}; {cleanup}"
             ),
-        })
+        }
     }
 
     /// Every snapshot path under a dataset (`pool/ds@snap`), in creation order.
