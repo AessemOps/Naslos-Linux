@@ -286,8 +286,12 @@ Requirement IDs are stable: never renumber, only deprecate.
   window; if the atomic create fails, the run records `failed` and creates
   nothing. A rolling upgrade against an older agent verifies the property after
   create and falls back to the property write; if ownership still cannot be
-  proven, the run best-effort removes the just-created snapshot and records a
-  non-retryable failure so a 60 s retry cannot accumulate leaks. Retention MUST delete only snapshots whose
+  proven, the run best-effort removes **every snapshot of that run** (the root
+  and every recursive descendant) that a successful metadata read proves has
+  no `user:naslos:schedule` owner. An unreadable or failed metadata read
+  removes nothing, so a transient error never destroys a valid recovery point.
+  The ownership failure is non-retryable, so a 60 s retry cannot accumulate
+  leaks. Retention MUST delete only snapshots whose
   property equals that schedule's id, keeping the newest N per dataset; a
   user-created snapshot (no property) or another schedule's snapshot MUST NEVER
   be removed. For one release after the 0.6.0 rename, retention MUST also treat
@@ -312,7 +316,9 @@ Requirement IDs are stable: never renumber, only deprecate.
   `snapshot_schedule_tags_atomically_and_records_a_create_failure`,
   `snapshot_schedule_falls_back_when_an_old_agent_ignores_the_field`,
   `scheduled_snapshot_tags_atomically_in_one_command`,
-  `snapshot_schedule_removes_the_untagged_snapshot_when_ownership_is_unprovable`)*
+  `snapshot_schedule_removes_a_proven_untagged_snapshot`,
+  `snapshot_schedule_never_deletes_when_the_ownership_read_fails`,
+  `recursive_schedule_removes_every_proven_untagged_descendant_once`)*
 - **FR-STO-11** — Each pool MUST support an optional scrub schedule (kind
   `scrub`, daily or weekly only) and a manual "scrub now"
   (`POST /api/volumes/zfs/{pool}/scrub`). The manual route MUST answer `409`
