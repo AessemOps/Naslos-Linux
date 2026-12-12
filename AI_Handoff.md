@@ -166,41 +166,39 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release:** `v0.7.82` (2026-12-10) is the last published release,
-  with `naslos-install-pack-0.7.82.tar.gz` (+ `.sha256`) attached, every image
-  digest-pinned in the pack, and the installer rebuild dispatched. The node
-  overlay `values-vm.yaml` carried the 0.7.82 digests (pin PR #357). The node
-  deployed 0.7.82 (revision 90), then 0.7.84 (revision 91) with the SMART/KEK
-  fixes; the drills there verified SMART finalization and found the DR
-  payload-kind defect. `v0.7.87` is the fix release in flight (digests are
-  recorded by its follow-up pin PR). The 0.7.81 tag was abandoned
-  after its first run published `:0.7.81` image tags and then failed `pack` on
-  a stale openldap digest; a published tag cannot be moved, so the version was
-  bumped instead, and those `:0.7.81` image tags are orphaned (no pack, no git
-  tag, no GitHub release).
+- **Latest release:** `v0.7.87` (2026-12-12), installed on the node (revision
+  94): `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
+  (0.7.86) and SMART scheduler state tracking (0.7.87). Packs are attached for
+  each tag and the node overlay digests are pinned. `v0.7.82` (2026-12-10) was
+  the 1.0 P0-wave release; `0.7.83` was abandoned (a stale overlay digest was
+  caught only after `:0.7.83` images published — the guard now refuses that
+  before pushing).
 
 ### Open items
 
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
-  (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82.
-  Item 7 (dataset lifecycle) is in flight as `feature/dataset-lifecycle`.
-- **0.7.82 drill results (2026-12-10):** spare auto-activation — the flag
-  GET/PUT and pool property work, and a file-backed mirror UNAVAIL leaf with an
-  AVAIL spare was detected on the second pass and attempted once (a `failed`
-  latch, one audit entry, no retry storm); the replace was refused because a
-  file spare is not a `/dev` whole disk (the agent guard), so a real-disk
-  activation is **not** proven — no free disk on the node. SMART — standby skip
-  works, an override started a short test, and the result never finalized
-  (defect; fixed and re-drilled on 0.7.84 — an NVMe short test recorded
-  `passed: true` with its real hours; an ATA finalize still needs a clean short
-  run, the node had a long test running). UPS — settings/validation/test-connection and
-  comms-loss safety (no shutdown on an unreachable server) work; a full NUT
-  protocol drill is **blocked**: no NUT host, and a hostNetwork responder is not
-  reachable from pods (Talos host firewall). DR — the Buddy source scope was
-  refused until the peer allowed `naslos-dr-config`, then failed on the missing
-  KEK (fixed in 0.7.84) and then on the receiver rejecting the
-  `naslos-config` kind (fixed in 0.7.87). Re-run the DR backup/restore and the
-  Playwright suite after installing 0.7.87.
+  (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82
+  and were drilled on 2026-12-12. Item 7 (dataset lifecycle) is in flight as
+  `feature/dataset-lifecycle`.
+- **Drill results (2026-12-12, node 0.7.87):** spare auto-activation — flag
+  GET/PUT and the pool property work, and a file-backed mirror UNAVAIL leaf
+  with an AVAIL spare was detected on the second pass and attempted once (a
+  `failed` latch, one audit entry, no retry storm); the replace was refused
+  because a file spare is not a `/dev` whole disk (the agent guard), so a
+  **real-disk** activation is still unproven (no free disk). SMART — standby
+  skip and the override work; an NVMe short test finalized `passed:true` with
+  its hours; a scheduler-started long test on an ATA disk is tracked across
+  restarts and a manual start returns 409 while it runs (four defects found and
+  fixed: ATA `standard.table` parse, KEK env gating, lost pending state,
+  aborted-result finalize). UPS — settings/validation/test-connection and
+  comms-loss safety (no shutdown on an unreachable server, `connected:false`)
+  work; a **full NUT protocol drill is blocked** — no NUT host, and a
+  hostNetwork responder is unreachable from pods (Talos host firewall). DR —
+  a manual sealed backup to a Buddy target succeeds, lists, and restores as a
+  dry run (two defects fixed: peer source scope `naslos-dr-config` documented,
+  receiver payload kind). Playwright — **141 passed / 0 failed / 29 skipped**
+  on 0.7.86 and again on 0.7.87; the 29 skips are the pre-existing
+  environment-conditional specs.
 - **Accepted 1.0 limitation (F3):** the API's fixed RW `/pools` mount carries
   share group 10000, so the API can write every share dataset
   (docs/buddy-backup.md). List it as a known limitation in the 1.0 release
