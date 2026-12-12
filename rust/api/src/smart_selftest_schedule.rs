@@ -605,20 +605,54 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                 tracing::info!("started {} SMART self-test on {}", kind, disk.device);
             }
             Ok(result) => {
-                // The device went to standby between the scan and the start.
-                tracing::info!(
-                    "{} self-test on {} not started: {}",
-                    kind,
-                    disk.device,
-                    result.message
-                );
-                if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
-                    entry.pending = None;
-                }) {
-                    tracing::warn!(
-                        "could not clear the pending marker for {}: {e}",
+                // The start was refused. It may still be running (a device in
+                // standby normally refuses with `-n standby`, but a test started
+                // by a previous process, or a condition bit, also lands here):
+                // consult the log before discarding the pending marker, or a
+                // restart loses track of a running test and the next pass can
+                // never finalize it.
+                let running = match agent.self_test_log(&disk.device).await {
+                    Ok(log) => running_kind(&log),
+                    Err(_) => None,
+                };
+                if let Some(running) = running {
+                    tracing::info!(
+                        "a {} self-test is already running on {}; keeping the pending marker",
+                        running,
                         disk.device
                     );
+                    if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
+                        entry.pending = Some(PendingTest {
+                            kind: running.clone(),
+                            started_at: now,
+                            start_hours: disk.smart.power_on_hours,
+                        });
+                        if running == "long" {
+                            entry.last_long_started = Some(now);
+                        } else {
+                            entry.last_short_started = Some(now);
+                        }
+                    }) {
+                        tracing::warn!(
+                            "could not record the running self-test on {}: {e}",
+                            disk.device
+                        );
+                    }
+                } else {
+                    tracing::info!(
+                        "{} self-test on {} not started: {}",
+                        kind,
+                        disk.device,
+                        result.message
+                    );
+                    if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
+                        entry.pending = None;
+                    }) {
+                        tracing::warn!(
+                            "could not clear the pending marker for {}: {e}",
+                            disk.device
+                        );
+                    }
                 }
             }
             Err(e) => {
@@ -705,6 +739,23 @@ pub fn evaluate_pending(
                 finished_at: now,
             });
         }
+        // "Aborted by host" / "Interrupted (host reset)" / fatal errors are
+        // terminal too: finalize them with their status instead of leaving the
+        // pending marker to expire as `unknown` two hours later (and letting a
+        // restart think nothing ran).
+        if entry.status.starts_with("aborted")
+            || entry.status.starts_with("interrupted")
+            || entry.status.contains("fatal")
+        {
+            return Some(Outcome {
+                kind: pending.kind.clone(),
+                status: entry.status.clone(),
+                passed: false,
+                hours: entry.hours,
+                result: entry.result.clone(),
+                finished_at: now,
+            });
+        }
     }
     if is_stale(pending, now) {
         return Some(Outcome {
@@ -718,6 +769,19 @@ pub fn evaluate_pending(
     }
     // No terminal entry and not yet stale: keep polling.
     None
+}
+
+/// The kind of the self-test the device currently reports as running, if any.
+///
+/// The scheduler's start path trusts the start command's exit code, but a
+/// device can be mid-test (e.g. started by a previous process, or the start
+/// reported a condition bit) with no `pending` marker. Treat the log as the
+/// source of truth so a restart cannot lose track of a running test.
+pub fn running_kind(log: &crate::agent::SelfTestLog) -> Option<String> {
+    log.entries
+        .iter()
+        .find(|entry| entry.status == "in progress")
+        .map(|entry| entry.kind.clone())
 }
 
 /// The hysteresis step for one disk/kind. A completed failure alerts once per
@@ -1003,6 +1067,61 @@ mod tests {
         assert_eq!(outcome.kind, "short");
         assert!(outcome.passed);
         assert_eq!(outcome.hours, Some(42));
+    }
+
+    #[test]
+    fn an_aborted_test_finalizes_instead_of_going_stale() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let pending = PendingTest {
+            kind: "long".to_string(),
+            started_at: utc(2026, 1, 5, 2, 0),
+            start_hours: Some(100),
+        };
+        let aborted = SelfTestLog {
+            available: true,
+            entries: vec![SelfTestEntry {
+                kind: "long".to_string(),
+                status: "aborted by host".to_string(),
+                passed: false,
+                hours: Some(101),
+                result: "Aborted by host".to_string(),
+            }],
+            ..Default::default()
+        };
+        // Shortly after start (well inside the stale window): an aborted test is
+        // terminal, so it must finalize now with its status.
+        let outcome = evaluate_pending(&pending, &aborted, utc(2026, 1, 5, 3, 0)).unwrap();
+        assert_eq!(outcome.status, "aborted by host");
+        assert!(!outcome.passed);
+        assert_eq!(outcome.hours, Some(101));
+    }
+
+    #[test]
+    fn running_kind_reads_the_in_progress_entry() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let log = SelfTestLog {
+            available: true,
+            in_progress: true,
+            entries: vec![
+                SelfTestEntry {
+                    kind: "long".to_string(),
+                    status: "in progress".to_string(),
+                    passed: false,
+                    hours: Some(9),
+                    result: "50% remaining".to_string(),
+                },
+                SelfTestEntry {
+                    kind: "short".to_string(),
+                    status: "completed".to_string(),
+                    passed: true,
+                    hours: Some(8),
+                    result: "Completed without error".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(running_kind(&log).as_deref(), Some("long"));
+        assert_eq!(running_kind(&SelfTestLog::default()), None);
     }
 
     #[test]
