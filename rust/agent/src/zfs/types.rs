@@ -61,6 +61,10 @@ pub struct Dataset {
     /// `zfs get keyformat`: `raw` or `passphrase` (`-` when unencrypted).
     #[serde(default, rename = "keyFormat")]
     pub key_format: String,
+    /// `zfs get origin`: the `dataset@snapshot` a clone was created from, or
+    /// empty when the dataset is not a clone.
+    #[serde(default)]
+    pub origin: String,
     /// ZFS's stable object GUID. The API binds a destroy (and the key Secret
     /// it deletes) to this value instead of the reusable dataset name.
     #[serde(default)]

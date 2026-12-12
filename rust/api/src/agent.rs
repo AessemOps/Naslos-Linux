@@ -136,6 +136,9 @@ pub struct Dataset {
     /// UI uses this to prompt for a passphrase instead of reading a Secret.
     #[serde(default, rename = "keyFormat")]
     pub key_format: String,
+    /// `zfs get origin`: `dataset@snapshot` when this dataset is a clone.
+    #[serde(default)]
+    pub origin: String,
     /// ZFS's stable object GUID (destroy and key-deletion binding).
     #[serde(default)]
     pub guid: String,
@@ -2087,6 +2090,29 @@ impl Client {
         self.do_empty(
             self.request(reqwest::Method::POST, &path)
                 .json(&serde_json::json!({ "name": name, "recursive": recursive })),
+        )
+        .await
+    }
+
+    /// Create a scheduled snapshot and record its owning schedule atomically
+    /// in the same `zfs snapshot -o user:naslos:schedule=...` call. The agent
+    /// takes the dataset mutation lock, so a rollback cannot destroy a snapshot
+    /// created between its pre-check and `zfs rollback` (FR-STO-10/19).
+    pub async fn create_snapshot_with_schedule(
+        &self,
+        dataset: &str,
+        name: &str,
+        recursive: bool,
+        schedule: &str,
+    ) -> Result<(), AgentError> {
+        let path = format!("/api/v1/snapshots/{}", escape_dataset_path(dataset));
+        self.do_empty(
+            self.request(reqwest::Method::POST, &path)
+                .json(&serde_json::json!({
+                    "name": name,
+                    "recursive": recursive,
+                    "schedule": schedule
+                })),
         )
         .await
     }

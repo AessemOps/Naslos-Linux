@@ -64,6 +64,54 @@ pub fn validate_hold_tag(value: &str) -> ZfsResult<()> {
     Ok(())
 }
 
+/// Split one `zfs holds` output row into `(tag, snapshot@path)`.
+///
+/// `zfs holds` prints `TAG TIMESTAMP NAME` with a ctime timestamp that contains
+/// spaces, so the tag can itself contain spaces. NAME is whitespace-free and is
+/// the last token; the timestamp is five ctime tokens (`Fri Dec 12 19:00
+/// 2026`). Matching them from the left keeps a tag with spaces intact. The
+/// exact `TAG TIMESTAMP NAME` header (and a tag literally named `TAG`) is
+/// distinguished by requiring a real timestamp pattern.
+fn parse_hold_line(line: &str) -> Option<(String, String)> {
+    let line = line.trim_end();
+    if line.is_empty() {
+        return None;
+    }
+    let path = line.split_whitespace().last()?.to_string();
+    let prefix = line.strip_suffix(&path)?;
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    let timestamp = |at: usize| {
+        tokens.len() >= at + 5
+            && tokens[at].chars().all(|c| c.is_ascii_alphabetic())
+            && tokens[at].len() == 3
+            && tokens[at + 1].chars().all(|c| c.is_ascii_alphabetic())
+            && tokens[at + 1].len() == 3
+            && tokens[at + 2].chars().all(|c| c.is_ascii_digit())
+            && tokens[at + 3].contains(':')
+            && tokens[at + 4].len() == 4
+            && tokens[at + 4].chars().all(|c| c.is_ascii_digit())
+    };
+    let at = (0..tokens.len()).find(|at| timestamp(*at));
+    match at {
+        Some(0) => None,
+        Some(at) => {
+            let tag = tokens[..at].join(" ");
+            if tag.is_empty() {
+                None
+            } else {
+                Some((tag, path))
+            }
+        }
+        // Older/other ZFS builds print an integer timestamp or a short form;
+        // fall back to the first token, which is all this platform's tags (no
+        // whitespace) need.
+        None => tokens
+            .first()
+            .filter(|tag| **tag != "TAG")
+            .map(|tag| (tag.to_string(), path)),
+    }
+}
+
 /// `humanBytes` from the Go agent: powers of 1024, one decimal below 10.
 pub fn human_bytes(n: i64) -> String {
     const UNIT: i64 = 1024;
@@ -454,7 +502,7 @@ impl ZfsClient {
                     "-H",
                     "-p",
                     "-o",
-                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype,quota,refquota",
+                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype,quota,refquota,origin",
                     "-t",
                     "filesystem",
                     "-r",
@@ -507,6 +555,7 @@ impl ZfsClient {
                     .to_string(),
                 quota_bytes: parse_optional_bytes(fields.get(12).copied()),
                 refquota_bytes: parse_optional_bytes(fields.get(13).copied()),
+                origin: normalise_encryption_root(fields.get(14).copied().unwrap_or_default()),
             });
         }
         Ok(datasets)
@@ -522,7 +571,7 @@ impl ZfsClient {
                     "list",
                     "-H",
                     "-o",
-                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype",
+                    "name,used,avail,refer,mountpoint,mounted,encryption,keystatus,encryptionroot,keyformat,guid,acltype,origin",
                     "-r",
                     pool,
                 ]),
@@ -576,6 +625,7 @@ impl ZfsClient {
                 // is not read here; FR-ALT-12 uses `all_datasets()`.
                 quota_bytes: None,
                 refquota_bytes: None,
+                origin: normalise_encryption_root(fields.get(12).copied().unwrap_or_default()),
             });
         }
         Ok(datasets)
@@ -925,14 +975,37 @@ impl ZfsClient {
         snap_name: &str,
         recursive: bool,
     ) -> ZfsResult<()> {
+        self.snapshot_with_schedule(dataset, snap_name, recursive, None)
+            .await
+    }
+
+    /// Create a snapshot and, atomically in the same `zfs snapshot` call,
+    /// record the owning storage schedule (`-o user:naslos:schedule=<id>`).
+    /// The mutation lock makes a concurrent rollback's newer-snapshot pre-check
+    /// and its `zfs rollback` ordered against this write (FR-STO-19).
+    pub async fn snapshot_with_schedule(
+        &self,
+        dataset: &str,
+        snap_name: &str,
+        recursive: bool,
+        schedule: Option<&str>,
+    ) -> ZfsResult<()> {
         validate_dataset_path(dataset)?;
         super::backup::validate_snapshot_name(snap_name)?;
+        if let Some(schedule) = schedule {
+            validate_schedule_id(schedule)?;
+        }
+        let _guard = self.lock_dataset_mutation(dataset).await;
         let name = format!("{dataset}@{snap_name}");
-        let argv = if recursive {
-            strings(&["snapshot", "-r", &name])
-        } else {
-            strings(&["snapshot", &name])
-        };
+        let mut argv = vec!["snapshot".to_string()];
+        if recursive {
+            argv.push("-r".to_string());
+        }
+        if let Some(schedule) = schedule {
+            argv.push("-o".to_string());
+            argv.push(format!("{SNAPSHOT_SCHEDULE_PROPERTY}={schedule}"));
+        }
+        argv.push(name);
         match self.host_exec(ZFS_BIN, &argv).await {
             Ok(_) => Ok(()),
             Err(e) => Err(ZfsError::Other(format!(
@@ -996,14 +1069,9 @@ impl ZfsClient {
         };
         let mut holds: Vec<String> = out
             .lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                let tag = parts.next()?;
-                if tag.eq_ignore_ascii_case("tag") || !line.contains(path) {
-                    return None;
-                }
-                Some(tag.to_string())
-            })
+            .filter_map(parse_hold_line)
+            .filter(|(_, held)| held == path)
+            .map(|(tag, _)| tag)
             .collect();
         holds.sort();
         holds.dedup();
@@ -1237,21 +1305,25 @@ impl ZfsClient {
         }
 
         // Holds are not a ZFS property; one recursive `zfs holds` covers every
-        // snapshot just listed and avoids one process per snapshot.
-        if let Ok(out) = self
+        // snapshot just listed and avoids one process per snapshot. A failed
+        // hold read must not hide a hold (that would turn the clear refusal
+        // into a raw destroy), so propagate it.
+        let out = self
             .host_exec(ZFS_BIN, &strings(&["holds", "-r", dataset]))
             .await
-        {
-            for line in out.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() < 3 || parts[0].eq_ignore_ascii_case("tag") {
-                    continue;
-                }
-                let tag = parts[0];
-                let path = parts[parts.len() - 1];
-                if let Some(detail) = details.iter_mut().find(|detail| detail.path == path) {
-                    detail.holds.push(tag.to_string());
-                }
+            .map_err(|e| {
+                ZfsError::Other(format!(
+                    "listing holds for {dataset}: {}: {}",
+                    e.output.trim(),
+                    e.message
+                ))
+            })?;
+        for line in out.lines() {
+            let Some((tag, path)) = parse_hold_line(line) else {
+                continue;
+            };
+            if let Some(detail) = details.iter_mut().find(|detail| detail.path == path) {
+                detail.holds.push(tag);
             }
         }
         for detail in &mut details {
@@ -1373,6 +1445,7 @@ impl ZfsClient {
         validate_dataset_path(dataset)?;
         super::backup::validate_snapshot_name(snap_name)?;
         validate_schedule_id(schedule)?;
+        let _guard = self.lock_dataset_mutation(dataset).await;
         let property = format!("{SNAPSHOT_SCHEDULE_PROPERTY}={schedule}");
 
         if !recursive {
@@ -1788,6 +1861,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_snapshot_tags_atomically_in_one_command() {
+        let runner = std::sync::Arc::new(ScriptedRunner::default());
+        let zfs = client(runner.clone());
+        zfs.snapshot_with_schedule("tank/data", "s1", true, Some("schedule-1"))
+            .await
+            .expect("scheduled snapshot");
+        assert_eq!(
+            runner.command_lines(),
+            vec![format!(
+                "{ZFS_BIN} snapshot -r -o user:naslos:schedule=schedule-1 tank/data@s1"
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn rollback_refuses_newer_snapshots_without_destroy_newer() {
         let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
             ("list", Ok(snapshot_rows())),
@@ -1838,6 +1926,26 @@ mod tests {
             .await
             .expect_err("held newer snapshot must be protected");
         assert!(err.to_string().contains("held"), "{err}");
+        assert!(err.to_string().contains("tank/data@s2"), "{err}");
+        assert!(!runner
+            .command_lines()
+            .iter()
+            .any(|line| line.contains("rollback")));
+
+        let rows = snapshot_listing(&[
+            "tank/data@s1\t100\t1\t1K\t512\t-\t-",
+            "tank/data@s2\t200\t2\t2K\t1K\ttank/data-clone\t-",
+        ]);
+        let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
+            ("list", Ok(rows)),
+            ("holds", Ok(String::new())),
+        ]));
+        let zfs = client(runner.clone());
+        let err = zfs
+            .rollback("tank/data", "s1", true)
+            .await
+            .expect_err("cloned newer snapshot must be protected");
+        assert!(err.to_string().contains("cloned"), "{err}");
         assert!(err.to_string().contains("tank/data@s2"), "{err}");
         assert!(!runner
             .command_lines()
@@ -1947,6 +2055,59 @@ mod tests {
             .clone_snapshot("tank/data", "s1", "/tank/escape")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_order_uses_createtxg_when_creation_ties() {
+        let rows = snapshot_listing(&[
+            "tank/data@newer-name\t100\t20\t1K\t512\t-\t-",
+            "tank/data@older-name\t100\t10\t1K\t512\t-\t-",
+        ]);
+        let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
+            ("list", Ok(rows)),
+            ("holds", Ok(String::new())),
+        ]));
+        let zfs = client(runner);
+        let details = zfs.snapshot_details("tank/data").await.expect("details");
+        assert_eq!(details[0].name, "older-name");
+        assert_eq!(details[1].name, "newer-name");
+    }
+
+    #[tokio::test]
+    async fn hold_rows_keep_a_tag_with_spaces_and_a_real_tag_named_tag() {
+        let rows = snapshot_listing(&["tank/data@s1\t100\t1\t1K\t512\t-\t-"]);
+        let holds = "TAG       TIMESTAMP              NAME\nkeep me   Fri Dec 12 19:00 2026  tank/data@s1\nTAG       Fri Dec 12 19:01 2026  tank/data@s1\n";
+        let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
+            ("list", Ok(rows)),
+            ("holds", Ok(holds.to_string())),
+        ]));
+        let zfs = client(runner);
+        let details = zfs.snapshot_details("tank/data").await.expect("details");
+        assert_eq!(
+            details[0].holds,
+            vec!["TAG".to_string(), "keep me".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_holds_read_is_an_error_not_an_empty_list() {
+        let rows = snapshot_listing(&["tank/data@s1\t100\t1\t1K\t512\t-\t-"]);
+        let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
+            ("list", Ok(rows)),
+            (
+                "holds",
+                Err(RunError {
+                    output: "permission denied".to_string(),
+                    message: "holds failed".to_string(),
+                }),
+            ),
+        ]));
+        let zfs = client(runner);
+        let err = zfs
+            .snapshot_details("tank/data")
+            .await
+            .expect_err("a failed hold read must fail closed");
+        assert!(err.to_string().contains("holds"), "{err}");
     }
 
     #[tokio::test]

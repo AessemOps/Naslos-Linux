@@ -475,6 +475,11 @@ pub fn validate_hold_tag(tag: &str) -> Result<(), String> {
 pub fn validate_clone_target(source: &str, target: &str) -> Result<(), String> {
     validate_dataset_path(source)?;
     validate_dataset_path(target)?;
+    if source == target {
+        return Err(format!(
+            "clone target {target:?} must be a new dataset, not the source itself"
+        ));
+    }
     let source_pool = source.split('/').next().unwrap_or_default();
     let target_pool = target.split('/').next().unwrap_or_default();
     if source_pool.is_empty() || source_pool != target_pool {
@@ -2341,6 +2346,33 @@ async fn require_mutable_dataset(
     Ok(())
 }
 
+/// The read-only form of [`require_mutable_dataset`]: a locked dataset can
+/// still list its snapshots (FR-STO-18), so only validate the name, pool and
+/// existence for GET routes.
+#[allow(clippy::result_large_err)]
+async fn require_readable_dataset(
+    state: &AppState,
+    client: &crate::agent::Client,
+    name: &str,
+) -> Result<(), Response> {
+    if let Err(e) = validate_dataset_path(name) {
+        return Err(bad_request(&e));
+    }
+    let pool = name.split('/').next().unwrap_or_default();
+    require_pool(state, pool).await?;
+    let datasets = match client.list_datasets().await {
+        Ok(datasets) => datasets,
+        Err(e) => return Err(write_agent_error(&e)),
+    };
+    if !datasets.iter().any(|dataset| dataset.name == name) {
+        return Err(json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": format!("dataset {name:?} not found") }),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default, Deserialize)]
 struct UpdateDatasetBody {
     #[serde(default)]
@@ -2391,7 +2423,7 @@ pub async fn datasets_snapshots_get(
         Ok(client) => client,
         Err(resp) => return resp,
     };
-    if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+    if let Err(resp) = require_readable_dataset(&state, &client, &name).await {
         return resp;
     }
     match client.snapshot_details(&name).await {
@@ -2465,6 +2497,9 @@ pub async fn datasets_snapshots_delete(
     };
     let _guard = lock_dataset(&name).await;
     if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
+        return resp;
+    }
+    if let Err(resp) = require_lifecycle_unblocked(&state, &client, &name).await {
         return resp;
     }
     match client.destroy_snapshot(&name, &snapshot).await {
@@ -2587,10 +2622,14 @@ pub async fn datasets_rollback_post(
         Ok(client) => client,
         Err(resp) => return resp,
     };
-    let _guard = lock_dataset(&name).await;
     if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
         return resp;
     }
+    if let Err(resp) = require_lifecycle_unblocked(&state, &client, &name).await {
+        return resp;
+    }
+    // `rollback_snapshot_checked` owns the per-dataset API lock; taking it
+    // here too would deadlock on the non-reentrant mutex.
     match client
         .rollback_snapshot_checked(&name, &req.snapshot, req.destroy_newer)
         .await
@@ -2645,6 +2684,19 @@ pub async fn datasets_clone_post(
         Ok(client) => client,
         Err(resp) => return resp,
     };
+    // Refuse an existing target before taking locks: `zfs clone` would fail
+    // with a redacted 500, and a same-name target is already rejected by
+    // `validate_clone_target` (locking it twice would deadlock).
+    match client.list_datasets().await {
+        Ok(datasets) if datasets.iter().any(|dataset| dataset.name == req.target) => {
+            return json(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": format!("clone target {:?} already exists", req.target) }),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => return write_agent_error(&e),
+    }
     let (first, second) = if name <= req.target {
         (&name, &req.target)
     } else {
@@ -2688,6 +2740,32 @@ pub async fn datasets_promote_post(
     let _guard = lock_dataset(&name).await;
     if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
         return resp;
+    }
+    let datasets = match client.list_datasets().await {
+        Ok(datasets) => datasets,
+        Err(e) => return write_agent_error(&e),
+    };
+    let Some(dataset) = datasets.iter().find(|dataset| dataset.name == name) else {
+        return json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": format!("dataset {name:?} not found") }),
+        );
+    };
+    let origin = dataset.origin.trim();
+    if origin.is_empty() || origin == "-" {
+        return json(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": format!("dataset {name} is not a clone; only a dataset created by `clone` can be promoted") }),
+        );
+    }
+    // Promoting an encrypted clone moves the ZFS encryption root, while the
+    // key Secret is still named/annotated for the old root (FR-ENC-09). Refuse
+    // until the Secret migration ships; documented in dataset-encryption.md.
+    if !dataset.encryption.is_empty() && dataset.encryption != "off" && dataset.encryption != "-" {
+        return json(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": format!("dataset {name} is encrypted; promoting it would move the encryption root before the key Secret can be migrated. Destroy and re-clone from an unencrypted parent, or promote it manually with the key migration steps in docs/dataset-encryption.md") }),
+        );
     }
     match client.promote_dataset(&name).await {
         Ok(()) => {
@@ -3883,6 +3961,25 @@ pub(crate) fn dataset_consumer_conflict(
 /// Refuse a destroy while any live consumer owns the dataset. Only a job that
 /// is still writing blocks: finished jobs remain in the bounded history for
 /// the UI, but a completed replication must not freeze both datasets forever.
+/// Reuse the destroy/VM consumer guard for a rollback or snapshot destroy.
+/// A running VM, a mounted app, a served share or a running replication/cloud
+/// job means the dataset has live writers that a rollback would corrupt.
+#[allow(clippy::result_large_err)]
+async fn require_lifecycle_unblocked(
+    state: &AppState,
+    client: &crate::agent::Client,
+    name: &str,
+) -> Result<(), Response> {
+    let datasets = match client.list_datasets().await {
+        Ok(datasets) => datasets,
+        Err(e) => return Err(write_agent_error(&e)),
+    };
+    if let Err((status, message)) = require_destroy_unblocked(state, name, &datasets) {
+        return Err(json(status, serde_json::json!({ "error": message })));
+    }
+    Ok(())
+}
+
 fn require_destroy_unblocked(
     state: &AppState,
     name: &str,
@@ -5202,12 +5299,17 @@ mod tests {
         }
     }
 
-    /// A fake agent for the dataset preflight: one pool and the supplied
-    /// dataset listing.
-    async fn lifecycle_agent(datasets: serde_json::Value) -> String {
+    /// A fake agent for dataset lifecycle tests: one pool, the supplied
+    /// dataset listing, snapshot details, and successful mutation routes. Every
+    /// request is recorded so a test can prove the handler completed.
+    async fn lifecycle_agent(
+        datasets: serde_json::Value,
+        details: serde_json::Value,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         use axum::response::IntoResponse;
-        use axum::routing::get;
+        use axum::routing::{get, post, put};
         use tokio::net::TcpListener;
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let app = axum::Router::new()
             .route(
                 "/api/v1/pools",
@@ -5230,38 +5332,148 @@ mod tests {
             )
             .route(
                 "/api/v1/datasets/{*rest}",
-                axum::routing::put(|| async {
+                put(|| async {
                     (
                         StatusCode::OK,
                         axum::Json(serde_json::json!({ "status": "ok" })),
                     )
                         .into_response()
                 }),
+            )
+            .route(
+                "/api/v1/snapshot-details/{*rest}",
+                get(move || {
+                    let details = details.clone();
+                    async move { axum::Json(details) }
+                }),
+            )
+            .route(
+                "/api/v1/snapshots/{*rest}",
+                post({
+                    let calls = calls.clone();
+                    move |request: axum::extract::Request| {
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push(format!("POST {}", request.uri().path()));
+                        async {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({ "status": "ok" })),
+                            )
+                                .into_response()
+                        }
+                    }
+                })
+                .delete({
+                    let calls = calls.clone();
+                    move |request: axum::extract::Request| {
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push(format!("DELETE {}", request.uri().path()));
+                        async {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({ "status": "ok" })),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/rollback/{*rest}",
+                post({
+                    let calls = calls.clone();
+                    move |request: axum::extract::Request| {
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push(format!("POST {}", request.uri().path()));
+                        async {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({ "status": "ok" })),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/snapshot-clone",
+                post({
+                    let calls = calls.clone();
+                    move || {
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push("POST /api/v1/snapshot-clone".to_string());
+                        async {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({ "status": "ok" })),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/dataset-promote",
+                post({
+                    let calls = calls.clone();
+                    move || {
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push("POST /api/v1/dataset-promote".to_string());
+                        async {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({ "status": "ok" })),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/snapshot-holds",
+                post(|| async { StatusCode::OK }).delete(|| async { StatusCode::OK }),
             );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}")
+        (format!("http://{addr}"), calls)
+    }
+
+    fn state_with_agent(url: &str) -> Arc<AppState> {
+        let mut state = AppState::for_test("test-secret");
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(url, "", "").expect("client"),
+        ));
+        Arc::new(state)
     }
 
     #[tokio::test]
     async fn dataset_mutations_refuse_a_locked_encrypted_dataset() {
-        let url = lifecycle_agent(serde_json::json!([
-            {
-                "name": "tank/enc",
-                "mountpoint": "/var/mnt/tank/enc",
-                "encryption": "aes-256-gcm",
-                "keystatus": "unavailable",
-                "encryptionRoot": "tank/enc"
-            }
-        ]))
+        let (url, _calls) = lifecycle_agent(
+            serde_json::json!([
+                {
+                    "name": "tank/enc",
+                    "mountpoint": "/var/mnt/tank/enc",
+                    "encryption": "aes-256-gcm",
+                    "keystatus": "unavailable",
+                    "encryptionRoot": "tank/enc"
+                }
+            ]),
+            serde_json::json!([]),
+        )
         .await;
-        let mut state = AppState::for_test("test-secret");
-        state.agent = Some(Arc::new(
-            crate::agent::Client::new(&url, "", "").expect("client"),
-        ));
+        let state = state_with_agent(&url);
         let client = state.agent.clone().unwrap();
-        let state = Arc::new(state);
 
         let response = require_mutable_dataset(&state, &client, "tank/enc")
             .await
@@ -5319,5 +5531,202 @@ mod tests {
         assert_eq!(records[0]["action"]["target"], "tank%2Fdata");
         assert_eq!(records[1]["action"]["phase"], "end");
         assert_eq!(records[1]["outcome"]["httpStatus"], 400);
+    }
+
+    fn plain_ds(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "used": "1K",
+            "avail": "1T",
+            "refer": "512",
+            "mountpoint": format!("/var/mnt/{name}"),
+            "usedBytes": 512,
+            "referencedBytes": 256,
+            "mounted": true,
+            "encryption": "off",
+            "keystatus": "none"
+        })
+    }
+
+    #[tokio::test]
+    async fn rollback_handler_completes_without_deadlock() {
+        let (url, calls) = lifecycle_agent(
+            serde_json::json!([plain_ds("tank/data")]),
+            serde_json::json!([]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            datasets_rollback_post(
+                State(state),
+                Path("tank/data".to_string()),
+                Body::from(r#"{"snapshot":"s1","confirm":"s1","destroyNewer":false}"#),
+            ),
+        )
+        .await
+        .expect("rollback must not deadlock on the API lock");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.contains("/api/v1/rollback/")),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_destroy_and_rollback_require_the_typed_confirmation() {
+        let (url, calls) = lifecycle_agent(
+            serde_json::json!([plain_ds("tank/data")]),
+            serde_json::json!([]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+
+        let response = datasets_snapshots_delete(
+            State(state.clone()),
+            Path(("tank/data".to_string(), "s1".to_string())),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no agent call before confirm"
+        );
+
+        let response = datasets_snapshots_delete(
+            State(state.clone()),
+            Path(("tank/data".to_string(), "s1".to_string())),
+            Query(HashMap::from([(
+                "confirm".to_string(),
+                "tank/data@s2".to_string(),
+            )])),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = datasets_rollback_post(
+            State(state.clone()),
+            Path("tank/data".to_string()),
+            Body::from(r#"{"snapshot":"s1","confirm":"s2"}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = datasets_rollback_post(
+            State(state.clone()),
+            Path("tank/data".to_string()),
+            Body::from(r#"{"snapshot":"s1"}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no agent call before confirm"
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_dataset_snapshots_are_listable() {
+        let (url, _calls) = lifecycle_agent(
+            serde_json::json!([{
+                "name": "tank/enc",
+                "used": "1K",
+                "avail": "1T",
+                "refer": "512",
+                "mountpoint": "/var/mnt/tank/enc",
+                "encryption": "aes-256-gcm",
+                "keystatus": "unavailable",
+                "encryptionRoot": "tank/enc"
+            }]),
+            serde_json::json!([{
+                "name": "s1",
+                "path": "tank/enc@s1",
+                "creation": 100,
+                "usedBytes": 1024,
+                "referencedBytes": 512,
+                "holds": [],
+                "schedule": "",
+                "scheduleOwned": false,
+                "clones": []
+            }]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+        let response = datasets_snapshots_get(State(state), Path("tank/enc".to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body[0]["name"], "s1");
+    }
+
+    #[tokio::test]
+    async fn clone_refuses_the_source_name_and_an_existing_target() {
+        let (url, calls) = lifecycle_agent(
+            serde_json::json!([plain_ds("tank/data"), plain_ds("tank/taken")]),
+            serde_json::json!([]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+        let same = datasets_clone_post(
+            State(state.clone()),
+            Path("tank/data".to_string()),
+            Body::from(r#"{"snapshot":"s1","target":"tank/data"}"#),
+        )
+        .await;
+        assert_eq!(same.status(), StatusCode::BAD_REQUEST);
+
+        let existing = datasets_clone_post(
+            State(state.clone()),
+            Path("tank/data".to_string()),
+            Body::from(r#"{"snapshot":"s1","target":"tank/taken"}"#),
+        )
+        .await;
+        assert_eq!(existing.status(), StatusCode::CONFLICT);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no clone must reach the agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn promote_refuses_a_non_clone_and_an_encrypted_clone() {
+        let (url, calls) = lifecycle_agent(
+            serde_json::json!([plain_ds("tank/plain")]),
+            serde_json::json!([]),
+        )
+        .await;
+        let state = state_with_agent(&url);
+        let non_clone =
+            datasets_promote_post(State(state.clone()), Path("tank/plain".to_string())).await;
+        assert_eq!(non_clone.status(), StatusCode::CONFLICT);
+        assert!(calls.lock().unwrap().is_empty());
+
+        let mut encrypted = plain_ds("tank/enc-clone");
+        encrypted["origin"] = serde_json::json!("tank/parent@snap");
+        encrypted["encryption"] = serde_json::json!("aes-256-gcm");
+        let (url, calls) =
+            lifecycle_agent(serde_json::json!([encrypted]), serde_json::json!([])).await;
+        let state = state_with_agent(&url);
+        let encrypted =
+            datasets_promote_post(State(state), Path("tank/enc-clone".to_string())).await;
+        assert_eq!(encrypted.status(), StatusCode::CONFLICT);
+        assert!(calls.lock().unwrap().is_empty());
+
+        let mut clone = plain_ds("tank/data-clone");
+        clone["origin"] = serde_json::json!("tank/data@s1");
+        let (url, calls) = lifecycle_agent(serde_json::json!([clone]), serde_json::json!([])).await;
+        let state = state_with_agent(&url);
+        let promoted =
+            datasets_promote_post(State(state), Path("tank/data-clone".to_string())).await;
+        assert_eq!(promoted.status(), StatusCode::OK);
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 }

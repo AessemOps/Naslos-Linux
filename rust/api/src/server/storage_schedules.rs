@@ -948,69 +948,6 @@ fn retryable_agent_error(err: &crate::agent::AgentError) -> bool {
     err.status == 0 || (500..=599).contains(&err.status)
 }
 
-/// Remove the snapshots a snapshot run just created after its ownership
-/// property could not be recorded. The name is the one this run generated, so
-/// only its own (possibly recursive) snapshots are targeted; a later retention
-/// pass could not identify them without the property.
-async fn destroy_untagged_run_snapshots(
-    agent: &crate::agent::Client,
-    entry: &StorageSchedule,
-    name: &str,
-) -> Result<(), String> {
-    let root = format!("{}@{name}", entry.target);
-    let child_prefix = format!("{}/", entry.target);
-    let suffix = format!("@{name}");
-    let mut errors: Vec<String> = Vec::new();
-
-    // A non-recursive run created exactly one snapshot; never sweep descendants
-    // by name, because one of those could be an unrelated pre-existing snapshot.
-    if !entry.recursive {
-        if let Err(e) = agent.destroy_snapshot(&entry.target, name).await {
-            errors.push(format!("{root}: {e}"));
-        }
-    } else {
-        match agent.snapshot_paths(&entry.target).await {
-            Ok(paths) => {
-                let mut targets: Vec<(String, String)> = paths
-                    .iter()
-                    .filter(|path| {
-                        *path == &root
-                            || (path.starts_with(&child_prefix) && path.ends_with(&suffix))
-                    })
-                    .filter_map(|path| {
-                        path.split_once('@')
-                            .map(|(dataset, snap)| (dataset.to_string(), snap.to_string()))
-                    })
-                    .collect();
-                if targets.is_empty() {
-                    targets.push((entry.target.clone(), name.to_string()));
-                }
-                for (dataset, snap) in targets {
-                    if let Err(e) = agent.destroy_snapshot(&dataset, &snap).await {
-                        errors.push(format!("{dataset}@{snap}: {e}"));
-                    }
-                }
-            }
-            Err(e) => {
-                // The listing route predates the property route, so this is
-                // rare. Remove what we can; the descendant snapshots may remain.
-                match agent.destroy_snapshot(&entry.target, name).await {
-                    Ok(()) => errors.push(format!(
-                        "listing snapshots for cleanup failed ({e}); only the root snapshot was removed"
-                    )),
-                    Err(destroy_err) => errors.push(format!("{root}: {destroy_err}")),
-                }
-            }
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
-}
-
 async fn run_snapshot_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
     let Some(agent) = state.agent.clone() else {
         tracing::warn!(
@@ -1021,8 +958,11 @@ async fn run_snapshot_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
     };
     let now = Utc::now();
     let name = snapshot_name(now);
+    // Create and tag atomically: retention trusts the property, and the agent
+    // holds the dataset mutation lock across both so a rollback cannot destroy
+    // this run's snapshot between its pre-check and `zfs rollback -r`.
     if let Err(e) = agent
-        .create_snapshot_with(&entry.target, &name, entry.recursive)
+        .create_snapshot_with_schedule(&entry.target, &name, entry.recursive, &entry.id)
         .await
     {
         tracing::warn!(
@@ -1041,27 +981,6 @@ async fn run_snapshot_schedule(state: &Arc<AppState>, entry: &StorageSchedule) {
         } else {
             state.fail_storage_schedule(entry, &e.to_string()).await;
         }
-        return;
-    }
-
-    // Retention trusts the property, not the name. Tag before listing so the
-    // snapshot just created belongs to this schedule even if the run is checked
-    // immediately afterwards.
-    if let Err(e) = agent
-        .set_snapshot_schedule(&entry.target, &name, &entry.id, entry.recursive)
-        .await
-    {
-        let cleanup = destroy_untagged_run_snapshots(agent.as_ref(), entry, &name).await;
-        let mut message =
-            format!("snapshot {name} was created but its schedule property was not recorded: {e}");
-        match cleanup {
-            Ok(()) => message.push_str("; the untagged snapshot was removed"),
-            Err(cleanup_error) => message.push_str(&format!(
-                "; removing the untagged snapshot failed: {cleanup_error}"
-            )),
-        }
-        tracing::warn!("storage scheduler: {}", message);
-        state.fail_storage_schedule(entry, &message).await;
         return;
     }
 

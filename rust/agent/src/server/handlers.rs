@@ -1332,6 +1332,10 @@ struct SnapshotRequest {
     /// requires an explicit typed confirmation and passes it only then.
     #[serde(default, rename = "destroyNewer")]
     destroy_newer: bool,
+    /// Owning storage schedule when this is a scheduled snapshot. It is
+    /// recorded atomically with the snapshot (FR-STO-10/19).
+    #[serde(default)]
+    schedule: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1358,7 +1362,10 @@ pub async fn snapshots_post(
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    match zfs.snapshot_with(&dataset, &req.name, req.recursive).await {
+    match zfs
+        .snapshot_with_schedule(&dataset, &req.name, req.recursive, req.schedule.as_deref())
+        .await
+    {
         Ok(()) => json_response(
             StatusCode::CREATED,
             &json!({ "status": "snapshot created" }),
