@@ -84,6 +84,7 @@
   let rollbackTarget: SnapshotTarget | null = null;
   let rollbackConfirm = '';
   let rollbackDestroyNewer = false;
+  let rollbackAcknowledgeWriters = false;
   let cloneTarget: SnapshotTarget | null = null;
   let cloneName = '';
 
@@ -109,6 +110,7 @@
     destroyConfirm = '';
     rollbackConfirm = '';
     rollbackDestroyNewer = false;
+    rollbackAcknowledgeWriters = false;
     holdTag = '';
     cloneName = '';
   }
@@ -427,13 +429,15 @@
         body: JSON.stringify({
           snapshot: rollbackTarget.snapshot.name,
           confirm: rollbackConfirm,
-          destroyNewer: rollbackDestroyNewer
+          destroyNewer: rollbackDestroyNewer,
+          acknowledgeWriters: rollbackAcknowledgeWriters
         })
       });
       lifecycleSuccess = `Rolled ${rollbackTarget.dataset} back to ${rollbackTarget.snapshot.name}.`;
       rollbackTarget = null;
       rollbackConfirm = '';
       rollbackDestroyNewer = false;
+      rollbackAcknowledgeWriters = false;
       await loadSnapshots();
     } catch (e) {
       lifecycleError = apiMessage(e, 'Rollback failed.');
@@ -622,6 +626,7 @@
                         rollbackTarget = { dataset: lifecycleDataset, snapshot };
                         rollbackConfirm = '';
                         rollbackDestroyNewer = false;
+                        rollbackAcknowledgeWriters = false;
                         clearLifecycleMessages();
                       }}
                     >
@@ -871,6 +876,10 @@
         <label class="flex cursor-pointer items-start gap-3 text-sm">
           <input type="checkbox" class="mt-1" bind:checked={rollbackDestroyNewer} />
           <span>Delete newer snapshots (destroyNewer)</span>
+        </label>
+        <label class="flex cursor-pointer items-start gap-3 text-sm">
+          <input type="checkbox" class="mt-1" bind:checked={rollbackAcknowledgeWriters} />
+          <span>Acknowledge active shares (acknowledgeWriters)</span>
         </label>
         <div class="flex justify-end gap-2">
           <Button variant="secondary" on:click={() => (rollbackTarget = null)}>Cancel</Button>

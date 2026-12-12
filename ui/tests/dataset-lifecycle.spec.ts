@@ -148,8 +148,8 @@ test('dataset properties, snapshots, holds, clone and promote work from the data
 
     await page.getByLabel('Dataset', { exact: true }).selectOption(cloneFull);
     await page.getByRole('button', { name: 'Promote dataset' }).click();
-    await expect(page.getByRole('status')).toContainText(`Promoted ${cloneFull}`, { timeout: 20_000 });
     promoted = true;
+    await expect(page.getByRole('status')).toContainText(`Promoted ${cloneFull}`, { timeout: 20_000 });
   } finally {
     // After a promote the source depends on the clone, so destroy the source
     // first. Before a promote the clone still depends on the source's snapshot,
