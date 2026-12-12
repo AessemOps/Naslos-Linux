@@ -155,6 +155,30 @@ pub async fn disks_selftest_post(State(state): State<Arc<AppState>>, body: Body)
         }
     }
 
+    // No overlap even when the stored pending marker is missing (a restart, or
+    // a start whose marker was lost): the device's own log is the source of
+    // truth. Attempting a start here would fail AND, worse, could clear state
+    // the scheduler still needs.
+    if state
+        .smart_selftests
+        .get(&req.device)
+        .is_none_or(|e| e.pending.is_none())
+    {
+        if let Ok(log) = agent.self_test_log(&req.device).await {
+            if let Some(running) = crate::smart_selftest_schedule::running_kind(&log) {
+                return json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": format!(
+                            "a {} self-test is already running on {}",
+                            running, req.device
+                        )
+                    }),
+                );
+            }
+        }
+    }
+
     // No test while a pool is scrubbing/resilvering (unless the operator turned
     // the guard off), matching the scheduler.
     if settings.skip_during_scrub {
@@ -205,8 +229,24 @@ pub async fn disks_selftest_post(State(state): State<Arc<AppState>>, body: Body)
                     }
                 });
             } else {
+                // A refused start can still leave a test running (or one was
+                // already running between our check and this call). Only clear
+                // the marker when the log really shows nothing in progress.
+                let running = agent
+                    .self_test_log(&req.device)
+                    .await
+                    .ok()
+                    .and_then(|log| crate::smart_selftest_schedule::running_kind(&log));
                 let _ = state.smart_selftests.update(&req.device, |entry| {
-                    entry.pending = None;
+                    if running.is_some() {
+                        if kind == SelfTestKind::Long {
+                            entry.last_long_started = Some(now);
+                        } else {
+                            entry.last_short_started = Some(now);
+                        }
+                    } else {
+                        entry.pending = None;
+                    }
                 });
             }
             json(

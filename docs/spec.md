@@ -578,7 +578,12 @@ Requirement IDs are stable: never renumber, only deprecate.
   guard), MUST NOT overlap a test already in progress on
   that disk, MUST skip a disk in standby by default (an operator MAY override),
   and MUST catch up at most once after a restart rather than firing every missed
-  period. The UI MUST show the last short/long result with its time and a
+  period. A refused start (a device in standby, or a start already in progress)
+  MUST NOT discard the scheduler's running-test state: the agent's self-test log
+  is the source of truth, so a test that is running is kept tracked across a
+  restart, an aborted/interrupted test finalizes with that status instead of
+  expiring as `unknown`, and a manual start MUST refuse with a conflict when the
+  log reports a running test. The UI MUST show the last short/long result with its time and a
   running progress indicator, and MUST offer a run-test-now action. A completed
   failing result MUST alert once (event `smart_selftest_failed`) through the
   shared alert hysteresis, and a later passing test MUST clear the latch.
@@ -587,6 +592,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs::smart::tests::ata_progress_comes_from_an_in_progress_table_entry`,
   `zfs::smart::tests::nvme_idle_is_not_running_and_table_entries_parse`,
   `zfs::smart::tests::validate_device_refuses_aliases_traversal_and_partitions`,
+  `smart_selftest_schedule::tests::an_aborted_test_finalizes_instead_of_going_stale`,
+  `smart_selftest_schedule::tests::running_kind_reads_the_in_progress_entry`,
   `server::tests::smart_selftest_settings_are_admin_only_validated_and_audited`)*
 
 ### 3.1.2 Dataset encryption at rest (`FR-ENC`)
