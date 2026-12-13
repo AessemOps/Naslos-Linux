@@ -2193,8 +2193,8 @@ mod tests {
     #[test]
     fn hold_parser_reads_tab_fields_and_keeps_a_tag_with_spaces() {
         assert_eq!(
-            parse_hold_line("Data/e2e@a\tmy tag\tSun Dec 13 21:57 2026"),
-            Some(("Data/e2e@a".to_string(), "my tag".to_string()))
+            parse_hold_line("tank/data@s1\tmy tag\tSun Dec 13 21:57 2026"),
+            Some(("tank/data@s1".to_string(), "my tag".to_string()))
         );
         assert_eq!(
             parse_hold_line("tank/data@s1\tkeep\tSun Dec 13 21:57 2026\r"),
