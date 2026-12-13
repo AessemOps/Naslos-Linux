@@ -40,12 +40,19 @@ async function hold(request: any, full: string, name: string, tag: string): Prom
 }
 
 async function destroyDataset(request: any, full: string): Promise<void> {
-  await request.delete(
+  const res = await request.delete(
     `/api/datasets?name=${encodeURIComponent(full)}&recursive=true&confirm=${encodeURIComponent(full)}`
   );
+  // 404 means a previous cleanup already removed it; anything else is a leak
+  // that must be surfaced instead of silently left behind.
+  if (!res.ok() && res.status() !== 404) {
+    throw new Error(`cleanup failed for ${full}: ${res.status()} ${await res.text()}`);
+  }
 }
 
 async function cleanup(request: any, full: string, clones: string[] = []): Promise<void> {
+  // A broken snapshot list must not skip the recursive destroy below. If holds
+  // remain, destroy fails and `destroyDataset` reports the leak.
   const snapshots = await request.get(`/api/datasets/${ds(full)}/snapshots`);
   if (snapshots.ok()) {
     const list = await snapshots.json();
@@ -74,7 +81,7 @@ test('dataset properties, snapshots, holds, clone and promote work from the data
   const name = `e2e-ds-${suffix}`;
   const full = await createDataset(request, pool.name, name);
   const cloneName = `e2e-ds-${suffix}-clone`;
-  const cloneFull = `${pool}/${cloneName}`;
+  const cloneFull = `${pool.name}/${cloneName}`;
   let promoted = false;
 
   try {
@@ -90,7 +97,7 @@ test('dataset properties, snapshots, holds, clone and promote work from the data
     await properties.getByLabel('Atime', { exact: true }).selectOption('on');
     await properties.getByRole('button', { name: 'Save properties' }).click();
     await expect(properties).toBeHidden({ timeout: 20_000 });
-    await expect(page.getByRole('status')).toContainText(`Updated properties on ${full}`);
+    await expect(page.locator('.callout[role="status"]')).toContainText(`Updated properties on ${full}`);
 
     // Manual snapshot (FR-STO-18).
     await page.getByLabel('Snapshot name').fill('e2e-snap');
@@ -135,7 +142,7 @@ test('dataset properties, snapshots, holds, clone and promote work from the data
     await cloneDialog.getByLabel('New dataset name').fill(cloneName);
     await cloneDialog.getByRole('button', { name: 'Clone snapshot' }).click();
     await expect(cloneDialog).toBeHidden({ timeout: 20_000 });
-    await expect(page.getByRole('status')).toContainText(`Cloned e2e-source to ${cloneFull}`);
+    await expect(page.locator('.callout[role="status"]')).toContainText(`Cloned e2e-source to ${cloneFull}`);
 
     // A snapshot with a clone cannot be destroyed (FR-STO-20).
     await sourceRow.getByRole('button', { name: 'Destroy', exact: true }).click();
@@ -149,7 +156,7 @@ test('dataset properties, snapshots, holds, clone and promote work from the data
     await page.getByLabel('Dataset', { exact: true }).selectOption(cloneFull);
     await page.getByRole('button', { name: 'Promote dataset' }).click();
     promoted = true;
-    await expect(page.getByRole('status')).toContainText(`Promoted ${cloneFull}`, { timeout: 20_000 });
+    await expect(page.locator('.callout[role="status"]')).toContainText(`Promoted ${cloneFull}`, { timeout: 20_000 });
   } finally {
     // After a promote the source depends on the clone, so destroy the source
     // first. Before a promote the clone still depends on the source's snapshot,
@@ -213,7 +220,7 @@ test('rollback refuses newer held snapshots and never deletes them silently', as
     await retry.getByRole('checkbox', { name: /Delete newer snapshots/ }).check();
     await retry.getByRole('button', { name: 'Roll back' }).click();
     await expect(retry).toBeHidden({ timeout: 20_000 });
-    await expect(page.getByRole('status')).toContainText(`Rolled ${full} back to s-old`);
+    await expect(page.locator('.callout[role="status"]')).toContainText(`Rolled ${full} back to s-old`);
     await expect(page.getByTestId('dataset-snapshot').filter({ hasText: 's-new' })).toHaveCount(0, {
       timeout: 20_000
     });
