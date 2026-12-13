@@ -1283,8 +1283,9 @@ impl ZfsClient {
                 .filter(|value| !value.is_empty() && *value != "-" && *value != "none")
                 .map(str::to_string)
                 .collect();
-            let userrefs: i64 = fields[7].trim().parse().unwrap_or(0);
-            if userrefs > 0 {
+            // Fail closed: only a parseable `0` proves there is no hold to
+            // query. An unexpected value (`-`, empty, garbage) queries holds.
+            if fields[7].trim().parse::<i64>().ok() != Some(0) {
                 held_paths.push(path.clone());
             }
             let createtxg = fields[2].trim().parse().unwrap_or(0);
@@ -2188,6 +2189,23 @@ mod tests {
             .await
             .expect_err("a failed hold read must fail closed");
         assert!(err.to_string().contains("holds"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unparseable_userrefs_still_queries_holds() {
+        let rows = snapshot_listing(&["tank/data@s1\t100\t1\t1K\t512\t-\t-\t-"]);
+        let holds = "tank/data@s1\tkeep\tSun Dec 13 21:57 2026\n";
+        let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
+            ("list", Ok(rows)),
+            ("holds", Ok(holds.to_string())),
+        ]));
+        let zfs = client(runner.clone());
+        let details = zfs.snapshot_details("tank/data").await.expect("details");
+        assert_eq!(details[0].holds, vec!["keep".to_string()]);
+        assert!(runner
+            .calls()
+            .iter()
+            .any(|(_, args)| args.first().map(String::as_str) == Some("holds")));
     }
 
     #[test]
