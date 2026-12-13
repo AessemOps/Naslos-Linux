@@ -1,6 +1,6 @@
 {
   "name": "naslos-ui",
-  "version": "0.7.88",
+  "version": "0.7.89",
   "description": "Naslos web interface for Talos Linux NAS",
   "type": "module",
   "scripts": {
