@@ -53,13 +53,22 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.7.89` (2026-12-13) — **Snapshot holds fix (#378).** On 0.7.88,
+    `GET /api/datasets/{name}/snapshots` returned 500 for every dataset with
+    snapshots: the agent ran `zfs holds -r <filesystem>` (OpenZFS accepts
+    only snapshot operands) and parsed holds in a guessed column order. The
+    agent now reads `userrefs` and runs `zfs holds -H <snap>…` only for held
+    snapshots (fail closed on an unparseable count); the fixtures use output
+    captured on OpenZFS 2.4.4. The lifecycle Playwright spec's ambiguous
+    status locator, clone path and leaky cleanup are fixed. Not yet deployed.
   - `0.7.88` (2026-12-13) — **Dataset lifecycle (P0-7, FR-STO-17…20, #374).**
     `PUT /api/datasets/{name}` property edit (allow-list), per-dataset
     snapshots with holds, rollback with typed confirmation, newer-snapshot
     refusal, live-writer guard (`acknowledgeWriters` for enabled shares and
     attached apps), clone and promote (encrypted promote refused). Schedule
     snapshots are now created and tagged atomically. Replication/Buddy bases
-    are not rollback-protected (#375). Not yet deployed or drilled.
+    are not rollback-protected (#375). Deployed 2026-12-13 as revision 95;
+    the drill found the snapshot panel broken (fixed in 0.7.89).
   - `0.7.87` (2026-12-11) — **SMART scheduler state tracking.** The 0.7.86
     drill found a running long test with no `pending` marker, so every restart
     re-issued it and a manual start could not be refused; the log is now the
@@ -173,9 +182,10 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release:** `v0.7.88` (2026-12-13), dataset lifecycle; **not yet
-  installed** on the node. The node runs `v0.7.87` (revision
-  94): `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
+- **Latest release:** `v0.7.89` (2026-12-13), the snapshot holds fix;
+  **not yet installed**. The node runs `v0.7.88` (Helm revision 95, deployed
+  2026-12-13, every image on the pinned 0.7.88 digest; revision 94 ran
+  0.7.87). Earlier fix releases: `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
   (0.7.86) and SMART scheduler state tracking (0.7.87). Packs are attached for
   each tag and the node overlay digests are pinned. `v0.7.82` (2026-12-10) was
   the 1.0 P0-wave release; `0.7.83` was abandoned (a stale overlay digest was
@@ -187,8 +197,15 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
   (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82
   and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
-  merged in #374 and ships in 0.7.88 (running `dataset-lifecycle.spec.ts` against the node
-  and the live drill are still owed).
+  shipped in 0.7.88 (#374), with the holds fix in 0.7.89 (#378). After
+  0.7.89 is deployed, `dataset-lifecycle.spec.ts` and the live drill are
+  owed, and the 7-day soak starts from that deploy.
+- **Drill results (2026-12-13, node 0.7.88, revision 95):** Playwright
+  **142 passed / 2 failed / 29 skipped**. Both failures are in
+  `dataset-lifecycle.spec.ts`: the snapshot list returned 500 (`zfs holds -r`
+  on a filesystem), plus spec defects. Each failed run leaked a
+  `<pool>/e2e-rb-*` dataset, removed by hand. The other lifecycle tests
+  (property validation) and the rest of the suite pass. All fixed in 0.7.89.
 - **Drill results (2026-12-12, node 0.7.87):** spare auto-activation — flag
   GET/PUT and the pool property work, and a file-backed mirror UNAVAIL leaf
   with an AVAIL spare was detected on the second pass and attempted once (a
