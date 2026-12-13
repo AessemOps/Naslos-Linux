@@ -2030,6 +2030,17 @@ mod tests {
             .command_lines()
             .iter()
             .any(|line| line.contains("destroy")));
+        let holds_call = runner
+            .calls()
+            .into_iter()
+            .find(|(_, args)| args.first().map(String::as_str) == Some("holds"))
+            .expect("the destroy preflight queries holds");
+        assert_eq!(
+            holds_call.1,
+            strings(&["holds", "-H", "tank/data@s1"]),
+            "zfs holds must get -H and a snapshot operand"
+        );
+        assert!(holds_call.1[2].contains('@'), "{:?}", holds_call.1);
 
         let runner = std::sync::Arc::new(ScriptedRunner::new(vec![
             ("holds", Ok(String::new())),
