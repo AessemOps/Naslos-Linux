@@ -1327,6 +1327,27 @@ struct SnapshotRequest {
     /// tasks use it; a manual snapshot keeps the default (non-recursive).
     #[serde(default)]
     recursive: bool,
+    /// Delete snapshots newer than the target (`zfs rollback -r`). Only the
+    /// legacy VM/Buddy recovery callers set it; the dataset rollback route
+    /// requires an explicit typed confirmation and passes it only then.
+    #[serde(default, rename = "destroyNewer")]
+    destroy_newer: bool,
+    /// Owning storage schedule when this is a scheduled snapshot. It is
+    /// recorded atomically with the snapshot (FR-STO-10/19).
+    #[serde(default)]
+    schedule: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct DatasetPropertiesRequest {
+    #[serde(default)]
+    options: HashMap<String, String>,
+}
+
+#[derive(Default, Deserialize)]
+struct DatasetNameRequest {
+    #[serde(default)]
+    dataset: String,
 }
 
 pub async fn snapshots_post(
@@ -1341,7 +1362,10 @@ pub async fn snapshots_post(
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    match zfs.snapshot_with(&dataset, &req.name, req.recursive).await {
+    match zfs
+        .snapshot_with_schedule(&dataset, &req.name, req.recursive, req.schedule.as_deref())
+        .await
+    {
         Ok(()) => json_response(
             StatusCode::CREATED,
             &json!({ "status": "snapshot created" }),
@@ -1444,9 +1468,147 @@ pub async fn snapshots_delete(
     }
 }
 
+/// `PUT /api/v1/datasets/{dataset}` — set the editable dataset properties
+/// (FR-STO-17). The agent validates the same allow-list as create, so a
+/// bypassing caller cannot reach `zfs set` with an arbitrary property.
+pub async fn dataset_properties_put(
+    State(state): State<Arc<AppState>>,
+    Path(dataset): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let req: DatasetPropertiesRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.set_dataset_properties(&dataset, &req.options).await {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &json!({ "status": "dataset properties updated", "dataset": dataset }),
+        ),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `GET /api/v1/snapshot-details/{dataset}` — snapshots with exact sizes,
+/// holds, clones and schedule ownership (FR-STO-18/19).
+pub async fn snapshot_details_get(
+    State(state): State<Arc<AppState>>,
+    Path(dataset): Path<String>,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    match zfs.snapshot_details(&dataset).await {
+        Ok(details) => json_response(StatusCode::OK, &details),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SnapshotHoldRequest {
+    #[serde(default)]
+    dataset: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    tag: String,
+}
+
+/// `POST /api/v1/snapshot-holds` — hold a snapshot (FR-STO-18).
+pub async fn snapshot_hold_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let req: SnapshotHoldRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.hold_snapshot(&req.dataset, &req.name, &req.tag).await {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &json!({ "status": "snapshot held", "dataset": req.dataset, "name": req.name, "tag": req.tag }),
+        ),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `DELETE /api/v1/snapshot-holds?dataset=&name=&tag=` — release a hold.
+pub async fn snapshot_release_delete(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<QueryMap>,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let dataset = query.get("dataset").cloned().unwrap_or_default();
+    let name = query.get("name").cloned().unwrap_or_default();
+    let tag = query.get("tag").cloned().unwrap_or_default();
+    match zfs.release_snapshot(&dataset, &name, &tag).await {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &json!({ "status": "snapshot released", "dataset": dataset, "name": name, "tag": tag }),
+        ),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CloneRequest {
+    #[serde(default)]
+    dataset: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    target: String,
+}
+
+/// `POST /api/v1/snapshot-clone` — clone a snapshot to a new dataset in the
+/// same pool (FR-STO-20).
+pub async fn snapshot_clone_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let req: CloneRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs
+        .clone_snapshot(&req.dataset, &req.name, &req.target)
+        .await
+    {
+        Ok(()) => json_response(
+            StatusCode::CREATED,
+            &json!({ "status": "clone created", "dataset": req.dataset, "name": req.name, "target": req.target }),
+        ),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `POST /api/v1/dataset-promote` — promote a clone (FR-STO-20).
+pub async fn dataset_promote_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let req: DatasetNameRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.promote_dataset(&req.dataset).await {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &json!({ "status": "clone promoted", "dataset": req.dataset }),
+        ),
+        Err(e) => write_client_error(&e),
+    }
+}
+
 /// `POST /api/v1/rollback/{dataset}` — roll a dataset back to a snapshot
-/// (`zfs rollback -r`). Used by the VM snapshot-restore route; the API
-/// refuses the restore while the VM is running.
+/// (FR-STO-19). `destroyNewer` keeps the legacy `zfs rollback -r` behaviour
+/// used by the VM and Buddy recovery paths; without it, newer snapshots are a
+/// refusal rather than a silent deletion.
 pub async fn rollback_post(
     State(state): State<Arc<AppState>>,
     Path(dataset): Path<String>,
@@ -1459,7 +1621,7 @@ pub async fn rollback_post(
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    match zfs.rollback(&dataset, &req.name).await {
+    match zfs.rollback(&dataset, &req.name, req.destroy_newer).await {
         Ok(()) => {
             tracing::info!("rolled back {} to snapshot {}", dataset, req.name);
             json_response(

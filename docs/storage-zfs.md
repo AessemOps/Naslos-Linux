@@ -284,6 +284,61 @@ Snapshots that should appear as SMB previous versions must be named
 `naslos-YYYY-MM-DD_HH-MM-SS` (UTC); scheduled snapshots use that format, and
 see [shares.md](shares.md#shadow-copies-previous-versions).
 
+### Dataset lifecycle (FR-STO-17…20)
+
+`Datasets` (`/datasets`) edits and snapshots an existing dataset. The API routes
+take the full `pool/name` in a single path segment (URL-encode `/` as `%2F`),
+except the existing collection routes:
+
+| Route | Operation |
+| --- | --- |
+| `PUT /api/datasets/{name}` | Set `compression`, `recordsize`, `atime`, `quota`, `refquota`, `reservation`, `special_small_blocks`, `snapdir`. Nothing else is accepted; create-only properties (`encryption`, key material, `mountpoint`, `canmount`) cannot be edited |
+| `GET /api/datasets/{name}/snapshots` | List snapshots with `creation`, exact `usedBytes`/`referencedBytes`, `holds`, `schedule`/`scheduleOwned` and `clones` |
+| `POST /api/datasets/{name}/snapshots` | Create a manual snapshot `{name}` |
+| `DELETE /api/datasets/{name}/snapshots/{snapshot}?confirm=<dataset>@<snapshot>` | Destroy one snapshot after typing the full `dataset@snapshot`; refused while a hold or clone exists |
+| `POST …/snapshots/{snapshot}/hold`, `…/release` | Add or remove a validated hold tag `{tag}` |
+| `POST /api/datasets/{name}/rollback` | `{snapshot, confirm:<exact snapshot name>, destroyNewer?, acknowledgeWriters?}` |
+| `POST /api/datasets/{name}/clone` | `{snapshot, target}`: a new dataset in the same pool |
+| `POST /api/datasets/{name}/promote` | Promote a clone so it no longer depends on the origin snapshot |
+
+The agent validates every value again and builds argv-only `zfs set`,
+`zfs snapshot`, `zfs hold`/`release`, `zfs clone`, `zfs promote` and
+`zfs rollback` commands; the API never shells out. A scheduled snapshot is
+created **and tagged in one** `zfs snapshot -o user:naslos:schedule=<id>` call
+while holding the dataset mutation lock, so a rollback can never observe a
+newer untagged snapshot or destroy one created between its pre-check and the
+actual `zfs rollback`. Every route is admin-only
+and audited. A locked encrypted dataset (FR-ENC-09) is refused with the same
+unlock hint shares and apps use.
+
+Rollback uses the existing VM/Buddy `zfs rollback` path. Without
+`destroyNewer:true` it refuses when a newer snapshot exists and names them;
+with it, a newer snapshot that is schedule-owned, held or cloned is still
+refused and listed, so a rollback can never silently drop a schedule's
+retention point or a holder's recovery point. The VM restore and Buddy
+recovery callers keep the old `-r` behaviour explicitly. A rollback refuses
+only live writers: a running VM (or an unverifiable supervisor) points at the
+VM snapshot-restore route, a running replication/cloud job is always refused,
+and an enabled serving share or app-attached registry dataset needs explicit
+`acknowledgeWriters:true` (disabled or locked shares are not writers; an
+unloaded registry fails closed). Snapshot destruction does not use this guard,
+because removing a recovery point cannot corrupt live data.
+
+**Protection coverage is the schedule property, holds and the ZFS `clones`
+property only.** Replication snapshots (`naslos-rep-…`) and Buddy send/restore
+snapshots are identified by name/convention, not by `user:naslos:schedule`, so
+`destroyNewer:true` can remove an incremental replication base or a Buddy
+recovery point. Do not use `destroyNewer` on a dataset that is a replication
+source/destination or a Buddy send/restore target; the default
+(`destroyNewer:false`) refuses any newer snapshot and is safe. Tagging those
+snapshots for the same predicate is tracked as follow-up work.
+
+**Encrypted datasets cannot be promoted.** `zfs promote` moves the encryption
+root, but the dataset key Secret is still named and annotated for the old root,
+so unlock after reboot would fail. The API refuses promote for an encrypted
+clone with an actionable message; see
+[dataset-encryption.md](dataset-encryption.md#promoting-encrypted-clones).
+
 ### Scheduled snapshots and scrubs (FR-STO-10/11)
 
 `Pools → <pool>` owns the maintenance schedules:
@@ -297,9 +352,12 @@ see [shares.md](shares.md#shadow-copies-previous-versions).
   schedules is migrated on load: the first in id order stays enabled and the
   rest are disabled with an explanatory `lastError`. Every run creates
   `naslos-YYYY-MM-DD_HH-MM-SS` (UTC, the `vfs_shadow_copy2` format) and records
-  the owning schedule in each snapshot's `user:naslos:schedule` property; if
-  that property write fails, the run removes the snapshots it just created
-  instead of leaking an untagged name. Retention deletes only snapshots whose
+  the owning schedule in each snapshot's `user:naslos:schedule` property in the
+  same `zfs snapshot -o` call, so a current agent has no untagged window. An
+  older agent that ignores the field is verified and falls back to the property
+  write; if ownership still cannot be proven, the run best-effort removes the
+  snapshot and records a non-retryable failure. Retention deletes only snapshots
+  whose
   property matches that schedule's id, keeping the newest N per dataset.
   User-created snapshots are never touched. For one release after 0.6.0,
   property-less legacy `naslos-auto-<schedule>-…` names are still recognised as
@@ -400,7 +458,7 @@ reaches ZFS:
 | A zvol is refused (409) and only deletes through `/api/zvols`; a VM dataset (`<pool>/vms/…`), an app-attached registered dataset, or a replication source/destination is refused (409) naming the owner | Destroying a backing dataset must not silently break a VM, app, or running replica |
 | The share guard matches component boundaries in both directions (dataset inside a share path or a share path inside the dataset) and fails closed when the share store is not loaded | A parent dataset destroy must not remove a child that a share serves, and a corrupt share store must not be read as "no shares" |
 | The destroy is bound to the dataset GUID the API listed and the path is re-validated immediately before the call; a busy dataset returns 409 naming the consumer | A name that was destroyed and recreated in between must not be destroyed by mistake, and a failed destroy must leave the mountpoint/canmount intact |
-| Create, destroy, zvol create/destroy, receive and rollback are serialized per dataset name in both the API and the agent | Two mutations of one name must not interleave |
+| The API serializes its own dataset create/destroy/snapshot/rollback/clone/promote/property routes with a per-name lock. In the agent, **ancestor-chain locks (root → leaf)** cover dataset destroy, snapshot create (including a recursive run and its schedule property), snapshot destroy, rollback, clone target, promote, dataset property writes and snapshot-schedule writes. **Per-name locks** remain for dataset create, receive, encryption key change (`change_key`; `unlock_dataset` takes no agent lock), quota writes, and zvol create/destroy/resize | A recursive snapshot on a parent and a rollback on a child must not interleave, while unrelated pool operations stay concurrent |
 | A pool create accepts no `encryption`/`keyformat`/`keylocation` (create-only properties); a follow-up property failure returns a structured partial report with repair commands | A pool must not be left half-configured with no way to see it |
 
 The UI's dataset form only asks for what matters (name, compression, quota) and

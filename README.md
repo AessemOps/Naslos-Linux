@@ -44,7 +44,10 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   import at boot, a topology advisor (mirror / RAIDZ1 / RAIDZ2), best-practice
   tuning (`ashift=12`, `compression=zstd`, `xattr=sa`, `acltype=posix` —
   OpenZFS's reporting name; `posixacl` is an input alias — `atime=off`), and
-  discovery of pools already on disk via `zpool import`.
+  discovery of pools already on disk via `zpool import`. Edit an existing
+  dataset's compression, recordsize, atime, quota, refquota, reservation,
+  `special_small_blocks` and snapdir through an allow-listed API, and browse
+  its snapshots to create, hold, release, clone or destroy them.
 - **Grow or repair a pool without rebuilding it.** Widen a RAIDZ vdev by one
   disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare with
   optional **auto-replace** (the extension ships `zed` but starts no ZED
@@ -74,7 +77,12 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
 - **Snapshots on a schedule.** Hourly, daily, or weekly tasks per dataset with
   keep-N retention and optional recursion, named in the SMB previous-versions
   format and owned through a ZFS user property. Per-pool scrub schedules,
-  "scrub now", and last/next-run results live on the pool page.
+  "scrub now", and last/next-run results live on the pool page. Manual
+  snapshots show exact used/referenced bytes, hold tags and schedule ownership;
+  destroying one needs the full `dataset@snapshot` typed, and a held or cloned
+  snapshot is refused. Rollback needs the exact snapshot name, refuses newer
+  snapshots unless confirmed, and never silently destroys a schedule-owned,
+  held or cloned one; clones can be promoted in the same pool.
 - **Replication.** Async dataset-to-dataset `zfs send`/`receive` on the same
   node: GUID-based incrementals, recursive sends, cancellable jobs, live
   progress and history, and prefix-scoped destination retention that never

@@ -202,10 +202,30 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/datasets/unlock", ADMIN),
     route!("POST", "/api/datasets/lock", ADMIN),
     route!("POST", "/api/datasets/change-key", ADMIN),
+    // Dataset lifecycle (FR-STO-17…20). Admin-only like every other owner
+    // mutation. The `PUT /api/datasets/{name}` entry is added after the static
+    // quota routes so it can never shadow them.
+    route!("GET", "/api/datasets/{name}/snapshots", ADMIN),
+    route!("POST", "/api/datasets/{name}/snapshots", ADMIN),
+    route!("DELETE", "/api/datasets/{name}/snapshots/{snapshot}", ADMIN),
+    route!(
+        "POST",
+        "/api/datasets/{name}/snapshots/{snapshot}/hold",
+        ADMIN
+    ),
+    route!(
+        "POST",
+        "/api/datasets/{name}/snapshots/{snapshot}/release",
+        ADMIN
+    ),
+    route!("POST", "/api/datasets/{name}/rollback", ADMIN),
+    route!("POST", "/api/datasets/{name}/clone", ADMIN),
+    route!("POST", "/api/datasets/{name}/promote", ADMIN),
     // Per-user / per-group quotas (FR-QUO).
     route!("GET", "/api/datasets/quotas", ADMIN),
     route!("PUT", "/api/datasets/quotas", ADMIN),
     route!("DELETE", "/api/datasets/quotas", ADMIN),
+    route!("PUT", "/api/datasets/{name}", ADMIN),
     route!("GET", "/api/zvols", ADMIN),
     route!("POST", "/api/zvols", ADMIN),
     route!("PUT", "/api/zvols", ADMIN),
@@ -679,6 +699,32 @@ mod tests {
         assert_eq!(
             action_name(&Method::POST, "/api/virt/vms/{name}/start"),
             "virt.vms.start"
+        );
+    }
+
+    #[test]
+    fn dataset_lifecycle_routes_are_admin_only() {
+        for (method, path) in [
+            (Method::PUT, "/api/datasets/tank%2Fdata"),
+            (Method::GET, "/api/datasets/tank%2Fdata/snapshots"),
+            (Method::POST, "/api/datasets/tank%2Fdata/snapshots"),
+            (Method::DELETE, "/api/datasets/tank%2Fdata/snapshots/s1"),
+            (Method::POST, "/api/datasets/tank%2Fdata/snapshots/s1/hold"),
+            (
+                Method::POST,
+                "/api/datasets/tank%2Fdata/snapshots/s1/release",
+            ),
+            (Method::POST, "/api/datasets/tank%2Fdata/rollback"),
+            (Method::POST, "/api/datasets/tank%2Fdata/clone"),
+            (Method::POST, "/api/datasets/tank%2Fdata/promote"),
+        ] {
+            assert_eq!(minimum_role(&method, path), Role::Admin, "{method} {path}");
+            assert!(is_explicitly_classified(&method, path), "{method} {path}");
+        }
+        // The parameterized PUT must not shadow the static quota route.
+        assert_eq!(
+            route_template(&Method::PUT, "/api/datasets/quotas"),
+            "/api/datasets/quotas"
         );
     }
 

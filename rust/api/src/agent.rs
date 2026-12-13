@@ -136,6 +136,9 @@ pub struct Dataset {
     /// UI uses this to prompt for a passphrase instead of reading a Secret.
     #[serde(default, rename = "keyFormat")]
     pub key_format: String,
+    /// `zfs get origin`: `dataset@snapshot` when this dataset is a clone.
+    #[serde(default)]
+    pub origin: String,
     /// ZFS's stable object GUID (destroy and key-deletion binding).
     #[serde(default)]
     pub guid: String,
@@ -1941,6 +1944,28 @@ pub struct SnapshotSchedule {
     pub schedule: String,
 }
 
+/// A snapshot with exact sizes, holds, clone and schedule ownership, from the
+/// agent's `/api/v1/snapshot-details/{dataset}` route (FR-STO-18/19).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDetail {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub creation: i64,
+    #[serde(default, rename = "usedBytes")]
+    pub used_bytes: i64,
+    #[serde(default, rename = "referencedBytes")]
+    pub referenced_bytes: i64,
+    #[serde(default)]
+    pub holds: Vec<String>,
+    #[serde(default)]
+    pub schedule: String,
+    #[serde(default, rename = "scheduleOwned")]
+    pub schedule_owned: bool,
+    #[serde(default)]
+    pub clones: Vec<String>,
+}
+
 /// Header carrying a raw dataset key for a raw (encrypted) receive. The agent
 /// reads it only on the authenticated, cluster-internal channel; the key never
 /// enters a URL, argv or log line.
@@ -2069,6 +2094,188 @@ impl Client {
         .await
     }
 
+    /// Create a scheduled snapshot and record its owning schedule atomically
+    /// in the same `zfs snapshot -o user:naslos:schedule=...` call. The agent
+    /// takes the dataset mutation lock, so a rollback cannot destroy a snapshot
+    /// created between its pre-check and `zfs rollback` (FR-STO-10/19).
+    pub async fn create_snapshot_with_schedule(
+        &self,
+        dataset: &str,
+        name: &str,
+        recursive: bool,
+        schedule: &str,
+    ) -> Result<(), AgentError> {
+        let path = format!("/api/v1/snapshots/{}", escape_dataset_path(dataset));
+        self.do_empty(
+            self.request(reqwest::Method::POST, &path)
+                .json(&serde_json::json!({
+                    "name": name,
+                    "recursive": recursive,
+                    "schedule": schedule
+                })),
+        )
+        .await?;
+        // An older agent ignores the unknown `schedule` field and creates an
+        // untagged snapshot (serde default). Verify the ownership property and
+        // fall back to the old two-step write. Destructive cleanup runs only
+        // when a successful read proves a snapshot has no schedule property
+        // (FR-STO-10/19): a transient read error must never delete a valid
+        // recovery point.
+        let exact_path = format!("{dataset}@{name}");
+        let snapshot_name = name.to_string();
+        // A non-recursive run owns exactly `dataset@name`. A recursive run owns
+        // every descendant with this snapshot name. Never match a sibling's
+        // snapshot that happens to share the same second-derived name.
+        let in_run = |path: &str| {
+            if recursive {
+                path.rsplit_once('@')
+                    .map(|(_, snap)| snap == snapshot_name.as_str())
+                    .unwrap_or(false)
+            } else {
+                path == exact_path
+            }
+        };
+        let created = |entries: &[SnapshotSchedule]| {
+            entries
+                .iter()
+                .filter(|entry| in_run(&entry.path))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let all_owned = |entries: &[SnapshotSchedule]| {
+            let owned = created(entries);
+            !owned.is_empty() && owned.iter().all(|entry| entry.schedule == schedule)
+        };
+
+        let entries = match self.snapshot_schedules(dataset).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                return Err(AgentError {
+                    status: 409,
+                    message: format!(
+                        "agent created {dataset}@{name} but ownership cannot be verified: {e}; the snapshot was left in place"
+                    ),
+                });
+            }
+        };
+        if all_owned(&entries) {
+            return Ok(());
+        }
+
+        if let Err(e) = self
+            .set_snapshot_schedule(dataset, name, schedule, recursive)
+            .await
+        {
+            let cleanup = self
+                .cleanup_proven_untagged(dataset, name, schedule, recursive)
+                .await;
+            return Err(AgentError {
+                status: 409,
+                message: format!(
+                    "agent created {dataset}@{name} but the fallback property write failed: {e}; {cleanup}"
+                ),
+            });
+        }
+        let entries = match self.snapshot_schedules(dataset).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                return Err(AgentError {
+                    status: 409,
+                    message: format!(
+                        "agent tagged {dataset}@{name} but ownership cannot be verified: {e}; snapshots were left in place"
+                    ),
+                });
+            }
+        };
+        let owned = created(&entries);
+        if owned.is_empty() {
+            let cleanup = self
+                .cleanup_proven_untagged(dataset, name, schedule, recursive)
+                .await;
+            return Err(AgentError {
+                status: 409,
+                message: format!(
+                    "agent created {dataset}@{name} but the ownership property is missing; {cleanup}"
+                ),
+            });
+        }
+        if owned.iter().all(|entry| entry.schedule == schedule) {
+            return Ok(());
+        }
+        let cleanup = self
+            .cleanup_proven_untagged(dataset, name, schedule, recursive)
+            .await;
+        Err(AgentError {
+            status: 409,
+            message: format!(
+                "agent tagged only part of the recursive run for {dataset}@{name}; {cleanup}"
+            ),
+        })
+    }
+
+    /// Best-effort removal of the just-created snapshots that a **successful**
+    /// metadata read proves have no owner (`user:naslos:schedule` absent).
+    /// Only paths whose snapshot name matches this run are touched; a failed
+    /// read deletes nothing. Returns a human-readable cleanup outcome.
+    async fn cleanup_proven_untagged(
+        &self,
+        dataset: &str,
+        name: &str,
+        schedule: &str,
+        recursive: bool,
+    ) -> String {
+        let entries = match self.snapshot_schedules(dataset).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                return format!("ownership could not be re-read ({e}), so no snapshot was removed");
+            }
+        };
+        let exact_path = format!("{dataset}@{name}");
+        let untagged: Vec<String> = entries
+            .iter()
+            .filter(|entry| {
+                if !entry.schedule.is_empty() {
+                    return false;
+                }
+                if recursive {
+                    entry
+                        .path
+                        .rsplit_once('@')
+                        .map(|(_, snap)| snap == name)
+                        .unwrap_or(false)
+                } else {
+                    entry.path == exact_path
+                }
+            })
+            .map(|entry| entry.path.clone())
+            .collect();
+        if untagged.is_empty() {
+            return format!(
+                "no snapshot without owner {schedule:?} was found; nothing was removed"
+            );
+        }
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        for path in untagged {
+            let Some((owner, snap)) = path.rsplit_once('@') else {
+                continue;
+            };
+            match self.destroy_snapshot(owner, snap).await {
+                Ok(()) => removed.push(path),
+                Err(e) => failed.push(format!("{path}: {e}")),
+            }
+        }
+        let mut outcome = if removed.is_empty() {
+            "no untagged snapshot could be removed".to_string()
+        } else {
+            format!("removed untagged snapshot(s): {}", removed.join(", "))
+        };
+        if !failed.is_empty() {
+            outcome.push_str(&format!("; failed: {}", failed.join(", ")));
+        }
+        outcome
+    }
+
     /// Every snapshot path under a dataset (`pool/ds@snap`), in creation order.
     pub async fn snapshot_paths(&self, dataset: &str) -> Result<Vec<String>, AgentError> {
         let path = format!(
@@ -2116,7 +2323,8 @@ impl Client {
         .await
     }
 
-    /// Destroy one snapshot (`zfs destroy dataset@name`).
+    /// Destroy one snapshot (`zfs destroy dataset@name`). The agent refuses a
+    /// snapshot with holds or clones before running the command (FR-STO-20).
     pub async fn destroy_snapshot(&self, dataset: &str, name: &str) -> Result<(), AgentError> {
         let path = format!(
             "/api/v1/snapshots/{}?name={}",
@@ -2127,6 +2335,82 @@ impl Client {
             .await
     }
 
+    /// Set the editable dataset properties (FR-STO-17).
+    pub async fn update_dataset_properties(
+        &self,
+        dataset: &str,
+        options: &std::collections::HashMap<String, String>,
+    ) -> Result<(), AgentError> {
+        let path = format!("/api/v1/datasets/{}", escape_dataset_path(dataset));
+        self.do_empty(
+            self.mutation_request(reqwest::Method::PUT, &path)
+                .json(&serde_json::json!({ "options": options })),
+        )
+        .await
+    }
+
+    /// A dataset's own snapshots with exact sizes, holds, clones and schedule
+    /// ownership (FR-STO-18/19).
+    pub async fn snapshot_details(&self, dataset: &str) -> Result<Vec<SnapshotDetail>, AgentError> {
+        let path = format!("/api/v1/snapshot-details/{}", escape_dataset_path(dataset));
+        self.do_json(self.request(reqwest::Method::GET, &path))
+            .await
+    }
+
+    /// Hold a snapshot (FR-STO-18).
+    pub async fn hold_snapshot(
+        &self,
+        dataset: &str,
+        name: &str,
+        tag: &str,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/snapshot-holds")
+                .json(&serde_json::json!({ "dataset": dataset, "name": name, "tag": tag })),
+        )
+        .await
+    }
+
+    /// Release a snapshot hold (FR-STO-18).
+    pub async fn release_snapshot(
+        &self,
+        dataset: &str,
+        name: &str,
+        tag: &str,
+    ) -> Result<(), AgentError> {
+        let path = format!(
+            "/api/v1/snapshot-holds?dataset={}&name={}&tag={}",
+            query_escape(dataset),
+            query_escape(name),
+            query_escape(tag)
+        );
+        self.do_empty(self.mutation_request(reqwest::Method::DELETE, &path))
+            .await
+    }
+
+    /// Clone a snapshot to a new dataset in the same pool (FR-STO-20).
+    pub async fn clone_snapshot(
+        &self,
+        dataset: &str,
+        name: &str,
+        target: &str,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/snapshot-clone")
+                .json(&serde_json::json!({ "dataset": dataset, "name": name, "target": target })),
+        )
+        .await
+    }
+
+    /// Promote a clone dataset (FR-STO-20).
+    pub async fn promote_dataset(&self, dataset: &str) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/dataset-promote")
+                .json(&serde_json::json!({ "dataset": dataset })),
+        )
+        .await
+    }
+
     /// Start a scrub on a pool (`zpool scrub <pool>`).
     pub async fn scrub_pool(&self, pool: &str) -> Result<(), AgentError> {
         let path = format!("/api/v1/pools/{}/scrub", escape_component(pool));
@@ -2134,16 +2418,37 @@ impl Client {
             .await
     }
 
-    /// Roll a dataset back to one of its snapshots (`zfs rollback -r`).
+    /// Roll a dataset back to one of its snapshots with the legacy
+    /// `zfs rollback -r` behaviour (newer snapshots are deleted). The agent
+    /// still refuses when a newer snapshot is schedule-owned, held or cloned.
+    /// Used by the VM restore and Buddy recovery paths.
     pub async fn rollback_snapshot(&self, dataset: &str, name: &str) -> Result<(), AgentError> {
+        self.rollback_snapshot_checked(dataset, name, true, true)
+            .await
+    }
+
+    /// Roll a dataset back, choosing explicitly whether newer snapshots may be
+    /// destroyed (FR-STO-19). The dataset lifecycle route passes the operator's
+    /// `destroyNewer`; the agent refuses to destroy a schedule-owned, held or
+    /// cloned newer snapshot in every case.
+    pub async fn rollback_snapshot_checked(
+        &self,
+        dataset: &str,
+        name: &str,
+        destroy_newer: bool,
+        acknowledge_writers: bool,
+    ) -> Result<(), AgentError> {
         // The VM restore route calls this directly; the agent also locks, but
         // the API-side lock keeps its check-then-act sequence ordered too.
         let _guard = crate::server::zfs::lock_dataset(dataset).await;
         let path = format!("/api/v1/rollback/{}", escape_dataset_path(dataset));
-        self.do_empty(
-            self.mutation_request(reqwest::Method::POST, &path)
-                .json(&serde_json::json!({ "name": name })),
-        )
+        self.do_empty(self.mutation_request(reqwest::Method::POST, &path).json(
+            &serde_json::json!({
+                "name": name,
+                "destroyNewer": destroy_newer,
+                "acknowledgeWriters": acknowledge_writers
+            }),
+        ))
         .await
     }
 

@@ -27,7 +27,7 @@ pub use smart::{
 };
 pub use types::{
     BuddyStore, Dataset, EncryptionStatus, ImportablePool, Pool, PoolConfig, PoolDevice,
-    PoolExpand, PoolHealth, PoolIOStats, PoolScan, SendStreamOptions, SnapshotInfo,
+    PoolExpand, PoolHealth, PoolIOStats, PoolScan, SendStreamOptions, SnapshotDetail, SnapshotInfo,
     SnapshotSchedule, ZfsDiskHealth, Zvol,
 };
 pub use validation::{ZfsError, ZfsResult};
@@ -71,14 +71,39 @@ impl ZfsClient {
     /// create/destroy, receive, rollback). The guard is owned so a stream can
     /// hold it until the last byte is written.
     pub async fn lock_dataset_mutation(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self.dataset_locks.lock().unwrap();
-            locks
-                .entry(name.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        lock.lock_owned().await
+        self.dataset_lock(name).lock_owned().await
+    }
+
+    /// Lock the whole ancestor chain `root → … → leaf` in that fixed order.
+    ///
+    /// A recursive snapshot locks only its root, while a rollback on a
+    /// descendant used to lock only the descendant, so the two could
+    /// interleave and lose the snapshot. Sharing every ancestor's lock makes
+    /// recursive and descendant mutations exclude each other without any
+    /// leaf-first acquisition that could deadlock.
+    pub async fn lock_dataset_chain(&self, name: &str) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let mut chain: Vec<String> = Vec::new();
+        let mut prefix = String::new();
+        for part in name.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            chain.push(prefix.clone());
+        }
+        let mut guards = Vec::with_capacity(chain.len());
+        for key in chain {
+            guards.push(self.dataset_lock(&key).lock_owned().await);
+        }
+        guards
+    }
+
+    fn dataset_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.dataset_locks.lock().unwrap();
+        locks
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Run a command inside the host namespace via chroot.
