@@ -187,7 +187,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
   (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82
   and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
-  merged in #374 and ships in 0.7.88 (Playwright `dataset-lifecycle.spec.ts`
+  merged in #374 and ships in 0.7.88 (running `dataset-lifecycle.spec.ts` against the node
   and the live drill are still owed).
 - **Drill results (2026-12-12, node 0.7.87):** spare auto-activation — flag
   GET/PUT and the pool property work, and a file-backed mirror UNAVAIL leaf
