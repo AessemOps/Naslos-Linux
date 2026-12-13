@@ -27,7 +27,7 @@ api:
     # v0.7.88 release image (NAT-only VM networking; per-namespace app status);
     # the digest is the pin that actually gets pulled (FR-INSTALL-13).
     tag: "0.7.88"
-    digest: ""
+    digest: "sha256:a4c837bb308c87990e7b67fd20c6d0b2412192c12e0b119abd4cca0b5a6ed713"
   # The API manages the node via the Talos API; without this it crashes at
   # startup with "Failed to create Talos client: failed to determine
   # endpoints". Create the secret first:
@@ -47,20 +47,20 @@ agent:
     repository: ghcr.io/aessemops/naslos-agent
     # v0.7.88 release image; the follow-up pin commit records the digest (FR-INSTALL-13).
     tag: "0.7.88"
-    digest: ""
+    digest: "sha256:2c02debb8f394ea6ae804d200970170e6dac6b850f0c65e84b627178fc64d86c"
 ui:
   image:
     repository: ghcr.io/aessemops/naslos-ui
     # v0.7.88 release image; the digest is the pin (FR-INSTALL-13).
     tag: "0.7.88"
-    digest: ""
+    digest: "sha256:42cb93ec2f2e1259e483790f28b78dd30dcd03e0f2023997700e03e5bdb548d8"
 # Share services (SMB + NFS) for the single-node VM.
 shares:
   smb:
     image:
       repository: ghcr.io/aessemops/naslos-samba
       tag: "0.7.88"
-      digest: ""
+      digest: "sha256:a66979b5144fd2857ec12eae850b7f4e926844cb4c0ea068c47fa335a78471de"
   nfs:
     image:
       repository: ghcr.io/aessemops/naslos-nfs
@@ -68,12 +68,12 @@ shares:
       # nfs-daemonset.yaml); with that, Ganesha 6.5 starts with the same
       # rendered ganesha.conf as 4.x.
       tag: "0.7.88"
-      digest: ""
+      digest: "sha256:1075b6a0d35ee329f96c4b3742c5ab94ceaaa6a60127370b8632a346aa0f1be5"
 terminal:
   image:
     repository: ghcr.io/aessemops/naslos-terminal
     tag: "0.7.88"
-    digest: ""
+    digest: "sha256:2ed811b27c59e91d60e543aa5d1c1717aa39e4215c571875f46530393a917d83"
 # Virtual machines (FR-VMT). The vmd image fixes the startup panic (an
 # explicit rustls crypto provider), so the supervisor is enabled and pinned
 # to the release image (NAS-022); the API env wiring and /api/virt/* go
@@ -87,13 +87,13 @@ virt:
     # against Debian 13's glibc 2.41 and crash-looped on this Debian 12 runtime
     # with "GLIBC_2.38 not found".
     tag: "0.7.88"
-    digest: ""
+    digest: "sha256:271762b196c4953feb32883d2f3a031ac1abe64c72a03e391a0fd1903c3d6e8c"
 openldap:
   # Debian 13 / slapd 2.6.10 with /var/run/slapd created in the image and
   # LDAPS-only listening (LDAP_TLS_ENFORCE; no plaintext ldap:///).
   # In-tree placeholder: a released pack rewrites this to a digest-pinned
   # reference via scripts/pin-installer-values.py.
-  image: ghcr.io/aessemops/naslos-openldap:0.7.88
+  image: ghcr.io/aessemops/naslos-openldap:0.7.88@sha256:57e3c24bb4f9a40bdc3eb4cdb64b0c9076ab6d16622408b0371838641c8a9224
   # OpenLDAP host is the service name for internal cluster references.
   host: naslos-openldap
   # No bindPassword here. The chart reads the service password from the
