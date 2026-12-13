@@ -591,6 +591,8 @@ Requirement IDs are stable: never renumber, only deprecate.
   `zfs::dataset::tests::destroy_snapshot_refuses_holds_and_clones`,
   `zfs::dataset::tests::hold_and_release_build_argv`,
   `zfs::dataset::tests::hold_rows_keep_a_tag_with_spaces_and_a_real_tag_named_tag`,
+  `zfs::dataset::tests::hold_parser_reads_tab_fields_and_keeps_a_tag_with_spaces`,
+  `zfs::dataset::tests::holds_argv_uses_only_snapshot_paths_and_skips_unheld_snapshots`,
   `zfs::dataset::tests::a_failed_holds_read_is_an_error_not_an_empty_list`,
   `zfs::dataset::tests::snapshot_details_read_sizes_holds_schedule_and_clones`,
   `zfs::dataset::tests::snapshot_order_uses_createtxg_when_creation_ties`,
