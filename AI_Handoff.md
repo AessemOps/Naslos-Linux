@@ -53,6 +53,13 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.7.88` (2026-12-13) — **Dataset lifecycle (P0-7, FR-STO-17…20, #374).**
+    `PUT /api/datasets/{name}` property edit (allow-list), per-dataset
+    snapshots with holds, rollback with typed confirmation, newer-snapshot
+    refusal, live-writer guard (`acknowledgeWriters` for enabled shares and
+    attached apps), clone and promote (encrypted promote refused). Schedule
+    snapshots are now created and tagged atomically. Replication/Buddy bases
+    are not rollback-protected (#375). Not yet deployed or drilled.
   - `0.7.87` (2026-12-11) — **SMART scheduler state tracking.** The 0.7.86
     drill found a running long test with no `pending` marker, so every restart
     re-issued it and a manual start could not be refused; the log is now the
@@ -166,7 +173,8 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release:** `v0.7.87` (2026-12-12), installed on the node (revision
+- **Latest release:** `v0.7.88` (2026-12-13), dataset lifecycle; **not yet
+  installed** on the node. The node runs `v0.7.87` (revision
   94): `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
   (0.7.86) and SMART scheduler state tracking (0.7.87). Packs are attached for
   each tag and the node overlay digests are pinned. `v0.7.82` (2026-12-10) was
@@ -178,8 +186,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
   (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82
-  and were drilled on 2026-12-12. Item 7 (dataset lifecycle) is in flight as
-  `feature/dataset-lifecycle`.
+  and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
+  merged in #374 and ships in 0.7.88 (Playwright `dataset-lifecycle.spec.ts`
+  and the live drill are still owed).
 - **Drill results (2026-12-12, node 0.7.87):** spare auto-activation — flag
   GET/PUT and the pool property work, and a file-backed mirror UNAVAIL leaf
   with an AVAIL spare was detected on the second pass and attempted once (a
