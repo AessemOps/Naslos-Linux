@@ -60,7 +60,8 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     agent now reads `userrefs` and runs `zfs holds -H <snap>…` only for held
     snapshots (fail closed on an unparseable count); the fixtures use output
     captured on OpenZFS 2.4.4. The lifecycle Playwright spec's ambiguous
-    status locator, clone path and leaky cleanup are fixed. Not yet deployed.
+    status locator, clone path and leaky cleanup are fixed. Deployed
+    2026-12-14 as revision 96 and drilled (see Open items).
   - `0.7.88` (2026-12-13) — **Dataset lifecycle (P0-7, FR-STO-17…20, #374).**
     `PUT /api/datasets/{name}` property edit (allow-list), per-dataset
     snapshots with holds, rollback with typed confirmation, newer-snapshot
@@ -182,10 +183,12 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release:** `v0.7.89` (2026-12-13), the snapshot holds fix;
-  **not yet installed**. The node runs `v0.7.88` (Helm revision 95, deployed
-  2026-12-13, every image on the pinned 0.7.88 digest; revision 94 ran
-  0.7.87). Earlier fix releases: `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
+- **Latest release:** `v0.7.89` (2026-12-13), the snapshot holds fix,
+  **installed** on the node: Helm revision 96 (2026-12-14 08:02Z), every image
+  on the pinned 0.7.89 digest (api `c1fa02ac…`, ui `301d59bb…`, agent
+  `a02d01a7…`, vmd `de9af7ce…`, samba `076cfb95…`, nfs `6359aaa4…`, terminal
+  `e1489ddb…`, openldap `75053b0b…`). Revision 95 ran 0.7.88 and revision 94
+  ran 0.7.87. Earlier fix releases: `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
   (0.7.86) and SMART scheduler state tracking (0.7.87). Packs are attached for
   each tag and the node overlay digests are pinned. `v0.7.82` (2026-12-10) was
   the 1.0 P0-wave release; `0.7.83` was abandoned (a stale overlay digest was
@@ -197,9 +200,36 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
   (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82
   and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
-  shipped in 0.7.88 (#374), with the holds fix in 0.7.89 (#378). After
-  0.7.89 is deployed, `dataset-lifecycle.spec.ts` and the live drill are
-  owed, and the 7-day soak starts from that deploy.
+  shipped in 0.7.88 (#374), with the holds fix in 0.7.89 (#378); drilled on
+  0.7.89. **All 10 P0 items have shipped.** The **7-day soak started with the
+  0.7.89 deploy (2026-12-14 08:02Z, revision 96)**; any later deploy restarts it.
+- **Drill results (2026-12-14, node 0.7.89, revision 96):**
+  - Playwright: **144 passed / 0 failed / 29 skipped**;
+    `dataset-lifecycle.spec.ts` passed 4/4 (it includes the auth setup).
+  - Live API drill on a throwaway `<pool>/e2e-drill89` dataset, all passing:
+    - property edit: an unknown key and an injected value each return 400;
+      `compression`/`quota` applied (checked with `zfs get`);
+    - the snapshot list reports used/referenced bytes, holds and schedule
+      ownership;
+    - rollback:
+      - a wrong `confirm` returns 400;
+      - a rollback past newer snapshots is refused with 409 and the newer
+        snapshots are listed;
+      - a schedule-owned newer snapshot is refused with 409 even with
+        `destroyNewer`;
+      - an unprotected newer snapshot is destroyed with `destroyNewer`;
+    - clone:
+      - clone onto the source returns 400;
+      - a clone is created;
+      - destroying a snapshot that has a clone returns 409;
+    - promote:
+      - promoting a non-clone returns 409;
+      - promoting a clone moves the origin;
+    - every route writes begin and end audit records, and
+      `/api/audit/verify` reports no errors.
+  - Not drilled live: the `acknowledgeWriters` share/app guard and the
+    encrypted-promote refusal, which are covered by route tests.
+  - Clean-up: no `e2e-` datasets remain.
 - **Drill results (2026-12-13, node 0.7.88, revision 95):** Playwright
   **142 passed / 2 failed / 29 skipped**. Both failures are in
   `dataset-lifecycle.spec.ts`: the snapshot list returned 500 (`zfs holds -r`
