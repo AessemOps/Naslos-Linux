@@ -16,7 +16,7 @@ rules and conventions are in [`AGENTS.md`](AGENTS.md).
 
 A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 
-## Production instance (2026-12-06)
+## Production instance (2026-12-14)
 
 - **Hardware:** the production NAS is the bare-metal node `talos-zgr-9yg` at
   `192.168.1.38` (Talos v1.14.7, Kubernetes v1.37.0, control-plane Ready). The
@@ -24,13 +24,11 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `bootstrap/vm/` points at `.38`; the `vm` names (`bootstrap/vm/*`,
   `values-vm.yaml`, `install-vm`, `deploy-vm.sh`) are historical paths for the
   single node, not a VM.
-- **Deployed release:** Helm `naslos` chart **`naslos-0.7.80`**, revision 89
-  (2026-12-06, `make install-vm VM_IP=<node-ip>` from `master`), every image
-  digest-pinned by `values-vm.yaml` (api `a7d6a231…`, ui `603eb699…`, agent
-  `11c4fe48…`, vmd `bc85cbfa…`, samba `3eac93db…`, nfs `5973abe2…`, terminal
-  `c52b7500…`, openldap `29b83dbd…`), every `naslos`/`naslos-privileged` pod
-  Running. The node runs Talos **v1.14.7**. Revision 88 ran 0.7.79, 87 ran
-  0.7.77, 86 ran 0.7.76.
+- **Deployed release:** Helm `naslos` chart **`naslos-0.7.89`**, revision 96
+  (2026-12-14, `make install-vm VM_IP=<node-ip>` from `master`), every image
+  digest-pinned by `values-vm.yaml` (digests are under "Latest release" below),
+  every `naslos`/`naslos-privileged` pod Running. The node runs Talos
+  **v1.14.7**. Revision 95 ran 0.7.88, 94 ran 0.7.87, and 89 ran 0.7.80.
 - **Live drills (2026-12-06, 0.7.79/0.7.80 — the 1.0 P0 wave):**
 
   | Drill | Result |
@@ -261,7 +259,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   notes.
 - **1.0 exit-criteria drills still open:** an N-1→N web upgrade on an
   **installer-profile** node (the production node is `values-vm`, so this needs
-  a scratch install), a 7-day soak (can start on 0.7.80), and the drills below.
+  a scratch install), a 7-day soak (in progress since the 0.7.89 deploy, 2026-12-14), and the drills below.
 - **OpenLDAP `command` override:** the StatefulSet still carries the old
   temporary `ulimit -Sn 8192` command override (the permanent cap is in the
   0.7.65 image). Helm's three-way merge keeps the live-only field; it is
