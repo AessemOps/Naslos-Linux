@@ -325,6 +325,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |
 | [vm-lan-bridge](docs/vm-lan-bridge.md) | VM LAN bridge design spike (FR-VMT-04) |
+| [netbird](docs/netbird.md) | NetBird remote access spike (N0): Talos extension, schematic ID, policy, drill plan |
 | [buddy-backup](docs/buddy-backup.md) | Owner-to-owner encrypted backup: enrollment, verify, restore |
 | [cloud-backup](docs/cloud-backup.md) | S3-compatible encrypted ZFS backup: providers, setup, DR |
 | [disaster-recovery](docs/disaster-recovery.md) | Fresh install → config import → pool import → cloud restore, and secret recovery |
