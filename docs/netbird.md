@@ -29,8 +29,8 @@ deliberately replaced with placeholders (`<node-lan-ip>`, `<domain>`,
 | 2 | Does an `ExtensionServiceConfig` change need a reboot or only a service restart? | **PROVEN** — service restart, no reboot |
 | 3 | Can the web upgrader move a node to a new schematic at the **same** Talos version? | **REFUTED** as currently implemented; pair with a Talos patch bump (or change the upgrader) |
 | 4 | Does a NetBird peer reach Traefik hostPort 443 through `wt0`, and what source IP do Traefik/NetworkPolicies see? | **UNVERIFIED-needs-scratch-VM** (source analysis predicts yes; source IP should be `<peer-netbird-ip>`) |
-| 5 | Do Talos API :50000 and the dashboard work through NetBird with a NetBird policy? | **UNVERIFIED-needs-scratch-VM** (policy can express both; Talos API certSAN gap and dashboard Host routing need attention) |
-| 6 | Where is enrolment state persisted, and can `NB_SETUP_KEY` be removed after enrolment? | **PROVEN** (source/manifest); live reboot/re-enrolment confirmation in the scratch drill |
+| 5 | Do Talos API :50000 and the dashboard work through NetBird with a NetBird policy? | **UNVERIFIED-needs-scratch-VM** (policy can express both; only `<nas-domain>` certSAN and dashboard Host routing need attention—the overlay IP is auto-SAN) |
+| 6 | Where is enrolment state persisted, and can `NB_SETUP_KEY` be removed after enrolment? | **PROVEN** (state paths + document replacement; live reboot/re-enrolment confirmation in the scratch drill) |
 | 7 | How does the API read `ext-netbird` state and the `wt0` address? | **PROVEN** (resource schema and existing API helpers); live output in the scratch drill |
 
 ## Spike findings
@@ -58,10 +58,11 @@ next 1.14 patch bump unchanged.
 The extension is documented to be configured through an
 `ExtensionServiceConfig` ([Extension Services](https://docs.siderolabs.com/talos/v1.14/build-and-extend-talos/custom-images-and-development/extension-services);
 `siderolabs/extensions` `v1.14.7` `network/netbird/README.md:11-40`, which uses
-`NB_SETUP_KEY` for Cloud and adds `NB_MANAGEMENT_URL` + `NB_ADMIN_URL` for
-self-hosted management) and its service manifest is named `netbird`,
-entrypoint `netbird up --foreground-mode`, with `NB_SETUP_KEY` supplied as
-container environment (`network/netbird/netbird.yaml:1-63`).
+`NB_SETUP_KEY` for Cloud and `NB_MANAGEMENT_URL` for self-hosted management;
+the README's `NB_ADMIN_URL` feeds a deprecated, no-op flag in NetBird
+`v0.82.0`, `client/cmd/root.go:160-161`) and its service manifest is named
+`netbird`, entrypoint `netbird up --foreground-mode`, with `NB_SETUP_KEY`
+supplied as container environment (`network/netbird/netbird.yaml:1-63`).
 
 **New schematic accepted by the Image Factory.** Posting the current schematic
 reproduces the pinned ID; posting the same schematic plus
@@ -73,7 +74,7 @@ $ curl -sS -X POST --data-binary @bootstrap/schematic/naslos.yaml \
 {"id":"4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c",
  ...}
 
-$ cat >> /tmp/netbird-schematic.yaml <<'EOF'
+$ cat > /tmp/netbird-schematic.yaml <<'EOF'
 customization:
   systemExtensions:
     officialExtensions:
@@ -148,7 +149,7 @@ The NetBird extension manifest has `depends: configuration: true` and
 
 **Existing API path.** The API already has the machinery N2 needs:
 `TalosClient::patch_config` runs `talosctl patch machineconfig --patch @file
---mode <mode>` (`rust/api/src/talos.rs:572-592`); the network settings flow
+--mode <mode>` (`rust/api/src/talos.rs:557-559`; private inner at 572-592); the network settings flow
 uses `--mode=no-reboot`/`try` with a watchdog (`rust/api/src/network/changes.rs:1-28`),
 and the admin talosconfig is mounted at `/var/run/secrets/talos.dev/config`
 via `TALOSCONFIG` (`charts/naslos/templates/api-deployment.yaml:259-267,675-679,782-788`;
@@ -158,8 +159,8 @@ resolved in `rust/api/src/talos.rs:789-808`).
 `ext-netbird` restart), not after a reboot. "Disconnect" by deleting the
 document stops the OS service immediately; the management server may keep
 listing the peer as offline until its retention timeout, so N2 should document
-that and the UI must not promise server-side deletion (D8 forbids a NetBird API
-token).
+that and the UI must not promise server-side deletion (D8 does not require a
+NetBird API token; none is in scope).
 
 **Scratch-VM confirmation:** drill 2 below checks uptime is unchanged and
 `wt0` appears after applying the document.
@@ -209,9 +210,12 @@ changes the web upgrader, the schematic release **must pair with a Talos patch
 bump** (for example `v1.14.7` → `v1.14.8`; both resolve NetBird `0.82.0`).
 That makes `target_talos > running`, so `check_order` accepts the Talos
 operation and `ops.rs::talos` runs the installer image with the new schematic.
-The existing release guard and `scripts/check-system-pins.sh` already force
-`TALOS_VERSION` and `talosctl` to match, so a patch bump is lockstep with the
-installer release.
+`scripts/check-system-pins.sh:12,20-36` enforces
+`rust/api/Dockerfile:37` `TALOSCTL_VERSION` ==
+`scripts/build-install-pack.sh:55` `TALOS_VERSION` (and kubectl/Kubernetes
+pins). `scripts/check-release-version.sh` checks release/image/values version
+fields, not the Talos version; the installer `X.Y.Z` lockstep is the AGENTS.md
+release rule.
 
 ### 4. NetBird peer → Traefik hostPort 443 through `wt0` and the source IP — UNVERIFIED-needs-scratch-VM
 
@@ -307,20 +311,26 @@ the API (D6; `netbird.yaml` mounts and `services/extension.go:229-239`, plus
 allowing TCP 50000 reaches the node's NetBird IP on the host, so the Talos API
 must answer even when kube-apiserver/Traefik are down.
 
-**Two gaps found in this repo that the drill and N3 must cover:**
+**Gaps/assumptions the drill and N3 must cover:**
 
-1. **Talos API server certificate SANs.** Talos API mTLS verifies the node's
-   server certificate for the endpoint used. The repository currently adds
-   `machine.certSANs` only through the network-change handler
-   (`rust/api/src/network/patch.rs:415-438`), and has no static certSAN for
-   `<nas-domain>` or a NetBird IP. The NetBird IP (`wt0`) is created after the
-   Talos certificate is generated, so it will not be in the certificate unless
-   N2/N3 adds `<nas-domain>` (and optionally `<node-netbird-ip>`) to
-   `machine.certSANs` via the same guarded patch path. Otherwise `talosctl`
-   using the admin talosconfig will fail certificate verification when pointed
-   at `<nas-domain>` or `<node-netbird-ip>` (record the exact error in the
-   drill). The ACME wildcard certificate only covers Traefik; it does not cover
-   the Talos API certificate.
+1. **Talos API server certificate SANs.** Talos `v1.14.7` should add the
+   NetBird overlay IP automatically: `AddressStatusController` publishes every
+   netlink address including `wt0`
+   (`internal/app/machined/pkg/controllers/network/address_status.go:51,91-121`);
+   `NodeAddressController` accumulates them, the k8s filter excludes only
+   pod/service CIDRs
+   (`internal/app/machined/pkg/controllers/k8s/address_filter.go:111-117`);
+   `APICertSANsController` appends `nodeAddresses.IPs()` to the Talos API
+   CertSAN
+   (`internal/app/machined/pkg/controllers/secrets/api_cert_sans.go:50-53,117-134`);
+   and `APIController` watches `secrets.CertSAN` and regenerates the API
+   server cert
+   (`internal/app/machined/pkg/controllers/secrets/api.go:158-159,245,292-324`).
+   So `talosctl -e <node-netbird-ip>` should verify without any
+   `machine.certSANs` patch; the drill records the live cert reload once `wt0`
+   appears. Only `<nas-domain>` (unless it is the node hostname/FQDN) needs
+   `machine.certSANs` via the existing guarded patch path; the ACME wildcard
+   certificate covers Traefik only, not the Talos API certificate.
 2. **Dashboard-by-IP fallback (D8, no managed domain).** All dashboard/API/portal
    IngressRoutes match `Host(<domain>)` only
    (`charts/naslos/templates/ingress.yaml:17,43`,
@@ -350,7 +360,7 @@ the certificate SAN result and a re-test after adding the SAN, (d) a second
 peer/group without the policy is refused, and (e) the API still works with
 Traefik/kube-apiserver stopped on the scratch VM.
 
-### 6. Enrolment state under `/var` and removing `NB_SETUP_KEY` — PROVEN (source/manifest), live confirmation in drill
+### 6. Enrolment state under `/var` and removing `NB_SETUP_KEY` — PROVEN (document replacement required; live drill confirms)
 
 **Persistence locations.** The `siderolabs/netbird` `v1.14.7` manifest
 (`network/netbird/netbird.yaml:15-50`) sets:
@@ -360,16 +370,25 @@ Traefik/kube-apiserver stopped on the scratch VM.
   `/var/run/netbird`, `HOME=/var/run/netbird`)
 - `NB_LOG_FILE=console,/var/log/netbird/client.log` (bind-mount
   `/var/log/netbird`)
-- `NB_DISABLE_PROFILES=true`
+- `NB_DISABLE_PROFILES=true` (present in the manifest, but see below)
 
-NetBird's `profilemanager` defaults the config/state directory to
-`/var/lib/netbird/` (`client/internal/profilemanager/service.go:67-86`); with
-`NB_DISABLE_PROFILES=true` its persistent DNS/route/firewall state is
-`/var/lib/netbird/state.json` (`service.go:456-474`;
-`client/internal/statemanager/store.go:28-66`). The config JSON holds the
-peer's WireGuard private key and management URL
-(`client/internal/profilemanager/config.go:108-121,445-507`). Setup keys are
-not stored in the config file ([NetBird bootstrap
+In NetBird `v0.82.0`, `NB_DISABLE_PROFILES` is **not honored** by
+`netbird up --foreground-mode`: `--disable-profiles` exists only on
+`netbird service` (`client/cmd/service.go:82`), and the `NB_*` environment
+mapper only sets flags that exist on the invoked command
+(`client/cmd/root.go:251-271`); no code reads `NB_DISABLE_PROFILES` on the
+`up` path. The persistence paths are still under `/var/lib/netbird/`:
+`NB_CONFIG` maps to the `--config` flag (`root.go:171`, deprecated on `up` but
+still read at `client/cmd/up.go:88,199-200,248`) and overrides
+`profilemanager`'s default path/directory
+(`client/internal/profilemanager/service.go:67-86,124-129`); profiles default
+to the `default` active profile, so state resolves to
+`/var/lib/netbird/state.json` (`service.go:86,456-488`), and
+`/var/lib/netbird/active_profile.json` may also exist (`service.go:86`). The
+config JSON holds the peer's WireGuard private key (`PrivateKey`), SSH key
+(`SSHKey`), pre-shared key (`PreSharedKey`) and management URL
+(`client/internal/profilemanager/config.go:108-121,151-152,445-507`). Setup
+keys are not stored in the config file ([NetBird bootstrap
 docs](https://docs.netbird.io/manage/peers/bootstrap-via-config-file);
 NetBird source `client/cmd/up.go:223-257`). `/var` on Talos is backed by the
 `EPHEMERAL` partition, which survives normal reboots and Talos upgrades and is
@@ -383,11 +402,23 @@ mapping (`client/cmd/root.go:164,250-275`) and `foregroundLogin` first asks
 `Auth.Login` only calls `registerPeer` when the management server says
 registration is required; an already-registered peer logs in with its persisted
 private key and does not need the key (`client/internal/auth/auth.go:190-244,334-353`).
-Removing just the `NB_SETUP_KEY` entry from the `ExtensionServiceConfig`
-environment (keeping the document named `netbird` and, for self-hosted,
-`NB_MANAGEMENT_URL` + `NB_ADMIN_URL`) restarts `ext-netbird`; the service reads the persisted
-`/var/lib/netbird/config.json` and reconnects with the same NetBird identity
-and IP.
+**Replacement, not a strategic merge.** Talos strategic merge concatenates
+slices unless the field carries `merge:"replace"`
+(`pkg/machinery/config/merge/merge.go:23,97-116`), and
+`ServiceConfigV1Alpha1.ServiceEnvironment` has no such tag
+(`pkg/machinery/config/types/runtime/extensions/service_config.go:58-61`).
+Omitting `NB_SETUP_KEY` in a merge patch therefore leaves the old entry in
+place and repeated appends duplicate entries. Removing the key requires
+replacing the document: one patch containing a `$patch: delete` selector
+document for the existing `ExtensionServiceConfig` `name: netbird`, followed
+by a fresh `ExtensionServiceConfig` for `netbird` with a non-empty
+`environment` (validation requires config files or environment,
+`service_config.go:131-144`), for example `NB_LOG_LEVEL=info` (recognized via
+`--log-level` / `NB_LOG_LEVEL`, `client/cmd/root.go:162,263-270`), plus
+`NB_MANAGEMENT_URL` for self-hosted management. Two sequential patches (delete
+then add) or a full `apply-config` also work. This restarts `ext-netbird`; the
+service reads the persisted `/var/lib/netbird/config.json` and reconnects with
+the same NetBird identity and IP.
 
 **Caveat:** if the peer was deleted/expired on the management server or the
 login requires SSO re-authentication, an empty setup key cannot register it
@@ -405,9 +436,11 @@ until its retention timeout). This is the correct "Disconnect" lever, but the
 UI must describe it as local disconnect, not server-side peer deletion.
 
 **Scratch-VM confirmation (drill 6):** apply with key, verify `wt0` and peer
-connect, remove `NB_SETUP_KEY` only, confirm restart without node reboot, reboot
-and confirm reconnection with the same NetBird IP; then test deleting the peer
-in the dashboard and confirm headless re-enrol fails without a key.
+connect, replace the document without `NB_SETUP_KEY` (delete + fresh non-empty
+environment), confirm the machine config `NB_SETUP_KEY` count is 0 and the
+service restarts without node reboot, reboot and confirm reconnection with the
+same NetBird IP; then test deleting the peer in the dashboard and confirm
+headless re-enrol fails without a key.
 
 ### 7. API status read path: `ext-netbird` and `wt0` address — PROVEN (source), live output in drill
 
@@ -445,13 +478,13 @@ NetBird is `ext-netbird`.
 has `TalosClient::addresses()` (`rust/api/src/talos.rs:493-497`) and
 `addresses_by_link()` (`talos.rs:1073-1100`) which parses `spec.linkName` and
 `spec.address`, drops loopback/link-local, and prefers IPv4; it can read
-`addresses_by_link(&talos.addresses().await?)?` and take `"wt0"`. That gives the
+`addresses_by_link(&talos.addresses().await?)` and take `"wt0"`. That gives the
 bare NetBird IP; if the prefix length is wanted, parse `spec.address` directly
 from the same JSON.
 
-**Status semantics without a NetBird API token (D8).** `connected` cannot be
-queried from NetBird Management unless the operator supplies a token (not in
-scope). The API can report `running` from `svc/ext-netbird`, `netbirdIp` from
+**Status semantics without a NetBird API token (D8 does not require one; no
+token is in scope).** `connected` cannot be queried from NetBird Management
+without a token. The API can report `running` from `svc/ext-netbird`, `netbirdIp` from
 `wt0`, and derive "connected" as service running plus a valid global `wt0`
 address, plus its own last-success timestamp; `last-seen` can be updated by the
 status poll/apply. For richer state, read `ext-netbird` logs
@@ -468,13 +501,17 @@ to them.
 - Add `siderolabs/netbird` to `bootstrap/schematic/naslos.yaml`; new ID
   **`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`**.
 - Update every pin in the same change: `scripts/build-install-pack.sh:53-61`,
+  `rust/api/Dockerfile:32-37` (`v1.14.7` / `TALOSCTL_VERSION`),
   `bootstrap/vm/naslos-vm.yaml:41-47,59`,
   `bootstrap/installer/naslos-installer.yaml.tmpl:52`,
-  `charts/naslos/values-vm.yaml:275-277`, `docs/installer-contract.md:256-260,287-288`,
-  `docs/bootstrap.md:45-50`, `docs/deployment.md:492`, `docs/gpu.md:158`, the
-  historical ID in this document, and any other schematic references. The pack metadata is generated from
-  `scripts/build-install-pack.sh`; `scripts/check-release-version.sh`/
-  `scripts/audit.sh` guard the rest.
+  `charts/naslos/values-vm.yaml:275-277`,
+  `docs/installer-contract.md:256-260,287-288`, `docs/bootstrap.md:45-50`,
+  `docs/deployment.md:492`, the `v1.14.7` references in
+  `docs/gpu.md:6,122-133,197,447,851,898,903-906`, the historical ID in this
+  document, and any other schematic references. `scripts/audit.sh` runs
+  `scripts/check-system-pins.sh:12,20-36` (TALOS_VERSION == talosctl) and the
+  pack gates; the installer `X.Y.Z` lockstep is the AGENTS.md release rule
+  (not `check-release-version.sh`).
 - **Pair with a Talos patch bump** (`v1.14.7` → `v1.14.8`) because finding 3
   shows the web upgrader will not install a new schematic at the same version.
   If the project prefers to keep `v1.14.7`, N1 must change the upgrader's
@@ -488,35 +525,45 @@ to them.
   bundles (the NetBird client/CLI is **BSD-3-Clause**; the management/signal/
   relay/combined directories are AGPLv3 and are not redistributed by
   `siderolabs/netbird`), and bump `Last reviewed`. The installer release in
-  `Nasos-Installer` must ship the same `X.Y.Z` per AGENTS.md.
+  `Naslos-Installer` must ship the same `X.Y.Z` per AGENTS.md.
 
 ### N2 — enrolment API, key custody, status
 
 - Apply `ExtensionServiceConfig` through the existing
   `TalosClient::patch_config` path using the guarded `--mode=try`/`no-reboot`
   and watchdog pattern of FR-NET (`network/changes.rs`). Config apply restarts
-  `ext-netbird` without a reboot; deleting the document stops it.
-- Store the setup key in the `naslos-keys` Secret, never return/log it, and
-  scope it: one-off/limited-use setup key with auto-assigned group `naslos`.
-  After the peer connects, patch the `ExtensionServiceConfig` to drop only the
-  `NB_SETUP_KEY` env entry (keep the document, and keep `NB_MANAGEMENT_URL` and
-  `NB_ADMIN_URL` for self-hosted). Purge/rotate the Secret when no longer needed. If the peer is
-  later removed/expired on the management server, the UI must ask for a fresh
-  key (finding 6).
+  `ext-netbird` without a reboot; deleting the document stops it. Write the
+  first key-bearing patch 0600, never pass the key on argv, delete the patch
+  file right after apply, and never write or print
+  `/var/lib/netbird/config.json`. To change or drop `NB_SETUP_KEY`, replace the
+  document (one patch: delete-selector document for `name: netbird`, then a
+  fresh document with a non-empty environment such as `NB_LOG_LEVEL=info`, plus
+  `NB_MANAGEMENT_URL` for self-hosted); a strategic merge concatenates
+  `environment` slices and cannot remove or de-duplicate an entry (finding 6).
+- Store the setup key in a Secret named `naslos-netbird-setup` in the
+  `naslos-keys` namespace (key-custody namespace,
+  `datasetEncryption.keysNamespace`) with data field `setupKey` (camelCase as
+  on the `naslos-cloud-cred-*` Secrets). Never return/log it and scope it:
+  one-off/limited-use setup key with auto-assigned group `naslos`.
+  Purge/rotate the Secret when no longer needed. If the peer is later
+  removed/expired on the management server, the UI must ask for a fresh key
+  (finding 6).
 - Default management URL is NetBird Cloud (`https://api.netbird.io:443`,
   `client/internal/profilemanager/config.go:35-36`); for a custom URL, set
-  `NB_MANAGEMENT_URL` and `NB_ADMIN_URL` (extension README `:26-35`) with the
-  D7 validation (https only, SSRF guard). No management/signal/relay server is
-  hosted by Naslos.
-- Add `<nas-domain>` (and optionally the NetBird IP, or use the DNS name) to
-  Talos `machine.certSANs` through the existing guarded certSAN patch path so
-  the Talos API mTLS verifies over NetBird; do the certSAN patch after/during
-  enrolment and include it in the revert snapshot.
+  `NB_MANAGEMENT_URL` with the D7 validation (https only, SSRF guard).
+  `NB_ADMIN_URL` is a deprecated no-op in `v0.82.0`
+  (`client/cmd/root.go:160-161`), so do not require or send it. No
+  management/signal/relay server is hosted by Naslos.
+- Add `<nas-domain>` to Talos `machine.certSANs` through the existing guarded
+  certSAN patch path (only when not already covered by the node hostname/FQDN)
+  so the Talos API mTLS verifies by DNS name; the overlay IP is auto-added to
+  the API CertSAN from `NodeAddresses` (finding 5), verify live. Do the certSAN
+  patch after/during enrolment and include it in the revert snapshot.
 - Read status with a new `TalosClient::services()` helper
   (`talosctl get svc -o json`) for `metadata.id == "ext-netbird"`, plus the
   existing `addresses()`/`addresses_by_link()` for `wt0` (finding 7). Report
   service state + IP + last apply/poll; do not claim management-plane peer
-  deletion (no NetBird API token).
+  deletion (D8 does not require a NetBird API token; none is stored).
 
 ### N3 — admin dashboard over NetBird
 
@@ -539,8 +586,9 @@ to them.
 - Without a managed domain, add a dashboard route for the raw NetBird IP (or
   document that `<domain>` must be the IP), accepting the certificate/cookie
   warning; current routes are `Host(<domain>)` only.
-- Keep the Talos API certSAN patch and the firewall notes from finding 5 in the
-  N3/N6 checklist.
+- Keep the Talos `<nas-domain>` certSAN patch (the overlay IP is auto-SAN;
+  verify on scratch) and the firewall notes from finding 5 in the N3/N6
+  checklist.
 
 ### N4 — Private app exposure
 
@@ -568,10 +616,12 @@ to them.
 - Instruct: create a NetBird account (link), create a **one-off/limited-use**
   setup key with auto-assigned group `naslos`, paste into Connect, then show
   status (service state, NetBird IP, `https://<nas-domain>` dashboard URL).
-- Remove the key after successful enrolment; explain that a key is requested
-  again only if the peer/login is invalidated, and that "Disconnect" stops the
-  local client (server-side peer removal is outside Naslos without a NetBird
-  API token).
+- Remove the key after successful enrolment by replacing the
+  `ExtensionServiceConfig` document (delete selector + fresh non-empty
+  environment; never a shorter strategic-merge environment list). Explain
+  that a key is requested again only if the peer/login is invalidated, and
+  that "Disconnect" stops the local client (server-side peer removal needs a
+  NetBird API token, which D8 does not require and N2/N5 do not store).
 - Add "Add a phone or laptop" steps with official client links and the
   dashboard/rescue caveat for nodes without a managed domain (D8). Reuse the
   same flow as wizard step 7. Add the Local/Private/Public exposure selector
@@ -612,26 +662,46 @@ VM first.
 **Placeholders and variables:** `<scratch-talosconfig>`, `<scratch-kubeconfig>`,
 `<scratch-ip>`, `<scratch-domain>` (the Host matched by the scratch VM's
 `naslos-ui` IngressRoute), `<netbird-setup-key>`,
-`<netbird-management-url>` / `<netbird-admin-url>` (self-hosted only; omit for
-NetBird Cloud), `<netbird-peer>` (a second device with the NetBird client),
-`<peer-netbird-ip>`. Never paste a real setup key or a private key into the PR;
-record only pass/fail and redacted output.
+`<netbird-management-url>` (self-hosted only; omit for NetBird Cloud),
+`<netbird-peer>` (a second device with the NetBird client),
+`<peer-netbird-ip>`. Never paste a real setup key, private key or
+`/var/lib/netbird/config.json` contents into the PR or shell history; enter the
+key only at the `read -rs` prompt, record only minimal redacted outputs, and
+remove key-bearing temporary files immediately.
+
+**Secret hygiene rules for this plan:**
+
+- Run with `umask 077` and keep `/tmp/nb-drills` mode `700`.
+- Read the setup key with `read -rs NB_SETUP_KEY`; never put it on a command
+  line or in argv.
+- Write key-bearing YAML with mode `0600`, and `rm -f` it immediately after
+  `talosctl patch` (and again in cleanup).
+- Never write `/var/lib/netbird/config.json` to disk and never print its values:
+  it contains `PrivateKey`, `SSHKey`, `PreSharedKey` and the management URL.
+  Pipe it directly to `jq` key/boolean projections.
+- Check key absence with a `0600` pattern file passed via `grep -F -f`
+  (never `grep -F "<key>"` in argv), and fail immediately if the literal
+  placeholder `<netbird-setup-key>` remains in any generated file.
 
 All commands use explicit scratch paths and variables. Do not rely on a default
-kubeconfig/talosconfig (it may point elsewhere). Run the commands from a bash
-shell; the `jq` queries assume the repo workstation tooling (Python3 or
-`talosctl get ...` table output are fine fallbacks if `jq` is missing).
+kubeconfig/talosconfig (it may point elsewhere). Run from a bash shell; `jq`
+queries assume the repo workstation tooling (Python3 or `talosctl get ...`
+table output are fine fallbacks if `jq` is missing).
 
 ### 0. Variables, preflight and domain
 
 ```bash
+set -u
+umask 077
+mkdir -p /tmp/nb-drills
+chmod 700 /tmp/nb-drills
+
 export TALOSCONFIG=<scratch-talosconfig>
 export KUBECONFIG=<scratch-kubeconfig>
 export SCRATCH_IP=<scratch-ip>
 export TC="talosctl --talosconfig $TALOSCONFIG -n $SCRATCH_IP"
 export K="kubectl --kubeconfig $KUBECONFIG"
 export NEW_SCHEMATIC=e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21
-mkdir -p /tmp/nb-drills
 
 # Check the target is the scratch VM and the cluster is healthy.
 $TC version | tee /tmp/nb-drills/version-before.txt
@@ -680,9 +750,11 @@ $TC get addresses | tee /tmp/nb-drills/addresses-after-upgrade.txt
 
 **Expected / pass:**
 
-- `talosctl upgrade` succeeds against the same Talos `v1.14.7` (our finding 3
-  says Talos preflight allows this; the web API, not `talosctl`, is the
-  restriction). The VM reboots once and returns Ready.
+- `talosctl upgrade` succeeds against the same Talos `v1.14.7` (finding 3 says
+  Talos preflight allows this; the web API, not `talosctl`, is the
+  restriction). The VM reboots once and returns Ready. The pack's release facts
+  still pin the old schematic: this manual reschematic is scratch-only and does
+  not replace N1's lockstep pin updates.
 - `extensions-after.txt` contains `netbird` at `0.82.0` (exact Name/Version
   formatting is recorded), ZFS remains, and no `wt0` address exists yet.
 
@@ -725,9 +797,11 @@ self-hosted URL), before applying the node config:
      **50000**, unidirectional.
    Confirm neither policy references the built-in `All` group and no policy
    uses protocol `ALL` or a portless rule.
-4. Create a one-off/limited-use setup key with auto-assigned group `naslos`;
-   copy it as `<netbird-setup-key>`. For self-hosted management also note
-   `<netbird-management-url>` and `<netbird-admin-url>`.
+4. Create a one-off/limited-use setup key with auto-assigned group `naslos`.
+   Keep it in your password manager until the `read -rs` prompt in Phase 3;
+   never paste it into a file or command line. For self-hosted management also
+   note `<netbird-management-url>` (only `NB_MANAGEMENT_URL`; `NB_ADMIN_URL` is
+   a deprecated no-op in `v0.82.0`).
 5. Install the NetBird client on the second device `<netbird-peer>`, log into
    the same account, put it in `test-clients` (or create the key/assignment for
    it), and verify it is connected. Record `<peer-netbird-ip>` from
@@ -739,27 +813,40 @@ the setup key is auto-grouped `naslos`, and `<netbird-peer>` is online with a
 
 ### 3. Drills 2, 6 (initial part) and 7 — apply config, live restart, status, persistence, key removal
 
-Create the `ExtensionServiceConfig` patch (self-hosted lines commented out for
-Cloud):
+The first apply adds the `ExtensionServiceConfig` document. Enter the setup
+key without echo; the key goes only into a `0600` file that is deleted right
+after the patch:
 
 ```bash
-cat > /tmp/nb-drills/netbird-config.yaml <<'EOF'
+umask 077
+read -rs NB_SETUP_KEY
+if [ -z "${NB_SETUP_KEY:-}" ] || [ "$NB_SETUP_KEY" = "<netbird-setup-key>" ]; then
+  echo "FAIL: enter the real one-off setup key (empty/placeholder rejected)"
+  exit 1
+fi
+
+cat > /tmp/nb-drills/netbird-config.yaml <<EOF
 apiVersion: v1alpha1
 kind: ExtensionServiceConfig
 name: netbird
 environment:
-  - NB_SETUP_KEY=<netbird-setup-key>
-# Self-hosted only:
+  - NB_SETUP_KEY=$NB_SETUP_KEY
+# Self-hosted only (Cloud: omit this line):
 #  - NB_MANAGEMENT_URL=<netbird-management-url>
-#  - NB_ADMIN_URL=<netbird-admin-url>
 EOF
+chmod 600 /tmp/nb-drills/netbird-config.yaml
+if grep -RFq '<netbird-setup-key>' /tmp/nb-drills; then
+  echo "FAIL: placeholder <netbird-setup-key> left in /tmp/nb-drills"
+  exit 1
+fi
 
 # Confirm we are on the scratch VM and record uptime (no-reboot criterion).
 $TC read /proc/uptime | tee /tmp/nb-drills/uptime-before-apply.txt
 
-# Apply the config without reboot.
+# Apply the config without reboot; the key never appears in argv or history.
 $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-config.yaml \
   | tee /tmp/nb-drills/apply-config.txt
+rm -f /tmp/nb-drills/netbird-config.yaml
 
 # Wait for wt0 to appear.
 for i in $(seq 1 45); do
@@ -780,9 +867,14 @@ echo "WT0_PREFIX=$WT0_PREFIX NB_IP=$NB_IP"
 $TC read /proc/uptime | tee /tmp/nb-drills/uptime-after-apply.txt
 $TC service ext-netbird status | tee /tmp/nb-drills/service-status.txt
 $TC get svc ext-netbird -o json | tee /tmp/nb-drills/svc-ext-netbird.json
-$TC get extensionserviceconfigs | tee /tmp/nb-drills/cfg-table.txt
+# Record the config with env VALUES redacted; never dump env/key values.
+$TC get extensionserviceconfigs -o json \
+  | jq -s '[.[] | {id: .metadata.id, namespace: .metadata.namespace, environment: ((.spec.environment // []) | map(split("=")[0] + "=<redacted>"))}]' \
+  | tee /tmp/nb-drills/cfg-table.json
 $TC get extensionserviceconfigstatuses -o json | tee /tmp/nb-drills/cfg-status.json
 $TC get extensions -o json | tee /tmp/nb-drills/extensions.json
+# Count only; never print the machine config or the key.
+$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true   # expected 1
 ```
 
 **D2 pass:** `uptime-after-apply` has a larger first number than
@@ -790,73 +882,122 @@ $TC get extensions -o json | tee /tmp/nb-drills/extensions.json
 (or healthy-unknown, record), `get svc` has `metadata.id == "ext-netbird"` with
 `spec.running == true`; `wt0` has an IPv4 prefix inside `<account-nb-cidr>`
 (`NB_IP` = `<node-netbird-ip>`); `extensionserviceconfigstatuses` has `netbird`
-with a non-empty `specVersion`; the NetBird dashboard shows the new NAS peer
+with a non-empty `specVersion`; the machine config has exactly 1
+`NB_SETUP_KEY` occurrence; the NetBird dashboard shows the new NAS peer
 connected, in group `naslos`, with IP `NB_IP`. **D7 pass:** capture the exact
 resource JSON shapes/IDs in `/tmp/nb-drills/svc-ext-netbird.json`,
 `cfg-status.json`, `addresses.txt`, and `extensions.json` for N2 parser tests.
 
-**D2 second apply — config change restarts service, no reboot:**
+**D2 second apply — config change restarts service, no reboot, no env
+concatenation:** Talos strategic merge concatenates `environment`, so replace
+the document with a delete-selector doc plus a fresh non-empty environment
+using a different env var (`NB_LOG_LEVEL=debug`; `NB_DISABLE_PROFILES` is not
+honored by `up --foreground-mode` and adding it again would concatenate):
 
 ```bash
-cat > /tmp/nb-drills/netbird-config-change.yaml <<'EOF'
+umask 077
+cat > /tmp/nb-drills/netbird-config-change.yaml <<EOF
+apiVersion: v1alpha1
+kind: ExtensionServiceConfig
+name: netbird
+\$patch: delete
+---
 apiVersion: v1alpha1
 kind: ExtensionServiceConfig
 name: netbird
 environment:
-  - NB_SETUP_KEY=<netbird-setup-key>
-  - NB_DISABLE_PROFILES=true
+  - NB_SETUP_KEY=$NB_SETUP_KEY
+  - NB_LOG_LEVEL=debug
 # Self-hosted only:
 #  - NB_MANAGEMENT_URL=<netbird-management-url>
-#  - NB_ADMIN_URL=<netbird-admin-url>
 EOF
+chmod 600 /tmp/nb-drills/netbird-config-change.yaml
+if grep -RFq '<netbird-setup-key>' /tmp/nb-drills; then
+  echo "FAIL: placeholder left in /tmp/nb-drills"
+  exit 1
+fi
 $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-config-change.yaml
+rm -f /tmp/nb-drills/netbird-config-change.yaml
 $TC read /proc/uptime | tee /tmp/nb-drills/uptime-after-change.txt
 $TC get extensionserviceconfigstatuses -o json | tee /tmp/nb-drills/cfg-status-after-change.json
 $TC get addresses | grep -w wt0
+$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true          # expected 1, not 2
+$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_LOG_LEVEL=debug' || true    # expected 1
 netbird status --detail   # run on <netbird-peer>; peer should remain/return online
 ```
 
 **Pass:** uptime first field is still greater than the pre-apply uptime (same
-boot), the config status `specVersion` changed from the previous value, the
-service restarted, `NB_IP` is unchanged and `<netbird-peer>` reconnects without
-a reboot. Record the before/after `specVersion`.
+boot); the config status `specVersion` changed from the previous value; the
+machine config has exactly one `NB_SETUP_KEY` and one `NB_LOG_LEVEL=debug` (no
+duplicate/concatenated entries; document replacement worked); the service
+restarted, `NB_IP` is unchanged and `<netbird-peer>` reconnects without a
+reboot. Record the before/after `specVersion`.
 
 **D6 persistence and removing `NB_SETUP_KEY`:**
 
 ```bash
-# Files on the host; do not print the private key.
+# Files on the host; never write config.json to disk or print its values.
 $TC list -l /var/lib/netbird | tee /tmp/nb-drills/var-lib-netbird.txt
-$TC read /var/lib/netbird/config.json > /tmp/nb-drills/nb-config.redacted.json
-jq 'keys' /tmp/nb-drills/nb-config.redacted.json
-jq 'del(.PrivateKey, .privateKey, .private_key)' /tmp/nb-drills/nb-config.redacted.json
-grep -Fq '<netbird-setup-key>' /tmp/nb-drills/nb-config.redacted.json \
-  && echo "SETUP KEY PERSISTED (FAIL)" || echo "setup key absent from config.json (PASS)"
-rm -f /tmp/nb-drills/nb-config.redacted.json
+$TC read /var/lib/netbird/config.json | jq 'keys'
+$TC read /var/lib/netbird/config.json \
+  | jq '{hasPrivateKey: ((.PrivateKey // "") != ""), hasSshKey: ((.SSHKey // "") != ""), hasPreSharedKey: ((.PreSharedKey // "") != ""), hasManagementUrl: ((.ManagementURL // "") != "")}'
 
-# Remove ONLY NB_SETUP_KEY (keep the ExtensionServiceConfig document).
+# Check the setup key is absent without putting the key in argv or a file dump.
+if [ -z "${NB_SETUP_KEY:-}" ] || [ "$NB_SETUP_KEY" = "<netbird-setup-key>" ]; then
+  echo "FAIL: missing/placeholder NB_SETUP_KEY"
+  exit 1
+fi
+printf '%s\n' "$NB_SETUP_KEY" > /tmp/nb-drills/key.pattern
+chmod 600 /tmp/nb-drills/key.pattern
+if $TC read /var/lib/netbird/config.json | grep -F -q -f /tmp/nb-drills/key.pattern; then
+  echo "SETUP KEY PERSISTED (FAIL)"
+else
+  echo "setup key absent from config.json (PASS)"
+fi
+rm -f /tmp/nb-drills/key.pattern
+
+# Remove NB_SETUP_KEY by REPLACING the document: delete-selector + fresh
+# non-empty environment (validation rejects empty environment; a merge patch
+# would concatenate and keep the old entry).
+umask 077
 cat > /tmp/nb-drills/netbird-no-key.yaml <<'EOF'
 apiVersion: v1alpha1
 kind: ExtensionServiceConfig
 name: netbird
+$patch: delete
+---
+apiVersion: v1alpha1
+kind: ExtensionServiceConfig
+name: netbird
 environment:
-  - NB_DISABLE_PROFILES=true
-# Self-hosted only (keep both):
+  - NB_LOG_LEVEL=info
+# Self-hosted only:
 #  - NB_MANAGEMENT_URL=<netbird-management-url>
-#  - NB_ADMIN_URL=<netbird-admin-url>
 EOF
+chmod 600 /tmp/nb-drills/netbird-no-key.yaml
+if grep -RFq '<netbird-setup-key>' /tmp/nb-drills; then
+  echo "FAIL: placeholder left in /tmp/nb-drills"
+  exit 1
+fi
 $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-no-key.yaml
 sleep 10
 $TC read /proc/uptime
 $TC get addresses | grep -w wt0
 $TC service ext-netbird status
+$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true       # expected 0
+$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_LOG_LEVEL=info' || true  # expected 1
 netbird status --detail   # run on <netbird-peer>: NAS peer should stay connected,
                           # same NB_IP, no new key supplied
 ```
 
-**Pass:** `/var/lib/netbird` contains `config.json` and `state.json` (record
-exact files/modes); `config.json` holds the identity fields and **not** the
-setup key; removing the key restarts `ext-netbird` without a node reboot and
-the peer reconnects with the same `NB_IP` (or a brief reconnect).
+**Pass:** `/var/lib/netbird` contains `config.json` and `state.json`, and may
+contain `active_profile.json` (record exact files/modes); the `config.json`
+projection shows the identity fields present and `config.json` does **not**
+contain the setup key; the replacement pod/process restarted `ext-netbird`
+without a node reboot, the machine config has `NB_SETUP_KEY` count **0** and
+`NB_LOG_LEVEL=info` count 1, and the peer reconnects with the same `NB_IP` (or
+a brief reconnect). **Fail:** merge patch leaves `NB_SETUP_KEY` in machine
+config (grep count > 0), duplicate env entries, or key in `config.json`.
 
 Reboot persistence test:
 
@@ -871,15 +1012,17 @@ for i in $(seq 1 90); do
 done
 $TC get addresses | tee /tmp/nb-drills/addresses-after-reboot.txt
 $TC service ext-netbird status | tee /tmp/nb-drills/service-after-reboot.txt
+$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true   # expected 0
 $K get nodes -o wide
 netbird status --detail   # on <netbird-peer>
 ```
 
 **Pass:** after reboot `wt0` returns with the same `NB_IP` (persisted identity),
-`ext-netbird` is running, Kubernetes is Ready, the NAS peer is online in the
-NetBird dashboard, and the machine config still has no `NB_SETUP_KEY`.
-**Fail:** new NetBird IP/identity created after reboot, or ext-netbird not
-running, or setup key still present in `config.json`.
+`ext-netbird` is running, Kubernetes is Ready, the machine config still has
+`NB_SETUP_KEY` count **0**, and the NAS peer is online in the NetBird
+dashboard. **Fail:** new NetBird IP/identity created after reboot,
+ext-netbird not running, or setup key still present in `config.json` or
+machine config.
 
 ### 4. Drill 4 — peer → Traefik hostPort 443 through `wt0`, and source IP
 
@@ -982,40 +1125,42 @@ talosctl --talosconfig <scratch-talosconfig> \
   -e "$DOMAIN" -n "$DOMAIN" version \
   2>&1 | tee /tmp/nb-drills/talos-api-by-domain.txt
 
-# Talos ingress firewall posture (grep; no yq dependency).
-$TC get mc v1alpha1 -o yaml \
+# Talos ingress firewall posture (do not write the full machine config to disk;
+# capture only matching documents from the pipe).
+$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' \
   | grep -E -A4 'kind: Network(DefaultAction|Rule)Config' \
-  | tee /tmp/nb-drills/talos-ingress-firewall.txt \
+  > /tmp/nb-drills/talos-ingress-firewall.txt \
   || echo "no Talos ingress firewall documents (default accept)"
 $TC get nftableschain -o yaml \
   | grep -E 'tcp dport.*(443|50000)|policy' \
-  | tee /tmp/nb-drills/nftableschain.txt || true
+  > /tmp/nb-drills/nftableschain.txt || true
 ```
 
 **Pass/fail and certSAN follow-up:**
 
 - Dashboard responses must succeed (`302`/`200`) as in drill 4.
-- Talos API over `$NB_IP` / `$DOMAIN`: record the exact result. If it fails with
-  an x509 hostname/SAN error (`certificate is valid for ... not ...`), that
-  confirms the finding 5 certSAN gap. Patch the scratch VM's certSANs, then
+- Talos API over `$NB_IP`: expected **PASS without any SAN patch** (Talos adds
+  the `wt0` IP to the API CertSAN from `NodeAddresses`, finding 5). Record the
+  exact result; an x509 failure here is a discrepancy to record.
+- Talos API over `$DOMAIN`: expected to fail with x509 (`certificate is valid
+  for ... not <scratch-domain>`) unless `<scratch-domain>` is already the node
+  hostname/FQDN. If needed, add only `$DOMAIN` to `machine.certSANs` and
   re-test both endpoints:
 
 ```bash
-# First inspect whether explicit certSANs already exist.
 $TC get machineconfig v1alpha1 -o jsonpath='{.spec}' \
-  | grep -n -A12 'certSANs:' || echo "no explicit certSANs (expected on fresh pack install)"
+  | grep -n -A12 'certSANs:' > /tmp/nb-drills/cert-sans-before.txt \
+  || echo "no explicit certSANs (expected on fresh pack install)"
 
-# On the expected fresh install (no explicit certSANs), add both names.
+# Talos strategic merge concatenates certSANs; the wt0 IP is already auto-SAN.
 $TC patch machineconfig --mode=no-reboot \
-  --patch "{\"machine\":{\"certSANs\":[\"$DOMAIN\",\"$NB_IP\"]}}"
-
-# If explicit certSANs already existed, union them into the list above instead
-# of replacing them (inspect first), then apply with --mode=no-reboot.
+  --patch "{\"machine\":{\"certSANs\":[\"$DOMAIN\"]}}"
 ```
 
-Re-run both `talosctl ... version` commands. **Pass:** `version` returns the
-scratch node version over NetBird after the SAN union patch (and shows the
-expected x509 error before it, if the gap is real). Record both outputs.
+Re-run both `talosctl ... version` commands. **Pass:** `-e $NB_IP` succeeds
+before and after the patch; `-e $DOMAIN` shows the x509 error before the SAN
+patch and succeeds afterwards (or already succeeded if covered by the node
+hostname/FQDN). Record both outputs.
 
 **Policy negative test (use the `blocked` peer or temporarily disable TCP 50000
 on the second policy):**
@@ -1077,10 +1222,19 @@ netbird status --detail   # on <netbird-peer>: NAS peer should go offline;
                           # management server keeps the peer entry (not deleted)
 ```
 
-**Pass:** node uptime unchanged (no reboot), `ext-netbird` stops/service absent,
-`wt0` disappears, peer shows offline in the dashboard while remaining listed
-(no NetBird API token). Re-apply `/tmp/nb-drills/netbird-no-key.yaml` to restore
-if further tests are needed; expected to reconnect with the persisted identity.
+**Pass:** node uptime unchanged (no reboot), `ext-netbird` stops/service absent
+(`jq` length 0), `wt0` disappears, peer shows offline in the dashboard while
+remaining listed (D8 does not require a NetBird API token; none is stored).
+
+**Restore for the next test (if you want the VM connected again):** re-apply the
+key-free replacement, which reconnects with the persisted identity:
+
+```bash
+$TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-no-key.yaml
+sleep 10
+$TC get addresses | grep -w wt0
+$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true   # expected 0
+```
 
 **Negative re-enrolment test (optional, after all other checks; destructive to
 the NAS peer identity):** in the NetBird dashboard delete the NAS peer while
@@ -1090,19 +1244,56 @@ the NAS peer identity):** in the NetBird dashboard delete the NAS peer while
 $TC service ext-netbird restart
 sleep 20
 $TC read /var/log/netbird/client.log | tail -100 \
-  | tee /tmp/nb-drills/relogin-without-key.log
+  | sed -E 's/(NB_SETUP_KEY=|setup-key[=: ]+)[^ ]+/\1<redacted>/g' \
+  > /tmp/nb-drills/relogin-without-key.log
+tail -100 /tmp/nb-drills/relogin-without-key.log
 netbird status --detail   # on <netbird-peer>
 ```
 
 **Expected:** headless client cannot re-register with an empty setup key
 (login/SSO required; logs show the failure/interactive flow), and no new peer
-appears. Then create a fresh one-off key, patch
-`/tmp/nb-drills/netbird-config.yaml` with it, and confirm re-enrolment succeeds
-(new peer/IP possibly). Record the exact log lines (redact keys) to prove N2's
-"ask for a fresh key when re-enrolment is needed" behaviour.
+appears. Then create a fresh one-off key, enter it with `read -rs` and apply a
+replacement patch (delete-selector + fresh document; the key-bearing file is
+0600 and removed immediately):
 
-**Cleanup / record:** leave the scratch VM usable; either delete the
-`ExtensionServiceConfig` again or leave it configured for N1/N2 repeat drills
-(record which). Never carry a real setup key into the PR; summarize each drill
-in `docs/netbird.md` findings 4–7 with command outputs (redacted) and
-PROVEN/REFUTED verdicts.
+```bash
+umask 077
+read -rs NB_SETUP_KEY
+if [ -z "${NB_SETUP_KEY:-}" ] || [ "$NB_SETUP_KEY" = "<netbird-setup-key>" ]; then
+  echo "FAIL: enter the fresh one-off setup key"; exit 1
+fi
+cat > /tmp/nb-drills/netbird-fresh-key.yaml <<EOF
+apiVersion: v1alpha1
+kind: ExtensionServiceConfig
+name: netbird
+\$patch: delete
+---
+apiVersion: v1alpha1
+kind: ExtensionServiceConfig
+name: netbird
+environment:
+  - NB_SETUP_KEY=$NB_SETUP_KEY
+# Self-hosted only:
+#  - NB_MANAGEMENT_URL=<netbird-management-url>
+EOF
+chmod 600 /tmp/nb-drills/netbird-fresh-key.yaml
+if grep -RFq '<netbird-setup-key>' /tmp/nb-drills; then
+  echo "FAIL: placeholder left in /tmp/nb-drills"; exit 1
+fi
+$TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-fresh-key.yaml
+rm -f /tmp/nb-drills/netbird-fresh-key.yaml
+```
+
+Confirm re-enrolment succeeds (new peer/IP possibly) and record the exact
+redacted log lines to prove N2's "ask for a fresh key when re-enrolment is
+needed" behaviour. Then remove the key again (re-apply
+`/tmp/nb-drills/netbird-no-key.yaml`) before leaving the VM.
+
+**Cleanup / record:** `unset NB_SETUP_KEY`; remove key material with
+`rm -f /tmp/nb-drills/key.pattern /tmp/nb-drills/netbird-config*.yaml /tmp/nb-drills/netbird-fresh-key.yaml`;
+verify `grep -RF '<netbird-setup-key>' /tmp/nb-drills` finds nothing and no
+key-bearing file remains. Leave the scratch VM usable; either delete the
+`ExtensionServiceConfig` or leave the key-free document configured for N1/N2
+repeat drills (record which). Never carry a real setup key into the PR;
+summarize each drill in `docs/netbird.md` findings 4–7 with command outputs
+(redacted) and PROVEN/REFUTED verdicts.
