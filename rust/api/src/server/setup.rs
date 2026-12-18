@@ -1423,6 +1423,14 @@ async fn run_create_job(
             })
             .map(|disk| disk.device.clone())
             .collect();
+        // In a start-fresh apply with destroyed pools, the just-destroyed
+        // pools' consented disks may still show a ZFS label until wipefs.
+        let allow_destroyed_zfs_labels =
+            if prepared.start_fresh && !preflight.existing_pools.is_empty() {
+                wipe_confirmed.clone()
+            } else {
+                Vec::new()
+            };
         let args = super::zfs::PoolCreateArgs {
             name: pool.name.clone(),
             topology: pool.topology.clone(),
@@ -1430,6 +1438,7 @@ async fn run_create_job(
             cache: String::new(),
             options: HashMap::new(),
             wipe_confirmed,
+            allow_destroyed_zfs_labels,
         };
         match super::zfs::create_pool_with_guards(state, &args).await {
             Ok(report) => {

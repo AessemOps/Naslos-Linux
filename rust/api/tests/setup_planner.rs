@@ -674,6 +674,12 @@ async fn existing_pools_block_create_until_start_fresh_with_typed_confirmation()
         }
     ]);
     let base = spawn_agent(mock.clone()).await;
+    // Active pool members can still report a ZFS signature; start-fresh must
+    // require erase consent for their serials and allow the create guard to
+    // wipe the labels after destroying the pool.
+    let mut signatures = HashMap::new();
+    signatures.insert("/dev/sdb".to_string(), vec!["zfs_member".to_string()]);
+    signatures.insert("/dev/sdc".to_string(), vec!["zfs_member".to_string()]);
     let talos = make_talos(
         vec![
             system_disk(),
@@ -682,7 +688,7 @@ async fn existing_pools_block_create_until_start_fresh_with_typed_confirmation()
             disk("/dev/sdd", 4 * TB, "H3", "HDD"),
             disk("/dev/sde", 4 * TB, "H4", "HDD"),
         ],
-        HashMap::new(),
+        signatures,
     );
     let state = make_state(&base, talos);
 
@@ -762,6 +768,23 @@ async fn existing_pools_block_create_until_start_fresh_with_typed_confirmation()
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(mock.deletes.lock().unwrap().is_empty());
 
+    // The destroyed pool's labelled disks need their serials in eraseConsent.
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/setup/apply",
+        Some(json!({
+            "action": "create",
+            "plan": "balanced",
+            "poolName": "tank",
+            "consentToken": fresh_token,
+            "startFresh": true,
+            "confirm": "start fresh",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
     let (status, accepted) = call(
         state.clone(),
         "POST",
@@ -773,6 +796,7 @@ async fn existing_pools_block_create_until_start_fresh_with_typed_confirmation()
             "consentToken": fresh_token,
             "startFresh": true,
             "confirm": "start fresh",
+            "eraseConsent": ["H1", "H2"],
         })),
     )
     .await;

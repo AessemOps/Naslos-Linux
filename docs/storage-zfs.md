@@ -609,8 +609,10 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
 - Only real whole disks are considered. System disks, virtual/CD-ROM devices,
   disks with an unknown media kind or zero size, disks in an active pool
   (unless `startFresh` is planned), disks belonging to an importable (exported)
-  pool, and disks holding a `zfs_member` label are left out. Each unassigned
-  disk appears in `unassigned` (and in `disks[].reason`) with a human reason.
+  pool, and disks holding a `zfs_member` label are left out (a start-fresh
+  plan admits active-pool disks even when their old label is still visible).
+  Each unassigned disk appears in `unassigned` (and in `disks[].reason`) with a
+  human reason.
 - Eligible disks are grouped by media **kind** — `HDD` vs `SSD` (SSD and NVMe
   are one kind) — and never mixed in a group, vdev or plan. Within a kind,
   disks are grouped by **similar size**: the larger disk must be within 10% of
@@ -679,6 +681,10 @@ serial there before any job is queued or before the job's create step runs.
   `"start fresh"`. The job's `destroy-existing` step destroys each existing pool
   through the agent's existing destroy path (`force=true`, confirmed by the
   typed phrase), then creates the new pool through the existing create guard.
+  Because a destroyed pool's disks can still report a ZFS signature until
+  `wipefs` runs, the create guard allows that label only for consented disks of
+  the pools this job just destroyed (and still requires their serials in
+  `eraseConsent`); every other ZFS-labelled disk keeps the strict refusal.
   Existing pools are never touched without this explicit plan + confirmation.
 - `action:"import"` is allowed while pools exist and imports the selected
   importable pools through the existing import path (never forced, confirm

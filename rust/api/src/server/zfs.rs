@@ -570,8 +570,26 @@ pub fn validate_disk_selection(
     signatures: &HashMap<String, Vec<String>>,
     wipe_confirmed: &[String],
 ) -> Result<(), String> {
+    validate_disk_selection_with(disks, usable, in_pool, signatures, wipe_confirmed, &[])
+}
+
+/// Internal variant for the guided setup start-fresh create: after the job
+/// has destroyed the existing pools with the operator's typed confirmation,
+/// those pools' disks may still expose a ZFS signature until `wipefs`. Only
+/// the consented devices of the just-destroyed pools are listed in
+/// `allow_zfs_labels`; every other disk keeps the strict FR-STO-08 refusal.
+fn validate_disk_selection_with(
+    disks: &[String],
+    usable: &std::collections::HashSet<String>,
+    in_pool: &HashMap<String, String>,
+    signatures: &HashMap<String, Vec<String>>,
+    wipe_confirmed: &[String],
+    allow_zfs_labels: &[String],
+) -> Result<(), String> {
     let confirmed: std::collections::HashSet<&str> =
         wipe_confirmed.iter().map(|d| d.trim()).collect();
+    let allowed_labels: std::collections::HashSet<&str> =
+        allow_zfs_labels.iter().map(|d| d.trim()).collect();
     let mut seen = std::collections::HashSet::new();
     for disk in disks {
         let dev = disk.trim();
@@ -590,7 +608,8 @@ pub fn validate_disk_selection(
             ));
         }
         if let Some(sigs) = signatures.get(dev) {
-            if sigs.iter().any(|s| s == "zfs" || s == "zfs_member") {
+            if sigs.iter().any(|s| s == "zfs" || s == "zfs_member") && !allowed_labels.contains(dev)
+            {
                 return Err(format!(
                     "disk {dev} holds a ZFS pool label; import or destroy that pool first"
                 ));
@@ -1021,6 +1040,9 @@ pub(crate) struct PoolCreateArgs {
     pub cache: String,
     pub options: HashMap<String, String>,
     pub wipe_confirmed: Vec<String>,
+    /// Devices whose ZFS label belongs to an existing pool the start-fresh
+    /// setup job just destroyed with typed confirmation. Empty everywhere else.
+    pub allow_destroyed_zfs_labels: Vec<String>,
 }
 
 /// Validate and create a pool through the existing agent path. Every check
@@ -1065,7 +1087,15 @@ pub(crate) async fn create_pool_with_guards(
             ),
         ));
     }
-    if let Err(e) = validate_add_disks(state, &topology, &req.disks, &req.wipe_confirmed).await {
+    if let Err(e) = validate_add_disks_with_labels(
+        state,
+        &topology,
+        &req.disks,
+        &req.wipe_confirmed,
+        &req.allow_destroyed_zfs_labels,
+    )
+    .await
+    {
         return Err((StatusCode::BAD_REQUEST, e));
     }
     if !req.cache.is_empty() {
@@ -1111,6 +1141,7 @@ pub async fn pools_post(State(state): State<Arc<AppState>>, body: Body) -> Respo
         cache: req.cache.clone(),
         options: req.options.clone(),
         wipe_confirmed: req.wipe_confirmed.clone(),
+        allow_destroyed_zfs_labels: Vec::new(),
     };
     match create_pool_with_guards(&state, &args).await {
         Ok(report) => json(
@@ -2299,6 +2330,16 @@ pub(crate) async fn validate_add_disks(
     disks: &[String],
     wipe_confirmed: &[String],
 ) -> Result<(), String> {
+    validate_add_disks_with_labels(state, topology, disks, wipe_confirmed, &[]).await
+}
+
+pub(crate) async fn validate_add_disks_with_labels(
+    state: &AppState,
+    topology: &str,
+    disks: &[String],
+    wipe_confirmed: &[String],
+    allow_zfs_labels: &[String],
+) -> Result<(), String> {
     let norm = topology.trim().to_ascii_lowercase();
     let Some(minimum) = vdev_minimum_disks(&norm) else {
         return Err(format!(
@@ -2352,7 +2393,14 @@ pub(crate) async fn validate_add_disks(
         }
     }
 
-    validate_disk_selection(disks, &usable, &in_pool, &signatures, wipe_confirmed)
+    validate_disk_selection_with(
+        disks,
+        &usable,
+        &in_pool,
+        &signatures,
+        wipe_confirmed,
+        allow_zfs_labels,
+    )
 }
 
 // ---- Datasets ------------------------------------------------------------

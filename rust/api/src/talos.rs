@@ -1362,14 +1362,12 @@ impl VolumeAdvisor {
         }
 
         // Warn about data-bearing disks that require explicit erase consent.
+        // In a start-fresh plan an active pool disk is eligible and still
+        // carries its ZFS label, so it needs the same consent.
         for (disk, _) in &eligible {
-            let non_zfs: Vec<&String> = disk
-                .signatures
-                .iter()
-                .filter(|s| s.as_str() != "zfs" && s.as_str() != "zfs_member")
-                .collect();
-            if !non_zfs.is_empty() {
-                let sigs = non_zfs
+            if !disk.signatures.is_empty() {
+                let sigs = disk
+                    .signatures
                     .iter()
                     .map(|s| s.as_str())
                     .collect::<Vec<_>>()
