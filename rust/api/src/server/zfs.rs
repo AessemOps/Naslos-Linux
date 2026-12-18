@@ -1043,6 +1043,10 @@ pub(crate) struct PoolCreateArgs {
     /// Devices whose ZFS label belongs to an existing pool the start-fresh
     /// setup job just destroyed with typed confirmation. Empty everywhere else.
     pub allow_destroyed_zfs_labels: Vec<String>,
+    /// The exact disks a guided-setup consent token binds. Rechecked against
+    /// fresh discovery immediately before the agent create call; empty for the
+    /// regular pool-create route.
+    pub expected_disks: Vec<crate::setup::ConsentDisk>,
 }
 
 /// Validate and create a pool through the existing agent path. Every check
@@ -1093,6 +1097,7 @@ pub(crate) async fn create_pool_with_guards(
         &req.disks,
         &req.wipe_confirmed,
         &req.allow_destroyed_zfs_labels,
+        &req.expected_disks,
     )
     .await
     {
@@ -1142,6 +1147,7 @@ pub async fn pools_post(State(state): State<Arc<AppState>>, body: Body) -> Respo
         options: req.options.clone(),
         wipe_confirmed: req.wipe_confirmed.clone(),
         allow_destroyed_zfs_labels: Vec::new(),
+        expected_disks: Vec::new(),
     };
     match create_pool_with_guards(&state, &args).await {
         Ok(report) => json(
@@ -1203,6 +1209,7 @@ pub(crate) async fn import_pool_with_guards(
     name: &str,
     force: bool,
     confirm: &str,
+    expected: Option<&crate::setup::ConsentPool>,
 ) -> Result<(), (StatusCode, String)> {
     let client = state.agent.clone().ok_or_else(|| {
         (
@@ -1223,10 +1230,115 @@ pub(crate) async fn import_pool_with_guards(
         confirm: confirm.clone(),
     })
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if let Some(expected) = expected {
+        validate_import_consent_now(state, &client, &name, expected).await?;
+    }
     client
         .import_pool(&name, force, &confirm)
         .await
         .map_err(|e| agent_failure(&e))
+}
+
+/// Revalidate an importable pool's bound topology and member disks right
+/// before the agent imports it (FR-SETUP-04): the pool must still be
+/// importable, the same device set must still belong to it, and each whole
+/// disk's serial and size must match the consent payload.
+async fn validate_import_consent_now(
+    state: &AppState,
+    client: &crate::agent::Client,
+    name: &str,
+    expected: &crate::setup::ConsentPool,
+) -> Result<(), (StatusCode, String)> {
+    let importable = client
+        .list_importable_pools()
+        .await
+        .map_err(|e| agent_failure(&e))?;
+    let Some(pool) = importable.iter().find(|pool| pool.name == name) else {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("pool {name:?} is no longer available for import; re-run POST /api/setup/plan"),
+        ));
+    };
+    if pool.topology != expected.topology {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "pool {name:?} topology changed since planning (planned {:?}, found {:?}); re-run POST /api/setup/plan",
+                expected.topology, pool.topology
+            ),
+        ));
+    }
+    let mut live_keys: Vec<String> = pool
+        .disks
+        .iter()
+        .map(|disk| super::setup::canonical_disk_key(disk))
+        .collect();
+    live_keys.sort();
+    live_keys.dedup();
+    let mut expected_keys: Vec<String> = expected
+        .disks
+        .iter()
+        .map(|disk| super::setup::canonical_disk_key(&disk.device))
+        .collect();
+    expected_keys.sort();
+    expected_keys.dedup();
+    if live_keys != expected_keys {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "the disks of importable pool {name:?} changed since planning; re-run POST /api/setup/plan"
+            ),
+        ));
+    }
+    let talos = state.talos.clone().ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Talos client not configured".to_string(),
+        )
+    })?;
+    let discovered = talos
+        .get_discovered_volumes()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    for disk in &expected.disks {
+        let key = super::setup::canonical_disk_key(&disk.device);
+        let Some(found) = discovered
+            .iter()
+            .find(|d| super::setup::canonical_disk_key(&d.device_name) == key)
+        else {
+            // A file-backed or non-discovered pool member has no bound serial
+            // or size at planning; its device membership was checked above.
+            if disk.serial.is_empty() && disk.size == 0 {
+                continue;
+            }
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "disk {} of pool {name:?} is no longer present; re-run POST /api/setup/plan",
+                    disk.device
+                ),
+            ));
+        };
+        if found.serial != disk.serial {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "disk {} of pool {name:?} serial changed since planning (planned {:?}, found {:?}); re-run POST /api/setup/plan",
+                    disk.device, disk.serial, found.serial
+                ),
+            ));
+        }
+        if found.size != disk.size {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "disk {} of pool {name:?} size changed since planning; re-run POST /api/setup/plan",
+                    disk.device
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub async fn import_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
@@ -1237,7 +1349,7 @@ pub async fn import_post(State(state): State<Arc<AppState>>, body: Body) -> Resp
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    match import_pool_with_guards(&state, &req.name, req.force, &req.confirm).await {
+    match import_pool_with_guards(&state, &req.name, req.force, &req.confirm, None).await {
         Ok(()) => json(
             StatusCode::OK,
             serde_json::json!({ "status": "pool imported", "pool": req.name }),
@@ -2330,7 +2442,7 @@ pub(crate) async fn validate_add_disks(
     disks: &[String],
     wipe_confirmed: &[String],
 ) -> Result<(), String> {
-    validate_add_disks_with_labels(state, topology, disks, wipe_confirmed, &[]).await
+    validate_add_disks_with_labels(state, topology, disks, wipe_confirmed, &[], &[]).await
 }
 
 pub(crate) async fn validate_add_disks_with_labels(
@@ -2339,6 +2451,7 @@ pub(crate) async fn validate_add_disks_with_labels(
     disks: &[String],
     wipe_confirmed: &[String],
     allow_zfs_labels: &[String],
+    expected_disks: &[crate::setup::ConsentDisk],
 ) -> Result<(), String> {
     let norm = topology.trim().to_ascii_lowercase();
     let Some(minimum) = vdev_minimum_disks(&norm) else {
@@ -2400,7 +2513,40 @@ pub(crate) async fn validate_add_disks_with_labels(
         &signatures,
         wipe_confirmed,
         allow_zfs_labels,
-    )
+    )?;
+    // Revalidate the guided-setup consent binding against this same fresh
+    // discovery, right before the agent create call.
+    for expected in expected_disks {
+        let key = super::setup::canonical_disk_key(&expected.device);
+        let Some(found) = discovered.iter().find(|d| {
+            d.device_name == expected.device
+                || super::setup::canonical_disk_key(&d.device_name) == key
+        }) else {
+            return Err(format!(
+                "disk {} is no longer present; re-run POST /api/setup/plan",
+                expected.device
+            ));
+        };
+        if found.system_disk || found.cdrom {
+            return Err(format!(
+                "disk {} is no longer available for a pool; re-run POST /api/setup/plan",
+                expected.device
+            ));
+        }
+        if found.serial != expected.serial {
+            return Err(format!(
+                "disk {} serial changed since planning (planned {:?}, found {:?}); re-run POST /api/setup/plan",
+                expected.device, expected.serial, found.serial
+            ));
+        }
+        if found.size != expected.size {
+            return Err(format!(
+                "disk {} size changed since planning (planned {} bytes, found {} bytes); re-run POST /api/setup/plan",
+                expected.device, expected.size, found.size
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---- Datasets ------------------------------------------------------------
@@ -5186,6 +5332,58 @@ mod tests {
             .is_err());
         }
     }
+    #[test]
+    fn destroyed_pool_label_allowance_is_exact_and_still_needs_wipe_consent() {
+        let usable: std::collections::HashSet<String> =
+            ["/dev/sdb".to_string(), "/dev/sdd".to_string()]
+                .into_iter()
+                .collect();
+        let in_pool = HashMap::new();
+        let mut sigs = HashMap::new();
+        sigs.insert("/dev/sdb".to_string(), vec!["zfs_member".to_string()]);
+        let none: Vec<String> = Vec::new();
+        // Not allowed: ordinary guard refuses.
+        assert!(validate_disk_selection_with(
+            &["/dev/sdb".into()],
+            &usable,
+            &in_pool,
+            &sigs,
+            &["/dev/sdb".into()],
+            &none
+        )
+        .is_err());
+        // Allowed list naming another device does not cover /dev/sdb.
+        assert!(validate_disk_selection_with(
+            &["/dev/sdb".into()],
+            &usable,
+            &in_pool,
+            &sigs,
+            &["/dev/sdb".into()],
+            &["/dev/sdd".into()]
+        )
+        .is_err());
+        // Allowed for this exact destroyed-pool device, but wipe consent is
+        // still required.
+        assert!(validate_disk_selection_with(
+            &["/dev/sdb".into()],
+            &usable,
+            &in_pool,
+            &sigs,
+            &none,
+            &["/dev/sdb".into()]
+        )
+        .is_err());
+        assert!(validate_disk_selection_with(
+            &["/dev/sdb".into()],
+            &usable,
+            &in_pool,
+            &sigs,
+            &["/dev/sdb".into()],
+            &["/dev/sdb".into()]
+        )
+        .is_ok());
+    }
+
     #[test]
     fn whole_disk_paths_match_shared_fixture() {
         for line in include_str!("../../../testdata/zfs_device_paths.txt").lines() {

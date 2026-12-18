@@ -1044,17 +1044,12 @@ pub enum DiskKind {
 }
 
 impl DiskKind {
-    pub fn parse(raw: &str, is_ssd: bool) -> Self {
+    /// Parse a media-kind string fail-closed: an empty or unrecognised kind
+    /// is `Unknown` (which leaves the disk unassigned), never silently HDD.
+    pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().as_str() {
             "HDD" => DiskKind::Hdd,
             "SSD" | "NVME" | "SD" => DiskKind::Ssd,
-            "" => {
-                if is_ssd {
-                    DiskKind::Ssd
-                } else {
-                    DiskKind::Hdd
-                }
-            }
             _ => DiskKind::Unknown,
         }
     }
@@ -1306,7 +1301,7 @@ fn disk_view(d: &PlannerDisk) -> PlannerDiskView {
 }
 
 fn normalize_kind(d: &PlannerDisk) -> DiskKind {
-    DiskKind::parse(&d.kind, false)
+    DiskKind::parse(&d.kind)
 }
 
 /// Why a disk cannot be used by a create plan right now.
@@ -1362,16 +1357,24 @@ impl VolumeAdvisor {
         }
 
         // Warn about data-bearing disks that require explicit erase consent.
-        // In a start-fresh plan an active pool disk is eligible and still
-        // carries its ZFS label, so it needs the same consent.
+        // In a start-fresh plan an active-pool disk is treated as data even
+        // when Talos reported no signature: the job will destroy its pool and
+        // wipe the disk, so it needs the same explicit consent by serial.
         for (disk, _) in &eligible {
-            if !disk.signatures.is_empty() {
-                let sigs = disk
-                    .signatures
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            let in_fresh_pool = options.start_fresh && disk.in_pool.is_some();
+            if !disk.signatures.is_empty() || in_fresh_pool {
+                let detail = if disk.signatures.is_empty() {
+                    format!(
+                        "member of pool {:?}",
+                        disk.in_pool.as_deref().unwrap_or("unknown")
+                    )
+                } else {
+                    disk.signatures
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 let serial = if disk.serial.trim().is_empty() {
                     "unknown serial".to_string()
                 } else {
@@ -1380,7 +1383,7 @@ impl VolumeAdvisor {
                 output.warnings.push(PlanWarning::new(
                     "erase_required",
                     format!(
-                        "disk {} contains data ({sigs}); applying requires explicit erase consent for {serial}",
+                        "disk {} contains data ({detail}); applying requires explicit erase consent for {serial}",
                         disk.device_path
                     ),
                 ));
@@ -1530,14 +1533,6 @@ impl VolumeAdvisor {
                             ),
                         ));
                     }
-                }
-                if topology == "raidz1" && count > 5 {
-                    warnings.push(PlanWarning::new(
-                        "single_parity_many_disks",
-                        format!(
-                            "pool {pool_name:?} uses RAIDZ1 across {count} disks; a second failure during a long resilver would lose it"
-                        ),
-                    ));
                 }
                 if group.max_size_bytes > group.min_size_bytes {
                     warnings.push(PlanWarning::new(
@@ -2175,6 +2170,19 @@ mod tests {
         assert_eq!(output.groups.len(), 1);
         assert_eq!(output.groups[0].disks.len(), 1);
         assert_eq!(output.groups[0].disks[0].device, "/dev/sdb");
+        assert!(output.warnings.iter().any(|w| w.code == "erase_required"));
+    }
+
+    #[test]
+    fn disk_kind_empty_is_unknown_not_hdd() {
+        assert_eq!(DiskKind::parse(""), DiskKind::Unknown);
+        assert_eq!(DiskKind::parse("mystery"), DiskKind::Unknown);
+        assert_eq!(DiskKind::parse("hdd"), DiskKind::Hdd);
+        assert_eq!(DiskKind::parse("nvme"), DiskKind::Ssd);
+        let zero = PlannerDisk::default();
+        let output = VolumeAdvisor::plan(&[zero], &options());
+        assert!(output.plans.is_empty());
+        assert!(output.unassigned.iter().any(|u| u.reason.contains("kind")));
     }
 
     #[test]

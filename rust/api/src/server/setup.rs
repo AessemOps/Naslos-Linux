@@ -184,6 +184,24 @@ impl SetupJob {
         self.public.lock().unwrap().state
     }
 
+    fn append_steps(&self, steps: Vec<(String, String)>) {
+        let mut public = self.public.lock().unwrap();
+        for (id, label) in steps {
+            if public.steps.iter().any(|step| step.id == id) {
+                continue;
+            }
+            public.steps.push(SetupJobStep {
+                id,
+                label,
+                state: SetupStepState::Pending,
+                message: String::new(),
+                started_at: None,
+                finished_at: None,
+            });
+        }
+        recalc_progress(&mut public);
+    }
+
     fn begin_step(&self, id: &str) {
         let mut public = self.public.lock().unwrap();
         if let Some(step) = public.steps.iter_mut().find(|s| s.id == id) {
@@ -292,23 +310,15 @@ impl SetupJobManager {
         let id = job.id();
         inner.jobs.insert(id.clone(), job);
         inner.order.push(id);
-        let mut kept: Vec<String> = Vec::new();
-        let mut finished = 0usize;
-        for job_id in inner.order.iter().rev() {
-            if let Some(existing) = inner.jobs.get(job_id) {
-                let running = existing.state() == SetupJobState::Running;
-                if running || finished < 20 {
-                    kept.push(job_id.clone());
-                    if !running {
-                        finished += 1;
-                    }
-                }
-            }
-        }
-        kept.reverse();
-        inner.jobs.retain(|id, _| kept.contains(id));
-        inner.order = kept;
+        prune_job_map(&mut inner);
         Ok(())
+    }
+
+    /// Keep every running job plus the newest 20 finished jobs. Called on
+    /// insert and again when a job reaches a terminal state (so a job that was
+    /// exempt while running cannot leave 21 finished entries visible).
+    pub fn prune(&self) {
+        prune_job_map(&mut self.inner.lock().unwrap());
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<SetupJob>> {
@@ -316,13 +326,33 @@ impl SetupJobManager {
     }
 
     pub fn list(&self) -> Vec<SetupJobPublic> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        prune_job_map(&mut inner);
         inner
             .order
             .iter()
             .filter_map(|id| inner.jobs.get(id).map(|job| job.snapshot()))
             .collect()
     }
+}
+
+fn prune_job_map(inner: &mut JobManagerInner) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut finished = 0usize;
+    for job_id in inner.order.iter().rev() {
+        if let Some(existing) = inner.jobs.get(job_id) {
+            let running = existing.state() == SetupJobState::Running;
+            if running || finished < 20 {
+                kept.push(job_id.clone());
+                if !running {
+                    finished += 1;
+                }
+            }
+        }
+    }
+    kept.reverse();
+    inner.jobs.retain(|id, _| kept.contains(id));
+    inner.order = kept;
 }
 
 fn random_job_id() -> String {
@@ -399,7 +429,7 @@ fn disk_kind(d: &crate::talos::Disk) -> &'static str {
     }
 }
 
-fn canonical_disk_key(raw: &str) -> String {
+pub(crate) fn canonical_disk_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(whole) = super::zfs::whole_disk_path(trimmed) {
         return whole;
@@ -479,11 +509,78 @@ fn planner_options(pool_name: &str, start_fresh: bool, live: &LiveCluster) -> Pl
     }
 }
 
+fn existing_pool_disks(pool: &Pool, planner_disks: &[PlannerDisk]) -> Vec<ConsentDisk> {
+    let mut raws: Vec<String> = pool.disks.to_vec();
+    raws.sort();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in raws {
+        let key = canonical_disk_key(&raw);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let found = planner_disks.iter().find(|disk| {
+            disk.device_path == raw
+                || disk.device_path == key
+                || canonical_disk_key(&disk.device_path) == key
+        });
+        out.push(match found {
+            Some(disk) => ConsentDisk {
+                device: raw,
+                serial: disk.serial.clone(),
+                size: disk.size,
+            },
+            None => ConsentDisk {
+                device: raw,
+                serial: String::new(),
+                size: 0,
+            },
+        });
+    }
+    out.sort_by(|a, b| a.device.cmp(&b.device));
+    out
+}
+
+fn existing_pools_payload(live: &LiveCluster, planner_disks: &[PlannerDisk]) -> Vec<ConsentPool> {
+    let mut pools: Vec<ConsentPool> = live
+        .pools
+        .iter()
+        .map(|pool| {
+            let kind = pool
+                .disks
+                .iter()
+                .find_map(|raw| {
+                    let key = canonical_disk_key(raw);
+                    planner_disks
+                        .iter()
+                        .find(|d| {
+                            d.device_path == *raw || canonical_disk_key(&d.device_path) == key
+                        })
+                        .map(|d| d.kind.clone())
+                })
+                .unwrap_or_default();
+            ConsentPool {
+                name: pool.name.clone(),
+                topology: pool.topology.clone(),
+                kind,
+                usable_bytes: 0,
+                tolerated_failures: 0,
+                disks: existing_pool_disks(pool, planner_disks),
+            }
+        })
+        .collect();
+    pools.sort_by(|a, b| a.name.cmp(&b.name));
+    pools
+}
+
 fn create_consent_payload(
     plan_id: &str,
     pool_name: &str,
     start_fresh: bool,
     plan: &StoragePlan,
+    live: &LiveCluster,
+    planner_disks: &[PlannerDisk],
+    issued_at: i64,
 ) -> ConsentPayload {
     ConsentPayload {
         version: CONSENT_TOKEN_VERSION,
@@ -511,6 +608,8 @@ fn create_consent_payload(
             })
             .collect(),
         start_fresh,
+        existing_pools: existing_pools_payload(live, planner_disks),
+        issued_at,
     }
 }
 
@@ -550,6 +649,7 @@ fn importable_disks(
 fn import_consent_payload(
     pool: &crate::agent::ImportablePool,
     planner_disks: &[PlannerDisk],
+    issued_at: i64,
 ) -> ConsentPayload {
     ConsentPayload {
         version: CONSENT_TOKEN_VERSION,
@@ -565,7 +665,27 @@ fn import_consent_payload(
             disks: importable_disks(pool, planner_disks),
         }],
         start_fresh: false,
+        existing_pools: Vec::new(),
+        issued_at,
     }
+}
+
+/// Compare a freshly built payload with the token's payload, ignoring the
+/// issue timestamp (which is validated separately by `ConsentSigner::verify`).
+fn payload_matches(current: &ConsentPayload, expected: &ConsentPayload) -> bool {
+    let mut current = current.clone();
+    current.issued_at = expected.issued_at;
+    current == *expected
+}
+
+/// Compare only the plan fields, ignoring both issue time and the bound
+/// existing-pool set (used once a start-fresh job has begun destroying them or
+/// after it created one of the planned pools).
+fn plan_fields_match(current: &ConsentPayload, expected: &ConsentPayload) -> bool {
+    let mut current = current.clone();
+    current.issued_at = expected.issued_at;
+    current.existing_pools = expected.existing_pools.clone();
+    current == *expected
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -577,47 +697,58 @@ pub struct PoolContents {
     pub vms: Vec<String>,
 }
 
-/// What the API's records know about a pool: registered datasets, app-attached
-/// datasets, VM datasets, share names whose path is inside the pool, and app
-/// names. An importable pool's ZFS datasets are not readable until it is
-/// imported, so these records are the pre-import view.
-fn pool_contents(state: &AppState, pool: &str) -> PoolContents {
+/// Pure record-matching core for `PoolContents`; unit-tested directly.
+fn contents_from_records(
+    pool: &str,
+    host_root: &str,
+    datasets_records: &[crate::datasets::ManagedDataset],
+    share_records: &[crate::shares::Share],
+    app_records: &[crate::apps::Record],
+    vm_records: &[naslos_vmd::model::VmSpec],
+) -> PoolContents {
     let mut datasets: BTreeSet<String> = BTreeSet::new();
     let mut shares: BTreeSet<String> = BTreeSet::new();
     let mut apps: BTreeSet<String> = BTreeSet::new();
     let mut vms: BTreeSet<String> = BTreeSet::new();
     let in_pool = |name: &str| name == pool || name.starts_with(&format!("{pool}/"));
-    let host_root = state.node_settings.host_root().trim_end_matches('/');
+    let host_root = host_root.trim_end_matches('/');
     let pool_root = format!("{host_root}/{pool}");
 
-    if let Ok(shares_guard) = state.shares.lock() {
-        for share in shares_guard.list() {
-            let path = share.path.trim_end_matches('/');
-            if path == pool_root || path.starts_with(&format!("{pool_root}/")) {
-                shares.insert(share.name);
-            }
+    let in_host_pool = |path: &str| {
+        let path = path.trim_end_matches('/');
+        path == pool_root || path.starts_with(&format!("{pool_root}/"))
+    };
+    for share in share_records {
+        if in_host_pool(&share.path) {
+            shares.insert(share.name.clone());
         }
     }
-    for dataset in state.datasets_registry.list() {
-        if in_pool(&dataset.name) {
-            datasets.insert(dataset.name);
+    let pool_dataset_names: BTreeSet<String> = datasets_records
+        .iter()
+        .filter(|dataset| in_host_pool(&dataset.host_path))
+        .map(|dataset| dataset.name.clone())
+        .collect();
+    for dataset in datasets_records {
+        // Registry names are DNS labels; hostPath is the actual pool path.
+        if in_host_pool(&dataset.host_path) || in_pool(&dataset.name) {
+            datasets.insert(dataset.name.clone());
         }
     }
-    if let Some(manager) = state.app_manager.as_ref() {
-        for app in manager.records() {
-            let mut uses_pool = false;
-            for dataset in &app.datasets {
-                if in_pool(dataset) {
-                    uses_pool = true;
-                    datasets.insert(dataset.clone());
-                }
-            }
-            if uses_pool || in_pool(&app.name) {
-                apps.insert(app.name);
+    for app in app_records {
+        let mut uses_pool = false;
+        for dataset in &app.datasets {
+            // App records attach registry dataset labels; keep the path-prefix
+            // fallback for legacy records that stored a full dataset path.
+            if pool_dataset_names.contains(dataset) || in_pool(dataset) {
+                uses_pool = true;
+                datasets.insert(dataset.clone());
             }
         }
+        if uses_pool || in_pool(&app.name) {
+            apps.insert(app.name.clone());
+        }
     }
-    for vm in state.vms.list() {
+    for vm in vm_records {
         if vm.pool == pool {
             vms.insert(vm.name.clone());
             datasets.insert(crate::virt::vm_dataset(pool, &vm.name));
@@ -629,6 +760,27 @@ fn pool_contents(state: &AppState, pool: &str) -> PoolContents {
         apps: apps.into_iter().collect(),
         vms: vms.into_iter().collect(),
     }
+}
+
+/// What the API's records know about a pool: registered datasets, app-attached
+/// datasets, VM datasets, share names whose path is inside the pool, and app
+/// names. An importable pool's ZFS datasets are not readable until it is
+/// imported, so these records are the pre-import view.
+fn pool_contents(state: &AppState, pool: &str) -> PoolContents {
+    let host_root = state.node_settings.host_root();
+    let shares = state
+        .shares
+        .lock()
+        .map(|guard| guard.list())
+        .unwrap_or_default();
+    let datasets = state.datasets_registry.list();
+    let apps = state
+        .app_manager
+        .as_ref()
+        .map(|manager| manager.records())
+        .unwrap_or_default();
+    let vms = state.vms.list();
+    contents_from_records(pool, host_root, &datasets, &shares, &apps, &vms)
 }
 
 // ---------------------------------------------------------------------------
@@ -669,9 +821,18 @@ pub async fn setup_plan_post(State(state): State<Arc<AppState>>, body: Body) -> 
     let planner_disks = planner_input(&live);
     let options = planner_options(&pool_name, req.start_fresh, &live);
     let mut output = VolumeAdvisor::plan(&planner_disks, &options);
+    let issued_at = Utc::now().timestamp();
 
     for (plan_id, plan) in output.plans.iter_mut() {
-        let payload = create_consent_payload(plan_id, &pool_name, req.start_fresh, plan);
+        let payload = create_consent_payload(
+            plan_id,
+            &pool_name,
+            req.start_fresh,
+            plan,
+            &live,
+            &planner_disks,
+            issued_at,
+        );
         match state.setup.signer.sign(&payload) {
             Ok(token) => plan.consent_token = Some(token),
             Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -684,7 +845,7 @@ pub async fn setup_plan_post(State(state): State<Arc<AppState>>, body: Body) -> 
 
     let mut importable_pools: Vec<Value> = Vec::new();
     for pool in &live.importable {
-        let payload = import_consent_payload(pool, &planner_disks);
+        let payload = import_consent_payload(pool, &planner_disks, issued_at);
         let token = match state.setup.signer.sign(&payload) {
             Ok(token) => token,
             Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -770,9 +931,11 @@ struct ApplyRequest {
 struct PreparedCreate {
     consent: ConsentPayload,
     start_fresh: bool,
+    /// The exact typed confirmation supplied for a start-fresh request; kept
+    /// into the job so preflight re-checks it before any destruction.
+    confirmation: String,
     check_drives: bool,
     erase_consent_serials: Vec<String>,
-    steps: Vec<(String, String)>,
 }
 
 struct PreparedImportPool {
@@ -783,7 +946,6 @@ struct PreparedImportPool {
 struct PreparedImport {
     pools: Vec<PreparedImportPool>,
     check_drives: bool,
-    steps: Vec<(String, String)>,
 }
 
 enum PreparedApply {
@@ -815,18 +977,33 @@ impl PreparedApply {
         }
     }
 
-    fn steps(&self) -> &[(String, String)] {
+    fn check_drives(&self) -> bool {
         match self {
-            PreparedApply::Create(prepared) => &prepared.steps,
-            PreparedApply::Import(prepared) => &prepared.steps,
+            PreparedApply::Create(prepared) => prepared.check_drives,
+            PreparedApply::Import(prepared) => prepared.check_drives,
         }
+    }
+
+    fn base_steps(&self) -> Vec<(String, String)> {
+        let mut steps = vec![("preflight".to_string(), "Verify disks and plan".to_string())];
+        if self.check_drives() {
+            steps.push((
+                "drive-check".to_string(),
+                "Run SMART short tests".to_string(),
+            ));
+            steps.push((
+                "revalidate".to_string(),
+                "Re-verify plan and disks".to_string(),
+            ));
+        }
+        steps
     }
 }
 
 struct PlanSnapshot {
     live: LiveCluster,
+    planner_disks: Vec<PlannerDisk>,
     output: PlannerOutput,
-    plan: StoragePlan,
     payload: ConsentPayload,
 }
 
@@ -835,6 +1012,7 @@ async fn current_plan(
     pool_name: &str,
     start_fresh: bool,
     plan_id: &str,
+    issued_at: i64,
 ) -> Result<PlanSnapshot, ApiErr> {
     let live = gather_live(state).await?;
     let planner_disks = planner_input(&live);
@@ -848,11 +1026,19 @@ async fn current_plan(
             ),
         )
     })?;
-    let payload = create_consent_payload(plan_id, pool_name, start_fresh, &plan);
+    let payload = create_consent_payload(
+        plan_id,
+        pool_name,
+        start_fresh,
+        &plan,
+        &live,
+        &planner_disks,
+        issued_at,
+    );
     Ok(PlanSnapshot {
         live,
+        planner_disks,
         output,
-        plan,
         payload,
     })
 }
@@ -896,14 +1082,24 @@ fn disk_change_error(expected: &ConsentPayload, live_disks: &[PlannerDiskView]) 
     None
 }
 
+fn bound_existing_member(expected: &ConsentPayload, device: &str) -> bool {
+    let key = canonical_disk_key(device);
+    expected.existing_pools.iter().any(|pool| {
+        pool.disks
+            .iter()
+            .any(|disk| canonical_disk_key(&disk.device) == key)
+    })
+}
+
 fn check_erase_consent(
     expected: &ConsentPayload,
-    live_disks: &[PlannerDiskView],
+    planner_disks: &[PlannerDisk],
     consent: &[String],
+    start_fresh: bool,
 ) -> Result<(), String> {
-    let map: HashMap<&str, &PlannerDiskView> = live_disks
+    let map: HashMap<&str, &PlannerDisk> = planner_disks
         .iter()
-        .map(|view| (view.device.as_str(), view))
+        .map(|disk| (disk.device_path.as_str(), disk))
         .collect();
     let consented: HashSet<&str> = consent
         .iter()
@@ -912,25 +1108,30 @@ fn check_erase_consent(
         .collect();
     for pool in &expected.pools {
         for disk in &pool.disks {
-            let Some(view) = map.get(disk.device.as_str()) else {
+            let Some(pd) = map.get(disk.device.as_str()) else {
                 continue;
             };
-            if view.signatures.is_empty() {
+            let in_bound_pool = bound_existing_member(expected, &disk.device);
+            let in_pool_now = pd.in_pool.is_some();
+            let data = !pd.signatures.is_empty() || (start_fresh && (in_pool_now || in_bound_pool));
+            if !data {
                 continue;
             }
             if disk.serial.trim().is_empty() {
                 return Err(format!(
-                    "disk {} contains data ({}) but has no serial; it cannot be erased with explicit consent",
-                    disk.device,
-                    view.signatures.join(", ")
+                    "disk {} contains data but has no serial; it cannot be erased with explicit consent",
+                    disk.device
                 ));
             }
             if !consented.contains(disk.serial.trim()) {
+                let detail = if pd.signatures.is_empty() {
+                    "member of an existing pool".to_string()
+                } else {
+                    format!("signatures: {}", pd.signatures.join(", "))
+                };
                 return Err(format!(
-                    "disk {} contains data ({}) and the erase consent does not name its serial {}; add it to eraseConsent",
-                    disk.device,
-                    view.signatures.join(", "),
-                    disk.serial
+                    "disk {} contains data ({detail}) and the erase consent does not name its serial {}; add it to eraseConsent",
+                    disk.device, disk.serial
                 ));
             }
         }
@@ -980,6 +1181,10 @@ fn import_change_message(
         }
     }
     format!("pool {name:?} changed since planning; re-run POST /api/setup/plan")
+}
+
+fn exact_start_fresh_confirmation(confirm: &str) -> bool {
+    confirm == START_FRESH_CONFIRMATION
 }
 
 async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<PreparedCreate, ApiErr> {
@@ -1046,11 +1251,33 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
             "startFresh changed since planning; re-run POST /api/setup/plan".to_string(),
         ));
     }
-    let snapshot = current_plan(state, &pool_name, req.start_fresh, &plan_id).await?;
+    // The typed confirmation is part of start-fresh itself, regardless of
+    // whether a pool exists at this instant: a pool appearing before preflight
+    // must never be destroyed through a request that never confirmed it.
+    if req.start_fresh && !exact_start_fresh_confirmation(&req.confirm) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("startFresh requires confirm set to exactly {START_FRESH_CONFIRMATION:?}"),
+        ));
+    }
+    let snapshot = current_plan(
+        state,
+        &pool_name,
+        req.start_fresh,
+        &plan_id,
+        decoded.issued_at,
+    )
+    .await?;
     if let Some(message) = disk_change_error(&decoded, &snapshot.output.disks) {
         return Err((StatusCode::CONFLICT, message));
     }
-    if snapshot.payload != decoded {
+    if !payload_matches(&snapshot.payload, &decoded) {
+        if plan_fields_match(&snapshot.payload, &decoded) {
+            return Err((
+                StatusCode::CONFLICT,
+                "the set or membership of existing pools changed since planning; re-run POST /api/setup/plan".to_string(),
+            ));
+        }
         return Err((
             StatusCode::CONFLICT,
             "the plan changed since it was computed; re-run POST /api/setup/plan".to_string(),
@@ -1062,51 +1289,27 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         .iter()
         .map(|pool| pool.name.clone())
         .collect();
-    if !existing_pool_names.is_empty() {
-        if !req.start_fresh {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "a pool already exists ({}); a new pool can only be created while no pool exists (or with an explicit start-fresh plan and typed confirmation)",
-                    existing_pool_names.join(", ")
-                ),
-            ));
-        }
-        if req.confirm.trim() != START_FRESH_CONFIRMATION {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "starting fresh over existing pools requires confirm set to {START_FRESH_CONFIRMATION:?}"
-                ),
-            ));
-        }
+    if !existing_pool_names.is_empty() && !req.start_fresh {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "a pool already exists ({}); a new pool can only be created while no pool exists (or with an explicit start-fresh plan and typed confirmation)",
+                existing_pool_names.join(", ")
+            ),
+        ));
     }
-    check_erase_consent(&decoded, &snapshot.output.disks, &req.erase_consent)
-        .map_err(|message| (StatusCode::CONFLICT, message))?;
+    check_erase_consent(
+        &decoded,
+        &snapshot.planner_disks,
+        &req.erase_consent,
+        req.start_fresh,
+    )
+    .map_err(|message| (StatusCode::CONFLICT, message))?;
 
-    let mut steps: Vec<(String, String)> =
-        vec![("preflight".to_string(), "Verify disks and plan".to_string())];
-    if req.check_drives {
-        steps.push((
-            "drive-check".to_string(),
-            "Run SMART short tests".to_string(),
-        ));
-    }
-    if req.start_fresh && !existing_pool_names.is_empty() {
-        steps.push((
-            "destroy-existing".to_string(),
-            "Destroy existing pools".to_string(),
-        ));
-    }
-    for pool in &snapshot.plan.pools {
-        steps.push((
-            format!("create-pool:{}", pool.name),
-            format!("Create pool {}", pool.name),
-        ));
-    }
     Ok(PreparedCreate {
-        consent: snapshot.payload,
+        consent: decoded,
         start_fresh: req.start_fresh,
+        confirmation: req.confirm.clone(),
         check_drives: req.check_drives,
         erase_consent_serials: req
             .erase_consent
@@ -1114,7 +1317,6 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
             .map(|serial| serial.trim().to_string())
             .filter(|serial| !serial.is_empty())
             .collect(),
-        steps,
     })
 }
 
@@ -1192,8 +1394,8 @@ async fn prepare_import(state: &AppState, req: &ApplyRequest) -> Result<Prepared
                 ),
             ));
         };
-        let current = import_consent_payload(pool, &planner_disks);
-        if decoded != current {
+        let current = import_consent_payload(pool, &planner_disks, decoded.issued_at);
+        if !payload_matches(&current, &decoded) {
             return Err((
                 StatusCode::CONFLICT,
                 import_change_message(&name, &decoded, &current),
@@ -1201,29 +1403,12 @@ async fn prepare_import(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         }
         pools.push(PreparedImportPool {
             name,
-            consent: current,
+            consent: decoded,
         });
-    }
-    let mut steps: Vec<(String, String)> = vec![(
-        "preflight".to_string(),
-        "Verify importable pools".to_string(),
-    )];
-    if req.check_drives {
-        steps.push((
-            "drive-check".to_string(),
-            "Run SMART short tests".to_string(),
-        ));
-    }
-    for pool in &pools {
-        steps.push((
-            format!("import-pool:{}", pool.name),
-            format!("Import pool {}", pool.name),
-        ));
     }
     Ok(PreparedImport {
         pools,
         check_drives: req.check_drives,
-        steps,
     })
 }
 
@@ -1250,7 +1435,7 @@ pub async fn setup_apply_post(State(state): State<Arc<AppState>>, body: Body) ->
     let job = Arc::new(SetupJob::new(
         prepared.action(),
         prepared.pool_names(),
-        prepared.steps().to_vec(),
+        prepared.base_steps(),
     ));
     if let Err(running) = state.setup.jobs.add_if_idle(job.clone()) {
         return fail(
@@ -1291,48 +1476,320 @@ pub async fn setup_job_detail_get(
 // Background job execution
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct JobProgress {
+    destroyed_pools: Vec<String>,
+    created_pools: Vec<String>,
+    imported_pools: Vec<String>,
+}
+
 struct PreflightCreate {
-    plan: StoragePlan,
-    existing_pools: Vec<String>,
+    existing_pools: Vec<ConsentPool>,
+    pending_pools: Vec<ConsentPool>,
+}
+
+fn canonical_set<'a>(devices: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    devices.map(canonical_disk_key).collect()
+}
+
+fn verify_live_pool(
+    pool: &Pool,
+    expected: &ConsentPool,
+    planner_disks: &[PlannerDisk],
+    role: &str,
+) -> Result<(), String> {
+    if pool.topology != expected.topology {
+        return Err(format!(
+            "{role} {:?} topology changed since planning (planned {:?}, found {:?}); re-run POST /api/setup/plan",
+            pool.name, expected.topology, pool.topology
+        ));
+    }
+    let live_keys = canonical_set(pool.disks.iter().map(String::as_str));
+    let expected_keys = canonical_set(expected.disks.iter().map(|disk| disk.device.as_str()));
+    if live_keys != expected_keys {
+        return Err(format!(
+            "the disks of {role} {:?} changed since planning; re-run POST /api/setup/plan",
+            pool.name
+        ));
+    }
+    for disk in &expected.disks {
+        let key = canonical_disk_key(&disk.device);
+        let found = planner_disks
+            .iter()
+            .find(|d| d.device_path == disk.device || canonical_disk_key(&d.device_path) == key);
+        match found {
+            Some(found) => {
+                if found.serial != disk.serial {
+                    return Err(format!(
+                        "disk {} of {role} {:?} serial changed since planning (planned {:?}, found {:?}); re-run POST /api/setup/plan",
+                        disk.device, pool.name, disk.serial, found.serial
+                    ));
+                }
+                if found.size != disk.size {
+                    return Err(format!(
+                        "disk {} of {role} {:?} size changed since planning; re-run POST /api/setup/plan",
+                        disk.device, pool.name
+                    ));
+                }
+            }
+            None => {
+                // A pool member that was not a discovered block device at
+                // planning (for example a file-backed pool in a drill) has no
+                // bound serial; its device membership is still checked above.
+                if !disk.serial.is_empty() || disk.size != 0 {
+                    return Err(format!(
+                        "disk {} of {role} {:?} is no longer present; re-run POST /api/setup/plan",
+                        disk.device, pool.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The live pool set must be exactly the bound existing pools not yet
+/// destroyed plus the plan pools already created by this job. Any extra,
+/// missing or changed pool aborts (D11 and FR-SETUP-04/05).
+fn validate_pool_sets(
+    decoded: &ConsentPayload,
+    live: &LiveCluster,
+    planner_disks: &[PlannerDisk],
+    progress: &JobProgress,
+) -> Result<(), String> {
+    let remaining_existing: Vec<&ConsentPool> = decoded
+        .existing_pools
+        .iter()
+        .filter(|pool| !progress.destroyed_pools.contains(&pool.name))
+        .collect();
+    let created: Vec<&ConsentPool> = decoded
+        .pools
+        .iter()
+        .filter(|pool| progress.created_pools.contains(&pool.name))
+        .collect();
+    for pool in &live.pools {
+        if let Some(expected) = remaining_existing.iter().find(|p| p.name == pool.name) {
+            verify_live_pool(pool, expected, planner_disks, "existing pool")?;
+            continue;
+        }
+        if let Some(expected) = created.iter().find(|p| p.name == pool.name) {
+            verify_live_pool(pool, expected, planner_disks, "created pool")?;
+            continue;
+        }
+        return Err(format!(
+            "the pool set changed since planning (unexpected pool {:?}); re-run POST /api/setup/plan",
+            pool.name
+        ));
+    }
+    for expected in &remaining_existing {
+        if !live.pools.iter().any(|pool| pool.name == expected.name) {
+            return Err(format!(
+                "existing pool {:?} changed or disappeared since planning; re-run POST /api/setup/plan",
+                expected.name
+            ));
+        }
+    }
+    for expected in &created {
+        if !live.pools.iter().any(|pool| pool.name == expected.name) {
+            return Err(format!(
+                "created pool {:?} is no longer present; re-run POST /api/setup/plan",
+                expected.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_plan_disks_for_preflight(
+    prepared: &PreparedCreate,
+    live: &LiveCluster,
+    planner_disks: &[PlannerDisk],
+    progress: &JobProgress,
+) -> Result<(), String> {
+    let decoded = &prepared.consent;
+    let map: HashMap<&str, &PlannerDisk> = planner_disks
+        .iter()
+        .map(|disk| (disk.device_path.as_str(), disk))
+        .collect();
+    let bound_existing_names: HashSet<&str> = decoded
+        .existing_pools
+        .iter()
+        .map(|pool| pool.name.as_str())
+        .collect();
+    for pool in &decoded.pools {
+        let created = progress.created_pools.contains(&pool.name);
+        for disk in &pool.disks {
+            let Some(pd) = map.get(disk.device.as_str()) else {
+                return Err(format!(
+                    "disk {} is no longer present; re-run POST /api/setup/plan",
+                    disk.device
+                ));
+            };
+            if pd.is_system_disk {
+                return Err(format!(
+                    "disk {} is now the system disk; re-run POST /api/setup/plan",
+                    disk.device
+                ));
+            }
+            if pd.serial != disk.serial {
+                return Err(format!(
+                    "disk {} serial changed since planning (planned {:?}, found {:?}); re-run POST /api/setup/plan",
+                    disk.device, disk.serial, pd.serial
+                ));
+            }
+            if pd.size != disk.size {
+                return Err(format!(
+                    "disk {} size changed since planning (planned {} bytes, found {} bytes); re-run POST /api/setup/plan",
+                    disk.device, disk.size, pd.size
+                ));
+            }
+            if created {
+                continue;
+            }
+            if pd.kind != pool.kind {
+                return Err(format!(
+                    "disk {} kind changed since planning (planned {:?}, found {:?}); re-run POST /api/setup/plan",
+                    disk.device, pool.kind, pd.kind
+                ));
+            }
+            if let Some(importable) = pd.importable_pool.as_ref() {
+                return Err(format!(
+                    "disk {} belongs to importable pool {importable:?}; re-run POST /api/setup/plan",
+                    disk.device
+                ));
+            }
+            if let Some(owner) = pd.in_pool.as_deref() {
+                let allowed = prepared.start_fresh && bound_existing_names.contains(owner);
+                if !allowed {
+                    return Err(format!(
+                        "disk {} now belongs to pool {owner:?}; re-run POST /api/setup/plan",
+                        disk.device
+                    ));
+                }
+            }
+            let has_zfs = pd
+                .signatures
+                .iter()
+                .any(|sig| sig == "zfs" || sig == "zfs_member");
+            if has_zfs {
+                let allowed_before_destroy = prepared.start_fresh
+                    && pd
+                        .in_pool
+                        .as_deref()
+                        .is_some_and(|owner| bound_existing_names.contains(owner));
+                let bound_member = bound_existing_member(decoded, &disk.device);
+                let key = canonical_disk_key(&disk.device);
+                let allowed_after_destroy = prepared.start_fresh
+                    && bound_member
+                    && decoded.existing_pools.iter().any(|p| {
+                        progress.destroyed_pools.contains(&p.name)
+                            && p.disks.iter().any(|d| canonical_disk_key(&d.device) == key)
+                    })
+                    && prepared
+                        .erase_consent_serials
+                        .iter()
+                        .any(|serial| serial == disk.serial.trim());
+                if !(allowed_before_destroy || allowed_after_destroy) {
+                    return Err(format!(
+                        "disk {} holds a ZFS pool label that this plan does not destroy; re-run POST /api/setup/plan",
+                        disk.device
+                    ));
+                }
+            }
+        }
+    }
+    // Also make sure nothing outside the bound plan gained an eligible view
+    // (a new free disk would change the plan).
+    let known_devices: HashSet<&str> = decoded
+        .pools
+        .iter()
+        .flat_map(|pool| pool.disks.iter().map(|disk| disk.device.as_str()))
+        .collect();
+    let options = planner_options(&decoded.pool_name, prepared.start_fresh, live);
+    let output = VolumeAdvisor::plan(planner_disks, &options);
+    for view in &output.disks {
+        if view.assigned && !known_devices.contains(view.device.as_str()) {
+            return Err(format!(
+                "disk {} is newly available since planning; re-run POST /api/setup/plan",
+                view.device
+            ));
+        }
+    }
+    check_erase_consent(
+        decoded,
+        planner_disks,
+        &prepared.erase_consent_serials,
+        prepared.start_fresh,
+    )?;
+    Ok(())
 }
 
 async fn preflight_create(
     state: &AppState,
     prepared: &PreparedCreate,
+    progress: &JobProgress,
 ) -> Result<PreflightCreate, String> {
-    let plan_id = prepared.consent.plan.clone();
-    let pool_name = prepared.consent.pool_name.clone();
-    let snapshot = current_plan(state, &pool_name, prepared.start_fresh, &plan_id)
-        .await
-        .map_err(|(_, message)| message)?;
-    if let Some(message) = disk_change_error(&prepared.consent, &snapshot.output.disks) {
-        return Err(message);
-    }
-    if snapshot.payload != prepared.consent {
-        return Err(
-            "the plan changed since it was computed; re-run POST /api/setup/plan".to_string(),
+    let live = gather_live(state).await.map_err(|(_, message)| message)?;
+    let planner_disks = planner_input(&live);
+    let decoded = &prepared.consent;
+    // Check the bound pool set (D11) first so a pool appearing/changing gets a
+    // clear pool-set error even if it also makes the plan unavailable.
+    validate_pool_sets(decoded, &live, &planner_disks, progress)?;
+    let full_compare = progress.destroyed_pools.is_empty() && progress.created_pools.is_empty();
+    if full_compare {
+        let options = planner_options(&decoded.pool_name, prepared.start_fresh, &live);
+        let output = VolumeAdvisor::plan(&planner_disks, &options);
+        let plan = output.plans.get(&decoded.plan).cloned().ok_or_else(|| {
+            format!(
+                "plan {:?} is no longer available for the current disks; re-run POST /api/setup/plan",
+                decoded.plan
+            )
+        })?;
+        let current = create_consent_payload(
+            &decoded.plan,
+            &decoded.pool_name,
+            prepared.start_fresh,
+            &plan,
+            &live,
+            &planner_disks,
+            decoded.issued_at,
         );
+        if let Some(message) = disk_change_error(decoded, &output.disks) {
+            return Err(message);
+        }
+        if !payload_matches(&current, decoded) {
+            if plan_fields_match(&current, decoded) {
+                return Err(
+                    "the set or membership of existing pools changed since planning; re-run POST /api/setup/plan"
+                        .to_string(),
+                );
+            }
+            return Err(
+                "the plan changed since it was computed; re-run POST /api/setup/plan".to_string(),
+            );
+        }
     }
-    let existing_pools: Vec<String> = snapshot
-        .live
-        .pools
-        .iter()
-        .map(|pool| pool.name.clone())
-        .collect();
-    if !existing_pools.is_empty() && !prepared.start_fresh {
+    if prepared.start_fresh && !exact_start_fresh_confirmation(&prepared.confirmation) {
         return Err(format!(
-            "a pool already exists ({}); a new pool can only be created while no pool exists",
-            existing_pools.join(", ")
+            "startFresh requires confirm set to exactly {START_FRESH_CONFIRMATION:?}"
         ));
     }
-    check_erase_consent(
-        &prepared.consent,
-        &snapshot.output.disks,
-        &prepared.erase_consent_serials,
-    )?;
+    validate_plan_disks_for_preflight(prepared, &live, &planner_disks, progress)?;
+    let existing_pools: Vec<ConsentPool> = decoded
+        .existing_pools
+        .iter()
+        .filter(|pool| !progress.destroyed_pools.contains(&pool.name))
+        .cloned()
+        .collect();
+    let pending_pools: Vec<ConsentPool> = decoded
+        .pools
+        .iter()
+        .filter(|pool| !progress.created_pools.contains(&pool.name))
+        .cloned()
+        .collect();
     Ok(PreflightCreate {
-        plan: snapshot.plan,
         existing_pools,
+        pending_pools,
     })
 }
 
@@ -1351,6 +1808,9 @@ async fn run_setup_job(state: Arc<AppState>, job: Arc<SetupJob>, prepared: Prepa
                 .await;
         }
     }
+    // A job that was exempt from the 20-finished cap while running is now
+    // eligible for pruning, so the list never exposes 21 finished jobs.
+    state.setup.jobs.prune();
 }
 
 async fn run_create_job(
@@ -1358,8 +1818,9 @@ async fn run_create_job(
     job: &SetupJob,
     prepared: &PreparedCreate,
 ) -> Result<(), String> {
+    let mut progress = JobProgress::default();
     job.begin_step("preflight");
-    let preflight = match preflight_create(state, prepared).await {
+    let preflight = match preflight_create(state, prepared, &progress).await {
         Ok(preflight) => preflight,
         Err(error) => {
             job.fail_step("preflight", &error);
@@ -1368,10 +1829,26 @@ async fn run_create_job(
     };
     job.complete_step("preflight", "plan and disks unchanged", false);
 
+    // Derive the destructive steps from the preflight-validated snapshot.
+    let mut derived: Vec<(String, String)> = Vec::new();
+    if prepared.start_fresh && !preflight.existing_pools.is_empty() {
+        derived.push((
+            "destroy-existing".to_string(),
+            "Destroy existing pools".to_string(),
+        ));
+    }
+    for pool in &preflight.pending_pools {
+        derived.push((
+            format!("create-pool:{}", pool.name),
+            format!("Create pool {}", pool.name),
+        ));
+    }
+    job.append_steps(derived);
+
     if prepared.check_drives {
         job.begin_step("drive-check");
-        let devices: Vec<String> = preflight
-            .plan
+        let devices: Vec<String> = prepared
+            .consent
             .pools
             .iter()
             .flat_map(|pool| pool.disks.iter().map(|disk| disk.device.clone()))
@@ -1385,32 +1862,96 @@ async fn run_create_job(
         };
         let skipped = summary.starts_with("skipped") && !summary.contains("passed");
         job.complete_step("drive-check", summary, skipped);
+
+        job.begin_step("revalidate");
+        match preflight_create(state, prepared, &progress).await {
+            Ok(_) => job.complete_step("revalidate", "plan and disks unchanged", false),
+            Err(error) => {
+                job.fail_step("revalidate", &error);
+                return Err(error);
+            }
+        }
     }
 
     if prepared.start_fresh && !preflight.existing_pools.is_empty() {
         job.begin_step("destroy-existing");
-        let client = state
-            .agent
-            .as_ref()
-            .ok_or_else(|| "agent client not configured".to_string())?;
-        for name in &preflight.existing_pools {
-            if let Err(error) = client.delete_pool(name, true).await {
+        let mut destroyed = Vec::new();
+        let targets: Vec<String> = prepared
+            .consent
+            .existing_pools
+            .iter()
+            .map(|pool| pool.name.clone())
+            .collect();
+        for target in targets {
+            // Re-run full preflight immediately before every destructive call:
+            // the confirmation, plan, pool set and memberships are rechecked.
+            let current = match preflight_create(state, prepared, &progress).await {
+                Ok(current) => current,
+                Err(error) => {
+                    job.fail_step("destroy-existing", &error);
+                    return Err(error);
+                }
+            };
+            if !current
+                .existing_pools
+                .iter()
+                .any(|pool| pool.name == target)
+            {
+                let error = format!(
+                    "existing pool {target:?} is no longer bound by the plan; re-run POST /api/setup/plan"
+                );
+                job.fail_step("destroy-existing", &error);
+                return Err(error);
+            }
+            let client = state
+                .agent
+                .as_ref()
+                .ok_or_else(|| "agent client not configured".to_string())?;
+            if let Err(error) = client.delete_pool(&target, true).await {
                 let (_, message) = super::zfs::agent_failure(&error);
-                let message = format!("destroying existing pool {name:?}: {message}");
+                let message = format!("destroying existing pool {target:?}: {message}");
                 job.fail_step("destroy-existing", &message);
                 return Err(message);
             }
+            progress.destroyed_pools.push(target.clone());
+            destroyed.push(target);
         }
         job.complete_step(
             "destroy-existing",
-            format!("destroyed {}", preflight.existing_pools.join(", ")),
+            format!("destroyed {}", destroyed.join(", ")),
             false,
         );
     }
 
-    for pool in &preflight.plan.pools {
-        let step_id = format!("create-pool:{}", pool.name);
+    let pending_names: Vec<String> = prepared
+        .consent
+        .pools
+        .iter()
+        .filter(|pool| !progress.created_pools.contains(&pool.name))
+        .map(|pool| pool.name.clone())
+        .collect();
+    for name in pending_names {
+        let step_id = format!("create-pool:{name}");
         job.begin_step(&step_id);
+        // Immediate preflight and consent recheck before each pool create.
+        let current = match preflight_create(state, prepared, &progress).await {
+            Ok(current) => current,
+            Err(error) => {
+                job.fail_step(&step_id, &error);
+                return Err(error);
+            }
+        };
+        let Some(pool) = current
+            .pending_pools
+            .iter()
+            .find(|pool| pool.name == name)
+            .cloned()
+        else {
+            let error =
+                format!("plan pool {name:?} is no longer pending; re-run POST /api/setup/plan");
+            job.fail_step(&step_id, &error);
+            return Err(error);
+        };
         let disks: Vec<String> = pool.disks.iter().map(|disk| disk.device.clone()).collect();
         let wipe_confirmed: Vec<String> = pool
             .disks
@@ -1423,14 +1964,20 @@ async fn run_create_job(
             })
             .map(|disk| disk.device.clone())
             .collect();
-        // In a start-fresh apply with destroyed pools, the just-destroyed
-        // pools' consented disks may still show a ZFS label until wipefs.
-        let allow_destroyed_zfs_labels =
-            if prepared.start_fresh && !preflight.existing_pools.is_empty() {
-                wipe_confirmed.clone()
-            } else {
-                Vec::new()
-            };
+        // Restrict the destroyed-label allowance to the intersection of the
+        // pools this job actually destroyed and the consented wipe devices.
+        let destroyed_members: HashSet<String> = prepared
+            .consent
+            .existing_pools
+            .iter()
+            .filter(|p| progress.destroyed_pools.contains(&p.name))
+            .flat_map(|p| p.disks.iter().map(|d| canonical_disk_key(&d.device)))
+            .collect();
+        let allow_destroyed_zfs_labels: Vec<String> = wipe_confirmed
+            .iter()
+            .filter(|device| destroyed_members.contains(&canonical_disk_key(device)))
+            .cloned()
+            .collect();
         let args = super::zfs::PoolCreateArgs {
             name: pool.name.clone(),
             topology: pool.topology.clone(),
@@ -1439,9 +1986,11 @@ async fn run_create_job(
             options: HashMap::new(),
             wipe_confirmed,
             allow_destroyed_zfs_labels,
+            expected_disks: pool.disks.clone(),
         };
         match super::zfs::create_pool_with_guards(state, &args).await {
             Ok(report) => {
+                progress.created_pools.push(name.clone());
                 if report.partial {
                     let warnings = report.warnings.join("; ");
                     job.complete_step(
@@ -1455,7 +2004,7 @@ async fn run_create_job(
             }
             Err((_, message)) => {
                 job.fail_step(&step_id, &message);
-                return Err(format!("creating pool {:?}: {message}", pool.name));
+                return Err(format!("creating pool {name:?}: {message}"));
             }
         }
     }
@@ -1465,6 +2014,7 @@ async fn run_create_job(
 async fn preflight_import(
     state: &AppState,
     prepared: &PreparedImport,
+    progress: &JobProgress,
 ) -> Result<Vec<String>, String> {
     let live = gather_live(state).await.map_err(|(_, message)| message)?;
     let planner_disks = planner_input(&live);
@@ -1473,10 +2023,24 @@ async fn preflight_import(
         .iter()
         .map(|pool| (pool.name.as_str(), pool))
         .collect();
-    let active_names: HashSet<&str> = live.pools.iter().map(|pool| pool.name.as_str()).collect();
     let mut devices = Vec::new();
     for pool in &prepared.pools {
-        if active_names.contains(pool.name.as_str()) {
+        let expected = pool
+            .consent
+            .pools
+            .first()
+            .ok_or_else(|| format!("import token for {:?} has no pool", pool.name))?;
+        if progress.imported_pools.contains(&pool.name) {
+            let Some(live_pool) = live.pools.iter().find(|p| p.name == pool.name) else {
+                return Err(format!(
+                    "imported pool {:?} is no longer active; re-run POST /api/setup/plan",
+                    pool.name
+                ));
+            };
+            verify_live_pool(live_pool, expected, &planner_disks, "imported pool")?;
+            continue;
+        }
+        if live.pools.iter().any(|p| p.name == pool.name) {
             return Err(format!(
                 "pool {:?} is already active; existing pools are never modified by import",
                 pool.name
@@ -1488,12 +2052,12 @@ async fn preflight_import(
                 pool.name
             ));
         };
-        let current = import_consent_payload(live_pool, &planner_disks);
-        if current != pool.consent {
+        let current = import_consent_payload(live_pool, &planner_disks, pool.consent.issued_at);
+        if !payload_matches(&current, &pool.consent) {
             return Err(import_change_message(&pool.name, &pool.consent, &current));
         }
-        if let Some(pool) = current.pools.first() {
-            devices.extend(pool.disks.iter().map(|d| d.device.clone()));
+        if let Some(first) = current.pools.first() {
+            devices.extend(first.disks.iter().map(|d| d.device.clone()));
         }
     }
     Ok(devices)
@@ -1504,8 +2068,9 @@ async fn run_import_job(
     job: &SetupJob,
     prepared: &PreparedImport,
 ) -> Result<(), String> {
+    let mut progress = JobProgress::default();
     job.begin_step("preflight");
-    let devices = match preflight_import(state, prepared).await {
+    let devices = match preflight_import(state, prepared, &progress).await {
         Ok(devices) => devices,
         Err(error) => {
             job.fail_step("preflight", &error);
@@ -1513,6 +2078,18 @@ async fn run_import_job(
         }
     };
     job.complete_step("preflight", "importable pools unchanged", false);
+
+    let derived: Vec<(String, String)> = prepared
+        .pools
+        .iter()
+        .map(|pool| {
+            (
+                format!("import-pool:{}", pool.name),
+                format!("Import pool {}", pool.name),
+            )
+        })
+        .collect();
+    job.append_steps(derived);
 
     if prepared.check_drives {
         job.begin_step("drive-check");
@@ -1525,13 +2102,37 @@ async fn run_import_job(
         };
         let skipped = summary.starts_with("skipped") && !summary.contains("passed");
         job.complete_step("drive-check", summary, skipped);
+
+        job.begin_step("revalidate");
+        match preflight_import(state, prepared, &progress).await {
+            Ok(_) => job.complete_step("revalidate", "importable pools unchanged", false),
+            Err(error) => {
+                job.fail_step("revalidate", &error);
+                return Err(error);
+            }
+        }
     }
 
     for pool in &prepared.pools {
+        if progress.imported_pools.contains(&pool.name) {
+            continue;
+        }
         let step_id = format!("import-pool:{}", pool.name);
         job.begin_step(&step_id);
-        match super::zfs::import_pool_with_guards(state, &pool.name, false, "").await {
-            Ok(()) => job.complete_step(&step_id, "pool imported", false),
+        // Re-run the import preflight immediately before each import.
+        match preflight_import(state, prepared, &progress).await {
+            Ok(_) => {}
+            Err(error) => {
+                job.fail_step(&step_id, &error);
+                return Err(error);
+            }
+        }
+        let expected = pool.consent.pools.first();
+        match super::zfs::import_pool_with_guards(state, &pool.name, false, "", expected).await {
+            Ok(()) => {
+                progress.imported_pools.push(pool.name.clone());
+                job.complete_step(&step_id, "pool imported", false);
+            }
             Err((_, message)) => {
                 job.fail_step(&step_id, &message);
                 return Err(format!("importing pool {:?}: {message}", pool.name));
@@ -1541,19 +2142,72 @@ async fn run_import_job(
     Ok(())
 }
 
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct LogEntryKey {
+    kind: String,
+    status: String,
+    passed: bool,
+    hours: Option<u64>,
+    result: String,
+}
+
+fn log_entry_key(entry: &crate::agent::SelfTestEntry) -> LogEntryKey {
+    LogEntryKey {
+        kind: entry.kind.clone(),
+        status: entry.status.clone(),
+        passed: entry.passed,
+        hours: entry.hours,
+        result: entry.result.clone(),
+    }
+}
+
+fn log_entry_counts(log: &crate::agent::SelfTestLog) -> HashMap<LogEntryKey, usize> {
+    let mut counts = HashMap::new();
+    for entry in &log.entries {
+        *counts.entry(log_entry_key(entry)).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Interpret the log only when it shows a genuinely new terminal entry for
+/// this run. `in_progress` always keeps waiting; a pre-existing entry (same
+/// kind/status/hours/result, counted by multiplicity) is ignored; and if the
+/// test completed before any in-progress poll was observed the scheduler's
+/// START_GRACE applies so an instant stale read cannot be mistaken for the new
+/// result (the same safety the P0-5 scheduler applies via `evaluate_pending`).
 fn immediate_outcome(
     pending: &crate::smart_selftest_schedule::PendingTest,
     log: &crate::agent::SelfTestLog,
+    pre_counts: &HashMap<LogEntryKey, usize>,
+    saw_in_progress: bool,
+    now: DateTime<Utc>,
 ) -> Option<crate::smart_selftest_schedule::Outcome> {
-    let entry = log
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == pending.kind)
-        .find(|entry| match (entry.hours, pending.start_hours) {
-            (Some(entry_hours), Some(start_hours)) => entry_hours >= start_hours,
-            _ => true,
-        })?;
-    if entry.status == "in progress" {
+    if log.in_progress {
+        return None;
+    }
+    let mut counts: HashMap<LogEntryKey, usize> = HashMap::new();
+    let mut candidate: Option<&crate::agent::SelfTestEntry> = None;
+    for entry in &log.entries {
+        if entry.kind != pending.kind || entry.status == "in progress" {
+            continue;
+        }
+        let key = log_entry_key(entry);
+        let occurrence = counts.entry(key.clone()).or_insert(0);
+        *occurrence += 1;
+        let pre = pre_counts.get(&key).copied().unwrap_or(0);
+        if *occurrence <= pre {
+            continue;
+        }
+        if let (Some(entry_hours), Some(start_hours)) = (entry.hours, pending.start_hours) {
+            if entry_hours < start_hours {
+                continue;
+            }
+        }
+        candidate = Some(entry);
+        break;
+    }
+    let entry = candidate?;
+    if !saw_in_progress && now - pending.started_at < crate::smart_selftest_schedule::START_GRACE {
         return None;
     }
     if entry.status == "completed"
@@ -1567,7 +2221,7 @@ fn immediate_outcome(
             passed: entry.status == "completed" && entry.passed,
             hours: entry.hours,
             result: entry.result.clone(),
-            finished_at: Utc::now(),
+            finished_at: now,
         });
     }
     None
@@ -1595,9 +2249,20 @@ async fn run_drive_checks(state: &AppState, devices: &[String]) -> Result<String
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(5);
+    let agent = state
+        .agent
+        .as_ref()
+        .ok_or_else(|| "agent client not configured".to_string())?;
     let mut checked = Vec::new();
     let mut skipped = Vec::new();
     for device in &unique {
+        // Snapshot the log before starting so this run's entry is identified
+        // by the difference, never by scanning stale same-hour entries.
+        let pre_log = agent
+            .self_test_log(device)
+            .await
+            .map_err(|e| format!("reading the SMART self-test log for {device} failed: {e}"))?;
+        let pre_counts = log_entry_counts(&pre_log);
         let result = super::disks::start_selftest_now(state, device, SelfTestKind::Short, None)
             .await
             .map_err(|(status, message)| {
@@ -1621,17 +2286,19 @@ async fn run_drive_checks(state: &AppState, devices: &[String]) -> Result<String
             .get(device)
             .and_then(|entry| entry.pending)
             .ok_or_else(|| format!("the SMART short test on {device} lost its pending marker"))?;
-        let agent = state
-            .agent
-            .as_ref()
-            .ok_or_else(|| "agent client not configured".to_string())?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let mut saw_in_progress = false;
         loop {
             let log = agent
                 .self_test_log(device)
                 .await
                 .map_err(|e| format!("reading the SMART self-test log for {device} failed: {e}"))?;
-            if let Some(outcome) = immediate_outcome(&pending, &log) {
+            if log.in_progress {
+                saw_in_progress = true;
+            }
+            if let Some(outcome) =
+                immediate_outcome(&pending, &log, &pre_counts, saw_in_progress, Utc::now())
+            {
                 let _ = state.smart_selftests.update(device, |entry| {
                     entry.last_short = Some(outcome.clone());
                     entry.pending = None;
@@ -1675,6 +2342,7 @@ fn fail(status: StatusCode, message: impl Into<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration as ChronoDuration;
 
     #[test]
     fn job_manager_refuses_a_second_running_job() {
@@ -1719,11 +2387,255 @@ mod tests {
     }
 
     #[test]
-    fn pool_contents_match_records_under_the_pool() {
-        // Pure path matching is exercised through the helpers used by
-        // `pool_contents`; the integration test covers the handler shape.
+    fn completing_a_job_with_twenty_finished_entries_keeps_twenty() {
+        let manager = SetupJobManager::new();
+        let mut ids = Vec::new();
+        for _ in 0..20 {
+            let job = Arc::new(SetupJob::new(
+                "create",
+                vec!["tank".to_string()],
+                vec![("preflight".to_string(), "Verify".to_string())],
+            ));
+            ids.push(job.id());
+            manager.add_if_idle(job.clone()).unwrap();
+            job.finish_success();
+        }
+        let twenty_first = Arc::new(SetupJob::new(
+            "create",
+            vec!["tank".to_string()],
+            vec![("preflight".to_string(), "Verify".to_string())],
+        ));
+        let twenty_first_id = twenty_first.id();
+        manager.add_if_idle(twenty_first.clone()).unwrap();
+        // While running it is kept in addition to the 20 finished jobs.
+        assert_eq!(manager.list().len(), 21);
+        twenty_first.finish_success();
+        manager.prune();
+        let list = manager.list();
+        assert_eq!(list.len(), 20, "only running + newest 20 finished are kept");
+        assert!(list.iter().any(|job| job.id == twenty_first_id));
+        assert!(!list.iter().any(|job| job.id == ids[0]));
+    }
+
+    #[test]
+    fn immediate_outcome_rejects_in_progress_and_stale_entries() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let now = Utc::now();
+        let pending = crate::smart_selftest_schedule::PendingTest {
+            kind: "short".to_string(),
+            started_at: now - ChronoDuration::minutes(10),
+            start_hours: Some(10),
+        };
+        let stale = SelfTestEntry {
+            kind: "short".to_string(),
+            status: "completed".to_string(),
+            passed: false,
+            hours: Some(10),
+            result: "old failure".to_string(),
+        };
+        let new_pass = SelfTestEntry {
+            kind: "short".to_string(),
+            status: "completed".to_string(),
+            passed: true,
+            hours: Some(10),
+            result: "Completed without error".to_string(),
+        };
+        let mut pre_counts = HashMap::new();
+        pre_counts.insert(log_entry_key(&stale), 1usize);
+
+        let in_progress = SelfTestLog {
+            available: true,
+            in_progress: true,
+            entries: vec![stale.clone()],
+            ..Default::default()
+        };
+        assert!(
+            immediate_outcome(&pending, &in_progress, &pre_counts, true, now).is_none(),
+            "in_progress must always keep waiting even with a stale old entry"
+        );
+
+        let stale_only = SelfTestLog {
+            available: true,
+            in_progress: false,
+            entries: vec![stale.clone()],
+            ..Default::default()
+        };
+        assert!(
+            immediate_outcome(&pending, &stale_only, &pre_counts, true, now).is_none(),
+            "a pre-existing same-hour entry must not be accepted as the new result"
+        );
+
+        let finished = SelfTestLog {
+            available: true,
+            in_progress: false,
+            entries: vec![new_pass.clone(), stale.clone()],
+            ..Default::default()
+        };
+        let outcome = immediate_outcome(&pending, &finished, &pre_counts, true, now)
+            .expect("new terminal entry");
+        assert!(outcome.passed);
+
+        // Without observing in_progress, START_GRACE applies to a new entry
+        // first seen immediately after the start.
+        let fresh = crate::smart_selftest_schedule::PendingTest {
+            kind: "short".to_string(),
+            started_at: now,
+            start_hours: Some(10),
+        };
+        assert!(immediate_outcome(&fresh, &finished, &pre_counts, false, now).is_none());
+        let after_grace = now + ChronoDuration::minutes(4);
+        assert!(immediate_outcome(&fresh, &finished, &pre_counts, false, after_grace).is_some());
+    }
+
+    #[test]
+    fn canonical_disk_key_strips_partition_suffix() {
         assert_eq!(canonical_disk_key("/dev/sdb1"), "/dev/sdb");
         assert_eq!(canonical_disk_key("/dev/nvme0n1p1"), "/dev/nvme0n1");
         assert_eq!(canonical_disk_key("/dev/sdb"), "/dev/sdb");
+    }
+
+    #[test]
+    fn pool_contents_uses_state_records_and_excludes_other_pools() {
+        let state = AppState::for_test("test-secret");
+        state
+            .datasets_registry
+            .add(crate::datasets::ManagedDataset {
+                name: "media".to_string(),
+                host_path: "/var/mnt/tank/media".to_string(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            })
+            .unwrap();
+        state
+            .datasets_registry
+            .add(crate::datasets::ManagedDataset {
+                name: "keep".to_string(),
+                host_path: "/var/mnt/other/keep".to_string(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            })
+            .unwrap();
+        {
+            let mut shares = state.shares.lock().unwrap();
+            let mut req = crate::shares::CreateShareRequest {
+                name: "media".to_string(),
+                path: "/var/mnt/tank/media".to_string(),
+                ..Default::default()
+            };
+            req.protocol = crate::shares::Protocol::Smb;
+            shares.create(&req).unwrap();
+            let mut req = crate::shares::CreateShareRequest {
+                name: "othershare".to_string(),
+                path: "/var/mnt/other/keep".to_string(),
+                ..Default::default()
+            };
+            req.protocol = crate::shares::Protocol::Smb;
+            shares.create(&req).unwrap();
+        }
+        let vm: naslos_vmd::model::VmSpec = serde_json::from_value(json!({
+            "name": "win",
+            "cpu": 2,
+            "memMiB": 1024,
+            "disk": { "sizeGB": 10 },
+            "pool": "tank"
+        }))
+        .unwrap();
+        state.vms.create(vm).unwrap();
+        let other_vm: naslos_vmd::model::VmSpec = serde_json::from_value(json!({
+            "name": "othervm",
+            "cpu": 2,
+            "memMiB": 1024,
+            "disk": { "sizeGB": 10 },
+            "pool": "other"
+        }))
+        .unwrap();
+        state.vms.create(other_vm).unwrap();
+        let contents = pool_contents(&state, "tank");
+        assert_eq!(contents.shares, vec!["media"]);
+        assert_eq!(contents.vms, vec!["win"]);
+        assert!(contents.datasets.contains(&"media".to_string()));
+        assert!(contents
+            .datasets
+            .contains(&crate::virt::vm_dataset("tank", "win")));
+        assert!(!contents.datasets.contains(&"keep".to_string()));
+        assert!(!contents.shares.contains(&"othershare".to_string()));
+        assert!(!contents.vms.contains(&"othervm".to_string()));
+    }
+
+    #[test]
+    fn contents_from_records_covers_shares_apps_vms_datasets() {
+        let datasets = vec![
+            crate::datasets::ManagedDataset {
+                name: "media".to_string(),
+                host_path: "/var/mnt/tank/media".to_string(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            },
+            crate::datasets::ManagedDataset {
+                name: "data".to_string(),
+                host_path: "/var/mnt/other/data".to_string(),
+                shared: false,
+                warning_acknowledged: false,
+                created_at: None,
+                attached_to: Vec::new(),
+            },
+        ];
+        let shares = vec![
+            crate::shares::Share {
+                name: "media".to_string(),
+                path: "/var/mnt/tank/media".to_string(),
+                ..Default::default()
+            },
+            crate::shares::Share {
+                name: "othershare".to_string(),
+                path: "/var/mnt/other/data".to_string(),
+                ..Default::default()
+            },
+        ];
+        let apps = vec![
+            crate::apps::Record {
+                name: "plex".to_string(),
+                datasets: vec!["media".to_string()],
+                ..Default::default()
+            },
+            crate::apps::Record {
+                name: "otherapp".to_string(),
+                datasets: vec!["data".to_string()],
+                ..Default::default()
+            },
+        ];
+        let vms = vec![
+            serde_json::from_value::<naslos_vmd::model::VmSpec>(json!({
+                "name": "win",
+                "cpu": 2,
+                "memMiB": 1024,
+                "disk": { "sizeGB": 10 },
+                "pool": "tank"
+            }))
+            .unwrap(),
+            serde_json::from_value::<naslos_vmd::model::VmSpec>(json!({
+                "name": "othervm",
+                "cpu": 2,
+                "memMiB": 1024,
+                "disk": { "sizeGB": 10 },
+                "pool": "other"
+            }))
+            .unwrap(),
+        ];
+        let contents = contents_from_records("tank", "/var/mnt/", &datasets, &shares, &apps, &vms);
+        assert_eq!(contents.datasets, vec!["media", "tank/vms/win"]);
+        assert_eq!(contents.shares, vec!["media"]);
+        assert_eq!(contents.apps, vec!["plex"]);
+        assert_eq!(contents.vms, vec!["win"]);
+        assert!(!contents.datasets.iter().any(|d| d.contains("other")));
+        assert!(!contents.shares.iter().any(|s| s.contains("other")));
+        assert!(!contents.apps.iter().any(|a| a.contains("other")));
+        assert!(!contents.vms.iter().any(|v| v.contains("other")));
     }
 }

@@ -168,7 +168,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/disks/selftest", ADMIN),
     route!("POST", "/api/disks/recommend", ADMIN),
     // Guided storage setup (FR-SETUP): planner, consent-bound apply job and
-    // job polling. Admin-only; D10 keeps API and RBAC unchanged for Easy mode.
+    // job polling. Admin-only; D10 (Easy mode composes the UI only) keeps the
+    // API and RBAC unchanged.
     route!("POST", "/api/setup/plan", ADMIN),
     route!("POST", "/api/setup/apply", ADMIN),
     route!("GET", "/api/setup/jobs", ADMIN),

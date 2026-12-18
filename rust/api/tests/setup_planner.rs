@@ -1,6 +1,8 @@
 //! FR-SETUP contract tests: the read-only storage planner, consent-token
-//! binding, erase consent by serial, the empty-node and start-fresh existing
-//! pool guards, optional SMART drive checks, import, and RBAC on both routes.
+//! binding and expiry, existing-pool binding, erase consent by serial, the
+//! empty-node and start-fresh existing pool guards, TOCTOU revalidation after
+//! drive checks and before every step, optional SMART drive checks, import,
+//! audit fail-closed, job history and RBAC on both routes.
 
 use axum::body::Body;
 use axum::extract::{Path, Query};
@@ -9,12 +11,13 @@ use axum::routing::get;
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use naslos_api::agent::Client as AgentClient;
+use naslos_api::audit::AuditQuery;
 use naslos_api::datasets::ManagedDataset;
 use naslos_api::server::build_router;
 use naslos_api::state::AppState;
 use naslos_api::talos::{Disk, TalosClient};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +25,8 @@ use tower::ServiceExt;
 
 const SECRET: &str = "test-proxy-secret";
 const TB: u64 = 1_000_000_000_000;
+
+type TalosMutation = (Arc<TalosClient>, Vec<Disk>, HashMap<String, Vec<String>>);
 
 #[derive(Default)]
 struct MockState {
@@ -31,7 +36,19 @@ struct MockState {
     deletes: Mutex<Vec<String>>,
     imports: Mutex<Vec<Value>>,
     selftest_start: Mutex<Value>,
+    /// Response to a self-test log read before the test starts.
     selftest_log: Mutex<Value>,
+    /// Response after a start (defaults to `selftest_log` when unset).
+    selftest_post_log: Mutex<Option<Value>>,
+    /// Optional finite sequence of log responses after the first in-progress
+    /// poll; the last entry repeats when one remains.
+    selftest_log_sequence: Mutex<VecDeque<Value>>,
+    /// Per-device (started, polls-after-start).
+    selftest_devices: Mutex<HashMap<String, (bool, u32)>>,
+    selftest_gets: Mutex<usize>,
+    on_selftest_start: Mutex<Option<TalosMutation>>,
+    on_selftest_start_pools: Mutex<Option<Value>>,
+    on_delete: Mutex<HashMap<String, TalosMutation>>,
 }
 
 impl MockState {
@@ -46,6 +63,13 @@ impl MockState {
             selftest_log: Mutex::new(
                 json!({ "available": true, "inProgress": false, "entries": [] }),
             ),
+            selftest_post_log: Mutex::new(None),
+            selftest_log_sequence: Mutex::new(VecDeque::new()),
+            selftest_devices: Mutex::new(HashMap::new()),
+            selftest_gets: Mutex::new(0),
+            on_selftest_start: Mutex::new(None),
+            on_selftest_start_pools: Mutex::new(None),
+            on_delete: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -165,10 +189,16 @@ async fn spawn_agent(state: Arc<MockState>) -> String {
                     let state = state.clone();
                     async move {
                         state.deletes.lock().unwrap().push(pool.clone());
-                        let mut pools = state.pools.lock().unwrap();
-                        let mut list = pools.as_array().cloned().unwrap_or_default();
-                        list.retain(|p| p["name"].as_str() != Some(pool.as_str()));
-                        *pools = Value::Array(list);
+                        let mutation = state.on_delete.lock().unwrap().remove(&pool);
+                        {
+                            let mut pools = state.pools.lock().unwrap();
+                            let mut list = pools.as_array().cloned().unwrap_or_default();
+                            list.retain(|p| p["name"].as_str() != Some(pool.as_str()));
+                            *pools = Value::Array(list);
+                        }
+                        if let Some((talos, disks, signatures)) = mutation {
+                            talos.set_test_discovery(disks, signatures);
+                        }
                         (StatusCode::OK, Json(json!({ "status": "pool destroyed" })))
                     }
                 }
@@ -182,13 +212,59 @@ async fn spawn_agent(state: Arc<MockState>) -> String {
             "/api/v1/disks/selftest",
             get({
                 let state = state.clone();
-                move |Query(_): Query<HashMap<String, String>>| {
+                move |Query(query): Query<HashMap<String, String>>| {
                     let state = state.clone();
                     async move {
-                        (
-                            StatusCode::OK,
-                            Json(state.selftest_log.lock().unwrap().clone()),
-                        )
+                        *state.selftest_gets.lock().unwrap() += 1;
+                        let device = query.get("device").cloned().unwrap_or_default();
+                        let phase = {
+                            let mut devices = state.selftest_devices.lock().unwrap();
+                            let entry = devices.entry(device).or_insert((false, 0));
+                            if !entry.0 {
+                                0
+                            } else if entry.1 == 0 {
+                                entry.1 = 1;
+                                1
+                            } else {
+                                2
+                            }
+                        };
+                        if phase == 0 {
+                            return (
+                                StatusCode::OK,
+                                Json(state.selftest_log.lock().unwrap().clone()),
+                            );
+                        }
+                        if phase == 1 {
+                            let mut base = state
+                                .selftest_post_log
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| state.selftest_log.lock().unwrap().clone());
+                            if let Some(object) = base.as_object_mut() {
+                                object.insert("inProgress".to_string(), json!(true));
+                            }
+                            return (StatusCode::OK, Json(base));
+                        }
+                        {
+                            let mut sequence = state.selftest_log_sequence.lock().unwrap();
+                            if !sequence.is_empty() {
+                                let next = if sequence.len() > 1 {
+                                    sequence.pop_front().unwrap()
+                                } else {
+                                    sequence.front().unwrap().clone()
+                                };
+                                return (StatusCode::OK, Json(next));
+                            }
+                        }
+                        let response = state
+                            .selftest_post_log
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| state.selftest_log.lock().unwrap().clone());
+                        (StatusCode::OK, Json(response))
                     }
                 }
             })
@@ -198,7 +274,21 @@ async fn spawn_agent(state: Arc<MockState>) -> String {
                     let state = state.clone();
                     async move {
                         let bytes = body.collect().await.unwrap().to_bytes();
-                        let _req: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+                        let req: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+                        let device = req["device"].as_str().unwrap_or("").to_string();
+                        state
+                            .selftest_devices
+                            .lock()
+                            .unwrap()
+                            .insert(device, (true, 0));
+                        if let Some(pools) = state.on_selftest_start_pools.lock().unwrap().take() {
+                            *state.pools.lock().unwrap() = pools;
+                        }
+                        if let Some((talos, disks, signatures)) =
+                            state.on_selftest_start.lock().unwrap().take()
+                        {
+                            talos.set_test_discovery(disks, signatures);
+                        }
                         (
                             StatusCode::OK,
                             Json(state.selftest_start.lock().unwrap().clone()),
@@ -245,6 +335,17 @@ fn system_disk() -> Disk {
         rotational: false,
         cdrom: false,
     }
+}
+
+fn hdd_pair() -> (Vec<Disk>, HashMap<String, Vec<String>>) {
+    (
+        vec![
+            system_disk(),
+            disk("/dev/sdb", 4 * TB, "H1", "HDD"),
+            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
+        ],
+        HashMap::new(),
+    )
 }
 
 fn make_talos(disks: Vec<Disk>, signatures: HashMap<String, Vec<String>>) -> Arc<TalosClient> {
@@ -302,9 +403,50 @@ async fn call(
     call_as(state, method, uri, body, "naslos_admins").await
 }
 
+async fn plan_body(state: &Arc<AppState>, start_fresh: bool) -> Value {
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/setup/plan",
+        Some(json!({ "startFresh": start_fresh })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn plan_token(state: &Arc<AppState>, plan: &str, start_fresh: bool) -> (Value, String) {
+    let body = plan_body(state, start_fresh).await;
+    let token = body["plans"][plan]["consentToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (body, token)
+}
+
+async fn apply_create(
+    state: &Arc<AppState>,
+    plan: &str,
+    token: &str,
+    extra: Value,
+) -> (StatusCode, Value) {
+    let mut body = json!({
+        "action": "create",
+        "plan": plan,
+        "poolName": "tank",
+        "consentToken": token,
+    });
+    if let (Some(target), Some(source)) = (body.as_object_mut(), extra.as_object()) {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    call(state.clone(), "POST", "/api/setup/apply", Some(body)).await
+}
+
 async fn wait_job(state: &Arc<AppState>, id: &str) -> Value {
     let mut last = Value::Null;
-    for _ in 0..400 {
+    for _ in 0..800 {
         let (status, body) =
             call(state.clone(), "GET", &format!("/api/setup/jobs/{id}"), None).await;
         assert_eq!(status, StatusCode::OK);
@@ -315,6 +457,21 @@ async fn wait_job(state: &Arc<AppState>, id: &str) -> Value {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("setup job did not finish: {last}");
+}
+
+/// Serializes tests that change the process-wide drive-check env vars.
+static DRIVE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn drive_env(timeout: &str, poll: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = DRIVE_ENV_LOCK.lock().await;
+    std::env::set_var("SETUP_DRIVE_CHECK_TIMEOUT_SECONDS", timeout);
+    std::env::set_var("SETUP_DRIVE_CHECK_POLL_SECONDS", poll);
+    guard
+}
+
+fn clear_drive_env() {
+    std::env::remove_var("SETUP_DRIVE_CHECK_TIMEOUT_SECONDS");
+    std::env::remove_var("SETUP_DRIVE_CHECK_POLL_SECONDS");
 }
 
 #[tokio::test]
@@ -340,8 +497,8 @@ async fn plan_groups_kinds_and_sizes_and_lists_importable_contents() {
     state
         .datasets_registry
         .add(ManagedDataset {
-            name: "oldpool".to_string(),
-            host_path: "/var/mnt/oldpool".to_string(),
+            name: "media".to_string(),
+            host_path: "/var/mnt/oldpool/media".to_string(),
             shared: false,
             warning_acknowledged: false,
             created_at: None,
@@ -411,7 +568,7 @@ async fn plan_groups_kinds_and_sizes_and_lists_importable_contents() {
     assert_eq!(importable["state"], "ONLINE");
     assert_eq!(importable["diskDetails"][0]["serial"], "OLD1");
     assert!(importable["consentToken"].as_str().is_some());
-    assert_eq!(importable["contents"]["datasets"][0], "oldpool");
+    assert_eq!(importable["contents"]["datasets"][0], "media");
     assert!(importable["contents"]["shares"].is_array());
     assert!(importable["contents"]["apps"].is_array());
     assert!(importable["contents"]["vms"].is_array());
@@ -421,31 +578,12 @@ async fn plan_groups_kinds_and_sizes_and_lists_importable_contents() {
 async fn apply_create_runs_the_job_with_step_progress_and_uses_the_create_path() {
     let mock = MockState::new();
     let base = spawn_agent(mock.clone()).await;
-    let talos = make_talos(
-        vec![
-            system_disk(),
-            disk("/dev/sdb", 4 * TB, "H1", "HDD"),
-            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
-        ],
-        HashMap::new(),
-    );
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
     let state = make_state(&base, talos);
-    let (status, plan) = call(state.clone(), "POST", "/api/setup/plan", Some(json!({}))).await;
-    assert_eq!(status, StatusCode::OK, "{plan}");
-    let token = plan["plans"]["balanced"]["consentToken"].as_str().unwrap(); // balanced 2 disks = mirror
+    let (_, token) = plan_token(&state, "balanced", false).await;
 
-    let (status, accepted) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": token,
-        })),
-    )
-    .await;
+    let (status, accepted) = apply_create(&state, "balanced", &token, json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let job_id = accepted["jobId"].as_str().unwrap();
     let job = wait_job(&state, job_id).await;
@@ -480,52 +618,20 @@ async fn apply_create_runs_the_job_with_step_progress_and_uses_the_create_path()
 async fn apply_refuses_a_changed_plan_serial_or_tampered_token() {
     let mock = MockState::new();
     let base = spawn_agent(mock.clone()).await;
-    let talos = make_talos(
-        vec![
-            system_disk(),
-            disk("/dev/sdb", 4 * TB, "H1", "HDD"),
-            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
-        ],
-        HashMap::new(),
-    );
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
     let state = make_state(&base, talos.clone());
-    let (_, plan) = call(state.clone(), "POST", "/api/setup/plan", Some(json!({}))).await;
-    let balanced = plan["plans"]["balanced"]["consentToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let (_, balanced) = plan_token(&state, "balanced", false).await;
 
     // Plan change: a balanced token cannot apply most-space.
-    let (status, body) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "most-space",
-            "poolName": "tank",
-            "consentToken": balanced,
-        })),
-    )
-    .await;
+    let (status, body) = apply_create(&state, "most-space", &balanced, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
     // Tamper: a flipped token character is a 400.
     let mut tampered = balanced.clone();
     let last = tampered.pop().unwrap();
     tampered.push(if last == 'A' { 'B' } else { 'A' });
-    let (status, body) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": tampered,
-        })),
-    )
-    .await;
+    let (status, body) = apply_create(&state, "balanced", &tampered, json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body["error"].as_str().unwrap().contains("token"));
 
@@ -538,18 +644,7 @@ async fn apply_refuses_a_changed_plan_serial_or_tampered_token() {
         ],
         HashMap::new(),
     );
-    let (status, body) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": balanced,
-        })),
-    )
-    .await;
+    let (status, body) = apply_create(&state, "balanced", &balanced, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     let error = body["error"].as_str().unwrap();
     assert!(error.contains("serial changed"), "{error}");
@@ -564,18 +659,7 @@ async fn apply_refuses_a_changed_plan_serial_or_tampered_token() {
         ],
         HashMap::new(),
     );
-    let (status, body) = call(
-        state,
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": balanced,
-        })),
-    )
-    .await;
+    let (status, body) = apply_create(&state, "balanced", &balanced, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(mock.creates.lock().unwrap().is_empty());
 }
@@ -595,62 +679,35 @@ async fn erase_consent_must_name_the_data_disk_by_serial() {
         signatures,
     );
     let state = make_state(&base, talos);
-    let (_, plan) = call(state.clone(), "POST", "/api/setup/plan", Some(json!({}))).await;
+    let (plan, token) = plan_token(&state, "balanced", false).await;
     assert!(plan["warnings"]
         .as_array()
         .unwrap()
         .iter()
         .any(|w| w["code"] == "erase_required"));
-    let token = plan["plans"]["balanced"]["consentToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
 
     // Refused while the consent does not name the data disk's serial.
-    let (status, body) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": token,
-        })),
-    )
-    .await;
+    let (status, body) = apply_create(&state, "balanced", &token, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     let error = body["error"].as_str().unwrap();
     assert!(error.contains("SER-DATA"), "{error}");
 
     // A device path is not a serial and does not satisfy the consent.
-    let (status, _) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": token,
-            "eraseConsent": ["/dev/sdb"],
-        })),
+    let (status, _) = apply_create(
+        &state,
+        "balanced",
+        &token,
+        json!({ "eraseConsent": ["/dev/sdb"] }),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     // Naming the serial explicitly accepts the erase and the job runs.
-    let (status, accepted) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": token,
-            "eraseConsent": ["SER-DATA"],
-        })),
+    let (status, accepted) = apply_create(
+        &state,
+        "balanced",
+        &token,
+        json!({ "eraseConsent": ["SER-DATA"] }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
@@ -694,7 +751,7 @@ async fn existing_pools_block_create_until_start_fresh_with_typed_confirmation()
 
     // Normal plan uses only the free disks (D11), and apply refuses with 409
     // while a pool exists.
-    let (_, plan) = call(state.clone(), "POST", "/api/setup/plan", Some(json!({}))).await;
+    let (plan, normal_token) = plan_token(&state, "balanced", false).await;
     assert_eq!(plan["existingPoolsPresent"], true);
     assert_eq!(plan["canCreate"], false);
     assert_eq!(plan["existingPools"][0]["name"], "Data");
@@ -702,102 +759,54 @@ async fn existing_pools_block_create_until_start_fresh_with_typed_confirmation()
         plan["plans"]["balanced"]["pools"][0]["disks"][0]["device"],
         "/dev/sdd"
     );
-    let normal_token = plan["plans"]["balanced"]["consentToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (status, body) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": normal_token,
-        })),
-    )
-    .await;
+    let (status, body) = apply_create(&state, "balanced", &normal_token, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body["error"].as_str().unwrap().contains("already exists"));
     assert!(mock.deletes.lock().unwrap().is_empty());
 
     // Start fresh is a separate plan bound into the token, reusing the active
     // pool's disks after the existing pool is destroyed.
-    let (_, fresh) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/plan",
-        Some(json!({ "startFresh": true })),
-    )
-    .await;
+    let (fresh, fresh_token) = plan_token(&state, "balanced", true).await;
     assert_eq!(fresh["canCreate"], true);
-    let fresh_token = fresh["plans"]["balanced"]["consentToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
     // Without startFresh the token cannot be replayed as a normal create.
-    let (status, _) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": fresh_token,
-        })),
-    )
-    .await;
+    let (status, _) = apply_create(&state, "balanced", &fresh_token, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // Start fresh without the typed confirmation is refused.
-    let (status, body) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": fresh_token,
-            "startFresh": true,
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(mock.deletes.lock().unwrap().is_empty());
+    // Start fresh without the exact typed confirmation is refused.
+    for confirm in [
+        json!(null),
+        json!(""),
+        json!("Start fresh"),
+        json!(" start fresh "),
+    ] {
+        let extra = match confirm {
+            Value::Null => json!({ "startFresh": true }),
+            other => json!({ "startFresh": true, "confirm": other }),
+        };
+        let (status, body) = apply_create(&state, "balanced", &fresh_token, extra).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(mock.deletes.lock().unwrap().is_empty());
+    }
 
     // The destroyed pool's labelled disks need their serials in eraseConsent.
-    let (status, body) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": fresh_token,
-            "startFresh": true,
-            "confirm": "start fresh",
-        })),
+    let (status, body) = apply_create(
+        &state,
+        "balanced",
+        &fresh_token,
+        json!({ "startFresh": true, "confirm": "start fresh" }),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
-    let (status, accepted) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": fresh_token,
+    let (status, accepted) = apply_create(
+        &state,
+        "balanced",
+        &fresh_token,
+        json!({
             "startFresh": true,
             "confirm": "start fresh",
             "eraseConsent": ["H1", "H2"],
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
@@ -818,6 +827,197 @@ async fn existing_pools_block_create_until_start_fresh_with_typed_confirmation()
     assert_eq!(creates.len(), 1);
     assert_eq!(creates[0]["topology"], "raidz1");
     assert_eq!(creates[0]["disks"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn start_fresh_confirmation_is_required_even_with_no_existing_pools() {
+    let mock = MockState::new();
+    let base = spawn_agent(mock.clone()).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", true).await;
+
+    for extra in [
+        json!({ "startFresh": true }),
+        json!({ "startFresh": true, "confirm": "" }),
+        json!({ "startFresh": true, "confirm": "start fresh " }),
+        json!({ "startFresh": true, "confirm": "START FRESH" }),
+    ] {
+        let (status, body) = apply_create(&state, "balanced", &token, extra).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(mock.creates.lock().unwrap().is_empty());
+    }
+
+    let (status, accepted) = apply_create(
+        &state,
+        "balanced",
+        &token,
+        json!({ "startFresh": true, "confirm": "start fresh" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    let step_ids: Vec<&str> = job["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(step_ids, vec!["preflight", "create-pool:tank"]);
+    assert_eq!(mock.creates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn start_fresh_token_is_409_when_a_pool_appeared_after_planning() {
+    let mock = MockState::new();
+    let base = spawn_agent(mock.clone()).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", true).await;
+
+    // An unbound pool appears before apply; it is NOT in the start-fresh
+    // token, so the token is refused and nothing is destroyed.
+    *mock.pools.lock().unwrap() = json!([
+        {
+            "name": "Precious",
+            "size": "4T",
+            "alloc": "0",
+            "free": "4T",
+            "health": "ONLINE",
+            "topology": "mirror",
+            "disks": ["/dev/sdb", "/dev/sdc"],
+        }
+    ]);
+    let (status, body) = apply_create(
+        &state,
+        "balanced",
+        &token,
+        json!({ "startFresh": true, "confirm": "start fresh" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("existing pools"));
+    assert!(mock.deletes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn start_fresh_requires_erase_consent_for_in_pool_disks_even_without_signatures() {
+    let mock = MockState::new();
+    *mock.pools.lock().unwrap() = json!([
+        {
+            "name": "Data",
+            "size": "4T",
+            "alloc": "0",
+            "free": "4T",
+            "health": "ONLINE",
+            "topology": "mirror",
+            "disks": ["/dev/sdb", "/dev/sdc"],
+        }
+    ]);
+    let base = spawn_agent(mock.clone()).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", true).await;
+    let (status, body) = apply_create(
+        &state,
+        "balanced",
+        &token,
+        json!({ "startFresh": true, "confirm": "start fresh" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("H1") || error.contains("H2"), "{error}");
+    assert!(mock.deletes.lock().unwrap().is_empty());
+
+    let (status, accepted) = apply_create(
+        &state,
+        "balanced",
+        &token,
+        json!({
+            "startFresh": true,
+            "confirm": "start fresh",
+            "eraseConsent": ["H1", "H2"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+}
+
+#[tokio::test]
+async fn start_fresh_refuses_a_free_consented_disk_that_gains_a_zfs_label() {
+    let mock = MockState::new();
+    *mock.pools.lock().unwrap() = json!([
+        {
+            "name": "Data",
+            "size": "4T",
+            "alloc": "0",
+            "free": "4T",
+            "health": "ONLINE",
+            "topology": "mirror",
+            "disks": ["/dev/sdb", "/dev/sdc"],
+        }
+    ]);
+    let base = spawn_agent(mock.clone()).await;
+    let mut signatures = HashMap::new();
+    signatures.insert("/dev/sdd".to_string(), vec!["ext4".to_string()]);
+    let talos = make_talos(
+        vec![
+            system_disk(),
+            disk("/dev/sdb", 4 * TB, "H1", "HDD"),
+            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
+            disk("/dev/sdd", 4 * TB, "E1", "HDD"),
+            disk("/dev/sde", 4 * TB, "H4", "HDD"),
+        ],
+        signatures,
+    );
+    // When Data is destroyed, the free ext4 disk also shows a ZFS label.
+    let mut after = HashMap::new();
+    after.insert("/dev/sdb".to_string(), vec!["zfs_member".to_string()]);
+    after.insert("/dev/sdc".to_string(), vec!["zfs_member".to_string()]);
+    after.insert("/dev/sdd".to_string(), vec!["zfs_member".to_string()]);
+    mock.on_delete.lock().unwrap().insert(
+        "Data".to_string(),
+        (
+            talos.clone(),
+            vec![
+                system_disk(),
+                disk("/dev/sdb", 4 * TB, "H1", "HDD"),
+                disk("/dev/sdc", 4 * TB, "H2", "HDD"),
+                disk("/dev/sdd", 4 * TB, "E1", "HDD"),
+                disk("/dev/sde", 4 * TB, "H4", "HDD"),
+            ],
+            after,
+        ),
+    );
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", true).await;
+    let (status, accepted) = apply_create(
+        &state,
+        "balanced",
+        &token,
+        json!({
+            "startFresh": true,
+            "confirm": "start fresh",
+            "eraseConsent": ["H1", "H2", "E1"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    let error = job["error"].as_str().unwrap();
+    assert!(
+        error.contains("/dev/sdd") || error.contains("ZFS"),
+        "{error}"
+    );
+    assert!(mock.creates.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -853,7 +1053,7 @@ async fn import_is_allowed_while_a_pool_exists_and_uses_the_import_path() {
         HashMap::new(),
     );
     let state = make_state(&base, talos);
-    let (_, plan) = call(state.clone(), "POST", "/api/setup/plan", Some(json!({}))).await;
+    let plan = plan_body(&state, false).await;
     let token = plan["importablePools"][0]["consentToken"]
         .as_str()
         .unwrap()
@@ -899,7 +1099,7 @@ async fn import_refuses_a_changed_importable_pool() {
         HashMap::new(),
     );
     let state = make_state(&base, talos.clone());
-    let (_, plan) = call(state.clone(), "POST", "/api/setup/plan", Some(json!({}))).await;
+    let plan = plan_body(&state, false).await;
     let token = plan["importablePools"][0]["consentToken"]
         .as_str()
         .unwrap()
@@ -928,24 +1128,15 @@ async fn import_refuses_a_changed_importable_pool() {
 async fn check_drives_failure_blocks_apply_and_standby_is_skipped() {
     let mock = MockState::new();
     let base = spawn_agent(mock.clone()).await;
-    let talos = make_talos(
-        vec![
-            system_disk(),
-            disk("/dev/sdb", 4 * TB, "H1", "HDD"),
-            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
-        ],
-        HashMap::new(),
-    );
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
     let state = make_state(&base, talos);
-    let (_, plan) = call(state.clone(), "POST", "/api/setup/plan", Some(json!({}))).await;
-    let token = plan["plans"]["balanced"]["consentToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let (_, token) = plan_token(&state, "balanced", false).await;
+    let _env = drive_env("30", "1").await;
 
     // A failing short test stops the job before the pool is created.
     *mock.selftest_start.lock().unwrap() = json!({ "started": true });
-    *mock.selftest_log.lock().unwrap() = json!({
+    *mock.selftest_post_log.lock().unwrap() = Some(json!({
         "available": true,
         "inProgress": false,
         "entries": [{
@@ -955,26 +1146,16 @@ async fn check_drives_failure_blocks_apply_and_standby_is_skipped() {
             "hours": 10,
             "result": "read failure"
         }]
-    });
-    let (status, accepted) = call(
-        state.clone(),
-        "POST",
-        "/api/setup/apply",
-        Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": token,
-            "checkDrives": true,
-        })),
-    )
-    .await;
+    }));
+    let (status, accepted) =
+        apply_create(&state, "balanced", &token, json!({ "checkDrives": true })).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
     assert_eq!(job["state"], "failed", "{job}");
     assert_eq!(job["steps"][1]["id"], "drive-check");
     assert_eq!(job["steps"][1]["state"], "failed");
     assert_eq!(job["steps"][2]["state"], "pending");
+    assert_eq!(job["steps"][3]["state"], "pending");
     assert!(mock.creates.lock().unwrap().is_empty());
 
     // A standby disk is skipped without failing the apply.
@@ -982,38 +1163,323 @@ async fn check_drives_failure_blocks_apply_and_standby_is_skipped() {
         json!({ "started": false, "skippedStandby": true, "message": "standby" });
     *mock.selftest_log.lock().unwrap() =
         json!({ "available": true, "inProgress": false, "entries": [] });
+    *mock.selftest_post_log.lock().unwrap() = None;
+    mock.selftest_log_sequence.lock().unwrap().clear();
+    let (status, accepted) =
+        apply_create(&state, "balanced", &token, json!({ "checkDrives": true })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["steps"][1]["state"], "skipped");
+    assert_eq!(job["steps"][2]["state"], "succeeded");
+    assert_eq!(mock.creates.lock().unwrap().len(), 1);
+    clear_drive_env();
+}
+
+#[tokio::test]
+async fn drive_check_timeout_fails_the_job_before_create() {
+    let mock = MockState::new();
+    let base = spawn_agent(mock.clone()).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", false).await;
+    let _env = drive_env("1", "1").await;
+    *mock.selftest_start.lock().unwrap() = json!({ "started": true });
+    *mock.selftest_post_log.lock().unwrap() =
+        Some(json!({ "available": true, "inProgress": true, "entries": [] }));
+    let (status, accepted) =
+        apply_create(&state, "balanced", &token, json!({ "checkDrives": true })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["steps"][1]["state"], "failed");
+    assert!(job["steps"][1]["message"]
+        .as_str()
+        .unwrap()
+        .contains("did not finish within 1s"));
+    assert!(mock.creates.lock().unwrap().is_empty());
+    clear_drive_env();
+}
+
+#[tokio::test]
+async fn drive_check_ignores_a_stale_same_hour_entry_while_in_progress() {
+    let mock = MockState::new();
+    let base = spawn_agent(mock.clone()).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", false).await;
+    let _env = drive_env("30", "1").await;
+    let stale = json!({
+        "kind": "short",
+        "status": "completed",
+        "passed": false,
+        "hours": 10,
+        "result": "old failure"
+    });
+    let new_pass = json!({
+        "kind": "short",
+        "status": "completed",
+        "passed": true,
+        "hours": 10,
+        "result": "Completed without error"
+    });
+    *mock.selftest_log.lock().unwrap() = json!({
+        "available": true,
+        "inProgress": false,
+        "entries": [stale.clone()]
+    });
+    *mock.selftest_post_log.lock().unwrap() = Some(json!({
+        "available": true,
+        "inProgress": false,
+        "entries": [new_pass.clone(), stale.clone()]
+    }));
+    // After the first in-progress poll, expose only the old entry once (must
+    // not be accepted as this run's result), then the new passing entry.
+    let mut sequence = VecDeque::new();
+    sequence.push_back(json!({
+        "available": true,
+        "inProgress": false,
+        "entries": [stale.clone()]
+    }));
+    sequence.push_back(json!({
+        "available": true,
+        "inProgress": false,
+        "entries": [new_pass.clone(), stale.clone()]
+    }));
+    *mock.selftest_log_sequence.lock().unwrap() = sequence;
+    *mock.selftest_start.lock().unwrap() = json!({ "started": true });
+    let (status, accepted) =
+        apply_create(&state, "balanced", &token, json!({ "checkDrives": true })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["steps"][1]["state"], "succeeded");
+    assert!(*mock.selftest_gets.lock().unwrap() >= 4);
+    assert_eq!(mock.creates.lock().unwrap().len(), 1);
+    clear_drive_env();
+}
+
+#[tokio::test]
+async fn disk_change_during_drive_check_aborts_create_after_202() {
+    let mock = MockState::new();
+    let base = spawn_agent(mock.clone()).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos.clone());
+    let (_, token) = plan_token(&state, "balanced", false).await;
+    let _env = drive_env("30", "1").await;
+    *mock.selftest_start.lock().unwrap() = json!({ "started": true });
+    *mock.selftest_post_log.lock().unwrap() = Some(json!({
+        "available": true,
+        "inProgress": false,
+        "entries": [{
+            "kind": "short",
+            "status": "completed",
+            "passed": true,
+            "hours": 10,
+            "result": "Completed without error"
+        }]
+    }));
+    // Mutate discovery while the drive check runs, after the 202 response.
+    *mock.on_selftest_start.lock().unwrap() = Some((
+        talos.clone(),
+        vec![
+            system_disk(),
+            disk("/dev/sdb", 4 * TB, "CHANGED", "HDD"),
+            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
+        ],
+        HashMap::new(),
+    ));
+    let (status, accepted) =
+        apply_create(&state, "balanced", &token, json!({ "checkDrives": true })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    let steps: Vec<&str> = job["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        steps,
+        vec!["preflight", "drive-check", "revalidate", "create-pool:tank"]
+    );
+    assert_eq!(job["steps"][2]["state"], "failed");
+    assert!(job["steps"][2]["message"]
+        .as_str()
+        .unwrap()
+        .contains("serial changed"));
+    assert!(mock.creates.lock().unwrap().is_empty());
+    clear_drive_env();
+}
+
+#[tokio::test]
+async fn disk_change_during_drive_check_aborts_import_after_202() {
+    let mock = MockState::new();
+    *mock.importable.lock().unwrap() = json!([
+        {
+            "name": "oldpool",
+            "state": "ONLINE",
+            "topology": "mirror",
+            "disks": ["/dev/sdf"],
+        }
+    ]);
+    let base = spawn_agent(mock.clone()).await;
+    let talos = make_talos(
+        vec![system_disk(), disk("/dev/sdf", 2 * TB, "OLD1", "HDD")],
+        HashMap::new(),
+    );
+    let state = make_state(&base, talos.clone());
+    let plan = plan_body(&state, false).await;
+    let token = plan["importablePools"][0]["consentToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _env = drive_env("30", "1").await;
+    *mock.selftest_start.lock().unwrap() = json!({ "started": true });
+    *mock.selftest_post_log.lock().unwrap() = Some(json!({
+        "available": true,
+        "inProgress": false,
+        "entries": [{
+            "kind": "short",
+            "status": "completed",
+            "passed": true,
+            "hours": 10,
+            "result": "Completed without error"
+        }]
+    }));
+    *mock.on_selftest_start.lock().unwrap() = Some((
+        talos.clone(),
+        vec![system_disk(), disk("/dev/sdf", 2 * TB, "OLD2", "HDD")],
+        HashMap::new(),
+    ));
     let (status, accepted) = call(
         state.clone(),
         "POST",
         "/api/setup/apply",
         Some(json!({
-            "action": "create",
-            "plan": "balanced",
-            "poolName": "tank",
-            "consentToken": token,
+            "action": "import",
+            "importPools": [{ "name": "oldpool", "consentToken": token }],
             "checkDrives": true,
         })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    let steps: Vec<&str> = job["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            "preflight",
+            "drive-check",
+            "revalidate",
+            "import-pool:oldpool"
+        ]
+    );
+    assert_eq!(job["steps"][2]["state"], "failed");
+    assert!(mock.imports.lock().unwrap().is_empty());
+    clear_drive_env();
+}
+
+#[tokio::test]
+async fn a_pool_appearing_during_drive_check_aborts_before_create() {
+    let mock = MockState::new();
+    let base = spawn_agent(mock.clone()).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", false).await;
+    let _env = drive_env("30", "1").await;
+    *mock.selftest_start.lock().unwrap() = json!({ "started": true });
+    *mock.selftest_post_log.lock().unwrap() = Some(json!({
+        "available": true,
+        "inProgress": false,
+        "entries": [{
+            "kind": "short",
+            "status": "completed",
+            "passed": true,
+            "hours": 10,
+            "result": "Completed without error"
+        }]
+    }));
+    *mock.on_selftest_start_pools.lock().unwrap() = Some(json!([
+        {
+            "name": "Intruder",
+            "size": "4T",
+            "alloc": "0",
+            "free": "4T",
+            "health": "ONLINE",
+            "topology": "mirror",
+            "disks": ["/dev/sdb", "/dev/sdc"],
+        }
+    ]));
+    let (status, accepted) =
+        apply_create(&state, "balanced", &token, json!({ "checkDrives": true })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["steps"][2]["state"], "failed");
+    let message = job["steps"][2]["message"].as_str().unwrap();
+    assert!(
+        message.contains("pool set changed") || message.contains("plan changed"),
+        "{message}"
+    );
+    assert!(mock.creates.lock().unwrap().is_empty());
+    clear_drive_env();
+}
+
+#[tokio::test]
+async fn apply_is_audited_and_a_degraded_audit_log_refuses_it() {
+    let mock = MockState::new();
+    let base = spawn_agent(mock.clone()).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", false).await;
+    let (status, accepted) = apply_create(&state, "balanced", &token, json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
     assert_eq!(job["state"], "succeeded", "{job}");
-    assert_eq!(job["steps"][1]["state"], "skipped");
-    assert_eq!(mock.creates.lock().unwrap().len(), 1);
+
+    let records = state
+        .audit
+        .query(&AuditQuery::default())
+        .expect("audit query")
+        .records;
+    let apply_records: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["action"]["name"] == "setup.apply")
+        .collect();
+    assert_eq!(apply_records.len(), 2, "{apply_records:?}");
+    assert_eq!(apply_records[0]["action"]["phase"], "begin");
+    assert_eq!(apply_records[0]["actor"]["name"], "admin");
+    assert_eq!(apply_records[0]["actor"]["role"], "admin");
+    assert_eq!(apply_records[1]["action"]["phase"], "end");
+    assert_eq!(apply_records[1]["outcome"]["httpStatus"], 202);
+
+    state.audit.mark_degraded("simulated audit failure");
+    let before = mock.creates.lock().unwrap().len();
+    let (status, body) = apply_create(&state, "balanced", &token, json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("audit"));
+    assert_eq!(mock.creates.lock().unwrap().len(), before);
 }
 
 #[tokio::test]
 async fn setup_routes_are_admin_only() {
     let mock = MockState::new();
     let base = spawn_agent(mock).await;
-    let talos = make_talos(
-        vec![
-            system_disk(),
-            disk("/dev/sdb", 4 * TB, "H1", "HDD"),
-            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
-        ],
-        HashMap::new(),
-    );
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
     let state = make_state(&base, talos);
     for (method, uri) in [("POST", "/api/setup/plan"), ("POST", "/api/setup/apply")] {
         let (status, _) =
@@ -1024,8 +1490,35 @@ async fn setup_routes_are_admin_only() {
             "{method} {uri} must be admin-only"
         );
     }
-    let (status, _) = call_as(state, "GET", "/api/setup/jobs", None, "naslos_users").await;
+    let (status, _) = call_as(
+        state.clone(),
+        "GET",
+        "/api/setup/jobs",
+        None,
+        "naslos_users",
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call_as(
+        state,
+        "GET",
+        "/api/setup/jobs/unknown-job",
+        None,
+        "naslos_users",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn setup_job_unknown_id_is_404() {
+    let mock = MockState::new();
+    let base = spawn_agent(mock).await;
+    let (disks, signatures) = hdd_pair();
+    let talos = make_talos(disks, signatures);
+    let state = make_state(&base, talos);
+    let (status, body) = call(state, "GET", "/api/setup/jobs/does-not-exist", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 #[tokio::test]

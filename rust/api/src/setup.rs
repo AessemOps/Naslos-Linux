@@ -14,11 +14,16 @@
 //! crate (and no CREDITS entry) is introduced.
 
 use base64::Engine;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 pub const CONSENT_TOKEN_VERSION: u32 = 1;
+/// Consent tokens are single-purpose and short-lived: a plan/import token
+/// expires after 15 minutes so an old token cannot be replayed much later even
+/// if the node's disks are unchanged (FR-SETUP-02/04).
+pub const CONSENT_TOKEN_TTL_SECONDS: i64 = 15 * 60;
 const HMAC_BLOCK: usize = 64;
 
 /// The canonical plan a consent token binds. Every field is deterministic
@@ -42,6 +47,14 @@ pub struct ConsentPayload {
     /// True when the plan was computed to replace existing active pools.
     #[serde(default, skip_serializing_if = "is_false")]
     pub start_fresh: bool,
+    /// The exact active pools bound into a create plan: sorted by name, with
+    /// their topology and member disks/serials. A start-fresh apply may only
+    /// destroy the pools listed here, and an apply with any other active-pool
+    /// set (a pool appeared, vanished or changed membership) is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_pools: Vec<ConsentPool>,
+    /// Unix seconds when the planner minted the token.
+    pub issued_at: i64,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -125,6 +138,16 @@ impl ConsentSigner {
         if payload.version != CONSENT_TOKEN_VERSION {
             return Err("the consent token version is not supported".to_string());
         }
+        let now = Utc::now().timestamp();
+        if payload.issued_at <= 0 {
+            return Err("the consent token has no issue time".to_string());
+        }
+        if payload.issued_at > now.saturating_add(60) {
+            return Err("the consent token issue time is in the future".to_string());
+        }
+        if now.saturating_sub(payload.issued_at) > CONSENT_TOKEN_TTL_SECONDS {
+            return Err("the consent token has expired; re-run POST /api/setup/plan".to_string());
+        }
         Ok(payload)
     }
 }
@@ -190,6 +213,8 @@ mod tests {
                 ],
             }],
             start_fresh: false,
+            existing_pools: Vec::new(),
+            issued_at: Utc::now().timestamp(),
         }
     }
 
@@ -226,6 +251,35 @@ mod tests {
         let mut changed = payload();
         changed.start_fresh = true;
         assert_ne!(signer.sign(&changed).unwrap(), original);
+        let mut changed = payload();
+        changed.existing_pools = vec![ConsentPool {
+            name: "Data".to_string(),
+            topology: "mirror".to_string(),
+            kind: String::new(),
+            usable_bytes: 0,
+            tolerated_failures: 0,
+            disks: vec![ConsentDisk {
+                device: "/dev/sdd".to_string(),
+                serial: "D1".to_string(),
+                size: 4_000_000_000_000,
+            }],
+        }];
+        assert_ne!(signer.sign(&changed).unwrap(), original);
+    }
+
+    #[test]
+    fn an_expired_or_future_token_is_rejected() {
+        let signer = ConsentSigner::for_test();
+        let mut old = payload();
+        old.issued_at = Utc::now().timestamp() - CONSENT_TOKEN_TTL_SECONDS - 1;
+        let token = signer.sign(&old).unwrap();
+        let err = signer.verify(&token).unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+
+        let mut future = payload();
+        future.issued_at = Utc::now().timestamp() + 120;
+        let token = signer.sign(&future).unwrap();
+        assert!(signer.verify(&token).is_err());
     }
 
     #[test]
