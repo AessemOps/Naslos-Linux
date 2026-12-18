@@ -873,8 +873,13 @@ $TC get extensionserviceconfigs -o json \
   | tee /tmp/nb-drills/cfg-table.json
 $TC get extensionserviceconfigstatuses -o json | tee /tmp/nb-drills/cfg-status.json
 $TC get extensions -o json | tee /tmp/nb-drills/extensions.json
-# Count only; never print the machine config or the key.
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true   # expected 1
+# Count only; never print the machine config or the key. Check the read status
+# explicitly so a failed talosctl call cannot look like the expected count.
+MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
+S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
+echo "NB_SETUP_KEY count=$S (expected 1)"
+[ "$S" -eq 1 ] || { echo "FAIL: expected one NB_SETUP_KEY in machine config"; exit 1; }
+unset MC S
 ```
 
 **D2 pass:** `uptime-after-apply` has a larger first number than
@@ -921,8 +926,12 @@ rm -f /tmp/nb-drills/netbird-config-change.yaml
 $TC read /proc/uptime | tee /tmp/nb-drills/uptime-after-change.txt
 $TC get extensionserviceconfigstatuses -o json | tee /tmp/nb-drills/cfg-status-after-change.json
 $TC get addresses | grep -w wt0
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true          # expected 1, not 2
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_LOG_LEVEL=debug' || true    # expected 1
+MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
+S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
+K=$(printf '%s\n' "$MC" | grep -c 'NB_LOG_LEVEL=debug' || true)
+echo "counts: NB_SETUP_KEY=$S (expected 1, not 2), NB_LOG_LEVEL=debug=$K (expected 1)"
+[ "$S" -eq 1 ] && [ "$K" -eq 1 ] || { echo "FAIL: unexpected machine config counts"; exit 1; }
+unset MC S K
 netbird status --detail   # run on <netbird-peer>; peer should remain/return online
 ```
 
@@ -938,23 +947,29 @@ reboot. Record the before/after `specVersion`.
 ```bash
 # Files on the host; never write config.json to disk or print its values.
 $TC list -l /var/lib/netbird | tee /tmp/nb-drills/var-lib-netbird.txt
-$TC read /var/lib/netbird/config.json | jq 'keys'
-$TC read /var/lib/netbird/config.json \
+CFG=$($TC read /var/lib/netbird/config.json) || { echo "FAIL: config.json read failed"; exit 1; }
+printf '%s' "$CFG" | jq 'keys'
+printf '%s' "$CFG" \
   | jq '{hasPrivateKey: ((.PrivateKey // "") != ""), hasSshKey: ((.SSHKey // "") != ""), hasPreSharedKey: ((.PreSharedKey // "") != ""), hasManagementUrl: ((.ManagementURL // "") != "")}'
 
 # Check the setup key is absent without putting the key in argv or a file dump.
 if [ -z "${NB_SETUP_KEY:-}" ] || [ "$NB_SETUP_KEY" = "<netbird-setup-key>" ]; then
   echo "FAIL: missing/placeholder NB_SETUP_KEY"
+  unset CFG
   exit 1
 fi
 printf '%s\n' "$NB_SETUP_KEY" > /tmp/nb-drills/key.pattern
 chmod 600 /tmp/nb-drills/key.pattern
-if $TC read /var/lib/netbird/config.json | grep -F -q -f /tmp/nb-drills/key.pattern; then
+if printf '%s' "$CFG" | grep -F -q -f /tmp/nb-drills/key.pattern; then
   echo "SETUP KEY PERSISTED (FAIL)"
+  rm -f /tmp/nb-drills/key.pattern
+  unset CFG
+  exit 1
 else
   echo "setup key absent from config.json (PASS)"
 fi
 rm -f /tmp/nb-drills/key.pattern
+unset CFG
 
 # Remove NB_SETUP_KEY by REPLACING the document: delete-selector + fresh
 # non-empty environment (validation rejects empty environment; a merge patch
@@ -984,8 +999,12 @@ sleep 10
 $TC read /proc/uptime
 $TC get addresses | grep -w wt0
 $TC service ext-netbird status
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true       # expected 0
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_LOG_LEVEL=info' || true  # expected 1
+MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
+S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
+I=$(printf '%s\n' "$MC" | grep -c 'NB_LOG_LEVEL=info' || true)
+echo "counts: NB_SETUP_KEY=$S (expected 0), NB_LOG_LEVEL=info=$I (expected 1)"
+[ "$S" -eq 0 ] && [ "$I" -eq 1 ] || { echo "FAIL: unexpected machine config counts after key removal"; exit 1; }
+unset MC S I
 netbird status --detail   # run on <netbird-peer>: NAS peer should stay connected,
                           # same NB_IP, no new key supplied
 ```
@@ -1012,7 +1031,11 @@ for i in $(seq 1 90); do
 done
 $TC get addresses | tee /tmp/nb-drills/addresses-after-reboot.txt
 $TC service ext-netbird status | tee /tmp/nb-drills/service-after-reboot.txt
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true   # expected 0
+MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
+S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
+echo "NB_SETUP_KEY count after reboot=$S (expected 0)"
+[ "$S" -eq 0 ] || { echo "FAIL: NB_SETUP_KEY still in machine config after reboot"; exit 1; }
+unset MC S
 $K get nodes -o wide
 netbird status --detail   # on <netbird-peer>
 ```
@@ -1125,15 +1148,24 @@ talosctl --talosconfig <scratch-talosconfig> \
   -e "$DOMAIN" -n "$DOMAIN" version \
   2>&1 | tee /tmp/nb-drills/talos-api-by-domain.txt
 
-# Talos ingress firewall posture (do not write the full machine config to disk;
-# capture only matching documents from the pipe).
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' \
-  | grep -E -A4 'kind: Network(DefaultAction|Rule)Config' \
-  > /tmp/nb-drills/talos-ingress-firewall.txt \
-  || echo "no Talos ingress firewall documents (default accept)"
-$TC get nftableschain -o yaml \
-  | grep -E 'tcp dport.*(443|50000)|policy' \
-  > /tmp/nb-drills/nftableschain.txt || true
+# Talos ingress firewall posture (capture the read in memory; never write the
+# full machine config to disk; capture only matching documents).
+MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
+if printf '%s\n' "$MC" | grep -E -A4 'kind: Network(DefaultAction|Rule)Config' \
+    > /tmp/nb-drills/talos-ingress-firewall.txt; then
+  echo "captured Talos ingress firewall documents"
+else
+  echo "no Talos ingress firewall documents (default accept)"
+fi
+unset MC
+NFT=$($TC get nftableschain -o yaml) || { echo "FAIL: get nftableschain failed"; exit 1; }
+if printf '%s\n' "$NFT" | grep -E 'tcp dport.*(443|50000)|policy' \
+    > /tmp/nb-drills/nftableschain.txt; then
+  echo "captured nftableschain lines"
+else
+  echo "no matching nftableschain lines"
+fi
+unset NFT
 ```
 
 **Pass/fail and certSAN follow-up:**
@@ -1148,9 +1180,14 @@ $TC get nftableschain -o yaml \
   re-test both endpoints:
 
 ```bash
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' \
-  | grep -n -A12 'certSANs:' > /tmp/nb-drills/cert-sans-before.txt \
-  || echo "no explicit certSANs (expected on fresh pack install)"
+MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
+if printf '%s\n' "$MC" | grep -n -A12 'certSANs:' \
+    > /tmp/nb-drills/cert-sans-before.txt; then
+  echo "captured explicit certSANs"
+else
+  echo "no explicit certSANs (expected on fresh pack install)"
+fi
+unset MC
 
 # Talos strategic merge concatenates certSANs; the wt0 IP is already auto-SAN.
 $TC patch machineconfig --mode=no-reboot \
@@ -1215,8 +1252,17 @@ EOF
 $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-delete.yaml
 sleep 10
 $TC read /proc/uptime
-$TC get svc -o json | jq -s '[.[] | select(.metadata.id == "ext-netbird")] | length'
-$TC get addresses | grep -w wt0 || echo "wt0 gone"
+SVC=$($TC get svc -o json) || { echo "FAIL: get svc failed"; exit 1; }
+printf '%s' "$SVC" | jq -s '[.[] | select(.metadata.id == "ext-netbird")] | length'
+unset SVC
+ADDR=$($TC get addresses) || { echo "FAIL: get addresses failed"; exit 1; }
+if printf '%s\n' "$ADDR" | grep -qw wt0; then
+  echo "FAIL: wt0 still present"
+  exit 1
+else
+  echo "wt0 gone (PASS)"
+fi
+unset ADDR
 $TC service ext-netbird status 2>&1 || true
 netbird status --detail   # on <netbird-peer>: NAS peer should go offline;
                           # management server keeps the peer entry (not deleted)
@@ -1233,7 +1279,11 @@ key-free replacement, which reconnects with the persisted identity:
 $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-no-key.yaml
 sleep 10
 $TC get addresses | grep -w wt0
-$TC get machineconfig v1alpha1 -o jsonpath='{.spec}' | grep -c 'NB_SETUP_KEY' || true   # expected 0
+MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
+S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
+echo "NB_SETUP_KEY count after restore=$S (expected 0)"
+[ "$S" -eq 0 ] || { echo "FAIL: NB_SETUP_KEY present after restore"; exit 1; }
+unset MC S
 ```
 
 **Negative re-enrolment test (optional, after all other checks; destructive to
