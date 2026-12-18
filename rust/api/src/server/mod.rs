@@ -1301,7 +1301,7 @@ mod tests {
     #[tokio::test]
     async fn account_preferences_are_scoped_to_the_caller_and_fall_back_to_the_default() {
         let state = Arc::new(AppState::for_test("test-secret"));
-        let app = build_router(state);
+        let app = build_router(state.clone());
 
         // Unauthenticated is refused.
         let response = app
@@ -1392,7 +1392,36 @@ mod tests {
         assert_eq!(value["mode"], "advanced");
         assert_eq!(value["explicit"], true);
 
-        // An invalid mode is refused; clearing falls back to setup.defaultMode.
+        // Missing/invalid modes are refused; a missing mode is not a clear.
+        for bad in [r#"{}"#, r#"{"mode":"sideways"}"#, r#"{"mode":""}"#] {
+            let response = app
+                .clone()
+                .oneshot(json_as(
+                    axum::http::Method::PUT,
+                    "/api/account/preferences",
+                    "alice",
+                    "naslos_users",
+                    bad,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "body {bad} must be rejected"
+            );
+        }
+        // A valid set after the rejected bodies proves none of them cleared it.
+        let response = app.clone().oneshot(get("alice")).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "advanced");
+        assert_eq!(value["explicit"], true);
+
+        // "default" and null clear the preference and fall back to the node
+        // default; the accepted shapes are documented exactly.
         let response = app
             .clone()
             .oneshot(json_as(
@@ -1400,11 +1429,29 @@ mod tests {
                 "/api/account/preferences",
                 "alice",
                 "naslos_users",
-                r#"{"mode":"sideways"}"#,
+                r#"{"mode":"default"}"#,
             ))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "easy");
+        assert_eq!(value["explicit"], false);
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/account/preferences",
+                "alice",
+                "naslos_users",
+                r#"{"mode":"advanced"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
         let response = app
             .clone()
             .oneshot(json_as(
@@ -1423,6 +1470,63 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["mode"], "easy");
         assert_eq!(value["explicit"], false);
+
+        // Every preference write is audited above the generic PUT action.
+        let names: Vec<String> = audit_records(&state)
+            .into_iter()
+            .filter(|record| record["action"]["phase"] == "begin")
+            .filter_map(|record| record["action"]["name"].as_str().map(ToString::to_string))
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "account.preferences.update"),
+            "missing account.preferences.update audit action: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preferences_fail_closed_when_node_settings_did_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        std::fs::write(&path, b"{not valid json").unwrap();
+        let mut state = AppState::for_test("test-secret");
+        state.node_settings = Arc::new(crate::node_settings::Store::with_roots(
+            path.to_str().unwrap(),
+            "/var/mnt",
+            dir.path().to_str().unwrap(),
+        ));
+        assert!(!state.node_settings.loaded());
+        let app = build_router(Arc::new(state));
+
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "alice",
+                "naslos_users",
+                axum::http::Method::GET,
+                "/api/account/preferences",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a corrupt node-settings document must not invent an Easy preference default"
+        );
+        let response = app
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/account/preferences",
+                "alice",
+                "naslos_users",
+                r#"{"mode":"easy"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

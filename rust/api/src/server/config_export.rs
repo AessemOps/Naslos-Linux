@@ -1065,9 +1065,10 @@ mod tests {
         assert_allowed(
             "node settings setup",
             &value["nodeSettings"]["setup"],
-            &["completed", "steps", "defaultMode"],
+            &["completed", "completedAt", "steps", "defaultMode"],
         );
         assert_eq!(value["nodeSettings"]["setup"]["completed"], false);
+        assert!(value["nodeSettings"]["setup"]["completedAt"].is_null());
         assert_eq!(value["nodeSettings"]["setup"]["defaultMode"], "easy");
 
         assert_eq!(value["shares"][0]["name"], "media");

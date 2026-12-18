@@ -349,7 +349,13 @@ test('the Easy and Advanced shell is axe-clean in both themes', async ({ page })
       await mockShellForA11y(page, mode, true);
       await page.goto('/settings');
       await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
-      await expect(page.getByRole('group', { name: 'Interface mode' })).toBeVisible();
+      const group = page.getByRole('group', { name: 'Interface mode' });
+      await expect(group).toBeVisible();
+      const expected = mode === 'easy' ? 'Easy' : 'Advanced';
+      await expect(group.getByRole('button', { name: expected, exact: true })).toHaveAttribute(
+        'aria-pressed',
+        'true'
+      );
       await expectAxeClean(page, `shell (${mode}, ${theme} theme)`);
       await page.unrouteAll();
     }

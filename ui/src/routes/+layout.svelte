@@ -9,6 +9,7 @@
   import '@fontsource/fira-code/400.css';
   import '@fontsource/fira-code/500.css';
   import { afterNavigate, goto } from '$app/navigation';
+  import { get } from 'svelte/store';
   import { onMount } from 'svelte';
   import AppJobsDrawer from '$lib/components/AppJobsDrawer.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -17,12 +18,19 @@
   import { serviceWorkerActive } from '$lib/stores/pwa';
   import Toast from '$lib/components/Toast.svelte';
   import { closeMobileNav, sidebarCollapsed } from '$lib/stores/sidebar';
-  import { isAdmin, loadShell, setupState } from '$lib/stores/shell';
+  import {
+    identityLoaded,
+    isAdmin,
+    loadShell,
+    refreshShellGate,
+    setupState
+  } from '$lib/stores/shell';
 
   // First-run setup gate (FR-EASY-04): the admin is redirected to /setup
   // while setup is incomplete; a non-admin sees the "setup in progress" page
   // instead of any route. Only a positively reported `completed: false` gates
-  // a node, so an unreadable API state never traps the UI.
+  // a node, and an unreadable `/api/auth/me` is neither admin nor non-admin
+  // (neither gate applies until identity is read).
   let shellReady = false;
   let currentPath = typeof location !== 'undefined' ? location.pathname : '';
   let redirecting = false;
@@ -42,6 +50,7 @@
 
   $: if (
     shellReady &&
+    $identityLoaded &&
     $setupState &&
     $setupState.completed === false &&
     $isAdmin &&
@@ -54,7 +63,29 @@
     });
   }
 
-  $: setupInProgress = shellReady && $setupState?.completed === false && !$isAdmin;
+  $: setupInProgress =
+    shellReady && $identityLoaded && $setupState?.completed === false && !$isAdmin;
+
+  // Recover without a reload: refresh the gate state when the page regains
+  // focus/visibility, and poll while setup is incomplete or identity was not
+  // readable (the non-admin progress page releases once the admin finishes;
+  // an admin whose identity was unavailable reaches /setup on the retry).
+  onMount(() => {
+    const refresh = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void refreshShellGate();
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    const timer = window.setInterval(() => {
+      if (get(setupState)?.completed === false || !get(identityLoaded)) refresh();
+    }, 5000);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+      window.clearInterval(timer);
+    };
+  });
 
   // Register the PWA service worker for built sites only. The dev server has
   // no sw.js and HMR must not be shadowed by a stale worker, so registration

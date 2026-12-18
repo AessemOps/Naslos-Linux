@@ -38,6 +38,16 @@ async fn main() {
         naslos_api::audit::spawn_degraded_alert(state.clone(), reason);
     }
 
+    // Settle the first-run setup migration seed from the agent's authoritative
+    // pool list. While the agent is unavailable the API keeps the fail-safe
+    // completed Advanced state and retries; it never persists completed=false.
+    {
+        let setup_state = state.clone();
+        tokio::spawn(async move {
+            naslos_api::server::setup::reconcile_startup(setup_state).await;
+        });
+    }
+
     // Background metrics collector (port of startMetricsCollector).
     let collector = state.clone();
     tokio::spawn(async move { run_metrics_collector(collector).await });

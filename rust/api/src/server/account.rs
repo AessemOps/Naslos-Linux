@@ -292,15 +292,18 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
 }
 
 /// The preference response: the effective mode, whether it came from an
-/// explicit personal choice, and the node default it falls back to.
-fn preferences_document(state: &AppState, uid: &str) -> serde_json::Value {
+/// explicit personal choice, and the node default it falls back to. Requires
+/// the node settings store to have loaded: a corrupt/newer document must
+/// answer 500 like `/api/setup/state`, never invent an Easy default.
+fn preferences_document(state: &AppState, uid: &str) -> Result<serde_json::Value, String> {
+    state.node_settings.require_loaded()?;
     let default_mode = state.node_settings.setup().default_mode;
     let resolved = state.account_preferences.resolved(uid, default_mode);
-    serde_json::json!({
+    Ok(serde_json::json!({
         "mode": resolved.mode,
         "defaultMode": default_mode,
         "explicit": resolved.explicit,
-    })
+    }))
 }
 
 /// The caller's normalized uid from the trusted header, or the matching error
@@ -325,15 +328,21 @@ pub async fn account_preferences_get(State(state): State<Arc<AppState>>, req: Re
         Ok(uid) => uid,
         Err(response) => return response,
     };
-    json(StatusCode::OK, preferences_document(&state, &uid))
+    match preferences_document(&state, &uid) {
+        Ok(document) => json(StatusCode::OK, document),
+        Err(e) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        ),
+    }
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreferencesBody {
-    /// `"easy"`, `"advanced"`, or `null`/`"default"` to clear the personal
-    /// preference and fall back to `setup.defaultMode`.
-    #[serde(default)]
+    /// Required: `"easy"`, `"advanced"`, `"default"` or `null` (the latter two
+    /// clear the personal preference and fall back to `setup.defaultMode`).
+    /// No `#[serde(default)]`: a body without `mode` is a 400, not a clear.
     mode: serde_json::Value,
 }
 
@@ -343,6 +352,12 @@ pub async fn account_preferences_put(State(state): State<Arc<AppState>>, req: Re
         Ok(uid) => uid,
         Err(response) => return response,
     };
+    if let Err(e) = state.node_settings.require_loaded() {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
     if let Err(e) = state.account_preferences.require_loaded() {
         return json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -358,12 +373,14 @@ pub async fn account_preferences_put(State(state): State<Arc<AppState>>, req: Re
         serde_json::Value::String(value) => match value.trim().to_ascii_lowercase().as_str() {
             "easy" => Some(crate::node_settings::InterfaceMode::Easy),
             "advanced" => Some(crate::node_settings::InterfaceMode::Advanced),
-            "" | "default" => None,
+            "default" => None,
             _ => {
-                return bad_request("mode must be \"easy\", \"advanced\" or null");
+                return bad_request("mode must be \"easy\", \"advanced\", \"default\" or null");
             }
         },
-        _ => return bad_request("mode must be \"easy\", \"advanced\" or null"),
+        _ => {
+            return bad_request("mode must be \"easy\", \"advanced\", \"default\" or null");
+        }
     };
     if let Err(e) = state.account_preferences.set(&uid, mode) {
         return json(
@@ -371,7 +388,13 @@ pub async fn account_preferences_put(State(state): State<Arc<AppState>>, req: Re
             serde_json::json!({ "error": e }),
         );
     }
-    json(StatusCode::OK, preferences_document(&state, &uid))
+    match preferences_document(&state, &uid) {
+        Ok(document) => json(StatusCode::OK, document),
+        Err(e) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        ),
+    }
 }
 
 #[cfg(test)]

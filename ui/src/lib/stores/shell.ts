@@ -12,6 +12,9 @@ export interface SetupState {
 
 /** Whether the shell's identity/setup/preference read has completed. */
 export const shellLoaded = writable(false);
+/** Whether `/api/auth/me` has been read successfully; an unreadable identity
+ * is neither admin nor non-admin and must not trigger the non-admin gate. */
+export const identityLoaded = writable(false);
 export const isAdmin = writable(false);
 export const username = writable('');
 export const setupState = writable<SetupState | null>(null);
@@ -47,13 +50,28 @@ function normalizeSetup(value: any): SetupState | null {
   };
 }
 
-export function setSetupStateFromResponse(value: any): void {
+function applyIdentity(me: any): boolean {
+  if (!me || typeof me !== 'object') return false;
+  username.set(typeof me.username === 'string' ? me.username : '');
+  const rawGroups = Array.isArray(me.groups) ? me.groups.join(',') : String(me.groups ?? '');
+  const groups = rawGroups.split(',').map((group: string) => group.trim());
+  isAdmin.set(groups.includes('naslos_admins'));
+  identityLoaded.set(true);
+  return true;
+}
+
+function applySetup(value: any): SetupState | null {
   const setup = normalizeSetup(value);
-  if (!setup) return;
+  if (!setup) return null;
   setupState.set(setup);
   if (!get(preferenceExplicit)) {
     interfaceMode.set(setup.defaultMode);
   }
+  return setup;
+}
+
+export function setSetupStateFromResponse(value: any): void {
+  applySetup(value);
 }
 
 let inFlight: Promise<void> | null = null;
@@ -73,12 +91,7 @@ export function loadShell(force = false): Promise<void> {
       fetchJson('/api/account/preferences')
     ]);
 
-    if (me && typeof me === 'object') {
-      username.set(typeof me.username === 'string' ? me.username : '');
-      const rawGroups = Array.isArray(me.groups) ? me.groups.join(',') : String(me.groups ?? '');
-      const groups = rawGroups.split(',').map((group: string) => group.trim());
-      isAdmin.set(groups.includes('naslos_admins'));
-    }
+    applyIdentity(me);
 
     const parsedSetup = normalizeSetup(setup);
     setupState.set(parsedSetup);
@@ -93,6 +106,26 @@ export function loadShell(force = false): Promise<void> {
     shellLoaded.set(true);
   })();
   return inFlight;
+}
+
+/**
+ * Re-fetch just the setup state (and the identity when it has not been read
+ * yet). Called on focus/visibility and while setup is incomplete so an admin
+ * redirect and the non-admin progress page both recover without a reload.
+ */
+export async function refreshShellGate(): Promise<void> {
+  const [setup, me] = await Promise.all([
+    fetchJson('/api/setup/state'),
+    get(identityLoaded) ? Promise.resolve(null) : fetchJson('/api/auth/me')
+  ]);
+  if (me) applyIdentity(me);
+  const parsed = normalizeSetup(setup);
+  if (parsed) {
+    setupState.set(parsed);
+    if (!get(preferenceExplicit)) {
+      interfaceMode.set(parsed.defaultMode);
+    }
+  }
 }
 
 /** Persist the caller's own mode preference server-side (keyed by uid). */

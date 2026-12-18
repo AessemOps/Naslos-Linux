@@ -5,7 +5,7 @@
   import PageHeader from '$lib/components/PageHeader.svelte';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
   import { onMount } from 'svelte';
-  import { loadShell, rerunSetup, setupState } from '$lib/stores/shell';
+  import { isAdmin, loadShell, rerunSetup, setupState } from '$lib/stores/shell';
   import { theme } from '$lib/stores/theme';
 
   let rerunning = false;
@@ -100,9 +100,13 @@
         {/if}
       </div>
     </div>
-    <Button variant="secondary" loading={rerunning} disabled={rerunning} on:click={runSetupAgain}>
-      Run setup again
-    </Button>
+    {#if $isAdmin}
+      <Button variant="secondary" loading={rerunning} disabled={rerunning} on:click={runSetupAgain}>
+        Run setup again
+      </Button>
+    {:else}
+      <p class="text-sm text-gray-400">Only an administrator can re-run setup.</p>
+    {/if}
   </section>
 
   <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
