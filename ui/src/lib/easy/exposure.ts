@@ -33,9 +33,26 @@ export const EXPOSURE_CHOICES: readonly ExposureChoice[] = [
   {
     id: 'public',
     label: 'Anyone on the Internet',
-    description: 'Anyone on the Internet can reach this app; Authelia sign-in rules still apply.'
+    description: 'Anyone on the Internet can reach this app.'
   }
 ];
+
+/**
+ * The D9 choices with the Public description conditional on whether the catalog
+ * entry enables Authelia auth. A catalog app with `auth: false` must not be
+ * described as still requiring Authelia sign-in.
+ */
+export function exposureChoices(auth = true): ExposureChoice[] {
+  return EXPOSURE_CHOICES.map((choice) => {
+    if (choice.id !== 'public') return choice;
+    return {
+      ...choice,
+      description: auth
+        ? 'Anyone on the Internet can reach this app; Authelia sign-in rules still apply.'
+        : 'Anyone on the Internet can reach this app. Authelia sign-in is off for this catalog app.'
+    };
+  });
+}
 
 export const PRIVATE_EXPOSURE_HINT = 'Needs Remote access';
 

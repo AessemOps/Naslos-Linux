@@ -1,22 +1,47 @@
-// Easy-mode folders are datasets that have an SMB share (the same rule as the
-// E4 `/api/folders` listing), derived UI-side from the existing datasets and
-// shares APIs so Easy Apps does not depend on the unmerged folders endpoint.
+// Easy-mode folders are datasets with an enabled, browseable SMB share rooted
+// exactly at the dataset mountpoint (the same rule as the E4 `/api/folders`
+// listing), derived UI-side from the existing datasets, shares and dataset
+// registry APIs so Easy Apps does not depend on the unmerged folders endpoint.
 
 export interface EasyFolder {
-  name: string;
+  /** ZFS dataset name (for example `tank/media`). */
+  dataset: string;
+  /** Cleaned dataset mountpoint. */
   mountpoint: string;
+  /** Share name of the lexicographically first matching share. */
   share: string;
+  /** Locked encrypted dataset (`keystatus: unavailable`) or locked share. */
+  locked: boolean;
+  /** Whether a registry record exists for this mountpoint. */
+  registered: boolean;
+  /** Registry record name, which is what `POST /api/apps` accepts in `datasets`. */
+  registryName: string;
+  /** Registry record is shared across apps. */
+  shared: boolean;
+  /** Apps the registry record is already attached to. */
+  attachedTo: string[];
 }
 
 interface DatasetLike {
   name?: unknown;
   mountpoint?: unknown;
+  keystatus?: unknown;
 }
 
 interface ShareLike {
   name?: unknown;
   path?: unknown;
   protocol?: unknown;
+  enabled?: unknown;
+  browseable?: unknown;
+  locked?: unknown;
+}
+
+interface RegistryLike {
+  name?: unknown;
+  hostPath?: unknown;
+  shared?: unknown;
+  attachedTo?: unknown;
 }
 
 /** Clean a Unix path like `filepath.Clean`: collapse slashes and dots. */
@@ -38,59 +63,123 @@ export function cleanFolderPath(value: string): string {
   return joined || '.';
 }
 
+function usableMountpoint(path: string): boolean {
+  return path !== '' && path !== '.' && path !== '/';
+}
+
 /**
- * Datasets that have an SMB share, sorted by dataset name.
+ * Datasets that have an enabled, browseable SMB share rooted exactly at their
+ * mounted path, sorted by dataset name. A share rooted in a subfolder does not
+ * classify its dataset as a folder. When several shares match one dataset the
+ * lexicographically first share names the folder (matching FR-EASY-06).
  *
- * A share belongs to the deepest dataset whose mountpoint contains its path
- * (usually an exact match; a share on a subfolder still marks its dataset as a
- * folder). Non-SMB shares do not count. Either argument may be the raw JSON
- * from `/api/datasets` / `/api/shares`; malformed entries are ignored.
+ * Each folder carries its dataset-registry record (matched by a normalised
+ * `hostPath === mountpoint`) because `POST /api/apps` expects registry names,
+ * not ZFS dataset names. Locked datasets/shares and unregistered folders are
+ * still returned so the picker can show them disabled with a reason. Malformed
+ * entries are ignored.
  */
-export function foldersFromDatasetsAndShares(datasets: unknown, shares: unknown): EasyFolder[] {
+export function foldersFromDatasetsAndShares(
+  datasets: unknown,
+  shares: unknown,
+  registry: unknown
+): EasyFolder[] {
   const datasetList: DatasetLike[] = Array.isArray(datasets) ? datasets : [];
   const shareList: ShareLike[] = Array.isArray(shares) ? shares : [];
-  const folders = new Map<string, EasyFolder>();
+  const registryList: RegistryLike[] = Array.isArray(registry) ? registry : [];
 
+  const sharesByPath = new Map<string, ShareLike[]>();
   for (const share of shareList) {
-    if (!share || share.protocol !== 'smb' || typeof share.path !== 'string') continue;
+    if (
+      !share ||
+      share.protocol !== 'smb' ||
+      share.enabled !== true ||
+      share.browseable !== true ||
+      typeof share.path !== 'string'
+    ) {
+      continue;
+    }
     const sharePath = cleanFolderPath(share.path);
-    if (!sharePath) continue;
-
-    let best: DatasetLike | null = null;
-    let bestLength = -1;
-    for (const dataset of datasetList) {
-      if (
-        !dataset ||
-        typeof dataset.name !== 'string' ||
-        !dataset.name ||
-        typeof dataset.mountpoint !== 'string'
-      ) {
-        continue;
-      }
-      const mountpoint = cleanFolderPath(dataset.mountpoint);
-      if (!mountpoint || mountpoint === '/') continue;
-      if (
-        (sharePath === mountpoint || sharePath.startsWith(`${mountpoint}/`)) &&
-        mountpoint.length > bestLength
-      ) {
-        best = dataset;
-        bestLength = mountpoint.length;
-      }
-    }
-
-    if (best && typeof best.name === 'string' && !folders.has(best.name)) {
-      folders.set(best.name, {
-        name: best.name,
-        mountpoint: cleanFolderPath(String(best.mountpoint ?? '')),
-        share:
-          typeof share.name === 'string' && share.name
-            ? share.name
-            : typeof share.path === 'string'
-              ? share.path
-              : ''
-      });
-    }
+    if (!usableMountpoint(sharePath)) continue;
+    const list = sharesByPath.get(sharePath) ?? [];
+    list.push(share);
+    sharesByPath.set(sharePath, list);
+  }
+  for (const list of sharesByPath.values()) {
+    list.sort((a, b) =>
+      String(typeof a.name === 'string' ? a.name : '').localeCompare(
+        String(typeof b.name === 'string' ? b.name : '')
+      )
+    );
   }
 
-  return [...folders.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const registryByPath = new Map<string, RegistryLike>();
+  const sortedRegistry = registryList
+    .filter(
+      (record) =>
+        record && typeof record.name === 'string' && record.name && typeof record.hostPath === 'string'
+    )
+    .slice()
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  for (const record of sortedRegistry) {
+    const hostPath = cleanFolderPath(record.hostPath as string);
+    if (!usableMountpoint(hostPath) || registryByPath.has(hostPath)) continue;
+    registryByPath.set(hostPath, record);
+  }
+
+  const folders: EasyFolder[] = [];
+  for (const dataset of datasetList) {
+    if (
+      !dataset ||
+      typeof dataset.name !== 'string' ||
+      !dataset.name ||
+      typeof dataset.mountpoint !== 'string'
+    ) {
+      continue;
+    }
+    const mountpoint = cleanFolderPath(dataset.mountpoint);
+    if (!usableMountpoint(mountpoint)) continue;
+    const matches = sharesByPath.get(mountpoint);
+    if (!matches || matches.length === 0) continue;
+    const share = matches[0];
+    const record = registryByPath.get(mountpoint);
+    const locked =
+      String(dataset.keystatus ?? '')
+        .trim()
+        .toLowerCase() === 'unavailable' || share.locked === true;
+    folders.push({
+      dataset: dataset.name,
+      mountpoint,
+      share: typeof share.name === 'string' ? share.name : '',
+      locked,
+      registered: !!record && typeof record.name === 'string' && record.name.length > 0,
+      registryName: record ? String(record.name) : '',
+      shared: record?.shared === true,
+      attachedTo: Array.isArray(record?.attachedTo)
+        ? record.attachedTo.filter((app): app is string => typeof app === 'string')
+        : []
+    });
+  }
+
+  return folders.sort((a, b) => a.dataset.localeCompare(b.dataset));
+}
+
+/**
+ * Why a folder cannot be selected in the Easy install picker; empty when it can.
+ * Mirrors the Advanced wizard's `datasetBlocked` rule: a private registry
+ * dataset can attach to one app only.
+ */
+export function folderBlockReason(folder: EasyFolder, appName: string): string {
+  if (folder.locked) return 'Locked — unlock this dataset first';
+  if (!folder.registered) {
+    return 'Not registered for apps — register it in Advanced → Datasets';
+  }
+  if (
+    !folder.shared &&
+    folder.attachedTo.length > 0 &&
+    !folder.attachedTo.includes(appName)
+  ) {
+    return `Attached to ${folder.attachedTo.join(', ')} — detach it or register it as shared`;
+  }
+  return '';
 }

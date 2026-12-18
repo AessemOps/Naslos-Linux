@@ -100,14 +100,15 @@
         }
       }
 
+      const adminNote = $isAdmin ? '' : ' Alert settings are admin only.';
       if (issues.length > 0) {
         tone = 'warn';
         statusLabel = `${issues.length} item${issues.length === 1 ? '' : 's'} need${issues.length === 1 ? 's' : ''} attention`;
-        detail = `${issues.join('. ')}.${channelLine}${partial}`;
+        detail = `${issues.join('. ')}.${channelLine}${partial}${adminNote}`;
       } else {
         tone = 'ok';
         statusLabel = 'No active alerts';
-        detail = `${$isAdmin ? 'Everything looks normal.' : 'Nothing needs attention right now.'}${channelLine}${partial}`;
+        detail = `${$isAdmin ? 'Everything looks normal.' : 'Nothing needs attention right now.'}${channelLine}${partial}${adminNote}`;
       }
     } catch {
       error = 'Could not check alerts. Try again.';

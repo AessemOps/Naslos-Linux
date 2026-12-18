@@ -54,10 +54,14 @@ function catalogDetail(name: string, displayName: string, extra: Record<string, 
     ...catalogEntry(name, displayName, extra),
     schema: {
       type: 'object',
-      properties: { timezone: { type: 'string', default: 'UTC' } },
+      properties: {
+        timezone: { type: 'string', default: 'UTC' },
+        puid: { type: 'integer', default: 1000 },
+        pgid: { type: 'integer', default: 1000 }
+      },
       required: []
     },
-    defaultValues: { timezone: 'UTC', mediaPath: '/media' },
+    defaultValues: { timezone: 'UTC', mediaPath: '/media', puid: 1000, pgid: 1000 },
     services: [{ name: 'main', port: 8096, scheme: 'http' }],
     exposure: {
       subdomain: name,
@@ -72,17 +76,131 @@ function catalogDetail(name: string, displayName: string, extra: Record<string, 
 }
 
 const datasets = [
-  { name: 'tank/media', mountpoint: '/var/mnt/tank/media', mounted: true },
-  { name: 'tank/private', mountpoint: '/var/mnt/tank/private', mounted: true },
-  { name: 'tank/shared', mountpoint: '/var/mnt/tank/shared', mounted: true },
-  { name: 'tank/nfs-only', mountpoint: '/var/mnt/tank/nfs-only', mounted: true }
+  { name: 'tank/media', mountpoint: '/var/mnt/tank/media', mounted: true, keystatus: 'available' },
+  { name: 'tank/private', mountpoint: '/var/mnt/tank/private', mounted: true, keystatus: 'available' },
+  { name: 'tank/shared', mountpoint: '/var/mnt/tank/shared', mounted: true, keystatus: 'available' },
+  { name: 'tank/nfs-only', mountpoint: '/var/mnt/tank/nfs-only', mounted: true, keystatus: 'available' },
+  {
+    name: 'tank/subfolder-only',
+    mountpoint: '/var/mnt/tank/subfolder-only',
+    mounted: true,
+    keystatus: 'available'
+  },
+  {
+    name: 'tank/unregistered',
+    mountpoint: '/var/mnt/tank/unregistered',
+    mounted: true,
+    keystatus: 'available'
+  },
+  { name: 'tank/disabled', mountpoint: '/var/mnt/tank/disabled', mounted: true, keystatus: 'available' },
+  { name: 'tank/hidden', mountpoint: '/var/mnt/tank/hidden', mounted: true, keystatus: 'available' },
+  {
+    name: 'tank/locked-key',
+    mountpoint: '/var/mnt/tank/locked-key',
+    mounted: false,
+    keystatus: 'unavailable'
+  },
+  {
+    name: 'tank/locked-share',
+    mountpoint: '/var/mnt/tank/locked-share',
+    mounted: true,
+    keystatus: 'available'
+  },
+  { name: 'tank/occupied', mountpoint: '/var/mnt/tank/occupied', mounted: true, keystatus: 'available' }
 ];
 
 const shares = [
-  { name: 'media', path: '/var/mnt/tank/media', protocol: 'smb', enabled: true },
-  { name: 'shared-docs', path: '/var/mnt/tank/shared//', protocol: 'smb', enabled: true },
-  { name: 'nfs-share', path: '/var/mnt/tank/nfs-only', protocol: 'nfs', enabled: true },
-  { name: 'media-kids', path: '/var/mnt/tank/media/kids', protocol: 'smb', enabled: true }
+  {
+    name: 'media',
+    path: '/var/mnt/tank/media',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: 'shared-docs',
+    path: '/var/mnt/tank/shared//',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: 'nfs-share',
+    path: '/var/mnt/tank/nfs-only',
+    protocol: 'nfs',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: 'media-kids',
+    path: '/var/mnt/tank/media/kids',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: 'subfolder-share',
+    path: '/var/mnt/tank/subfolder-only/kids',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: 'unregistered-share',
+    path: '/var/mnt/tank/unregistered',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: 'disabled-share',
+    path: '/var/mnt/tank/disabled',
+    protocol: 'smb',
+    enabled: false,
+    browseable: true
+  },
+  {
+    name: 'hidden-share',
+    path: '/var/mnt/tank/hidden',
+    protocol: 'smb',
+    enabled: true,
+    browseable: false
+  },
+  {
+    name: 'locked-key-share',
+    path: '/var/mnt/tank/locked-key',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: 'locked-share-share',
+    path: '/var/mnt/tank/locked-share',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true,
+    locked: true
+  },
+  {
+    name: 'occupied-share',
+    path: '/var/mnt/tank/occupied',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  }
+];
+
+const registry = [
+  { name: 'media', hostPath: '/var/mnt/tank/media', shared: false, attachedTo: [] },
+  { name: 'household-shared', hostPath: '/var/mnt/tank/shared/', shared: true, attachedTo: [] },
+  { name: 'locked-key-app', hostPath: '/var/mnt/tank/locked-key', shared: false, attachedTo: [] },
+  {
+    name: 'locked-share-app',
+    hostPath: '/var/mnt/tank/locked-share',
+    shared: false,
+    attachedTo: []
+  },
+  { name: 'occupied-app', hostPath: '/var/mnt/tank/occupied', shared: false, attachedTo: ['sonarr'] }
 ];
 
 const domains = {
@@ -99,6 +217,7 @@ interface AppMockOptions {
   details?: Record<string, any>;
   datasets?: any[];
   shares?: any[];
+  registry?: any[];
   domains?: any;
   failures?: Record<string, number>;
   installResponse?: { status: number; body: any };
@@ -162,6 +281,7 @@ async function mockEasyApps(page: Page, options: AppMockOptions = {}) {
     }
     if (path === '/api/datasets') return json(options.datasets ?? datasets);
     if (path === '/api/shares') return json(options.shares ?? shares);
+    if (path === '/api/datasets/registry') return json(options.registry ?? registry);
     if (path === '/api/domains') return json(options.domains ?? domains);
     if (path === '/api/apps' && request.method() === 'POST') {
       const body =
@@ -277,23 +397,60 @@ test('Easy Apps shows loading, error and empty catalog states', async ({ page })
   ).toBeVisible();
 });
 
-test('the folder picker lists only datasets that have an SMB share', async ({ page }) => {
+test('the folder picker lists enabled browseable SMB folders and uses registry names', async ({
+  page
+}) => {
   await mockEasyApps(page);
   await page.goto('/apps');
   await openInstall(page, 'Jellyfin');
   await waitForDialogReady(page);
 
   const scoped = dialog(page);
-  await expect(scoped.getByRole('checkbox', { name: /tank\/media/ })).toBeVisible();
-  await expect(scoped.getByRole('checkbox', { name: /tank\/shared/ })).toBeVisible();
+  const media = scoped.getByRole('checkbox', { name: /tank\/media/ });
+  const shared = scoped.getByRole('checkbox', { name: /tank\/shared/ });
+  await expect(media).toBeEnabled();
+  await expect(media).toHaveValue('media');
+  await expect(shared).toBeEnabled();
+  await expect(shared).toHaveValue('household-shared');
+
+  // Unregistered folders are shown disabled with the registration hint.
+  const unregistered = scoped.getByRole('checkbox', { name: /tank\/unregistered/ });
+  await expect(unregistered).toBeDisabled();
+  await expect(
+    scoped.getByText('Not registered for apps — register it in Advanced → Datasets')
+  ).toBeVisible();
+  await expect(scoped.getByRole('link', { name: 'Advanced → Datasets' })).toHaveAttribute(
+    'href',
+    '/datasets'
+  );
+
+  // Locked encrypted datasets (keystatus unavailable) and locked shares are
+  // both disabled with the unlock hint.
+  await expect(scoped.getByRole('checkbox', { name: /tank\/locked-key/ })).toBeDisabled();
+  await expect(scoped.getByRole('checkbox', { name: /tank\/locked-share/ })).toBeDisabled();
+  await expect(scoped.getByText('Locked — unlock this dataset first')).toHaveCount(2);
+
+  // A private registry dataset attached to another app cannot be selected.
+  const occupied = scoped.getByRole('checkbox', { name: /tank\/occupied/ });
+  await expect(occupied).toBeDisabled();
+  await expect(scoped.getByText(/Attached to sonarr/)).toBeVisible();
+
+  // Not folders: no share, non-SMB share, subfolder-only share, disabled share,
+  // and a non-browseable share.
   await expect(scoped.getByRole('checkbox', { name: /tank\/private/ })).toHaveCount(0);
   await expect(scoped.getByRole('checkbox', { name: /tank\/nfs-only/ })).toHaveCount(0);
+  await expect(scoped.getByRole('checkbox', { name: /tank\/subfolder-only/ })).toHaveCount(0);
+  await expect(scoped.getByRole('checkbox', { name: /tank\/disabled/ })).toHaveCount(0);
+  await expect(scoped.getByRole('checkbox', { name: /tank\/hidden/ })).toHaveCount(0);
 });
 
 test('the folder picker shows loading, error with Retry, and empty states', async ({ page }) => {
   const gate = deferred();
   await mockEasyApps(page, {
-    hold: { paths: ['/api/datasets', '/api/shares'], promise: gate.promise }
+    hold: {
+      paths: ['/api/datasets', '/api/shares', '/api/datasets/registry'],
+      promise: gate.promise
+    }
   });
   await page.goto('/apps');
   await openInstall(page, 'Jellyfin');
@@ -307,6 +464,17 @@ test('the folder picker shows loading, error with Retry, and empty states', asyn
   await openInstall(page, 'Jellyfin');
   await expect(dialog(page).getByText('Could not load your folders. Try again.')).toBeVisible();
   delete failing.failures['/api/datasets'];
+  await dialog(page).getByRole('button', { name: 'Retry folders' }).click();
+  await expect(dialog(page).getByRole('checkbox', { name: /tank\/media/ })).toBeVisible();
+
+  await page.unrouteAll();
+  const registryFailure = await mockEasyApps(page, {
+    failures: { '/api/datasets/registry': 503 }
+  });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await expect(dialog(page).getByText('Could not load your folders. Try again.')).toBeVisible();
+  delete registryFailure.failures['/api/datasets/registry'];
   await dialog(page).getByRole('button', { name: 'Retry folders' }).click();
   await expect(dialog(page).getByRole('checkbox', { name: /tank\/media/ })).toBeVisible();
 
@@ -343,6 +511,9 @@ test('Easy Apps exposure defaults to Only at home and maps Local/Public onto loc
     'aria-describedby',
     'easy-exposure-private-hint'
   );
+  await expect(scoped.locator('#easy-exposure-public-hint')).toContainText(
+    'Authelia sign-in rules still apply'
+  );
   await expect(publicChoice).toBeEnabled();
 
   await scoped.getByRole('checkbox', { name: /tank\/media/ }).check();
@@ -351,11 +522,16 @@ test('Easy Apps exposure defaults to Only at home and maps Local/Public onto loc
   await expect.poll(() => mock.installPosts.length).toBe(1);
   const localBody = mock.installPosts[0];
   expect(localBody.name).toBe('jellyfin');
-  expect(localBody.values).toEqual({ timezone: 'UTC', mediaPath: '/media' });
+  expect(localBody.values).toEqual({
+    timezone: 'UTC',
+    mediaPath: '/media',
+    puid: 10001,
+    pgid: 10000
+  });
   expect(localBody.baseDomain).toBe('example.test');
   expect(localBody.confirmed).toBe(true);
   expect(localBody.privilegedConfirmed).toBe(false);
-  expect(localBody.datasets).toEqual(['tank/media']);
+  expect(localBody.datasets).toEqual(['media']);
   expect(localBody.env).toEqual([]);
   expect(localBody.exposure).toMatchObject({
     subdomain: 'jellyfin',
@@ -386,7 +562,41 @@ test('Easy Apps exposure defaults to Only at home and maps Local/Public onto loc
   expect('level' in publicBody.exposure).toBe(false);
 });
 
-test('the Private exposure level enables when the API reports support (N4 seam)', async ({
+test('Easy Apps applies the dataset-owner PUID/PGID only when a folder is selected', async ({
+  page
+}) => {
+  const mock = await mockEasyApps(page);
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await waitForDialogReady(page);
+  await dialog(page).getByRole('button', { name: 'Install Jellyfin' }).click();
+  await expect.poll(() => mock.installPosts.length).toBe(1);
+  expect(mock.installPosts[0].datasets).toEqual([]);
+  expect(mock.installPosts[0].values).toEqual({
+    timezone: 'UTC',
+    mediaPath: '/media',
+    puid: 1000,
+    pgid: 1000
+  });
+
+  await page.unrouteAll();
+  const withFolder = await mockEasyApps(page);
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await waitForDialogReady(page);
+  await dialog(page).getByRole('checkbox', { name: /tank\/media/ }).check();
+  await dialog(page).getByRole('button', { name: 'Install Jellyfin' }).click();
+  await expect.poll(() => withFolder.installPosts.length).toBe(1);
+  expect(withFolder.installPosts[0].datasets).toEqual(['media']);
+  expect(withFolder.installPosts[0].values).toEqual({
+    timezone: 'UTC',
+    mediaPath: '/media',
+    puid: 10001,
+    pgid: 10000
+  });
+});
+
+test('the Private exposure level enables when the API reports support (levels seam)', async ({
   page
 }) => {
   const mock = await mockEasyApps(page, {
@@ -416,6 +626,103 @@ test('the Private exposure level enables when the API reports support (N4 seam)'
   await expect.poll(() => mock.installPosts.length).toBe(1);
   expect(mock.installPosts[0].exposure.localOnly).toBe(false);
   expect(mock.installPosts[0].exposure.level).toBe('private');
+});
+
+test('the Private exposure level enables from an exposure.level:private payload', async ({
+  page
+}) => {
+  const mock = await mockEasyApps(page, {
+    details: {
+      jellyfin: catalogDetail('jellyfin', 'Jellyfin', {
+        exposure: {
+          subdomain: 'jellyfin',
+          tls: true,
+          auth: true,
+          localOnly: false,
+          internet: true,
+          level: 'private'
+        }
+      })
+    }
+  });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await waitForDialogReady(page);
+  const scoped = dialog(page);
+  const privateChoice = scoped.getByRole('radio', { name: 'Home + my devices' });
+  await expect(privateChoice).toBeEnabled();
+  await expect(privateChoice).toBeChecked();
+  await expect(scoped.getByText('Needs Remote access')).toHaveCount(0);
+
+  await scoped.getByRole('button', { name: 'Install Jellyfin' }).click();
+  await expect.poll(() => mock.installPosts.length).toBe(1);
+  expect(mock.installPosts[0].exposure).toMatchObject({ localOnly: false, level: 'private' });
+});
+
+test('Public exposure warns and requires confirmation when the catalog entry has auth off', async ({
+  page
+}) => {
+  const mock = await mockEasyApps(page, {
+    details: {
+      jellyfin: catalogDetail('jellyfin', 'Jellyfin', {
+        exposure: {
+          subdomain: 'jellyfin',
+          tls: true,
+          auth: false,
+          localOnly: false,
+          internet: true
+        }
+      })
+    }
+  });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await waitForDialogReady(page);
+  const scoped = dialog(page);
+
+  await expect(scoped.getByRole('radio', { name: 'Only at home' })).toBeChecked();
+  const publicHint = scoped.locator('#easy-exposure-public-hint');
+  await expect(publicHint).toContainText('Authelia sign-in is off for this catalog app');
+  await expect(publicHint).not.toContainText('sign-in rules still apply');
+
+  await scoped.getByRole('radio', { name: 'Anyone on the Internet' }).check();
+  await expect(
+    scoped.getByText('This app will be exposed to the Internet without full protection')
+  ).toBeVisible();
+  await expect(scoped.getByText('Without Naslos login (auth is off).')).toBeVisible();
+
+  const install = scoped.getByRole('button', { name: 'Install Jellyfin' });
+  await expect(install).toBeDisabled();
+  await scoped
+    .getByRole('checkbox', { name: /I understand this app is reachable on the Internet without/ })
+    .check();
+  await expect(install).toBeEnabled();
+  await install.click();
+
+  await expect.poll(() => mock.installPosts.length).toBe(1);
+  const body = mock.installPosts[0];
+  expect(body.exposure).toMatchObject({
+    subdomain: 'jellyfin',
+    tls: true,
+    auth: false,
+    localOnly: false,
+    internet: true
+  });
+  expect('level' in body.exposure).toBe(false);
+});
+
+test('the dialog shows a domains error with Retry and gates install until it recovers', async ({
+  page
+}) => {
+  const mock = await mockEasyApps(page, { failures: { '/api/domains': 500 } });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await expect(dialog(page).getByText('Domains are unavailable. Try again.')).toBeVisible();
+  await expect(dialog(page).getByRole('button', { name: 'Install Jellyfin' })).toBeDisabled();
+  delete mock.failures['/api/domains'];
+  await dialog(page).getByRole('button', { name: 'Retry domains' }).click();
+  await expect(dialog(page).getByText('Domains are unavailable. Try again.')).toHaveCount(0);
+  await expect(dialog(page).getByRole('button', { name: 'Install Jellyfin' })).toBeEnabled();
 });
 
 test('Easy Apps shows app and install error states and recovers', async ({ page }) => {
@@ -510,4 +817,3 @@ for (const theme of ['dark', 'light'] as const) {
     expect(dialogSummary, `axe violations in Easy install dialog (${theme} theme)`).toBe('');
   });
 }
-

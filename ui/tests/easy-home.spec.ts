@@ -453,8 +453,22 @@ test('the latest backup picks the most recent backup job across sources', async 
   await expect(card(page, 'backup').getByText(/Replication: tank\/media/)).toBeVisible();
 });
 
-test('a non-admin Easy Home degrades admin-only cards without errors', async ({ page }) => {
-  await mockHome(page, { groups: 'naslos_users' });
+test('a non-admin Easy Home degrades admin-only cards without requesting admin endpoints', async ({
+  page
+}) => {
+  const adminPaths = [
+    '/api/buddy/jobs',
+    '/api/cloud/jobs',
+    '/api/replication/jobs',
+    '/api/system/updates',
+    '/api/notifications',
+    '/api/notifications/webhook',
+    '/api/notifications/smtp',
+    '/api/notifications/syslog',
+    '/api/apps/updates'
+  ];
+  const failures = Object.fromEntries(adminPaths.map((path) => [path, 403]));
+  const mock = await mockHome(page, { groups: 'naslos_users', failures });
   await page.goto('/');
 
   await expect(page.getByRole('heading', { name: 'Home', exact: true })).toBeVisible();
@@ -464,7 +478,9 @@ test('a non-admin Easy Home degrades admin-only cards without errors', async ({ 
   await expect(card(page, 'remote-access').getByText('Not set up', { exact: true })).toBeVisible();
   await expect(card(page, 'alerts').getByText('No active alerts')).toBeVisible();
   await expect(card(page, 'alerts').getByText(/Nothing needs attention right now/)).toBeVisible();
+  await expect(card(page, 'alerts').getByText(/Alert settings are admin only/)).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(mock.requests.filter((path) => adminPaths.includes(path))).toEqual([]);
 });
 
 test('Advanced mode keeps the dashboard and its navigation', async ({ page }) => {

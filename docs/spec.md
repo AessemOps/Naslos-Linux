@@ -3962,26 +3962,40 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   Until packages N2/N5 land, the Remote access card MUST show "Not set up"
   with the Remote access link and MUST NOT invent a NetBird API. Every card
   MUST handle loading, error (with Retry) and empty states independently
-  without breaking the page; an admin-only source (backup jobs, updates,
-  notification channels) MUST degrade to an admin-only status for a baseline
-  user rather than an error. Easy Home MUST be axe-clean in both themes.
+  without breaking the page. For a baseline user, the backup jobs and updates
+  MUST show an "Admin only" status rather than an error, the Alerts card MUST
+  note that alert settings are admin only while still reporting
+  baseline-readable health issues, and the page MUST NOT request those
+  admin-only endpoints. Easy Home MUST be axe-clean in both themes.
   *(tests: `ui/tests/easy-home.spec.ts`)*
 - **FR-EASY-21** — In Easy mode `/apps` MUST render a curated catalog grid
   from `GET /api/catalog` (a curated household app order first, other catalog
   entries alphabetically) with a one-step install dialog using
   `GET /api/catalog/{name}` and `POST /api/apps`; Advanced mode MUST keep the
   existing Installed/Catalog/Sources page unchanged. Installs MUST apply the
-  catalog's recommended `defaultValues` (plus `baseDomain`, `env: []`,
-  `confirmed: true`), MUST require the explicit privileged confirmation for a
-  catalog entry marked `privileged: true`, and MUST surface an install failure
-  inline without closing the dialog. The dataset picker MUST become a folder
-  picker that lists datasets having an SMB share, derived UI-side from
-  `GET /api/datasets` and `GET /api/shares` by matching each share path to the
-  deepest dataset mountpoint containing it (the E4 "datasets with a share are
-  folders" rule; non-SMB shares do not count), without depending on the
-  unmerged `/api/folders` endpoint; multi-selection is sent as `datasets` and
-  an empty state links to `/shares`. The catalog, app detail, folders and
-  domains MUST each handle loading, error (with Retry) and empty states.
+  manifest's `defaultValues` (plus `baseDomain`, `env: []`, `confirmed: true`)
+  and, when at least one folder is selected and the app's schema exposes
+  `puid`/`pgid` fields still equal to their schema defaults, MUST apply the
+  dataset-owner override (`puid: 10001`, `pgid: 10000`) like the Advanced
+  wizard; they MUST require the explicit privileged confirmation for a catalog
+  entry marked `privileged: true`, and MUST surface an install failure inline
+  without closing the dialog. The dataset picker MUST become a folder picker
+  that lists datasets having an enabled, browseable SMB share whose cleaned
+  path equals the dataset's cleaned mountpoint (the E4 FR-EASY-06 rule; a
+  share rooted in a subfolder does not classify its dataset as a folder, and
+  the lexicographically first share names a dataset with several matches),
+  derived UI-side from `GET /api/datasets`, `GET /api/shares` and
+  `GET /api/datasets/registry` without depending on the unmerged
+  `/api/folders` endpoint. Each folder MUST map to its registry record by
+  normalised `hostPath === mountpoint` and multi-selection MUST be sent as the
+  registry record `name`s in `datasets` (never bare ZFS dataset names).
+  Folders without a registry record MUST be shown disabled with "Not
+  registered for apps — register it in Advanced → Datasets"; datasets whose
+  `keystatus` is `unavailable` and shares marked `locked` MUST be shown
+  disabled with "Locked — unlock this dataset first"; a private registry
+  dataset attached to another app MUST be disabled; and an empty state MUST
+  link to `/shares`. The catalog, app detail, folders and domains MUST each
+  handle loading, error (with Retry) and empty states.
   *(tests: `ui/tests/easy-apps.spec.ts`)*
 - **FR-EASY-22** — Easy Apps MUST present app exposure in plain words per D9:
   "Only at home" (Local), "Home + my devices" (Private) and "Anyone on the
@@ -3990,7 +4004,12 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   Public to `exposure.localOnly: false` (with the catalog's TLS/auth/subdomain
   and egress defaults; no new `level` field sent; an app with neither TLS nor
   auth stays local-only as a fail-safe); Easy mode MUST default to Local
-  until Remote access is connected. Private (`exposure.level: "private"`,
+  until Remote access is connected. The Public description MUST be conditional
+  on the catalog's `auth` (never promising Authelia sign-in when `auth` is
+  false), and choosing Public for a catalog entry with `auth: false` or
+  `tls: false` MUST show the unsafe-exposure warning and require an explicit
+  confirmation checkbox before Install is enabled. Private
+  (`exposure.level: "private"`,
   package N4) MUST be shown disabled with the visible hint "Needs Remote
   access" until the API reports support (`exposure.level` or a `levels`
   capability list on the exposure payload); once reported, enabling it MUST
@@ -4238,8 +4257,8 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `account.spec.ts` — self-service account | FR-IDN-21 (identity, password form, the 2FA portal link, and a client-side mismatch that never calls the API; FR-IDN-19/20 need a live LDAP drill) |
 | `setup.spec.ts` — first-run setup and Easy/Advanced shell | FR-EASY-03/04 (admins redirect to `/setup` only while incomplete, non-admins see setup-in-progress, failed identity is not non-admin, focus refresh recovers both sides, Skip setup completes and releases the redirect, Settings re-runs the wizard only for admins, Easy/Advanced nav and the server-side preference toggle; all shell APIs mocked so the spec is deterministic on a `completed=true` node) |
 | `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
-| `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, backup source composition with `503` treated as not configured, non-admin degradation, Advanced dashboard unchanged, axe-clean in both themes) |
-| `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, SMB-share folder rule without `/api/folders`, Local/Public mapping onto `localOnly`, disabled Private with "Needs Remote access" and the N4 capability seam, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
+| `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, backup source composition with `503` treated as not configured, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
+| `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder/domain loading/error/empty states, enabled/browseable exact-mountpoint SMB folder rule including subfolder exclusion, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
 
 Share serving, the account mirror and group access involve the node, so they
 are additionally verified against the live VM (not by Playwright):
