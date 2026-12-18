@@ -144,7 +144,7 @@ explicit `--set api.image.digest=` (empty). `openldap.image` is a full image
 reference, so pin it there directly (`repo@sha256:…`).
 
 R-035: the build inputs are pinned too. Every Dockerfile base image is
-`tag@sha256:…` (Debian bookworm/trixie slim, Alpine 3.24, the Rust and Node
+`tag@sha256:…` (Debian bookworm/trixie slim, Alpine 3.25, the Rust and Node
 images, nginx-unprivileged), `bootstrap/local-path/local-path-storage.yaml`
 pins both the provisioner and its busybox helper, and every GitHub Action is
 referenced by commit SHA. `scripts/check-release-version.sh` walks

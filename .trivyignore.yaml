@@ -1,0 +1,43 @@
+# Trivy exceptions, each with a rationale, an expiry and a `paths:` scope.
+# Never add an unscoped entry: it would also mask the same CVE in other images
+# (OS packages included). Re-run a raw `trivy image` on fresh --no-cache builds
+# before keeping any entry.
+#
+# The vendored kubectl v1.37.4, helm v4.3.3 and talosctl v1.14.7 client
+# binaries were built before Go 1.26.12/1.27.5 and golang.org/x/net 0.64.0
+# shipped. Checked against the newest releases on 2026-12-18: kubectl v1.37.4
+# is go1.26.11, helm v4.3.3 is go1.27.4, and talosctl v1.14.7 is go1.26.11.
+# They are CLI clients talking to operator-configured endpoints with pinned CA
+# material, not network listeners. The paths keep these ignores scoped to
+# those three binaries.
+# Remove the kubectl/helm entries when newer releases ship Go >= 1.26.12
+# (or >= 1.27.5) and x/net >= 0.64.0; remove the talosctl entry when
+# TALOS_VERSION moves to v1.14.8+ and talosctl is rebuilt with those fixes.
+vulnerabilities:
+  # Go stdlib/x-net advisories in the vendored CLI binaries (CVE-2026-97044 and
+  # CVE-2026-97047 are flagged in both x/net and stdlib).
+  - id: CVE-2026-97044
+    paths: ["usr/local/bin/kubectl", "usr/local/bin/helm", "usr/local/bin/talosctl"]
+    statement: Go x/net and stdlib advisory fixed in Go 1.26.12/1.27.5 and x/net 0.64.0
+    expired_at: 2027-01-31
+  - id: CVE-2026-97047
+    paths: ["usr/local/bin/kubectl", "usr/local/bin/helm", "usr/local/bin/talosctl"]
+    statement: Go x/net and stdlib advisory fixed in Go 1.26.12/1.27.5 and x/net 0.64.0
+    expired_at: 2027-01-31
+  - id: CVE-2026-97048
+    paths: ["usr/local/bin/kubectl", "usr/local/bin/helm", "usr/local/bin/talosctl"]
+    statement: Go stdlib advisory fixed in Go 1.26.12/1.27.5
+    expired_at: 2027-01-31
+  - id: CVE-2026-97049
+    paths: ["usr/local/bin/kubectl", "usr/local/bin/helm", "usr/local/bin/talosctl"]
+    statement: Go stdlib advisory fixed in Go 1.26.12/1.27.5
+    expired_at: 2027-01-31
+  - id: CVE-2026-97050
+    paths: ["usr/local/bin/helm"]
+    statement: Go 1.27 stdlib advisory fixed in Go 1.27.5 (helm v4.3.3 is built with go1.27.4)
+    expired_at: 2027-01-31
+  - id: CVE-2026-97053
+    paths: ["usr/local/bin/kubectl", "usr/local/bin/helm", "usr/local/bin/talosctl"]
+    statement: Go stdlib advisory fixed in Go 1.26.12/1.27.5
+    expired_at: 2027-01-31
+

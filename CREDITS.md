@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-12-10.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2026-12-18.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -36,13 +36,16 @@ It also lists the GitHub Actions used by the CI/release workflows.
 | `siderolabs/zfs` system extension | `bootstrap/schematic/naslos.yaml` | MPL-2.0 | https://github.com/siderolabs/extensions |
 | smartmontools (`smartctl`) | 7.5, static build, tarball sha256 `690b83ca331378da9ea0d9d61008c4b22dde391387b9bbad7f29387f2595f76e` | GPL-2.0-or-later | https://www.smartmontools.org/ |
 | Network UPS Tools (NUT) | protocol reference only (no code redistributed) | GPL-2.0-or-later | https://networkupstools.org/ |
+| Helm CLI (bundled in the API image) | v4.3.3 | Apache-2.0 | https://github.com/helm/helm |
+| kubectl (bundled in the API image) | v1.37.4 | Apache-2.0 | https://github.com/kubernetes/kubernetes |
+| talosctl (bundled in the API image) | v1.14.7 | MPL-2.0 | https://github.com/siderolabs/talos |
 
 ## Base & build container images
 
 | Component | Pin | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
 | Debian (slim base) | `debian:trixie-slim`, `debian:bookworm-slim` (the vmd runtime) | Debian DFSG (mixed per package) | https://www.debian.org/ |
-| Alpine Linux | `alpine:3.24` | Alpine (musl MIT, BusyBox GPL-2.0-only, apk-tools GPL-2.0-only) | https://alpinelinux.org/ |
+| Alpine Linux | `alpine:3.25` | Alpine (musl MIT, BusyBox GPL-2.0-only, apk-tools GPL-2.0-only) | https://alpinelinux.org/ |
 | distroless static | `gcr.io/distroless/static-debian12:nonroot` | Apache-2.0 | https://github.com/GoogleContainerTools/distroless |
 | nginx unprivileged | `nginxinc/nginx-unprivileged:1.31.7-alpine-slim` | BSD-2-Clause | https://github.com/nginxinc/docker-nginx-unprivileged |
 | Rust toolchain | `rust:1.100-alpine`, `rust:1.100-slim-bookworm` (the vmd builder) | MIT OR Apache-2.0 | https://www.rust-lang.org/ |
