@@ -18,7 +18,7 @@
 # This is intentionally a powerful container: it is gated by the UI's auth
 # (Authelia forwardAuth) and documented as such in docs/terminal.md.
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 LABEL maintainer="Naslos <team@naslos.dev>"
 LABEL description="Administrative shell for the Naslos web terminal"
@@ -26,9 +26,10 @@ LABEL description="Administrative shell for the Naslos web terminal"
 # `procps` and `tini` are deliberately absent: nothing in the image uses them
 # (the pod is kept alive by CMD and exec sessions attach to it), and Alpine's
 # busybox provides the basic process tools the shell needs.
-# The pinned alpine:3.24 digest predates security rebuilds of its base packages
-# (busybox, openssl, musl). Upgrade them in the image so the Trivy gate on the
-# published image does not fail on fixes that already shipped in the 3.24 repo.
+# The pinned alpine:3.25 digest is 3.25.1 (2026-12-16); a newer base digest
+# invalidates the cached upgrade layer, and `apk upgrade` pulls security rebuilds
+# of its base packages (busybox, openssl, musl) from the 3.25 repo so a Trivy
+# gate on the published image does not fail on fixes that already shipped.
 RUN apk upgrade --no-cache \
     && apk add --no-cache \
         bash \
