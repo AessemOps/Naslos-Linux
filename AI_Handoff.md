@@ -274,6 +274,30 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-openldap-ca`) and the install resumed. **Owed:** a patch release
   carrying the fix plus a lockstep `naslos-vX.Y.Z` installer, then a clean
   re-install of the scratch VM from that pack (the fresh-install exit drill).
+- **Merged on `master` since 0.7.89, not yet released or deployed
+  (2026-12-18):** everything below is on `master` only; the node still runs
+  0.7.89 and the soak continues.
+  - #391 — api/terminal images on alpine 3.25.1, kubectl v1.37.4, helm
+    v4.3.3; `.trivyignore.yaml` keeps only path-scoped Go-toolchain ignores
+    for the three vendored CLIs (expire 2027-01-31; drop the talosctl ones
+    with the Talos v1.14.8 bump). Merged at 13:38Z while the re-run Kilo Code
+    Review was in flight; Kilo then passed the merged head `1c29172` (no
+    issues).
+  - #387 — the fresh-install fix above.
+  - #388 — Easy mode core (E1, FR-EASY-01…04): `setup` section in node
+    settings (fail-safe seed: an unreadable pool root or unreachable agent
+    keeps the node completed/Advanced), `GET|PUT /api/account/preferences`,
+    `GET /api/setup/state`, `PUT /api/setup/steps/{step}`,
+    `POST /api/setup/complete`, `POST /api/setup/rerun`, the Easy shell and
+    the `/setup` placeholder.
+  - #390 — NetBird spike (N0): `docs/netbird.md` with findings, N1–N5
+    implications and a scratch-VM drill plan. Items 4 (hostPort 443 over
+    `wt0`) and 5 (Talos API/dashboard over NetBird) are **unverified until
+    that drill runs**. Item 3 is refuted: the web upgrader will not move a
+    node to a new schematic at the same Talos version, so N1 pairs the
+    NetBird schematic (`e9b08940…0c21`) with a Talos v1.14.8 bump.
+- **Open E/N PRs:** #389 (E2 storage planner + consent-bound apply), #393
+  (E4 Folders), #392 (E5 Easy Home/Apps).
 - **OpenLDAP `command` override:** the StatefulSet still carries the old
   temporary `ulimit -Sn 8192` command override (the permanent cap is in the
   0.7.65 image). Helm's three-way merge keeps the live-only field; it is
