@@ -27,7 +27,7 @@ COPY rust/vmd/src vmd/src
 RUN touch agent/src/lib.rs agent/src/main.rs api/src/lib.rs api/src/main.rs vmd/src/lib.rs vmd/src/main.rs \
     && cargo build --release --locked --package naslos-api
 
-FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 # Pinned to the versions the repo runs against (node Talos v1.14.7, K8s v1.37,
 # Helm v4.3). `git` powers the chart-repository cache; `openssh-client` is for
@@ -41,10 +41,9 @@ ARG KUBECTL_SHA256=6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961
 ARG HELM_SHA256=86584a54def73570558f66f5111cc53dfed56689637ae32c1201205d494f54fb
 ARG TALOSCTL_SHA256=823deb86e20d79f08d000b266e63e4bffc772ee80364ce405bad5659bcacfb18
 
-# The pinned alpine:3.25 digest can lag security rebuilds of its base packages
-# (busybox, openssl, musl), and the CI layer cache can keep an older upgrade
-# layer. Refresh the base digest with the upgrade so a Trivy gate on the
-# published image does not fail on fixes that already shipped in the 3.25 repo.
+# The pinned alpine:3.24 digest predates security rebuilds of its base packages
+# (busybox, openssl, musl). Upgrade them in the image so a Trivy gate on the
+# published image does not fail on fixes that already shipped in the 3.24 repo.
 RUN apk upgrade --no-cache \
     && apk add --no-cache ca-certificates git openssh-client \
     && wget -q -O /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
