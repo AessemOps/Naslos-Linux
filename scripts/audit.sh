@@ -12,6 +12,9 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 # Shared strict YAML loader for rendered charts (scripts/audit_yaml.py).
 NASLOS_AUDIT_SCRIPTS="$root/scripts"
 export NASLOS_AUDIT_SCRIPTS
+# Importing the helper must not leave scripts/__pycache__/ in the tree.
+PYTHONDONTWRITEBYTECODE=1
+export PYTHONDONTWRITEBYTECODE
 fails=0
 
 run() {
@@ -1489,6 +1492,7 @@ if have helm; then
   # silently generates stock Talos + flannel (the patch file is what ships).
   run "talos patch ships cilium (AUDIT-M4)" check_talos_patch
   run "grafana stays removed (AUDIT-H4/PF-M3)" check_no_grafana
+  run "strict chart-render YAML loader self-test" python3 "$root/scripts/audit_yaml.py"
   run "security hardening renders (auth/KEK)" check_security_rendering
   run "api deployment renders with every optional feature off" check_all_off_volumes
   run "build integrity (checksums, host keys, lockfile)" check_build_integrity
