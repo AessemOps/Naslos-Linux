@@ -672,15 +672,22 @@ remove key-bearing temporary files immediately.
 **Run in a disposable child shell or script.** Do not paste these blocks into
 your main terminal shell: failed checks use `exit 1`, and the blocks set
 `umask`/`set -u`; either would affect or close the parent shell. Start a child
-shell with `bash -u` and paste the blocks there, or save the linear scratch-VM
-blocks — sections 0–3 and the non-interactive checks in sections 5–6 (keep the
-terminal A/B blocks, the `-it` debug blocks, and the blocks run on
-`<netbird-peer>` separate) — as `/tmp/nb-drill.sh` and run
-`bash -u /tmp/nb-drill.sh`. Keep the script outside `/tmp/nb-drills`, which is
-scanned for the literal placeholder. `exit 1` then ends only the drill, and the
-shared variables (`TC`, `K`, `DOMAIN`, `NB_SETUP_KEY`, `NB_IP`, `WT0_PREFIX`)
-persist across blocks inside that child shell/script. All failure guards below
-use `exit 1` for this reason.
+shell with `bash -u` and paste the blocks there, or save the concatenated
+**linear scratch-VM blocks** — every code fence whose first line is
+`# Script: yes` — as `/tmp/nb-drill.sh` and run `bash -u /tmp/nb-drill.sh`.
+The included fences are the linear setup, upgrade, apply, status and
+persistence checks in sections 0–3 plus the node-side linear checks in
+sections 5–6 (the ingress-firewall probe and the disconnect check). Every
+fence whose first line is `# Script: no` is skipped in script mode: the
+conditional `v1.14.8` deviation branch, the conditional certSAN follow-up and
+restore blocks, the optional/negative tests (including the OS-level
+stop-kubelet test), the fresh-key block that needs a manually created key, the
+interactive terminal A/B and `-it` debug blocks, and every block or status line
+run on `<netbird-peer>`. Keep `/tmp/nb-drill.sh` outside `/tmp/nb-drills`,
+which is scanned for the literal placeholder. `exit 1` then ends only the
+drill, and the shared variables (`TC`, `K`, `DOMAIN`, `NB_SETUP_KEY`, `NB_IP`,
+`WT0_PREFIX`) persist across included blocks inside that child shell/script.
+All failure guards below use `exit 1` for this reason.
 
 **Secret hygiene rules for this plan:**
 
@@ -705,6 +712,7 @@ is missing).
 ### 0. Variables, preflight and domain
 
 ```bash
+# Script: yes — linear scratch-VM setup and preflight
 set -u
 umask 077
 mkdir -p /tmp/nb-drills
@@ -743,6 +751,7 @@ The `0.7.89` scratch install has the old schematic. Install the new schematic on
 this scratch VM only:
 
 ```bash
+# Script: yes — linear scratch-VM upgrade to the NetBird-enabled schematic
 $TC upgrade \
   --image factory.talos.dev/installer/${NEW_SCHEMATIC}:v1.14.7 \
   --drain=false --wait=true --timeout 20m \
@@ -781,6 +790,7 @@ exact error in `/tmp/nb-drills/upgrade-same-version.txt`), run the patch-bump
 variant and continue on `v1.14.8`:
 
 ```bash
+# Script: no — conditional v1.14.8 deviation branch
 $TC upgrade \
   --image factory.talos.dev/installer/${NEW_SCHEMATIC}:v1.14.8 \
   --drain=false --wait=true --timeout 20m
@@ -790,6 +800,7 @@ Also check the service was created but is waiting for config (expected from
 `depends: configuration: true`):
 
 ```bash
+# Script: yes — linear post-upgrade check (service waits for configuration)
 $TC service ext-netbird status 2>&1 | tee /tmp/nb-drills/service-after-upgrade.txt || true
 $TC get svc -o json > /tmp/nb-drills/svc-before-config.json
 ```
@@ -836,6 +847,7 @@ key without echo; the key goes only into a `0600` file that is deleted right
 after the patch:
 
 ```bash
+# Script: yes — linear apply (prompts for the one-off setup key)
 umask 077
 read -rs NB_SETUP_KEY
 if [ -z "${NB_SETUP_KEY:-}" ] || [ "$NB_SETUP_KEY" = "<netbird-setup-key>" ]; then
@@ -883,6 +895,7 @@ unset READY ADDR
 **D2 status/table output:**
 
 ```bash
+# Script: yes — linear status capture
 ADDRJSON=$($TC get addresses -o json) || { echo "FAIL: get addresses -o json failed"; exit 1; }
 printf '%s' "$ADDRJSON" > /tmp/nb-drills/addresses.json
 WT0_PREFIX=$(printf '%s' "$ADDRJSON" | jq -sr '.[] | select(.spec.linkName == "wt0") | .spec.address' | grep -m1 '\.' || true)
@@ -928,6 +941,7 @@ using a different env var (`NB_LOG_LEVEL=debug`; `NB_DISABLE_PROFILES` is not
 honored by `up --foreground-mode` and adding it again would concatenate):
 
 ```bash
+# Script: yes — linear second apply (replacement; no env concatenation)
 umask 077
 cat > /tmp/nb-drills/netbird-config-change.yaml <<EOF
 apiVersion: v1alpha1
@@ -962,7 +976,13 @@ DBG=$(printf '%s\n' "$MC" | grep -c 'NB_LOG_LEVEL=debug' || true)
 echo "counts: NB_SETUP_KEY=$S (expected 1, not 2), NB_LOG_LEVEL=debug=$DBG (expected 1)"
 [ "$S" -eq 1 ] && [ "$DBG" -eq 1 ] || { echo "FAIL: unexpected machine config counts"; exit 1; }
 unset MC S DBG
-netbird status --detail   # run on <netbird-peer>; peer should remain/return online
+```
+
+On `<netbird-peer>`, confirm the peer remains or returns online:
+
+```bash
+# Script: no — run on <netbird-peer>
+netbird status --detail
 ```
 
 **Pass:** uptime first field is still greater than the pre-apply uptime (same
@@ -975,6 +995,7 @@ reboot. Record the before/after `specVersion`.
 **D6 persistence and removing `NB_SETUP_KEY`:**
 
 ```bash
+# Script: yes — linear persistence and key-removal checks
 # Files on the host; never write config.json to disk or print its values.
 FILES=$($TC list -l /var/lib/netbird) || { echo "FAIL: list /var/lib/netbird failed"; exit 1; }
 printf '%s\n' "$FILES" | tee /tmp/nb-drills/var-lib-netbird.txt
@@ -1039,8 +1060,14 @@ I=$(printf '%s\n' "$MC" | grep -c 'NB_LOG_LEVEL=info' || true)
 echo "counts: NB_SETUP_KEY=$S (expected 0), NB_LOG_LEVEL=info=$I (expected 1)"
 [ "$S" -eq 0 ] && [ "$I" -eq 1 ] || { echo "FAIL: unexpected machine config counts after key removal"; exit 1; }
 unset MC S I
-netbird status --detail   # run on <netbird-peer>: NAS peer should stay connected,
-                          # same NB_IP, no new key supplied
+```
+
+On `<netbird-peer>`, confirm the NAS peer stays connected with the same `NB_IP`
+and no new key supplied:
+
+```bash
+# Script: no — run on <netbird-peer>
+netbird status --detail
 ```
 
 **Pass:** `/var/lib/netbird` contains `config.json` and `state.json`, and may
@@ -1055,6 +1082,7 @@ config (grep count > 0), duplicate env entries, or key in `config.json`.
 Reboot persistence test:
 
 ```bash
+# Script: yes — linear reboot persistence test
 $TC reboot
 # Wait for Talos + Kubernetes, then for wt0 to return.
 READY=0
@@ -1080,7 +1108,13 @@ echo "NB_SETUP_KEY count after reboot=$S (expected 0)"
 [ "$S" -eq 0 ] || { echo "FAIL: NB_SETUP_KEY still in machine config after reboot"; exit 1; }
 unset MC S
 $K get nodes -o wide
-netbird status --detail   # on <netbird-peer>
+```
+
+On `<netbird-peer>`, confirm the peer reconnects with the same `NB_IP`:
+
+```bash
+# Script: no — run on <netbird-peer>
+netbird status --detail
 ```
 
 **Pass:** after reboot `wt0` returns with the same `NB_IP` (persisted identity),
@@ -1095,6 +1129,7 @@ machine config.
 Run the capture in terminal A on the coordinator workstation:
 
 ```bash
+# Script: no — interactive Terminal A (kubectl run --rm -it tcpdump block)
 # Terminal A: capture on the scratch node host (privileged hostNetwork pod)
 $K -n naslos-privileged run nb-capture --rm -it --restart=Never \
   --image=nicolaka/netshoot \
@@ -1107,6 +1142,7 @@ If image pull or PSA blocks the capture pod, record the exact error and fall
 back to the node-side Cilium/pod commands below plus logs. In terminal B:
 
 ```bash
+# Script: no — interactive Terminal B (uses kubectl debug -it)
 # Terminal B (scratch node): Cilium hostPort service + device selection evidence
 $K -n kube-system exec ds/cilium -- cilium-dbg service list \
   | grep -E '443|HostPort' | tee /tmp/nb-drills/cilium-hostport-services.txt
@@ -1128,6 +1164,7 @@ $K -n naslos debug -it "$TRAEFIK_POD" --image=nicolaka/netshoot \
 From `<netbird-peer>` (set `NB_IP` and `DOMAIN` there too):
 
 ```bash
+# Script: no — run on <netbird-peer>
 netbird status --detail | tee /tmp/nb-drills/netbird-peer-status.txt
 curl -vk --resolve "$DOMAIN":443:"$NB_IP" "https://$DOMAIN/" \
   -o /dev/null -w 'HTTP %{http_code} remote=%{remote_ip}\n' \
@@ -1174,6 +1211,7 @@ on a scratch copy, confirm the peer is dropped, then restore.
 From `<netbird-peer>`, with `NB_IP`/`DOMAIN` set:
 
 ```bash
+# Script: no — run on <netbird-peer>
 # Policy allows TCP 443: dashboard via domain (Host header) and overlay IP.
 curl -vk --resolve "$DOMAIN":443:"$NB_IP" "https://$DOMAIN/" \
   -o /dev/null -w 'HTTP %{http_code}\n'
@@ -1190,9 +1228,14 @@ talosctl --talosconfig <scratch-talosconfig> \
 talosctl --talosconfig <scratch-talosconfig> \
   -e "$DOMAIN" -n "$DOMAIN" version \
   2>&1 | tee /tmp/nb-drills/talos-api-by-domain.txt
+```
 
-# Talos ingress firewall posture (capture the read in memory; never write the
-# full machine config to disk; capture only matching documents).
+On the scratch node, check the Talos ingress firewall posture:
+
+```bash
+# Script: yes — linear node-side ingress firewall posture check
+# Capture the read in memory; never write the full machine config to disk;
+# capture only matching documents.
 MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
 if printf '%s\n' "$MC" | grep -E -A4 'kind: Network(DefaultAction|Rule)Config' \
     > /tmp/nb-drills/talos-ingress-firewall.txt; then
@@ -1223,6 +1266,7 @@ unset NFT
   re-test both endpoints:
 
 ```bash
+# Script: no — conditional node-side certSAN follow-up (run only if the domain x509 error appears)
 MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
 if printf '%s\n' "$MC" | grep -n -A12 'certSANs:' \
     > /tmp/nb-drills/cert-sans-before.txt; then
@@ -1246,6 +1290,7 @@ hostname/FQDN). Record both outputs.
 on the second policy):**
 
 ```bash
+# Script: no — run from a blocked peer/group (or with TCP 50000 temporarily disabled)
 # From a peer/group not allowed by the policy:
 curl -vk --max-time 10 "https://$NB_IP/" -H "Host: $DOMAIN" \
   -o /dev/null -w 'HTTP %{http_code}\n' || true
@@ -1256,24 +1301,51 @@ talosctl --talosconfig <scratch-talosconfig> -e "$NB_IP" -n "$NB_IP" \
 **Pass:** disallowed peer/port times out or is refused; restoring the policy
 restores 443/50000 access. No `All` policy exists. Record exact timeout/error.
 
-**OS-level resilience (optional, scratch VM only):** scale Traefik to zero and
-confirm the dashboard fails while `talosctl -e $NB_IP version` still succeeds
-(port 50000 is host-level, not Traefik). To test without kubelet:
+**OS-level resilience (optional, scratch VM only):** scale Traefik to zero,
+then check from `<netbird-peer>` that the dashboard fails while `talosctl -e
+$NB_IP version` still succeeds (port 50000 is host-level, not Traefik). To test
+without kubelet, stop kubelet on the scratch node, repeat the peer checks, then
+restore it.
+
+On the scratch node, scale Traefik to zero:
 
 ```bash
+# Script: no — optional node-side OS-level resilience block
 TRAEFIK_DEPLOY=$($K -n naslos get deploy -l app.kubernetes.io/name=traefik \
   -o jsonpath='{.items[0].metadata.name}')
 $K -n naslos scale deploy "$TRAEFIK_DEPLOY" --replicas=0
+```
+
+From `<netbird-peer>`, confirm the dashboard fails and Talos API still works:
+
+```bash
+# Script: no — run on <netbird-peer>
 curl -vk --max-time 10 --resolve "$DOMAIN":443:"$NB_IP" "https://$DOMAIN/" \
   -o /dev/null -w 'HTTP %{http_code}\n' || true    # expected failure/timeout
 talosctl --talosconfig <scratch-talosconfig> -e "$NB_IP" -n "$NB_IP" version
-$K -n naslos scale deploy "$TRAEFIK_DEPLOY" --replicas=1
+```
 
-# Stronger but recoverable: stop kubelet on the scratch VM only.
+On the scratch node, restore Traefik and stop kubelet for the stronger test:
+
+```bash
+# Script: no — optional node-side OS-level resilience block
+$K -n naslos scale deploy "$TRAEFIK_DEPLOY" --replicas=1
 $TC service kubelet stop
-# From <netbird-peer>: dashboard should fail, Talos API over NetBird must work:
+```
+
+From `<netbird-peer>`, repeat (dashboard fails; Talos API over NetBird works):
+
+```bash
+# Script: no — run on <netbird-peer>
+curl -vk --max-time 10 --resolve "$DOMAIN":443:"$NB_IP" "https://$DOMAIN/" \
+  -o /dev/null -w 'HTTP %{http_code}\n' || true    # expected failure/timeout
 talosctl --talosconfig <scratch-talosconfig> -e "$NB_IP" -n "$NB_IP" version
-# Restore the scratch VM after the test:
+```
+
+On the scratch node, restore kubelet:
+
+```bash
+# Script: no — optional node-side OS-level resilience block
 $TC service kubelet start    # or reboot the scratch VM
 ```
 
@@ -1286,6 +1358,7 @@ on `cri`/network, not kubelet/Traefik. Restore kubelet before continuing.
 **Local disconnect test (delete the whole `ExtensionServiceConfig`):**
 
 ```bash
+# Script: yes — linear node-side disconnect check
 cat > /tmp/nb-drills/netbird-delete.yaml <<'EOF'
 apiVersion: v1alpha1
 kind: ExtensionServiceConfig
@@ -1309,8 +1382,14 @@ else
 fi
 unset ADDR
 $TC service ext-netbird status 2>&1 || true
-netbird status --detail   # on <netbird-peer>: NAS peer should go offline;
-                          # management server keeps the peer entry (not deleted)
+```
+
+On `<netbird-peer>`, confirm the NAS peer goes offline while the management
+server keeps the peer entry (not deleted):
+
+```bash
+# Script: no — run on <netbird-peer>
+netbird status --detail
 ```
 
 **Pass:** node uptime unchanged (no reboot), `ext-netbird` stops/service absent
@@ -1321,6 +1400,7 @@ remaining listed (D8 does not require a NetBird API token; none is stored).
 key-free replacement, which reconnects with the persisted identity:
 
 ```bash
+# Script: no — conditional node-side restore block (run only if you want the VM connected again)
 $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-no-key.yaml
 sleep 10
 ADDR=$($TC get addresses) || { echo "FAIL: get addresses failed"; exit 1; }
@@ -1335,16 +1415,23 @@ unset MC S
 
 **Negative re-enrolment test (optional, after all other checks; destructive to
 the NAS peer identity):** in the NetBird dashboard delete the NAS peer while
-`NB_SETUP_KEY` is absent, then restart `ext-netbird`:
+`NB_SETUP_KEY` is absent, then restart `ext-netbird` on the scratch node:
 
 ```bash
+# Script: no — optional negative re-enrolment block (node side)
 $TC service ext-netbird restart
 sleep 20
 $TC read /var/log/netbird/client.log | tail -100 \
   | sed -E 's/(NB_SETUP_KEY=|setup-key[=: ]+)[^ ]+/\1<redacted>/g' \
   > /tmp/nb-drills/relogin-without-key.log
 tail -100 /tmp/nb-drills/relogin-without-key.log
-netbird status --detail   # on <netbird-peer>
+```
+
+On `<netbird-peer>`, confirm no new peer appears:
+
+```bash
+# Script: no — run on <netbird-peer>
+netbird status --detail
 ```
 
 **Expected:** headless client cannot re-register with an empty setup key
@@ -1354,6 +1441,7 @@ replacement patch (delete-selector + fresh document; the key-bearing file is
 0600 and removed immediately):
 
 ```bash
+# Script: no — manual fresh-key re-enrolment block (needs read -rs and a newly created key)
 umask 077
 read -rs NB_SETUP_KEY
 if [ -z "${NB_SETUP_KEY:-}" ] || [ "$NB_SETUP_KEY" = "<netbird-setup-key>" ]; then
@@ -1386,8 +1474,9 @@ redacted log lines to prove N2's "ask for a fresh key when re-enrolment is
 needed" behaviour. Then remove the key again (re-apply
 `/tmp/nb-drills/netbird-no-key.yaml`) before leaving the VM.
 
-**Cleanup / record:** `unset NB_SETUP_KEY`; remove key material with
-`rm -f /tmp/nb-drills/key.pattern /tmp/nb-drills/netbird-config*.yaml /tmp/nb-drills/netbird-fresh-key.yaml`;
+**Cleanup / record:** `unset NB_SETUP_KEY`; remove key material and the drill
+script with
+`rm -f /tmp/nb-drills/key.pattern /tmp/nb-drills/netbird-config*.yaml /tmp/nb-drills/netbird-fresh-key.yaml /tmp/nb-drill.sh`;
 verify `grep -RF '<netbird-setup-key>' /tmp/nb-drills` finds nothing and no
 key-bearing file remains. Leave the scratch VM usable; either delete the
 `ExtensionServiceConfig` or leave the key-free document configured for N1/N2
