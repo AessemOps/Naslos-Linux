@@ -106,6 +106,8 @@ pub struct AppState {
     pub datasets_registry: Arc<crate::datasets::Registry>,
     /// API-owned node settings (D1): toggles that survive a web upgrade.
     pub node_settings: Arc<crate::node_settings::Store>,
+    /// Per-user Easy/Advanced preferences keyed by uid (FR-EASY-03).
+    pub account_preferences: Arc<crate::account_preferences::Preferences>,
     /// Network NUT client runtime (FR-UPS): the poll/supervisor state.
     pub ups: Arc<crate::ups::Runtime>,
     /// Scheduled SMART self-tests (FR-DHK-07): per-disk start/result state.
@@ -327,6 +329,7 @@ impl AppState {
             network,
             datasets_registry,
             node_settings: node_settings.clone(),
+            account_preferences: Arc::new(crate::account_preferences::Preferences::from_env()),
             ups: Arc::new({
                 // Persist the in-progress shutdown record next to the other
                 // API data, so a restart mid-outage can still restore exactly
@@ -406,6 +409,7 @@ impl AppState {
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
             node_settings: Arc::new(crate::node_settings::Store::new("")),
+            account_preferences: Arc::new(crate::account_preferences::Preferences::new("")),
             ups: Arc::new(crate::ups::Runtime::new(
                 crate::node_settings::UpsSettings::default(),
             )),

@@ -309,6 +309,9 @@ fn state_with_agent_and_kube(
         ),
         datasets_registry: Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        account_preferences: std::sync::Arc::new(
+            naslos_api::account_preferences::Preferences::new(""),
+        ),
         ups: std::sync::Arc::new(naslos_api::ups::Runtime::new(
             naslos_api::node_settings::UpsSettings::default(),
         )),

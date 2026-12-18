@@ -5,6 +5,7 @@
 //! four dashboard endpoints and `/api/auth/me` are live; not-yet-ported owner
 //! handlers return a documented 501.
 
+pub mod account_preferences;
 pub mod agent;
 pub mod alert_policy;
 mod alert_transport;

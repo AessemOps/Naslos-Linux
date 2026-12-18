@@ -98,6 +98,16 @@ pub static ROUTES: &[RouteRule] = &[
     // Self-service account: the caller changes only their own password, so the
     // route is reachable by the authenticated baseline (FR-IDN-19).
     route!("PUT", "/api/account/password", BASELINE),
+    // Per-user interface preference: the caller's own uid only (FR-EASY-03).
+    route!("GET", "/api/account/preferences", BASELINE),
+    route!("PUT", "/api/account/preferences", BASELINE),
+    // First-run setup state: every signed-in user may read it so the shell can
+    // redirect an admin and show non-admins the setup-in-progress page; the
+    // writes are admin-only and audited (FR-EASY-02).
+    route!("GET", "/api/setup/state", BASELINE),
+    route!("PUT", "/api/setup/steps/{step}", ADMIN),
+    route!("POST", "/api/setup/complete", ADMIN),
+    route!("POST", "/api/setup/rerun", ADMIN),
     route!("GET", "/api/reports", ADMIN),
     route!("GET", "/api/reports/series", ADMIN),
     // App catalog and installed apps. Literal routes before `{name}`.
@@ -516,6 +526,7 @@ fn is_action_verb(segment: &str) -> bool {
         "apply"
             | "attach"
             | "check"
+            | "complete"
             | "detach"
             | "disable"
             | "enable"
@@ -530,6 +541,7 @@ fn is_action_verb(segment: &str) -> bool {
             | "reconcile"
             | "refresh"
             | "replace"
+            | "rerun"
             | "restore"
             | "revert"
             | "run"
@@ -636,6 +648,47 @@ mod tests {
         );
         assert_eq!(minimum_role(&Method::GET, "/api/shares/team"), Role::Admin);
         assert_eq!(minimum_role(&Method::POST, "/api/shares"), Role::Admin);
+    }
+
+    #[test]
+    fn setup_and_preference_routes_have_the_documented_roles_and_actions() {
+        assert_eq!(
+            minimum_role(&Method::GET, "/api/account/preferences"),
+            Role::Baseline
+        );
+        assert_eq!(
+            minimum_role(&Method::PUT, "/api/account/preferences"),
+            Role::Baseline
+        );
+        assert_eq!(
+            minimum_role(&Method::GET, "/api/setup/state"),
+            Role::Baseline
+        );
+        assert_eq!(
+            minimum_role(&Method::PUT, "/api/setup/steps/storage"),
+            Role::Admin
+        );
+        assert_eq!(
+            minimum_role(&Method::POST, "/api/setup/complete"),
+            Role::Admin
+        );
+        assert_eq!(minimum_role(&Method::POST, "/api/setup/rerun"), Role::Admin);
+        assert_eq!(
+            action_name(&Method::PUT, "/api/account/preferences"),
+            "account.preferences.update"
+        );
+        assert_eq!(
+            action_name(&Method::PUT, "/api/setup/steps/{step}"),
+            "setup.steps.update"
+        );
+        assert_eq!(
+            action_name(&Method::POST, "/api/setup/complete"),
+            "setup.complete"
+        );
+        assert_eq!(
+            action_name(&Method::POST, "/api/setup/rerun"),
+            "setup.rerun"
+        );
     }
 
     #[test]

@@ -1331,4 +1331,38 @@ fn node_settings_skip_report_tracks_guard_changes_and_is_labelled() {
     );
     let skips = plan_node_settings(&document, &state);
     assert!(skips.iter().any(|skip| skip.entry == "buddy"), "{skips:?}");
+
+    // A setup-state difference is labelled "setup" (API-owned, never applied).
+    document.node_settings = Some(
+        serde_json::from_value(json!({
+            "buddy": {},
+            "setup": {
+                "completed": true,
+                "completedAt": "2026-12-18T10:00:00Z",
+                "steps": {"storage": "done"},
+                "defaultMode": "advanced"
+            }
+        }))
+        .unwrap(),
+    );
+    let skips = plan_node_settings(&document, &state);
+    let setup = skips
+        .iter()
+        .find(|skip| skip.entry == "setup")
+        .expect("a setup difference is reported");
+    assert!(setup.reason.contains("/api/setup/"), "{}", setup.reason);
+
+    // The same setup section as the store reports nothing.
+    document.node_settings = Some(
+        serde_json::from_value(json!({
+            "buddy": {},
+            "setup": {
+                "completed": false,
+                "steps": {},
+                "defaultMode": "easy"
+            }
+        }))
+        .unwrap(),
+    );
+    assert!(plan_node_settings(&document, &state).is_empty());
 }
