@@ -608,11 +608,17 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
 
 - Active pools are read through the agent's strict listing
   (`GET /api/v1/pools?strict=true`): any failed `zpool status`/member read
-  fails the plan/apply (`502`), and each active pool's `topology` is populated
-  from its `zpool status -L` config tree (`mirror`, `raidz1`/`2`/`3`, `single`).
-  A pool with an empty/missing member list or unknown topology is refused —
-  setup never binds a pool with zero disks or destroys it without its member
-  serials/sizes.
+  fails the plan/apply (`502` with the strict-listing reason), and each active
+  pool's `topology` is populated from its `zpool status -L` config tree
+  (`mirror`, `raidz1`/`2`/`3`, `single`). Topology is fail-closed for mixed
+  top-level data-vdev classes (empty string, which setup refuses) and ignores
+  `logs`/`special`/`cache`/`spares`/`dedup` rows. A pool with an empty/missing
+  member list or unknown topology is refused — setup never binds a pool with
+  zero disks or destroys it without its member serials/sizes.
+- Importable pools are parsed from the `zpool import` config tree with the same
+  depth/topology rules and auxiliary-group exclusion, so importable `disks`
+  and `topology` are populated for real OpenZFS output and multi-pool imports
+  compare the imported pool's active topology against the token meaningfully.
 - Only real whole disks are considered. System disks, virtual/CD-ROM devices,
   disks with an unknown media kind or zero size, disks in an active pool
   (unless `startFresh` is planned), disks belonging to an importable (exported)

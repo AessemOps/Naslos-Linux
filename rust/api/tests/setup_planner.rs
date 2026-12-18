@@ -31,6 +31,8 @@ type TalosMutation = (Arc<TalosClient>, Vec<Disk>, HashMap<String, Vec<String>>)
 #[derive(Default)]
 struct MockState {
     pools: Mutex<Value>,
+    pool_list_queries: Mutex<Vec<Option<String>>>,
+    fail_strict: Mutex<bool>,
     importable: Mutex<Value>,
     creates: Mutex<Vec<Value>>,
     deletes: Mutex<Vec<String>>,
@@ -55,6 +57,8 @@ impl MockState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             pools: Mutex::new(json!([])),
+            pool_list_queries: Mutex::new(Vec::new()),
+            fail_strict: Mutex::new(false),
             importable: Mutex::new(json!([])),
             creates: Mutex::new(Vec::new()),
             deletes: Mutex::new(Vec::new()),
@@ -80,9 +84,19 @@ async fn spawn_agent(state: Arc<MockState>) -> String {
             "/api/v1/pools",
             get({
                 let state = state.clone();
-                move || {
+                move |Query(query): Query<HashMap<String, String>>| {
                     let state = state.clone();
-                    async move { Json(state.pools.lock().unwrap().clone()) }
+                    async move {
+                        let strict = query.get("strict").cloned();
+                        state.pool_list_queries.lock().unwrap().push(strict.clone());
+                        if strict.as_deref() == Some("true") && *state.fail_strict.lock().unwrap() {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "error": "strict status failed" })),
+                            );
+                        }
+                        (StatusCode::OK, Json(state.pools.lock().unwrap().clone()))
+                    }
                 }
             })
             .post({
@@ -1485,6 +1499,73 @@ async fn apply_is_audited_and_a_degraded_audit_log_refuses_it() {
 }
 
 #[tokio::test]
+async fn strict_listing_failure_is_502_and_list_pools_strict_sends_strict_true() {
+    let mock = MockState::new();
+    *mock.pools.lock().unwrap() = json!([
+        {
+            "name": "Data",
+            "size": "4T",
+            "alloc": "0",
+            "free": "4T",
+            "health": "ONLINE",
+            "topology": "mirror",
+            "disks": ["/dev/sdb", "/dev/sdc"],
+        }
+    ]);
+    let base = spawn_agent(mock.clone()).await;
+    let talos = make_talos(
+        vec![
+            system_disk(),
+            disk("/dev/sdb", 4 * TB, "H1", "HDD"),
+            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
+            disk("/dev/sdd", 4 * TB, "H3", "HDD"),
+            disk("/dev/sde", 4 * TB, "H4", "HDD"),
+        ],
+        HashMap::new(),
+    );
+    let state = make_state(&base, talos);
+    let (_, token) = plan_token(&state, "balanced", true).await;
+    assert!(
+        mock.pool_list_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.as_deref() == Some("true")),
+        "setup discovery must call GET /api/v1/pools?strict=true"
+    );
+
+    *mock.fail_strict.lock().unwrap() = true;
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/setup/plan",
+        Some(json!({ "startFresh": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("strict pool listing failed") && error.contains("strict status failed"),
+        "{error}"
+    );
+
+    let (status, body) = apply_create(
+        &state,
+        "balanced",
+        &token,
+        json!({
+            "startFresh": true,
+            "confirm": "start fresh",
+            "eraseConsent": ["H1", "H2", "H3", "H4"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(mock.deletes.lock().unwrap().is_empty());
+    assert!(mock.creates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn two_group_create_apply_succeeds_without_erase_consent() {
     let mock = MockState::new();
     let base = spawn_agent(mock.clone()).await;
@@ -1567,14 +1648,12 @@ async fn two_pool_import_apply_succeeds() {
     let state = make_state(&base, talos);
     let plan = plan_body(&state, false).await;
     let importable = plan["importablePools"].as_array().unwrap();
-    let alpha = importable.iter().find(|p| p["name"] == "alpha").unwrap()["consentToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let beta = importable.iter().find(|p| p["name"] == "beta").unwrap()["consentToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let alpha_entry = importable.iter().find(|p| p["name"] == "alpha").unwrap();
+    let beta_entry = importable.iter().find(|p| p["name"] == "beta").unwrap();
+    assert_eq!(alpha_entry["topology"], "mirror");
+    assert_eq!(beta_entry["topology"], "single");
+    let alpha = alpha_entry["consentToken"].as_str().unwrap().to_string();
+    let beta = beta_entry["consentToken"].as_str().unwrap().to_string();
 
     let (status, accepted) = call(
         state.clone(),
@@ -1728,6 +1807,23 @@ async fn strict_discovery_refuses_an_active_pool_with_no_readable_members() {
             "health": "ONLINE",
             "topology": "mirror",
         }),
+        json!({
+            "name": "Data",
+            "size": "4T",
+            "alloc": "0",
+            "free": "4T",
+            "health": "ONLINE",
+            "topology": "",
+            "disks": ["/dev/sdb", "/dev/sdc"],
+        }),
+        json!({
+            "name": "Data",
+            "size": "4T",
+            "alloc": "0",
+            "free": "4T",
+            "health": "ONLINE",
+            "disks": ["/dev/sdb", "/dev/sdc"],
+        }),
     ] {
         *mock.pools.lock().unwrap() = json!([broken]);
         let (status, body) = call(
@@ -1738,10 +1834,11 @@ async fn strict_discovery_refuses_an_active_pool_with_no_readable_members() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-        assert!(body["error"]
-            .as_str()
-            .unwrap()
-            .contains("no readable member disks"));
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains("no readable member disks") || error.contains("no readable topology"),
+            "{error}"
+        );
 
         let (status, body) = apply_create(
             &state,

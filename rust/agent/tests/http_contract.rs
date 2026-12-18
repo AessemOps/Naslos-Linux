@@ -224,6 +224,49 @@ async fn pools_get_returns_an_array_with_lowercase_keys() {
 }
 
 #[tokio::test]
+async fn pools_get_strict_query_validation_and_status_failure() {
+    let host = FakeHost::new();
+
+    // Unknown/empty strict values are rejected, not silently best-effort.
+    let runner = Arc::new(FakeRunner::new(&[
+        "tank\t10G\t1G\t9G\tONLINE\n",
+        "tank\t12.5\n",
+    ]));
+    let zfs = ZfsClient::new(runner, host.root.clone());
+    let server = server_with(Some(zfs), None, TOKEN);
+    for value in ["bogus", "on", ""] {
+        let (status, body) =
+            send(&server, get_auth(&format!("/api/v1/pools?strict={value}"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "strict={value:?}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("true") && error.contains("false"), "{error}");
+    }
+
+    // strict=true propagates a zpool status -L failure.
+    let runner = Arc::new(FakeRunner::new(&[
+        "tank\t10G\t1G\t9G\tONLINE\n",
+        "ERR:status -L failed",
+        "tank\t12.5\n",
+    ]));
+    let zfs = ZfsClient::new(runner, host.root.clone());
+    let server = server_with(Some(zfs), None, TOKEN);
+    let (status, _body) = send(&server, get_auth("/api/v1/pools?strict=true")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // strict=false stays best-effort (the failed status leaves disks/topology empty).
+    let runner = Arc::new(FakeRunner::new(&[
+        "tank\t10G\t1G\t9G\tONLINE\n",
+        "ERR:status -L failed",
+        "tank\t12.5\n",
+    ]));
+    let zfs = ZfsClient::new(runner, host.root.clone());
+    let server = server_with(Some(zfs), None, TOKEN);
+    let (status, body) = send(&server, get_auth("/api/v1/pools?strict=false")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["topology"], "");
+}
+
+#[tokio::test]
 async fn pool_devices_get_shape() {
     let host = FakeHost::new();
     let runner = Arc::new(FakeRunner::new(&["tank\t10G\t1G\t9G\tONLINE\n", ""]));

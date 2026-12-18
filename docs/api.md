@@ -291,9 +291,11 @@ The actual ZFS work is delegated to `naslos-agent` on each node:
 The planner is read-only and works only from the node's real inventory: Talos
 disks and signatures, the agent's active pools read via the strict listing
 (`GET /api/v1/pools?strict=true`, including each active pool's member disks and
-topology), its importable pools, and the API's datasets/shares/apps/VM records.
-A failed strict read or an active pool with an empty/unknown member list or
-topology fails the request (`502`), never binding an empty disk set. Every apply is a background job; the allow-list
+topology), its importable pools (topology/disks parsed from the `zpool import`
+config tree), and the API's datasets/shares/apps/VM records. A failed strict
+read (reported as `502` with the underlying reason) or an active pool with an
+empty/unknown member list or topology fails the request, never binding an
+empty disk set. Every apply is a background job; the allow-list
 of steps is fixed (`preflight`, optional `drive-check`, optional
 `destroy-existing`, then one `create-pool:<name>` or `import-pool:<name>` step per
 pool). The consent token is an HMAC-SHA256 over the exact plan payload (strategy,
@@ -1143,14 +1145,14 @@ rule, client configuration).
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/health` | Agent health |
-| GET | `/api/v1/pools` | `zpool list` plus each active pool's member `disks` and `topology` (`mirror`/`raidz1`/`raidz2`/`raidz3`/`single`, derived from `zpool status -L`). `?strict=true` fails instead of returning a pool whose status/member read failed (used by disk guards and guided setup) |
+| GET | `/api/v1/pools` | `zpool list` plus each active pool's member `disks` and `topology` (`mirror`/`raidz1`/`raidz2`/`raidz3`/`single`, derived from `zpool status -L`; mixed data-vdev classes report empty topology). `?strict` accepts `true`/`1`/`yes` (fail instead of returning a pool whose status/member read failed; used by disk guards and guided setup) or `false`/`0`/`no`/absent (best-effort); any other value is `400` |
 | POST | `/api/v1/pools` | Create pool `{name, topology, disks, options}` |
 | GET | `/api/v1/pools/{name}` | Structured health data (device tree, IO stats, scan, errors) |
 | GET | `/api/v1/disks/health` | Per-whole-disk SMART (read-only, `-n standby`) + ZFS vdev state/errors. Requires the agent bearer token; SMART unavailable is a 200 with `smartctlAvailable:false` |
 | POST | `/api/v1/disks/selftest` | Start a SMART self-test: `{device, kind:"short"\|"long", skipStandby?}`. The device is validated as an existing whole disk and the kind is a closed enum; a standby disk with `skipStandby` returns `{started:false, skippedStandby:true}` (FR-DHK-07) |
 | GET | `/api/v1/disks/selftest?device=<path>` | Read the self-test log (`smartctl -l selftest -j`): `{available, inProgress, remainingPercent?, entries:[{kind,status,passed,hours?,result}], message}` (FR-DHK-07) |
 | DELETE | `/api/v1/pools/{name}` | Destroy pool; the agent requires `confirm=<name>` |
-| GET | `/api/v1/pools/import` | List pools available for import (`zpool import` dry-run) |
+| GET | `/api/v1/pools/import` | List pools available for import (`zpool import` dry-run), with member `disks` and `topology` parsed from the config tree (aux groups never determine topology; mixed data-vdev classes fail closed as empty topology) |
 | POST | `/api/v1/pools/import` | Import pool(s): `{"name":"tank"}` or `{"all":true}`; `force:true` requires `confirm` equal to the name (or `all`). Always `zpool import -N`, then remap + mount |
 | GET/POST | `/api/v1/datasets/{pool}` | List / create dataset. A create may carry `key` (32 raw bytes in the JSON body) with `encryption`+`keyformat=raw`; the agent writes a 0600 tmpfs keyfile, creates and verifies the exact dataset, and removes the file. With `keyformat=passphrase` the body carries `passphrase`; the agent feeds it to `zfs create` on stdin (`keylocation=prompt`) and writes no keyfile. Neither key nor passphrase is logged, echoed or put in argv |
 | GET/POST | `/api/v1/encryption/status/{dataset}`, `/api/v1/encryption/unlock`, `/api/v1/encryption/lock` | Read `encryption`/`keystatus`/`encryptionroot`/`keyformat`/`mounted`; load a key (`{dataset, key}`) or a passphrase (`{dataset, passphrase}`, fed to `zfs load-key` on stdin); unload it (`{dataset}`). Refuses to lock a mounted dataset or descendant |

@@ -88,9 +88,19 @@ pub async fn pools_get(
     let Some(zfs) = state.zfs.as_ref() else {
         return zfs_unavailable();
     };
-    let strict = query
-        .get("strict")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let strict = match query.get("strict") {
+        None => false,
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => {
+                return write_error(
+                    StatusCode::BAD_REQUEST,
+                    "strict must be one of true, 1, yes, false, 0 or no",
+                );
+            }
+        },
+    };
     let result = if strict {
         zfs.pools_strict().await
     } else {

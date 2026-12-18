@@ -808,6 +808,134 @@ async fn remove_log_refuses_when_the_pool_has_no_logs() {
 }
 
 #[tokio::test]
+async fn importable_listing_parses_topology_and_disks_from_the_config_tree() {
+    // Captured OpenZFS 2.4 `zpool import` layout: pool row at depth 0, a
+    // top-level vdev (or direct disk) at depth 2, members at depth 4, and
+    // aux groups + their members at the same depth rules.
+    let captured = "   pool: singlepool
+     id: 111
+  state: ONLINE
+ status: The pool is formatted using an older on-disk version.
+ action: The pool can still be used, but some features are unavailable.
+config:
+
+\tNAME        STATE     READ WRITE CKSUM
+\tsinglepool  ONLINE       0     0     0
+\t  sdb       ONLINE       0     0     0
+
+errors: No known data errors
+
+   pool: mirrorpool
+     id: 222
+  state: ONLINE
+config:
+
+\tNAME        STATE     READ WRITE CKSUM
+\tmirrorpool  ONLINE       0     0     0
+\t  mirror-0  ONLINE       0     0     0
+\t    sdb     ONLINE       0     0     0
+\t    sdc     ONLINE       0     0     0
+
+errors: No known data errors
+
+   pool: raidzpool
+     id: 333
+  state: DEGRADED
+config:
+
+\tNAME        STATE     READ WRITE CKSUM
+\traidzpool   DEGRADED     0     0     0
+\t  raidz1-0  DEGRADED     0     0     0
+\t    sdb     ONLINE       0     0     0
+\t    sdc     ONLINE       0     0     0
+\t    sdd     ONLINE       0     0     0
+
+errors: No known data errors
+
+   pool: auxpool
+     id: 444
+  state: ONLINE
+config:
+
+\tNAME        STATE     READ WRITE CKSUM
+\tauxpool     ONLINE       0     0     0
+\t  raidz2-0  ONLINE       0     0     0
+\t    sdb     ONLINE       0     0     0
+\t    sdc     ONLINE       0     0     0
+\t    sdd     ONLINE       0     0     0
+\t    sde     ONLINE       0     0     0
+\t  logs
+\t    sdf     ONLINE       0     0     0
+\t  special
+\t    mirror-1  ONLINE       0     0     0
+\t      sdg     ONLINE       0     0     0
+\t      sdh     ONLINE       0     0     0
+\t  cache
+\t    sdi     ONLINE       0     0     0
+
+errors: No known data errors
+";
+    let runner = Arc::new(DispatchRunner::new(&[("import", captured)]));
+    let host = FakeHost::new();
+    let c = make_client(&host, runner);
+    let pools = c.list_importable().await.expect("list importable");
+    let by_name = |name: &str| pools.iter().find(|p| p.name == name).unwrap();
+
+    let single = by_name("singlepool");
+    assert_eq!(single.topology, "single");
+    assert_eq!(single.state, "ONLINE");
+    assert_eq!(single.disks.as_deref(), Some(&["/dev/sdb".to_string()][..]));
+
+    let mirror = by_name("mirrorpool");
+    assert_eq!(mirror.topology, "mirror");
+    assert_eq!(
+        mirror.disks.as_deref(),
+        Some(&["/dev/sdb".to_string(), "/dev/sdc".to_string()][..])
+    );
+
+    let raidz = by_name("raidzpool");
+    assert_eq!(raidz.topology, "raidz1");
+    assert_eq!(raidz.state, "DEGRADED");
+    assert_eq!(raidz.disks.as_ref().map(Vec::len), Some(3));
+
+    let aux = by_name("auxpool");
+    assert_eq!(
+        aux.topology, "raidz2",
+        "aux groups must not become topology"
+    );
+    assert_eq!(aux.disks.as_ref().map(Vec::len), Some(8));
+    for disk in ["sdb", "sdc", "sdd", "sde", "sdf", "sdg", "sdh", "sdi"] {
+        assert!(
+            aux.disks
+                .as_ref()
+                .unwrap()
+                .contains(&format!("/dev/{disk}")),
+            "{disk} missing from {:?}",
+            aux.disks
+        );
+    }
+}
+
+#[tokio::test]
+async fn pools_strict_fails_on_a_status_error_while_pools_is_best_effort() {
+    let host = FakeHost::new();
+    let runner = Arc::new(DispatchRunner::new(&[
+        ("list -Hp -o", "tank\t12.500000\n"),
+        ("list -H -o", "tank\t10T\t1T\t9T\tONLINE\n"),
+        ("status -L", "ERR:status -L failed"),
+    ]));
+    let c = make_client(&host, runner);
+
+    let err = c.pools_strict().await.expect_err("strict must fail");
+    assert!(matches!(err, ZfsError::Other(_)), "{err:?}");
+
+    let best = c.pools().await.expect("best-effort listing still returns");
+    assert_eq!(best.len(), 1);
+    assert!(best[0].disks.is_none());
+    assert_eq!(best[0].topology, "");
+}
+
+#[tokio::test]
 async fn active_pool_listing_reports_topology_for_pools_and_pools_strict() {
     let host = FakeHost::new();
     let runner = make_runner(&status(false, false));

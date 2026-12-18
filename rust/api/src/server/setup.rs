@@ -412,10 +412,12 @@ async fn gather_live(state: &AppState) -> Result<LiveCluster, ApiErr> {
     })?;
     // Strict reading for planning/apply: a pool whose status/member read
     // failed must not be bound with an empty disk list or planned around.
-    let pools = agent
-        .list_pools_strict()
-        .await
-        .map_err(|e| super::zfs::agent_failure(&e))?;
+    let pools = agent.list_pools_strict().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("strict pool listing failed: {}", e.message),
+        )
+    })?;
     for pool in &pools {
         if pool.disks.is_empty() {
             return Err((

@@ -2493,7 +2493,7 @@ pub(crate) async fn validate_add_disks_with_labels(
     let mut in_pool = HashMap::new();
     if let Some(client) = state.agent.clone() {
         let pools = client
-            .list_pools()
+            .list_pools_strict()
             .await
             .map_err(|e| format!("cannot verify disk ownership: {e}"))?;
         for p in pools {

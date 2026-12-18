@@ -612,6 +612,12 @@ impl ZfsClient {
     }
 
     /// Pools that can be imported but are not active (`zpool import` dry run).
+    ///
+    /// Each pool block's `config:` tree has the same depth rules as `zpool
+    /// status` (OpenZFS prints the pool row, top-level vdevs and members at
+    /// increasing indentation). Topology comes from [`topology_from_health`]
+    /// and members from the same tree, so auxiliary `logs`/`special`/`cache`/
+    /// `spares`/`dedup` rows contribute member disks but never topology.
     pub async fn list_importable(&self) -> ZfsResult<Vec<ImportablePool>> {
         let out = match self.host_exec(ZPOOL_BIN, &args(&["import"])).await {
             Ok(out) => out,
@@ -630,83 +636,24 @@ impl ZfsClient {
         };
 
         let mut pools: Vec<ImportablePool> = Vec::new();
-        let mut cur: Option<ImportablePool> = None;
-        let mut in_config = false;
-        let mut header_seen = false;
-
-        for line in out.split('\n') {
-            let trimmed = line.trim();
-
-            if let Some(rest) = trimmed.strip_prefix("pool:") {
-                if let Some(c) = cur.take() {
-                    pools.push(c);
+        let mut cur_name: Option<String> = None;
+        let mut block = String::new();
+        for line in out.lines() {
+            if let Some(rest) = line.trim().strip_prefix("pool:") {
+                if let Some(name) = cur_name.take() {
+                    pools.push(parse_importable_block(&name, &block));
                 }
-                cur = Some(ImportablePool {
-                    name: rest.trim().to_string(),
-                    ..Default::default()
-                });
-                in_config = false;
-                header_seen = false;
-                continue;
-            }
-            let Some(c) = cur.as_mut() else { continue };
-
-            if !in_config {
-                if let Some(idx) = trimmed.find(':') {
-                    if idx > 0 {
-                        let key = trimmed[..idx].trim();
-                        let val = trimmed[idx + 1..].trim();
-                        if key == "state" {
-                            c.state = val.to_string();
-                        }
-                    }
-                }
-                if trimmed == "config:" {
-                    in_config = true;
-                    header_seen = false;
-                }
-                continue;
-            }
-
-            // Inside config: skip empty lines and the header, then parse devices.
-            if trimmed.is_empty() {
-                if header_seen {
-                    in_config = false;
-                }
-                continue;
-            }
-            if !header_seen {
-                header_seen = true;
-                continue;
-            }
-            let fields: Vec<&str> = trimmed.split_whitespace().collect();
-            if fields.len() < 2 {
-                continue;
-            }
-            let mut dev = fields[0].to_string();
-            let indent = line.len() - line.trim_start().len();
-
-            if indent <= 1 {
-                if dev.starts_with("mirror") {
-                    c.topology = "mirror".into();
-                } else if dev.starts_with("raidz3") {
-                    c.topology = "raidz3".into();
-                } else if dev.starts_with("raidz2") {
-                    c.topology = "raidz2".into();
-                } else if dev.starts_with("raidz") {
-                    c.topology = "raidz1".into();
-                } else if dev != c.name {
-                    c.topology = "single".into();
-                }
-            } else if !dev.contains('-') && !dev.starts_with(&c.name) {
-                if !dev.starts_with("/dev/") {
-                    dev = format!("/dev/{dev}");
-                }
-                c.disks.get_or_insert_with(Vec::new).push(dev);
+                block.clear();
+                block.push_str(line);
+                block.push('\n');
+                cur_name = Some(rest.trim().to_string());
+            } else if cur_name.is_some() {
+                block.push_str(line);
+                block.push('\n');
             }
         }
-        if let Some(c) = cur {
-            pools.push(c);
+        if let Some(name) = cur_name.take() {
+            pools.push(parse_importable_block(&name, &block));
         }
         Ok(pools)
     }
@@ -1410,10 +1357,45 @@ fn parse_count(value: &str) -> u64 {
     value.parse().unwrap_or(0)
 }
 
-/// Active pool topology from the parsed `zpool status -L` tree: the top-level
-/// data vdev rows under the pool row. Uses the same mirror / raidz1-3 /
-/// single names as the importable-pool parser so existing-pool topology can be
-/// bound and compared by the guided setup.
+fn parse_importable_block(name: &str, block: &str) -> ImportablePool {
+    let health = parse_pool_health_with_groups(name, block);
+    let mut disks = Vec::new();
+    collect_pool_member_disks(&health.config, name, &mut disks);
+    ImportablePool {
+        name: name.to_string(),
+        state: health.state.clone(),
+        topology: topology_from_health(&health),
+        disks: if disks.is_empty() { None } else { Some(disks) },
+    }
+}
+
+fn collect_pool_member_disks(devices: &[PoolDevice], pool: &str, out: &mut Vec<String>) {
+    for device in devices {
+        if let Some(children) = &device.devices {
+            collect_pool_member_disks(children, pool, out);
+            continue;
+        }
+        let name = device.name.as_str();
+        if is_vdev_group(name) || name == pool || name.contains('-') || name.contains(':') {
+            continue;
+        }
+        let path = if name.starts_with("/dev/") {
+            name.to_string()
+        } else {
+            format!("/dev/{name}")
+        };
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+}
+
+/// Active/importable pool topology from a parsed `zpool status -L` /
+/// `zpool import` config tree: the top-level data vdev rows under the pool
+/// row (auxiliary `logs`/`special`/`cache`/`spares`/`dedup` rows are ignored).
+/// Uses the same mirror / raidz1-3 / single names as the pool planners. Mixed
+/// top-level data-vdev classes fail closed with an empty string rather than
+/// letting the last row overstate redundancy.
 pub fn topology_from_health(health: &PoolHealth) -> String {
     let Some(root) = health.config.first() else {
         return String::new();
@@ -1421,27 +1403,38 @@ pub fn topology_from_health(health: &PoolHealth) -> String {
     let Some(children) = root.devices.as_ref() else {
         return String::new();
     };
-    let mut topology = String::new();
+    let mut found: Option<&'static str> = None;
     for child in children {
-        let name = child.name.as_str();
-        let derived = if name.starts_with("mirror") {
-            "mirror"
-        } else if name.starts_with("raidz3") {
-            "raidz3"
-        } else if name.starts_with("raidz2") {
-            "raidz2"
-        } else if name.starts_with("raidz") {
-            "raidz1"
-        } else if child.devices.is_none() && name != root.name {
-            "single"
-        } else {
-            ""
+        let Some(class) = data_vdev_class(child, &root.name) else {
+            continue;
         };
-        if !derived.is_empty() {
-            topology = derived.to_string();
+        match found {
+            None => found = Some(class),
+            Some(existing) if existing != class => return String::new(),
+            Some(_) => {}
         }
     }
-    topology
+    found.unwrap_or("").to_string()
+}
+
+fn data_vdev_class(child: &PoolDevice, pool: &str) -> Option<&'static str> {
+    let name = child.name.as_str();
+    if is_vdev_group(name) || name == pool {
+        return None;
+    }
+    if name.starts_with("mirror") {
+        Some("mirror")
+    } else if name.starts_with("raidz3") {
+        Some("raidz3")
+    } else if name.starts_with("raidz2") {
+        Some("raidz2")
+    } else if name.starts_with("raidz") {
+        Some("raidz1")
+    } else if child.devices.is_none() && !name.contains('-') && !name.contains(':') {
+        Some("single")
+    } else {
+        None
+    }
 }
 
 /// Non-leaf `zpool status` config rows that group spare/log/special vdevs.
@@ -1512,6 +1505,35 @@ mod tests {
         assert_eq!(
             topology_from_health(&parse_pool_health("tank", single)),
             "single"
+        );
+    }
+
+    #[test]
+    fn topology_fails_closed_on_mixed_vdev_classes_and_ignores_aux_groups() {
+        let two_mirrors = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  mirror-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\t  mirror-1 ONLINE 0 0 0\n\t    sdd ONLINE 0 0 0\n\t    sde ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", two_mirrors)),
+            "mirror"
+        );
+
+        let mirror_plus_single = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  mirror-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\t  sdd ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", mirror_plus_single)),
+            "",
+            "a mirror mixed with a single-disk stripe vdev must not overstate redundancy"
+        );
+
+        let mixed_raidz = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  mirror-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\t  raidz1-1 ONLINE 0 0 0\n\t    sdd ONLINE 0 0 0\n\t    sde ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", mixed_raidz)),
+            ""
+        );
+
+        let with_aux = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  raidz2-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\t    sdd ONLINE 0 0 0\n\t    sde ONLINE 0 0 0\n\tlogs\n\t  sdf ONLINE 0 0 0\n\tspecial\n\t  mirror-1 ONLINE 0 0 0\n\t    sdg ONLINE 0 0 0\n\t    sdh ONLINE 0 0 0\n\tcache\n\t  sdi ONLINE 0 0 0\n\tspares\n\t  sdj AVAIL\n\nerrors: No known data errors\n";
+        let topology = topology_from_health(&parse_pool_health_with_groups("tank", with_aux));
+        assert_eq!(
+            topology, "raidz2",
+            "aux groups must not become the data topology"
         );
     }
 
