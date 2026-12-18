@@ -3884,8 +3884,11 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   to non-admins); it MUST answer `500` when node settings failed to load.
   `PUT /api/setup/steps/{step}` (`{"status":"done"|"skipped"}`),
   `POST /api/setup/complete` and `POST /api/setup/rerun` MUST be admin-only and
-  audited by the normal middleware. A step name MUST be a bounded lowercase slug
-  (1–64 letters, digits, `-` or `_`). Complete sets `completedAt` idempotently;
+  audited by the normal middleware. A step name MUST be trimmed and
+  ASCII-lowercased before validation (so `Storage` is stored as `storage`), and
+  the normalised value MUST be a bounded lowercase slug (1–64 letters, digits,
+  `-` or `_`); anything else MUST be refused with `400`. Complete sets
+  `completedAt` idempotently;
   rerun resets `completed`, `completedAt` and `steps` while keeping
   `defaultMode`. `GET /api/system/settings` MUST expose the `setup` section, the
   config export MUST include it (it carries no secrets), and the config import
@@ -3904,9 +3907,12 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `PUT /api/account/preferences` MUST be baseline (`naslos_users`) routes; the
   uid MUST come only from the trusted `Remote-User` header (a body `uid` is
   rejected) and a caller MUST only read or write their own preference. The PUT
-  body MUST be an object with a required `mode` field, exactly
-  `{"mode":"easy"|"advanced"|"default"|null}`; `"default"` and `null` clear it,
-  while a missing or invalid `mode` is a `400`. The response carries
+  body MUST be an object with a required `mode` field. A string `mode` MUST be
+  trimmed and ASCII-lowercased before validation (so `"EASY"` and `" default "`
+  are accepted as `easy` and `default`); the normalised value MUST be one of
+  `{"mode":"easy"|"advanced"|"default"|null}`. `"default"` and `null` clear it,
+  while anything else — a missing `mode`, empty/invalid or non-string/non-null
+  value, or body `uid` — is a `400`. The response carries
   `{mode, defaultMode, explicit}`. Both handlers MUST require the node-settings
   store to have loaded (a corrupt/newer document answers `500`, never inventing
   an Easy default). An unset or cleared preference MUST fall back to
