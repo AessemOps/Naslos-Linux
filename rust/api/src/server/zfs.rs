@@ -1269,7 +1269,7 @@ pub async fn pool_devices_post(
 /// and 404 for an unknown pool. A transient agent outage must not look like a
 /// bad request.
 #[allow(clippy::result_large_err)]
-async fn require_pool(state: &AppState, name: &str) -> Result<(), Response> {
+pub(crate) async fn require_pool(state: &AppState, name: &str) -> Result<(), Response> {
     let Some(client) = state.agent.clone() else {
         return Err(json(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3951,6 +3951,19 @@ pub(crate) fn dataset_consumer_conflict(
     name: &str,
     datasets: &[crate::agent::Dataset],
 ) -> Result<(), String> {
+    dataset_consumer_conflict_excluding_share(state, name, datasets, None)
+}
+
+/// Like [`dataset_consumer_conflict`], but ignores one share record by name.
+/// Folder deletion removes its own share first and preflights the destroy
+/// guards with that share excluded, so the folder's own share does not block
+/// the destroy while every other share still does.
+pub(crate) fn dataset_consumer_conflict_excluding_share(
+    state: &AppState,
+    name: &str,
+    datasets: &[crate::agent::Dataset],
+    exclude_share: Option<&str>,
+) -> Result<(), String> {
     if let Some(owner) = vm_dataset_owner(state, name) {
         return Err(format!(
             "dataset {name} is owned by {owner}; delete the VM through /api/virt/vms instead"
@@ -3986,6 +3999,9 @@ pub(crate) fn dataset_consumer_conflict(
             );
         }
         for share in shares.list() {
+            if exclude_share == Some(share.name.as_str()) {
+                continue;
+            }
             if mountpoints
                 .iter()
                 .any(|mp| paths_overlap(mp, share.path.trim_end_matches('/')))
@@ -4178,7 +4194,21 @@ fn require_destroy_unblocked(
     name: &str,
     datasets: &[crate::agent::Dataset],
 ) -> Result<(), (StatusCode, String)> {
-    if let Err(message) = dataset_consumer_conflict(state, name, datasets) {
+    require_destroy_unblocked_excluding_share(state, name, datasets, None)
+}
+
+/// The destroy guards with one share record optionally excluded. Folder
+/// deletion preflights with its own share excluded because it removes that
+/// share first; every other consumer guard stays exactly the same.
+pub(crate) fn require_destroy_unblocked_excluding_share(
+    state: &AppState,
+    name: &str,
+    datasets: &[crate::agent::Dataset],
+    exclude_share: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    if let Err(message) =
+        dataset_consumer_conflict_excluding_share(state, name, datasets, exclude_share)
+    {
         return Err((StatusCode::CONFLICT, message));
     }
 

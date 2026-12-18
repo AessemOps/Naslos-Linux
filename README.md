@@ -194,7 +194,14 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   `/setup` page until setup is complete, while a node that already has a pool
   is seeded as set up in Advanced. Setup state is API-owned and included in the
   config export; Easy mode only hides and composes UI, leaving the API and RBAC
-  unchanged.
+  unchanged. The Easy **Folders** page creates a folder as one composed object
+  — a ZFS dataset, an SMB share (optional Time Machine), an ACL permission
+  preset ("Only me", "Household can read", "Household can read and write") and
+  optional daily versions — through a preset wizard (Documents, Photos, Media,
+  Backups, Time Machine), rolls every step back if a later one fails and
+  reports anything left behind, lists non-folder datasets as advanced items,
+  and deletes only after typing the folder name through the existing
+  share/dataset guards (see [docs/easy-mode.md](docs/easy-mode.md)).
 
 ### Operations and automation
 
@@ -321,6 +328,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [external-directory](docs/external-directory.md) | Optional external LDAP source (FR-EXT) |
 | [rbac-audit](docs/rbac-audit.md) | Role model and append-only audit log |
 | [shares](docs/shares.md) / [acl](docs/acl.md) | SMB, NFS, Time Machine, and ACL decisions |
+| [easy-mode](docs/easy-mode.md) | Easy mode and composed Folders (transactional create, typed-confirmation delete) |
 | [app-catalog](docs/app-catalog.md) | Catalog, schema forms, Helm lifecycle, exposure |
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |
