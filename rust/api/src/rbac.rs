@@ -275,6 +275,11 @@ pub static ROUTES: &[RouteRule] = &[
     // Shares. Literal routes before `{name}`.
     route!("GET", "/api/shares", ADMIN),
     route!("POST", "/api/shares", ADMIN),
+    // Easy-mode Folders compose dataset/share/ACL/schedule operations, so they
+    // keep the same Admin-only scope as their underlying routes (FR-EASY-05/07).
+    route!("GET", "/api/folders", ADMIN),
+    route!("POST", "/api/folders", ADMIN),
+    route!("DELETE", "/api/folders/{name}", ADMIN),
     route!("GET", "/api/shares/paths", ADMIN),
     route!("GET", "/api/shares/folders", ADMIN),
     route!("POST", "/api/shares/folders", ADMIN),

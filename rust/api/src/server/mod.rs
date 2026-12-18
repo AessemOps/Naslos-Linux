@@ -22,6 +22,7 @@ pub mod dataset_registry;
 pub mod ddns;
 pub mod disks;
 pub mod domains;
+pub mod folders;
 pub mod handlers;
 pub mod mcp;
 pub mod network;
@@ -368,6 +369,14 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/shares",
             get(shares::shares_get).post(shares::shares_post),
+        )
+        .route(
+            "/api/folders",
+            get(folders::folders_get).post(folders::folders_post),
+        )
+        .route(
+            "/api/folders/{name}",
+            axum::routing::delete(folders::folder_delete),
         )
         .route("/api/shares/paths", get(shares::share_paths_get))
         .route(
@@ -921,6 +930,12 @@ mod tests {
             (
                 axum::http::Method::PUT,
                 "/api/account/preferences".to_string(),
+            ),
+            (axum::http::Method::GET, "/api/folders".to_string()),
+            (axum::http::Method::POST, "/api/folders".to_string()),
+            (
+                axum::http::Method::DELETE,
+                "/api/folders/mcp-probe".to_string(),
             ),
             (axum::http::Method::GET, "/api/setup/state".to_string()),
             (
