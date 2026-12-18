@@ -30,6 +30,7 @@ fn settings_document(state: &AppState) -> serde_json::Value {
     let ups = state.node_settings.ups();
     let smart = state.node_settings.smart_selftests();
     let dr = state.node_settings.dr();
+    let setup = state.node_settings.setup();
     let escrow: Vec<serde_json::Value> = crate::dr::ESCROW_ITEMS
         .iter()
         .map(|(id, label)| {
@@ -78,6 +79,7 @@ fn settings_document(state: &AppState) -> serde_json::Value {
             "skipDuringScrub": smart.skip_during_scrub,
             "disks": disks,
         },
+        "setup": setup,
         "dr": {
             "enabled": dr.enabled,
             "cloudDestinations": dr.cloud_destinations,

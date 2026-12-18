@@ -291,6 +291,112 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
     )
 }
 
+/// The preference response: the effective mode, whether it came from an
+/// explicit personal choice, and the node default it falls back to. Requires
+/// the node settings store to have loaded: a corrupt/newer document must
+/// answer 500 like `/api/setup/state`, never invent an Easy default.
+fn preferences_document(state: &AppState, uid: &str) -> Result<serde_json::Value, String> {
+    state.node_settings.require_loaded()?;
+    let default_mode = state.node_settings.setup().default_mode;
+    let resolved = state.account_preferences.resolved(uid, default_mode);
+    Ok(serde_json::json!({
+        "mode": resolved.mode,
+        "defaultMode": default_mode,
+        "explicit": resolved.explicit,
+    }))
+}
+
+/// The caller's normalized uid from the trusted header, or the matching error
+/// response. A body-supplied uid is never consulted.
+fn preference_uid(req: &Request) -> Result<String, Response> {
+    let Some(user) = user_from_request(req) else {
+        return Err(json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        ));
+    };
+    let uid = crate::identity::normalize_uid(&user.username);
+    if let Err(e) = crate::identity::validate_identity_name("username", &uid) {
+        return Err(bad_request(&e));
+    }
+    Ok(uid)
+}
+
+/// `GET /api/account/preferences` — the caller's effective interface mode.
+pub async fn account_preferences_get(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let uid = match preference_uid(&req) {
+        Ok(uid) => uid,
+        Err(response) => return response,
+    };
+    match preferences_document(&state, &uid) {
+        Ok(document) => json(StatusCode::OK, document),
+        Err(e) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreferencesBody {
+    /// Required: `"easy"`, `"advanced"`, `"default"` or `null` (the latter two
+    /// clear the personal preference and fall back to `setup.defaultMode`).
+    /// No `#[serde(default)]`: a body without `mode` is a 400, not a clear.
+    mode: serde_json::Value,
+}
+
+/// `PUT /api/account/preferences` — set or clear the caller's own mode.
+pub async fn account_preferences_put(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let uid = match preference_uid(&req) {
+        Ok(uid) => uid,
+        Err(response) => return response,
+    };
+    if let Err(e) = state.node_settings.require_loaded() {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
+    if let Err(e) = state.account_preferences.require_loaded() {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
+    let body: PreferencesBody = match super::zfs::read_json(req.into_body()).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let mode = match body.mode {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "easy" => Some(crate::node_settings::InterfaceMode::Easy),
+            "advanced" => Some(crate::node_settings::InterfaceMode::Advanced),
+            "default" => None,
+            _ => {
+                return bad_request("mode must be \"easy\", \"advanced\", \"default\" or null");
+            }
+        },
+        _ => {
+            return bad_request("mode must be \"easy\", \"advanced\", \"default\" or null");
+        }
+    };
+    if let Err(e) = state.account_preferences.set(&uid, mode) {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        );
+    }
+    match preferences_document(&state, &uid) {
+        Ok(document) => json(StatusCode::OK, document),
+        Err(e) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": e }),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -229,6 +229,23 @@ pub struct NodeSettingsRecord {
     /// `PUT /api/system/settings`.
     #[serde(default)]
     pub dr: Option<NodeSettingsDrRecord>,
+    /// First-run setup state (FR-EASY-01), additive in v5. Accepted so an
+    /// export round-trips; changing it is API-owned (`/api/setup/*`).
+    #[serde(default)]
+    pub setup: Option<NodeSettingsSetupRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsSetupRecord {
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub completed_at: Option<chrono::DateTime<Utc>>,
+    #[serde(default)]
+    pub steps: BTreeMap<String, crate::node_settings::StepStatus>,
+    #[serde(default)]
+    pub default_mode: Option<crate::node_settings::InterfaceMode>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1840,6 +1857,24 @@ fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Vec<SkipRe
             skips.push(SkipReport {
                 entry: "smartSelfTests".to_string(),
                 reason: "node settings are API-owned; apply them with PUT /api/system/settings after the import"
+                    .to_string(),
+            });
+        }
+    }
+    // The first-run setup record is API-owned too (FR-EASY-01); the export
+    // carries it for round-tripping but only /api/setup/* changes it.
+    if let Some(setup_record) = record.setup.as_ref() {
+        let setup = state.node_settings.setup();
+        let differs = setup_record.completed != setup.completed
+            || (setup_record.completed_at.is_some()
+                && setup_record.completed_at != setup.completed_at)
+            || (setup_record.default_mode.is_some()
+                && setup_record.default_mode != Some(setup.default_mode))
+            || setup_record.steps != setup.steps;
+        if differs {
+            skips.push(SkipReport {
+                entry: "setup".to_string(),
+                reason: "first-run setup state is API-owned; change it with /api/setup/* after the import"
                     .to_string(),
             });
         }

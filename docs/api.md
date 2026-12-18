@@ -96,6 +96,8 @@ degraded log refuses every later unsafe request until repaired.
 | Method | Path | Description |
 | --- | --- | --- |
 | PUT | `/api/account/password` | Change the caller's own password: `{currentPassword, newPassword}`. The uid is taken from `Remote-User`; a `uid` in the body is ignored. Verifies the current password with an LDAP bind as the user, then updates LDAP + the Samba NT hash (FR-IDN-19). Reachable by `naslos_users` (baseline), audited as an unsafe `PUT`. |
+| GET | `/api/account/preferences` | The caller's effective interface mode: `{mode: "easy"\|"advanced", defaultMode, explicit}` (FR-EASY-03). Keyed by the uid from `Remote-User`; unset falls back to `setup.defaultMode`. Baseline (`naslos_users`). |
+| PUT | `/api/account/preferences` | Set or clear only the caller's own mode. The body MUST be an object with a required `mode` field; the string value is trimmed and ASCII-lowercased before validation, so `{"mode":"EASY"}` and `{"mode":" default "}` are accepted as `easy` and `default`. After normalisation it MUST be one of `{"mode":"easy"\|"advanced"\|"default"\|null}` (`"default"` and `null` clear the preference and fall back to `setup.defaultMode`). Anything else — a missing `mode`, empty/invalid value, non-string/non-null, or body `uid` — is rejected (`400`). Baseline (`naslos_users`), audited as an unsafe `PUT` (`account.preferences.update`); a corrupt/newer preferences file or unloaded node-settings store refuses (`500`) without overwriting it. |
 
 **Errors:** `400` for a missing field or a wrong current password (the latter
 also counts toward the per-uid regulation), `429` with `Retry-After` after 3
@@ -661,7 +663,7 @@ migration snapshot, and datasets created after it are not removed.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Carries a secret-free `ups` section (target, policy, `credentialsSet` flag and the live `status`) — never a username or password — and `smartSelfTests` (scheduler switch, `shortRunAt`/`longRunAt`, standby/scrub guards, per-disk last results). Audited |
+| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Carries a secret-free `ups` section (target, policy, `credentialsSet` flag and the live `status`) — never a username or password — `smartSelfTests` (scheduler switch, `shortRunAt`/`longRunAt`, standby/scrub guards, per-disk last results), the `dr` schedule, and the `setup` section (`completed`, `completedAt`, `steps`, `defaultMode`; FR-EASY-01). Audited |
 | PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset, update the UPS section (`enabled`, `host`, `port`, `upsName`, shutdown policy, graceful VM timeout), and/or update `smartSelfTests`. Every supplied section is validated before any is applied, so a combined body that 400s changes nothing. Buddy: the agent validates the dataset (exists, mounted, unencrypted) and the API writes only under it; a registered app dataset or a share path is refused with `409` naming the owner. UPS credentials are supplied as `username`/`password` on this body only, written to the `naslos-ups-credentials` Secret (never echoed, never in the export); `username`+`password` must arrive together, an empty password clears them, and the body is validated before the Secret is written. Self-test: a bad `shortRunAt`/`longRunAt` is a `400`. Audited |
 | POST | `/api/system/ups/test` | Admin: connect to a NUT server and read its variables. A JSON body (`host`, `port`, `upsName`, optional `username`/`password`) probes the **unsaved form** values, validated with the same rule as a save; an empty body probes the saved target. `400` on an invalid target or partial credentials, `502` on a connection/authentication failure; success returns `{connected,status,batteryPercent,runtimeSeconds,onBattery,lowBattery}`. A probe never changes a setting and never drives the shutdown policy. Audited |
 | GET | `/api/system/ups/status` | Baseline-readable (dashboard card): secret-free UPS status (`enabled`, `configured`, `connected`, `status`, `batteryPercent`, `runtimeSeconds`, `onBattery`, `lowBattery`, `phase`, `shuttingDown`, `lastError`, `updatedAt`) |
@@ -816,6 +818,10 @@ and the operator's DNS or `/etc/hosts` entry must move to it; see
 | Route | Method | Body / result |
 | --- | --- | --- |
 | `/api/system/version` | GET | `{naslosVersion, chartVersion, talosVersion, kubernetesVersion, releaseTalosVersion, releaseKubernetesVersion, schematicId, profile, upgradable, updatesEnabled}` |
+| `/api/setup/state` | GET | First-run setup state `{completed, completedAt: string\|null, steps, defaultMode}` (FR-EASY-01/02; `completedAt` is always present and `null` when unset); readable by every authenticated user (baseline). Returns `500` if node settings failed to load; while the agent-authoritative seed is pending it answers the fail-safe completed/Advanced state |
+| `/api/setup/steps/{step}` | PUT | Admin + audited: `{status:"done"\|"skipped"}`. The step name is trimmed and ASCII-lowercased before validation (so `Storage` is stored as `storage`) and MUST then be a slug `[a-z0-9_-]{1,64}`; anything else is `400`. |
+| `/api/setup/complete` | POST | Admin + audited: mark setup complete (`completedAt` set idempotently); Skip setup uses this |
+| `/api/setup/rerun` | POST | Admin + audited: re-open the wizard (`completed:false`, `completedAt:null`, `steps:{}`; `defaultMode` kept) |
 | `/api/system/updates` | GET | Cached check: `{enabled, upgradable, current, checkedAt, source, available, stepping:{allowed,reason}, blocked, error}` |
 | `/api/system/updates/check` | POST | Run a check now; same shape as `GET /updates` |
 | `/api/system/reboot` | POST | `?confirm=reboot` → `202 {status:"rebooting"}`. Plain Talos reboot (works on installer and `make install-vm` nodes). `400` without the confirmation token; `409` while a system operation, app job, Buddy send job, cloud job, local replication job or synchronous Buddy restore is active; `503` when the API has no Talos client. The response can be lost when the node goes down; poll `GET /system/version`. |
@@ -825,7 +831,8 @@ and the operator's DNS or `/etc/hosts` entry must move to it; see
 `available` is the verified candidate (`version`, `notesUrl`, `talosVersion`,
 `kubernetesVersion`, `apiImage`) or `null`. The API never returns the pack
 sha256 in this response; the Job receives it as the administrator-approved
-value. All routes are admin-only (owner router).
+value. All routes are admin-only (owner router), except the read-only
+`GET /api/setup/state` which is baseline (`naslos_users`; FR-EASY-02).
 
 ### System config export/import (`FR-CFG`, see [spec.md §3.15](spec.md#315-system-config-exportimport-fr-cfg))
 
@@ -905,7 +912,17 @@ See [disaster-recovery.md](disaster-recovery.md) for the end-to-end story.
       "warningAcknowledged": false }
   ],
   "nodeSettings": {
-    "buddy": { "receiveEnabled": true, "receiveDataset": "tank/naslos-buddy" }
+    "buddy": { "receiveEnabled": true, "receiveDataset": "tank/naslos-buddy" },
+    "ups": { "enabled": false, "host": "", "port": 3493, "upsName": "",
+             "shutdownTrigger": "batteryPercent", "batteryPercent": 20,
+             "onBatterySeconds": 300, "gracefulVmTimeoutSeconds": 120 },
+    "smartSelfTests": { "enabled": true, "shortRunAt": "Sun 02:00",
+                        "longRunAt": "1 03:00", "skipStandby": true,
+                        "skipDuringScrub": true },
+    "dr": { "enabled": false, "cadence": "daily", "runAt": "03:30", "keep": 7,
+            "cloudDestinations": [], "buddyReceivers": [] },
+    "setup": { "completed": true, "completedAt": "2026-12-18T10:00:00Z",
+               "steps": {}, "defaultMode": "advanced" }
   }
 }
 ```
@@ -1185,7 +1202,8 @@ rule, client configuration).
 | `NASLOS_NAMESPACE` | — | Namespace injected by the Helm chart |
 | `KUBECONFIG` | — | Path to kubeconfig (default: in-cluster) |
 | `BUDDY_NAME` | `naslos` | Name this instance reports to backup peers |
-| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1). Buddy receive enablement/dataset live here and survive a web upgrade |
+| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1). Buddy receive enablement/dataset, UPS/SMART/DR settings and first-run setup state live here and survive a web upgrade |
+| `ACCOUNT_PREFERENCES_PATH` | `/var/lib/naslos/account-preferences.json` | Per-user Easy/Advanced interface preference keyed by uid (FR-EASY-03); falls back to `setup.defaultMode` |
 | `NASLOS_BUDDY_POOL_HOST_ROOT` | `/var/mnt` | Host path of the ZFS pools root. A receive dataset must be a child of it |
 | `NASLOS_BUDDY_MOUNT_ROOT` | `/pools` | In-pod mount of that root (fixed read-write hostPath, `HostToContainer`); the API maps a validated dataset's mountpoint here and enforces the subpath. The pod also carries group 10000, so this mount can write every share dataset (accepted residual; docs/buddy-backup.md) |
 | `NASLOS_BUDDY_SEED_ENABLED` | `false` | Migration seed only: read on first start when `node-settings.json` does not exist, then ignored. A web upgrade seeds from the current release instead |

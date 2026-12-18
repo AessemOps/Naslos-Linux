@@ -197,6 +197,15 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   installable as a PWA: a web app manifest, maskable and Apple touch icons, a
   same-origin service worker with an offline fallback, and an **Install app**
   action in the sidebar (with Add to Home Screen guidance on iOS).
+- **Easy mode and first-run setup.** A per-user Easy/Advanced toggle in the
+  sidebar footer switches between a short household navigation (Home, Folders,
+  Apps, Remote access, Backup, Users, Settings) and the full grouped sidebar;
+  the choice is stored server-side per uid so it follows the user across
+  browsers. New installs default to Easy and send admins to a skippable
+  `/setup` page until setup is complete, while a node that already has a pool
+  is seeded as set up in Advanced. Setup state is API-owned and included in the
+  config export; Easy mode only hides and composes UI, leaving the API and RBAC
+  unchanged.
 
 ### Operations and automation
 

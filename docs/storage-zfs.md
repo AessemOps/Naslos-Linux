@@ -679,9 +679,9 @@ serial there before any job is queued or before the job's create step runs.
 
 ### D11, start fresh and import
 
-D11 is roadmap decision 11: the wizard trigger is seeded from state and the
-destructive storage step runs only while no active pool exists (so an upgraded
-node with a pool is seeded as complete and never sees the wizard).
+D11 (defined in `docs/spec.md` §3.19 `FR-EASY`) seeds the wizard trigger from
+state; the destructive storage step runs only while no active pool exists (so
+an upgraded node with a pool is seeded as complete and never sees the wizard).
 
 - A normal `create` apply is allowed only while **no active pool exists** (D11).
   `POST /api/setup/plan` with `startFresh:false` excludes active-pool disks and

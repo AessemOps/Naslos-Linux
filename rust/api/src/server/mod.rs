@@ -63,6 +63,13 @@ fn user_routes() -> Router<Arc<AppState>> {
         .route("/api/dashboard", get(handlers::dashboard))
         .route("/api/metrics", get(handlers::metrics))
         .route("/api/account/password", put(account::account_password_put))
+        .route(
+            "/api/account/preferences",
+            get(account::account_preferences_get).put(account::account_preferences_put),
+        )
+        // First-run setup state is readable by every authenticated user so the
+        // shell can gate admins and explain setup to non-admins (FR-EASY-02).
+        .route("/api/setup/state", get(setup::setup_state_get))
 }
 
 /// Admin-only owner routes. Handlers not in S1 answer 501. No auth layers for
@@ -139,6 +146,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
             get(system_settings::settings_get).put(system_settings::settings_put),
         )
         .route("/api/system/config/export", get(config_export::export))
+        // First-run setup writes (admin-only, audited by the middleware).
+        .route("/api/setup/steps/{step}", put(setup::setup_step_put))
+        .route("/api/setup/complete", post(setup::setup_complete_post))
+        .route("/api/setup/rerun", post(setup::setup_rerun_post))
         // UPS test-connection and the live status card (FR-UPS-02).
         .route("/api/system/ups/test", post(system_settings::ups_test))
         .route("/api/system/ups/status", get(system_settings::ups_status))
@@ -917,6 +928,21 @@ mod tests {
             ),
             (axum::http::Method::PUT, "/api/account/password".to_string()),
             (
+                axum::http::Method::GET,
+                "/api/account/preferences".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/account/preferences".to_string(),
+            ),
+            (axum::http::Method::GET, "/api/setup/state".to_string()),
+            (
+                axum::http::Method::PUT,
+                "/api/setup/steps/mcp-probe".to_string(),
+            ),
+            (axum::http::Method::POST, "/api/setup/complete".to_string()),
+            (axum::http::Method::POST, "/api/setup/rerun".to_string()),
+            (
                 axum::http::Method::POST,
                 "/api/volumes/zfs/tank/replace".to_string(),
             ),
@@ -956,6 +982,7 @@ mod tests {
             || uri.starts_with("/api/dashboard")
             || uri.starts_with("/api/metrics")
             || uri.starts_with("/api/account/")
+            || uri == "/api/setup/state"
     }
 
     fn signed(
@@ -1075,6 +1102,451 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn json_as(
+        method: axum::http::Method,
+        uri: &str,
+        user: &str,
+        groups: &str,
+        body: &str,
+    ) -> Request<Body> {
+        let mut request = signed(Some("test-secret"), user, groups, method, uri, false);
+        request.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        *request.body_mut() = Body::from(body.to_string());
+        request
+    }
+
+    #[tokio::test]
+    async fn setup_state_is_readable_by_users_and_written_only_by_admins() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        // Every authenticated user can read the state; anonymous is refused.
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "viewer",
+                "naslos_users",
+                axum::http::Method::GET,
+                "/api/setup/state",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["completed"], false);
+        assert_eq!(value["defaultMode"], "easy");
+        assert_eq!(value["steps"], serde_json::json!({}));
+        let response = app
+            .clone()
+            .oneshot(signed(
+                None,
+                "",
+                "",
+                axum::http::Method::GET,
+                "/api/setup/state",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // Writes are admin-only.
+        for (method, uri, body) in [
+            (
+                axum::http::Method::PUT,
+                "/api/setup/steps/storage",
+                r#"{"status":"done"}"#,
+            ),
+            (axum::http::Method::POST, "/api/setup/complete", "{}"),
+            (axum::http::Method::POST, "/api/setup/rerun", "{}"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(json_as(method.clone(), uri, "viewer", "naslos_users", body))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must be admin-only"
+            );
+        }
+
+        // Admin: mark a step done, reject a bad slug/status, complete, rerun.
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/setup/steps/Storage",
+                "boss",
+                "naslos_admins",
+                r#"{"status":"done"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["steps"]["storage"], "done");
+        assert_eq!(value["completed"], false);
+
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/setup/steps/folders",
+                "boss",
+                "naslos_admins",
+                r#"{"status":"skipped"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/setup/steps/bad!step",
+                "boss",
+                "naslos_admins",
+                r#"{"status":"done"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/setup/steps/storage",
+                "boss",
+                "naslos_admins",
+                r#"{"status":"pending"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::POST,
+                "/api/setup/complete",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["completed"], true);
+        assert!(value["completedAt"].is_string());
+
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::POST,
+                "/api/setup/rerun",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["completed"], false);
+        assert_eq!(value["steps"], serde_json::json!({}));
+
+        // Every successful setup write is audited with a stable action name.
+        // Filter to boss's succeeded end records so denied viewer attempts
+        // cannot satisfy the assertion.
+        let names: Vec<String> = audit_records(&state)
+            .into_iter()
+            .filter(|record| {
+                record["action"]["phase"] == "end"
+                    && record["actor"]["name"] == "boss"
+                    && record["outcome"]["state"] == "succeeded"
+                    && record["outcome"]["httpStatus"] == 200
+            })
+            .filter_map(|record| record["action"]["name"].as_str().map(ToString::to_string))
+            .collect();
+        for expected in ["setup.steps.update", "setup.complete", "setup.rerun"] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "missing successful admin audit action {expected}: {names:?}"
+            );
+        }
+
+        // The node-settings document also exposes the setup section.
+        let response = app
+            .oneshot(signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::GET,
+                "/api/system/settings",
+                false,
+            ))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["setup"]["completed"], false);
+    }
+
+    #[tokio::test]
+    async fn account_preferences_are_scoped_to_the_caller_and_fall_back_to_the_default() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        // Unauthenticated is refused.
+        let response = app
+            .clone()
+            .oneshot(signed(
+                None,
+                "",
+                "",
+                axum::http::Method::GET,
+                "/api/account/preferences",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // A baseline naslos_users member reaches their own preference.
+        let get = |user: &str| {
+            signed(
+                Some("test-secret"),
+                user,
+                "naslos_users",
+                axum::http::Method::GET,
+                "/api/account/preferences",
+                false,
+            )
+        };
+        let response = app.clone().oneshot(get("alice")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "easy");
+        assert_eq!(value["defaultMode"], "easy");
+        assert_eq!(value["explicit"], false);
+
+        // The uid comes only from Remote-User; a body uid is rejected.
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/account/preferences",
+                "alice",
+                "naslos_users",
+                r#"{"mode":"advanced"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "advanced");
+        assert_eq!(value["explicit"], true);
+
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/account/preferences",
+                "alice",
+                "naslos_users",
+                r#"{"uid":"bob","mode":"easy"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "a body uid is not accepted"
+        );
+
+        // Bob still sees the node default; Alice's choice did not leak.
+        let response = app.clone().oneshot(get("bob")).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "easy");
+        assert_eq!(value["explicit"], false);
+        let response = app.clone().oneshot(get("alice")).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "advanced");
+        assert_eq!(value["explicit"], true);
+
+        // Missing/invalid modes are refused; a missing mode is not a clear.
+        for bad in [r#"{}"#, r#"{"mode":"sideways"}"#, r#"{"mode":""}"#] {
+            let response = app
+                .clone()
+                .oneshot(json_as(
+                    axum::http::Method::PUT,
+                    "/api/account/preferences",
+                    "alice",
+                    "naslos_users",
+                    bad,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "body {bad} must be rejected"
+            );
+        }
+        // A valid set after the rejected bodies proves none of them cleared it.
+        let response = app.clone().oneshot(get("alice")).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "advanced");
+        assert_eq!(value["explicit"], true);
+
+        // "default" and null clear the preference and fall back to the node
+        // default; the accepted shapes are documented exactly.
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/account/preferences",
+                "alice",
+                "naslos_users",
+                r#"{"mode":"default"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "easy");
+        assert_eq!(value["explicit"], false);
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/account/preferences",
+                "alice",
+                "naslos_users",
+                r#"{"mode":"advanced"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/account/preferences",
+                "alice",
+                "naslos_users",
+                r#"{"mode":null}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mode"], "easy");
+        assert_eq!(value["explicit"], false);
+
+        // Every preference write is audited above the generic PUT action.
+        let names: Vec<String> = audit_records(&state)
+            .into_iter()
+            .filter(|record| record["action"]["phase"] == "begin")
+            .filter_map(|record| record["action"]["name"].as_str().map(ToString::to_string))
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "account.preferences.update"),
+            "missing account.preferences.update audit action: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preferences_fail_closed_when_node_settings_did_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        std::fs::write(&path, b"{not valid json").unwrap();
+        let mut state = AppState::for_test("test-secret");
+        state.node_settings = Arc::new(crate::node_settings::Store::with_roots(
+            path.to_str().unwrap(),
+            "/var/mnt",
+            dir.path().to_str().unwrap(),
+        ));
+        assert!(!state.node_settings.loaded());
+        let app = build_router(Arc::new(state));
+
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "alice",
+                "naslos_users",
+                axum::http::Method::GET,
+                "/api/account/preferences",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a corrupt node-settings document must not invent an Easy preference default"
+        );
+        let response = app
+            .oneshot(json_as(
+                axum::http::Method::PUT,
+                "/api/account/preferences",
+                "alice",
+                "naslos_users",
+                r#"{"mode":"easy"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

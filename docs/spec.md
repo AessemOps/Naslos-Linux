@@ -1376,9 +1376,9 @@ never by name: the agent runs only
 
 ### 3.1.7 Guided storage setup (`FR-SETUP`)
 
-D10 (Easy mode) only composes and hides UI; the API and RBAC are unchanged.
-D11 (roadmap decision 11) seeds the wizard from state and allows the
-destructive storage step only while no active pool exists.
+D10 (easy mode, `FR-EASY`) only composes and hides UI; the API and RBAC are
+unchanged. D11 (roadmap decision 11, `FR-EASY`) seeds the wizard from state and
+allows the destructive storage step only while no active pool exists.
 
 - **FR-SETUP-01** — `POST /api/setup/plan` MUST be admin-only and read-only.
   It MUST group eligible free whole disks by media kind (HDD versus SSD/NVMe,
@@ -3958,6 +3958,106 @@ TCP 3493; there is no USB handling and no new privileged pod. See
   profile resets it; this limitation MUST be documented. *(test: `helm template`
   render with `networkPolicy.upsCIDR` set; `helm lint` on both overlays)*
 
+### 3.19 Easy mode and first-run setup (`FR-EASY`)
+
+D10: one UI with a per-user Easy/Advanced toggle. Easy mode only hides and
+composes UI; the API and RBAC are unchanged. D11: the wizard is triggered by
+seeded state. E1 owns the setup state, its endpoints, the shell redirect and the
+per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
+(E5) land in their packages.
+
+- **FR-EASY-01** — First-run setup state MUST live in the API-owned node
+  settings (`setup` section of `node-settings.json`, schema v5): `completed`,
+  `completedAt` (JSON string or `null`, always serialized), `steps{}` mapping
+  step names to `done` or `skipped`, and `defaultMode` (`easy` or `advanced`).
+  On load, a document with no setup record is seeded once from storage
+  presence: a missing/unreadable pools mount root MUST fail safe to
+  `completed=true`, `completedAt` recorded and `defaultMode=advanced`; a
+  readable root (empty or containing a directory) MUST leave the seed pending
+  until the agent's `list_pools()` answers authoritatively. A non-empty agent
+  listing seeds `completed=true`, `completedAt` and `defaultMode=advanced` (so
+  an upgraded node never sees the wizard, and a stray host directory does not
+  suppress a fresh node's wizard); an empty listing seeds `completed=false`,
+  `completedAt=null` and `defaultMode=easy`; an unreachable or unconfigured
+  agent MUST leave the seed pending and reads MUST answer the fail-safe
+  completed Advanced state, never persisting `completed=false`. While pending,
+  `GET /api/setup/state` MUST return that fail-safe state. An existing setup
+  record MUST be preserved as written (a late agent answer is a no-op), a
+  migrated document MUST be backed up before the rewrite, and writes MUST be
+  atomic. The web-upgrade seed MUST leave `setup` absent so the new API
+  performs this seed. *(tests:
+  `migration_waits_for_the_agent_and_persists_advanced_when_a_pool_exists`,
+  `migration_waits_for_the_agent_and_seeds_fresh_easy_when_no_pool_exists`,
+  `a_stray_directory_in_the_pools_root_does_not_suppress_the_fresh_seed`,
+  `a_missing_or_unreadable_pools_root_seeds_completed_advanced_fail_safe`,
+  `an_existing_setup_record_is_preserved_by_migration`,
+  `a_web_upgrade_seed_without_setup_is_seeded_by_the_agent`,
+  `an_unavailable_agent_leaves_the_seed_pending_and_fail_safe`)*
+- **FR-EASY-02** — `GET /api/setup/state` MUST be readable by every
+  authenticated user (the shell needs it to redirect an admin and explain setup
+  to non-admins); it MUST answer `500` when node settings failed to load.
+  `PUT /api/setup/steps/{step}` (`{"status":"done"|"skipped"}`),
+  `POST /api/setup/complete` and `POST /api/setup/rerun` MUST be admin-only and
+  audited by the normal middleware. A step name MUST be trimmed and
+  ASCII-lowercased before validation (so `Storage` is stored as `storage`), and
+  the normalised value MUST be a bounded lowercase slug (1–64 letters, digits,
+  `-` or `_`); anything else MUST be refused with `400`. Complete sets
+  `completedAt` idempotently;
+  rerun resets `completed`, `completedAt` and `steps` while keeping
+  `defaultMode`. `GET /api/system/settings` MUST expose the `setup` section, the
+  config export MUST include it (it carries no secrets), and the config import
+  MUST accept it and report a skip when it differs (setup is API-owned, never
+  applied by import). *(tests:
+  `setup_state_is_readable_by_users_and_written_only_by_admins`,
+  `setup_and_preference_routes_have_the_documented_roles_and_actions`,
+  `rerun_setup_keeps_an_advanced_default_mode`,
+  `export_shape_uses_an_allow_list_and_deterministic_arrays`,
+  `node_settings_skip_report_tracks_guard_changes_and_is_labelled`)*
+- **FR-EASY-03** — The per-user Easy/Advanced preference MUST be stored
+  server-side keyed by the caller's normalized uid, so it follows the user
+  across browsers (versioned JSON, `ACCOUNT_PREFERENCES_PATH`, default
+  `/var/lib/naslos/account-preferences.json`, atomic write; reads fall back when
+  the file is corrupt/newer while writes fail closed). `GET` and
+  `PUT /api/account/preferences` MUST be baseline (`naslos_users`) routes; the
+  uid MUST come only from the trusted `Remote-User` header (a body `uid` is
+  rejected) and a caller MUST only read or write their own preference. The PUT
+  body MUST be an object with a required `mode` field. A string `mode` MUST be
+  trimmed and ASCII-lowercased before validation (so `"EASY"` and `" default "`
+  are accepted as `easy` and `default`); the normalised value MUST be one of
+  `{"mode":"easy"|"advanced"|"default"|null}`. `"default"` and `null` clear it,
+  while anything else — a missing `mode`, empty/invalid or non-string/non-null
+  value, or body `uid` — is a `400`. The response carries
+  `{mode, defaultMode, explicit}`. Both handlers MUST require the node-settings
+  store to have loaded (a corrupt/newer document answers `500`, never inventing
+  an Easy default). An unset or cleared preference MUST fall back to
+  `setup.defaultMode`. Every PUT MUST be audited as
+  `account.preferences.update`. *(tests:
+  `a_preference_round_trips_and_falls_back_when_cleared`,
+  `a_corrupt_or_newer_file_fails_closed_for_writes_but_reads_default`,
+  `account_preferences_are_scoped_to_the_caller_and_fall_back_to_the_default`,
+  `preferences_fail_closed_when_node_settings_did_not_load`,
+  `setup_and_preference_routes_have_the_documented_roles_and_actions`)*
+- **FR-EASY-04** — The UI shell MUST redirect an admin to `/setup` while
+  `setup.completed=false`, and MUST show a non-admin the "Setup in progress"
+  page instead of any route content (never redirecting them into the wizard);
+  an unreadable `/api/auth/me` MUST NOT be treated as non-admin (neither gate
+  applies until identity is read). The shell MUST re-fetch setup state on
+  focus/visibility and poll while incomplete, so the admin redirect and the
+  non-admin progress page both recover without a reload. The `/setup`
+  placeholder MUST offer **Skip setup**, which marks setup complete and returns
+  to the dashboard; Settings MUST offer **Run setup again** (admin-only, hidden
+  from non-admins) and route back to `/setup`. Easy navigation MUST contain
+  Home, Folders, Apps, Remote access, Backup, Users and Settings (pages not yet
+  built link to the closest existing page until E4/E5/N5 land); Advanced MUST
+  keep the current grouped sidebar unchanged. A visible Easy/Advanced toggle
+  MUST sit in the sidebar footer, be gated on the loaded shell state (no
+  pressed button before the preference resolves), use no colour transition
+  that can drop contrast mid-switch, and persist through
+  `PUT /api/account/preferences`. Easy mode MUST only hide and compose UI: the
+  API and RBAC stay unchanged. The shell and setup page MUST be axe-clean in
+  both themes. *(tests: `ui/tests/setup.spec.ts`,
+  `ui/tests/a11y.spec.ts` Easy/Advanced shell and setup-page scans)*
+
 ---
 
 ## 4. API contracts (normative)
@@ -4135,7 +4235,7 @@ operator and read-only users receive `403` on owner routes.
 - **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" }, "selfTest"?: { "device", "lastShortStarted"?, "lastLongStarted"?, "lastShort"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "lastLong"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "pending"?: { "kind", "startedAt" } } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03); `selfTest` is present only after the scheduler has touched the disk (FR-DHK-07).
 - **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
-- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
+- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool }, "setup": { "completed": bool, "completedAt": string|null, "steps": {}, "defaultMode": "easy"|"advanced" } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).
 - **DM-11 CloudDestination / DestinationInput / Chain**: `Destination = { "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle": bool, "allowInsecureHttp": bool, "enabled": bool, "credentialsManaged": bool, "hasAccessKey": bool, "hasSecretKey": bool, "hasSessionToken": bool, "conditionalCreate": bool, "createdAt", "lastTestAt"?, "lastError"? }`; `DestinationInput` is the editable fields plus write-only `accessKeyId?`, `secretAccessKey?`, `sessionToken?`, `credentialsSecret?` (blank keeps; there is no clear-token flag in WP-1). `Chain = { "chain", "lineage", "kind": "full"|"incremental", "fromSnapshot", "toSnapshot", "fromGuid", "toGuid", "sequence", "createdAt", "chunks", "plainBytes", "raw": bool }` — `chain` is the link id used by restore/verify, `lineage` the full's id; `raw` means a dataset key is required to restore (FR-REP-11/12).
 - **DM-12 CloudJob / CloudSchedule**: `CloudJob = { "id", "kind": "send"|"restore"|"verify", "destination", "source", "dataset"?, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "error"?, "progress": { "chunk", "totalChunks"?, "plainBytes", "uploaded", "skipped", "link"?, "links"? }, "result"?: { "chain", "snapshot", "kind", "plainBytes", "pruned"?, "chunks"?, "missingIndices"?: { [chain]: number[] }, "badIndices"?: { [chain]: number[] } } }`; `CloudSchedule = { "id", "dataset", "destinations": [id], "cadence": "hourly"|"daily"|"weekly", "runAt"?, "keepLineages", "enabled", "lastRun"?, "lastResult"?, "lastError"?, "nextRun"?, "destinationResults"?: { [id]: "ok"|"failed: <category>" } }`. One running job per `(destination, source)`; restore also holds its target dataset (FR-REP-11/13).
@@ -4199,6 +4299,8 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `mcp.spec.ts` — MCP settings | FR-MCP-01/02/03/07 (disabled-by-default view, token create/reveal-once/revoke flow, scope choice, recent-calls table; leaves the endpoint disabled and no tokens behind) |
 | `session.spec.ts` — expiry challenge (mocked) | FR-IDN-18 (an HTML 401 and a followed redirect to the portal both navigate to `/authelia/?rd=<current page>`; a genuine JSON 401 keeps the page and renders the API error) |
 | `account.spec.ts` — self-service account | FR-IDN-21 (identity, password form, the 2FA portal link, and a client-side mismatch that never calls the API; FR-IDN-19/20 need a live LDAP drill) |
+| `setup.spec.ts` — first-run setup and Easy/Advanced shell | FR-EASY-03/04 (admins redirect to `/setup` only while incomplete, non-admins see setup-in-progress, failed identity is not non-admin, focus refresh recovers both sides, Skip setup completes and releases the redirect, Settings re-runs the wizard only for admins, Easy/Advanced nav and the server-side preference toggle; all shell APIs mocked so the spec is deterministic on a `completed=true` node) |
+| `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
 
 Share serving, the account mirror and group access involve the node, so they
 are additionally verified against the live VM (not by Playwright):
