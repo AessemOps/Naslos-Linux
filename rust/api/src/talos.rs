@@ -36,7 +36,7 @@ pub struct TalosClient {
     /// `talosctl`, so the API disk-selection guard can be exercised without a
     /// node. Built only by [`TalosClient::for_test_discovery`]; production
     /// construction leaves it `None`.
-    test_discovery: Option<TestDiscovery>,
+    test_discovery: Mutex<Option<TestDiscovery>>,
 }
 
 /// Canned discovery data for tests: the node's disks and each disk's
@@ -58,8 +58,19 @@ impl TalosClient {
             nodes: Vec::new(),
             talosconfig: None,
             temperature_cache: Mutex::new(None),
-            test_discovery: Some((disks, signatures)),
+            test_discovery: Mutex::new(Some((disks, signatures))),
         }
+    }
+
+    /// Replace the canned discovery data at runtime (integration tests that
+    /// simulate a disk changing between plan and apply).
+    #[doc(hidden)]
+    pub fn set_test_discovery(
+        &self,
+        disks: Vec<Disk>,
+        signatures: std::collections::HashMap<String, Vec<String>>,
+    ) {
+        *self.test_discovery.lock().unwrap() = Some((disks, signatures));
     }
 }
 
@@ -92,7 +103,7 @@ impl TalosClient {
             nodes,
             talosconfig,
             temperature_cache: Mutex::new(None),
-            test_discovery: None,
+            test_discovery: Mutex::new(None),
         })
     }
 
@@ -847,7 +858,7 @@ impl TalosClient {
     /// Discover disks via `talosctl get disks` + `get systemdisk`. The system
     /// disk is marked so the API can exclude it.
     pub async fn get_discovered_volumes(&self) -> Result<Vec<Disk>, String> {
-        if let Some((disks, _)) = &self.test_discovery {
+        if let Some((disks, _)) = self.test_discovery.lock().unwrap().as_ref() {
             return Ok(disks.clone());
         }
         let disks_out = self.run(&["get", "disks", "-o", "json"]).await?;
@@ -917,7 +928,7 @@ impl TalosClient {
     pub async fn get_discovered_signatures(
         &self,
     ) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
-        if let Some((_, signatures)) = &self.test_discovery {
+        if let Some((_, signatures)) = self.test_discovery.lock().unwrap().as_ref() {
             return Ok(signatures.clone());
         }
         let out = self
@@ -1020,6 +1031,540 @@ impl VolumeAdvisor {
             description: description.to_string(),
             human_readable_size: String::new(),
         })
+    }
+}
+
+/// The media kind a pool vdev is allowed to contain. HDDs and SSDs/NVMe are
+/// never mixed in one group or vdev.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiskKind {
+    Hdd,
+    Ssd,
+    Unknown,
+}
+
+impl DiskKind {
+    /// Parse a media-kind string fail-closed: an empty or unrecognised kind
+    /// is `Unknown` (which leaves the disk unassigned), never silently HDD.
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "HDD" => DiskKind::Hdd,
+            "SSD" | "NVME" | "SD" => DiskKind::Ssd,
+            _ => DiskKind::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiskKind::Hdd => "HDD",
+            DiskKind::Ssd => "SSD",
+            DiskKind::Unknown => "UNKNOWN",
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            DiskKind::Hdd => 0,
+            DiskKind::Ssd => 1,
+            DiskKind::Unknown => 2,
+        }
+    }
+}
+
+/// A disk presented to the storage planner. The setup handler builds these
+/// from the Talos inventory, the agent's pool/importable lists and the
+/// discovered filesystem signatures; everything here is read-only.
+#[derive(Debug, Clone, Default)]
+pub struct PlannerDisk {
+    pub device_path: String,
+    pub size: u64,
+    pub is_system_disk: bool,
+    pub model: String,
+    pub serial: String,
+    /// `"HDD"`, `"SSD"` or `"UNKNOWN"`.
+    pub kind: String,
+    pub signatures: Vec<String>,
+    /// The active pool that owns this disk, if any.
+    pub in_pool: Option<String>,
+    /// The importable (exported) pool that owns this disk, if any.
+    pub importable_pool: Option<String>,
+}
+
+/// Planner inputs that are not disk properties.
+#[derive(Debug, Clone, Default)]
+pub struct PlannerOptions {
+    /// Base pool name (the first proposal uses it; additional kind/size groups
+    /// get `-2`, `-3`, … unless already reserved).
+    pub pool_name: String,
+    /// When true, disks in active pools are planned too: the apply path
+    /// destroys those pools only after the typed start-fresh confirmation.
+    pub start_fresh: bool,
+    /// Names the planner must not assign to a new pool (existing and
+    /// importable pool names).
+    pub reserved_pool_names: Vec<String>,
+}
+
+/// A disk that will become part of a proposed pool.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedDisk {
+    pub device: String,
+    pub serial: String,
+    pub size: u64,
+}
+
+/// A warning attached to a planner result or plan.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanWarning {
+    pub code: String,
+    pub message: String,
+}
+
+impl PlanWarning {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+/// A group of similar-size, same-kind disks.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskGroup {
+    pub id: String,
+    pub kind: String,
+    pub min_size_bytes: u64,
+    pub max_size_bytes: u64,
+    pub disks: Vec<PlannedDisk>,
+}
+
+/// One proposed pool inside a plan.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanPool {
+    pub name: String,
+    pub kind: String,
+    pub topology: String,
+    pub disks: Vec<PlannedDisk>,
+    pub usable_bytes: u64,
+    pub tolerated_failures: u8,
+    pub warnings: Vec<PlanWarning>,
+}
+
+/// A complete storage plan (`most-space`, `balanced`, `most-protection`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoragePlan {
+    pub id: String,
+    pub description: String,
+    pub pools: Vec<PlanPool>,
+    /// Sum of the proposed pools' usable bytes.
+    pub usable_bytes: u64,
+    pub warnings: Vec<PlanWarning>,
+    /// Filled by the setup endpoint; the keyed HMAC binding this exact plan and
+    /// its disk serials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent_token: Option<String>,
+}
+
+/// A disk's planner view (assigned or unassigned, with the reason).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannerDiskView {
+    pub device: String,
+    pub serial: String,
+    pub model: String,
+    pub size: u64,
+    pub kind: String,
+    pub signatures: Vec<String>,
+    pub has_data: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_pool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub importable_pool: Option<String>,
+    pub assigned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A disk that is not part of any plan, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnassignedDisk {
+    pub device: String,
+    pub serial: String,
+    pub size: u64,
+    pub has_data: bool,
+    pub reason: String,
+}
+
+/// The read-only output of [`VolumeAdvisor::plan`].
+#[derive(Debug, Clone, Default)]
+pub struct PlannerOutput {
+    pub disks: Vec<PlannerDiskView>,
+    pub groups: Vec<DiskGroup>,
+    pub plans: BTreeMap<String, StoragePlan>,
+    pub unassigned: Vec<UnassignedDisk>,
+    pub warnings: Vec<PlanWarning>,
+}
+
+pub const PLAN_MOST_SPACE: &str = "most-space";
+pub const PLAN_BALANCED: &str = "balanced";
+pub const PLAN_MOST_PROTECTION: &str = "most-protection";
+
+/// Two disks are "similar size" when the larger is within 10% of the smaller.
+/// One tolerance is used for grouping and documented in `docs/storage-zfs.md`.
+const SIMILAR_SIZE_TOLERANCE_PERCENT: u64 = 10;
+
+fn similar_size(a: u64, b: u64) -> bool {
+    let small = a.min(b);
+    let large = a.max(b);
+    if small == 0 {
+        return large == 0;
+    }
+    large <= small.saturating_add(small.saturating_mul(SIMILAR_SIZE_TOLERANCE_PERCENT) / 100)
+}
+
+fn topology_for(strategy: &str, count: usize) -> &'static str {
+    match strategy {
+        PLAN_MOST_SPACE => "single",
+        PLAN_MOST_PROTECTION => match count {
+            0 | 1 => "single",
+            2 | 3 => "mirror",
+            _ => "raidz3",
+        },
+        // balanced
+        _ => match count {
+            0 | 1 => "single",
+            2 => "mirror",
+            3..=5 => "raidz1",
+            _ => "raidz2",
+        },
+    }
+}
+
+fn topology_usable(topology: &str, count: usize, min_size: u64) -> u64 {
+    let data_disks = match topology {
+        "mirror" => 1,
+        "raidz1" => count.saturating_sub(1),
+        "raidz2" => count.saturating_sub(2),
+        "raidz3" => count.saturating_sub(3),
+        _ => count,
+    };
+    min_size.saturating_mul(data_disks as u64)
+}
+
+fn topology_tolerated(topology: &str, count: usize) -> u8 {
+    match topology {
+        "mirror" => count.saturating_sub(1).min(u8::MAX as usize) as u8,
+        "raidz1" => 1,
+        "raidz2" => 2,
+        "raidz3" => 3,
+        _ => 0,
+    }
+}
+
+fn plan_description(strategy: &str) -> &'static str {
+    match strategy {
+        PLAN_MOST_SPACE => {
+            "Maximum usable capacity: the disks are striped with no redundancy, so any disk failure loses the pool."
+        }
+        PLAN_MOST_PROTECTION => {
+            "Maximum redundancy: a mirror for two or three disks, RAIDZ3 for four or more."
+        }
+        _ => {
+            "Balanced: a mirror for two disks, RAIDZ1 for three to five disks and RAIDZ2 for six or more."
+        }
+    }
+}
+
+fn disk_view(d: &PlannerDisk) -> PlannerDiskView {
+    PlannerDiskView {
+        device: d.device_path.clone(),
+        serial: d.serial.clone(),
+        model: d.model.clone(),
+        size: d.size,
+        kind: normalize_kind(d).as_str().to_string(),
+        signatures: d.signatures.clone(),
+        has_data: !d.signatures.is_empty(),
+        in_pool: d.in_pool.clone(),
+        importable_pool: d.importable_pool.clone(),
+        assigned: false,
+        group: None,
+        reason: None,
+    }
+}
+
+fn normalize_kind(d: &PlannerDisk) -> DiskKind {
+    DiskKind::parse(&d.kind)
+}
+
+/// Why a disk cannot be used by a create plan right now.
+fn unassigned_reason(d: &PlannerDisk, options: &PlannerOptions) -> Option<String> {
+    if d.is_system_disk {
+        return Some("system disk".to_string());
+    }
+    let kind = normalize_kind(d);
+    if kind == DiskKind::Unknown {
+        return Some("disk kind could not be determined".to_string());
+    }
+    if d.size == 0 {
+        return Some("disk size is unknown".to_string());
+    }
+    if let Some(pool) = d.in_pool.as_ref().filter(|_| !options.start_fresh) {
+        return Some(format!("already belongs to pool {pool:?}"));
+    }
+    if let Some(pool) = d.importable_pool.as_ref() {
+        return Some(format!(
+            "belongs to importable pool {pool:?}; import it instead of creating over it"
+        ));
+    }
+    let has_zfs_label = d.signatures.iter().any(|s| s == "zfs" || s == "zfs_member");
+    if has_zfs_label && !(options.start_fresh && d.in_pool.is_some()) {
+        return Some("holds a ZFS pool label; import it before reusing the disk".to_string());
+    }
+    None
+}
+
+impl VolumeAdvisor {
+    /// Read-only storage plan: group free disks by media kind and similar
+    /// size, compute the three strategies, and explain every unassigned disk.
+    pub fn plan(disks: &[PlannerDisk], options: &PlannerOptions) -> PlannerOutput {
+        let mut output = PlannerOutput::default();
+        let mut eligible: Vec<(PlannerDisk, DiskKind)> = Vec::new();
+        let mut views: Vec<PlannerDiskView> = Vec::new();
+        for disk in disks {
+            let mut view = disk_view(disk);
+            if let Some(reason) = unassigned_reason(disk, options) {
+                view.reason = Some(reason.clone());
+                output.unassigned.push(UnassignedDisk {
+                    device: disk.device_path.clone(),
+                    serial: disk.serial.clone(),
+                    size: disk.size,
+                    has_data: !disk.signatures.is_empty(),
+                    reason,
+                });
+            } else {
+                view.assigned = true;
+                eligible.push((disk.clone(), normalize_kind(disk)));
+            }
+            views.push(view);
+        }
+
+        // Warn about data-bearing disks that require explicit erase consent.
+        // In a start-fresh plan an active-pool disk is treated as data even
+        // when Talos reported no signature: the job will destroy its pool and
+        // wipe the disk, so it needs the same explicit consent by serial.
+        for (disk, _) in &eligible {
+            let in_fresh_pool = options.start_fresh && disk.in_pool.is_some();
+            if !disk.signatures.is_empty() || in_fresh_pool {
+                let detail = if disk.signatures.is_empty() {
+                    format!(
+                        "member of pool {:?}",
+                        disk.in_pool.as_deref().unwrap_or("unknown")
+                    )
+                } else {
+                    disk.signatures
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let serial = if disk.serial.trim().is_empty() {
+                    "unknown serial".to_string()
+                } else {
+                    format!("serial {}", disk.serial)
+                };
+                output.warnings.push(PlanWarning::new(
+                    "erase_required",
+                    format!(
+                        "disk {} contains data ({detail}); applying requires explicit erase consent for {serial}",
+                        disk.device_path
+                    ),
+                ));
+            }
+        }
+
+        if eligible.is_empty() {
+            output.warnings.push(PlanWarning::new(
+                "no_free_disks",
+                "no free disks are available for a new pool",
+            ));
+            output.disks = views;
+            return output;
+        }
+
+        let has_hdd = eligible.iter().any(|(_, k)| *k == DiskKind::Hdd);
+        let has_ssd = eligible.iter().any(|(_, k)| *k == DiskKind::Ssd);
+        if has_hdd && has_ssd {
+            output.warnings.push(PlanWarning::new(
+                "mixed_kinds",
+                "HDD and SSD/NVMe disks are planned in separate pools; disk kinds are never mixed in one vdev",
+            ));
+        }
+
+        // Group by kind, then by similar size (sorted ascending so the group's
+        // minimum is the usable-capacity floor).
+        eligible.sort_by(|(a, ka), (b, kb)| {
+            ka.rank()
+                .cmp(&kb.rank())
+                .then_with(|| a.size.cmp(&b.size))
+                .then_with(|| a.device_path.cmp(&b.device_path))
+        });
+        let mut grouped: Vec<(DiskKind, Vec<PlannerDisk>)> = Vec::new();
+        for (disk, kind) in eligible {
+            let target = grouped.iter_mut().rev().find(|(group_kind, members)| {
+                *group_kind == kind
+                    && members
+                        .first()
+                        .is_some_and(|first| similar_size(first.size, disk.size))
+            });
+            match target {
+                Some((_, members)) => members.push(disk),
+                None => grouped.push((kind, vec![disk])),
+            }
+        }
+
+        // Sort groups deterministically: biggest minimum size first, then kind.
+        grouped.sort_by(|(ka, a), (kb, b)| {
+            let amin = a.iter().map(|d| d.size).min().unwrap_or(0);
+            let bmin = b.iter().map(|d| d.size).min().unwrap_or(0);
+            bmin.cmp(&amin)
+                .then_with(|| ka.rank().cmp(&kb.rank()))
+                .then_with(|| a[0].device_path.cmp(&b[0].device_path))
+        });
+
+        let mut group_names: Vec<String> = Vec::new();
+        for (kind, members) in &grouped {
+            let min_size = members.iter().map(|d| d.size).min().unwrap_or(0);
+            let max_size = members.iter().map(|d| d.size).max().unwrap_or(0);
+            let id = format!("{}-{}", kind.as_str(), min_size);
+            let mut planned: Vec<PlannedDisk> = members
+                .iter()
+                .map(|d| PlannedDisk {
+                    device: d.device_path.clone(),
+                    serial: d.serial.clone(),
+                    size: d.size,
+                })
+                .collect();
+            planned.sort_by(|a, b| a.size.cmp(&b.size).then_with(|| a.device.cmp(&b.device)));
+            group_names.push(id.clone());
+            output.groups.push(DiskGroup {
+                id,
+                kind: kind.as_str().to_string(),
+                min_size_bytes: min_size,
+                max_size_bytes: max_size,
+                disks: planned,
+            });
+        }
+        for view in &mut views {
+            if let Some(group) = output
+                .groups
+                .iter()
+                .find(|g| g.disks.iter().any(|d| d.device == view.device))
+            {
+                view.group = Some(group.id.clone());
+            }
+        }
+
+        // Reserve existing/importable pool names and avoid duplicate proposals.
+        let mut used: std::collections::HashSet<String> = options
+            .reserved_pool_names
+            .iter()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        let base_name = if options.pool_name.trim().is_empty() {
+            "tank"
+        } else {
+            options.pool_name.trim()
+        };
+        let mut pool_names: Vec<String> = Vec::with_capacity(grouped.len());
+        for (index, _) in grouped.iter().enumerate() {
+            let mut candidate = if index == 0 {
+                base_name.to_string()
+            } else {
+                format!("{base_name}-{}", index + 1)
+            };
+            let mut suffix = 2usize;
+            while used.contains(&candidate) {
+                candidate = format!("{base_name}-{}", index + suffix);
+                suffix += 1;
+            }
+            used.insert(candidate.clone());
+            pool_names.push(candidate);
+        }
+
+        for strategy in [PLAN_MOST_SPACE, PLAN_BALANCED, PLAN_MOST_PROTECTION] {
+            let mut plan = StoragePlan {
+                id: strategy.to_string(),
+                description: plan_description(strategy).to_string(),
+                pools: Vec::new(),
+                usable_bytes: 0,
+                warnings: Vec::new(),
+                consent_token: None,
+            };
+            for (index, group) in output.groups.iter().enumerate() {
+                let count = group.disks.len();
+                let topology = topology_for(strategy, count);
+                let usable = topology_usable(topology, count, group.min_size_bytes);
+                let tolerated = topology_tolerated(topology, count);
+                let pool_name = pool_names[index].clone();
+                let mut warnings = Vec::new();
+                if topology == "single" {
+                    if count == 1 {
+                        warnings.push(PlanWarning::new(
+                            "single_disk",
+                            format!(
+                                "pool {pool_name:?} uses a single disk ({}): no redundancy, so a disk failure loses its data",
+                                group.disks[0].device
+                            ),
+                        ));
+                    } else {
+                        warnings.push(PlanWarning::new(
+                            "no_redundancy",
+                            format!(
+                                "pool {pool_name:?} stripes {count} disks with no redundancy; any disk failure loses the pool"
+                            ),
+                        ));
+                    }
+                }
+                if group.max_size_bytes > group.min_size_bytes {
+                    warnings.push(PlanWarning::new(
+                        "uneven_sizes",
+                        format!(
+                            "pool {pool_name:?} uses disks of slightly different sizes; usable capacity is based on the smallest disk ({} bytes)",
+                            group.min_size_bytes
+                        ),
+                    ));
+                }
+                plan.usable_bytes = plan.usable_bytes.saturating_add(usable);
+                plan.warnings.extend(warnings.clone());
+                plan.pools.push(PlanPool {
+                    name: pool_name,
+                    kind: group.kind.clone(),
+                    topology: topology.to_string(),
+                    disks: group.disks.clone(),
+                    usable_bytes: usable,
+                    tolerated_failures: tolerated,
+                    warnings,
+                });
+            }
+            output.plans.insert(strategy.to_string(), plan);
+        }
+
+        output.disks = views;
+        output
+    }
+
+    /// Find one plan by id (`most-space`, `balanced`, `most-protection`).
+    pub fn plan_by_id<'a>(output: &'a PlannerOutput, id: &str) -> Option<&'a StoragePlan> {
+        output.plans.get(id)
     }
 }
 
@@ -1397,6 +1942,247 @@ mod tests {
             vec!["/dev/sdb".to_string(), "/dev/sdc".to_string()]
         );
         assert!(recommendation.human_readable_size.is_empty());
+    }
+
+    fn planner_disk(device: &str, size: u64, kind: &str, serial: &str) -> PlannerDisk {
+        PlannerDisk {
+            device_path: device.to_string(),
+            size,
+            model: "Test".to_string(),
+            serial: serial.to_string(),
+            kind: kind.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn options() -> PlannerOptions {
+        PlannerOptions {
+            pool_name: "tank".to_string(),
+            start_fresh: false,
+            reserved_pool_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn planner_groups_by_kind_and_never_mixes_hdd_with_ssd_or_nvme() {
+        let disks = [
+            planner_disk("/dev/sda", 4_000_000_000, "HDD", "h1"),
+            planner_disk("/dev/sdb", 4_000_000_000, "HDD", "h2"),
+            planner_disk("/dev/nvme0n1", 4_000_000_000, "SSD", "n1"),
+            planner_disk("/dev/nvme1n1", 4_000_000_000, "SSD", "n2"),
+        ];
+        let output = VolumeAdvisor::plan(&disks, &options());
+        assert_eq!(output.groups.len(), 2, "{:?}", output.groups);
+        assert_eq!(output.groups[0].kind, "HDD");
+        assert_eq!(output.groups[1].kind, "SSD");
+        for strategy in [PLAN_MOST_SPACE, PLAN_BALANCED, PLAN_MOST_PROTECTION] {
+            let plan = output.plans.get(strategy).unwrap();
+            assert_eq!(plan.pools.len(), 2);
+            for pool in &plan.pools {
+                let kinds: std::collections::HashSet<&str> = pool
+                    .disks
+                    .iter()
+                    .map(|d| {
+                        disks
+                            .iter()
+                            .find(|x| x.device_path == d.device)
+                            .unwrap()
+                            .kind
+                            .as_str()
+                    })
+                    .collect();
+                assert_eq!(kinds.len(), 1, "{strategy} pool mixed kinds: {kinds:?}");
+            }
+            assert_eq!(plan.pools[0].name, "tank");
+            assert_eq!(plan.pools[1].name, "tank-2");
+        }
+        assert!(output.warnings.iter().any(|w| w.code == "mixed_kinds"));
+    }
+
+    #[test]
+    fn planner_plan_math_covers_mirror_and_raidz_levels() {
+        let s = 4_000_000_000u64;
+        let mut by_count: std::collections::HashMap<usize, PlannerOutput> =
+            std::collections::HashMap::new();
+        for count in [1usize, 2, 3, 4, 5, 6, 11] {
+            let disks: Vec<PlannerDisk> = (0..count)
+                .map(|i| {
+                    planner_disk(
+                        &format!("/dev/sd{}", (b'a' + i as u8) as char),
+                        s,
+                        "HDD",
+                        &format!("s{i}"),
+                    )
+                })
+                .collect();
+            by_count.insert(count, VolumeAdvisor::plan(&disks, &options()));
+        }
+
+        // 2 disks: balanced is a mirror (usable = smallest, tolerates 1).
+        let two = by_count[&2].plans.get(PLAN_BALANCED).unwrap();
+        assert_eq!(two.pools[0].topology, "mirror");
+        assert_eq!(two.pools[0].usable_bytes, s);
+        assert_eq!(two.pools[0].tolerated_failures, 1);
+
+        // 3 disks: balanced is raidz1 (usable 2S, tolerates 1).
+        let three = by_count[&3].plans.get(PLAN_BALANCED).unwrap();
+        assert_eq!(three.pools[0].topology, "raidz1");
+        assert_eq!(three.pools[0].usable_bytes, 2 * s);
+        assert_eq!(three.pools[0].tolerated_failures, 1);
+
+        // 6 disks: balanced is raidz2 (usable 4S, tolerates 2).
+        let six = by_count[&6].plans.get(PLAN_BALANCED).unwrap();
+        assert_eq!(six.pools[0].topology, "raidz2");
+        assert_eq!(six.pools[0].usable_bytes, 4 * s);
+        assert_eq!(six.pools[0].tolerated_failures, 2);
+
+        // most-space stripes every disk (usable NS, tolerates 0) with a warning.
+        let space = by_count[&3].plans.get(PLAN_MOST_SPACE).unwrap();
+        assert_eq!(space.pools[0].topology, "single");
+        assert_eq!(space.pools[0].usable_bytes, 3 * s);
+        assert_eq!(space.pools[0].tolerated_failures, 0);
+        assert!(space.warnings.iter().any(|w| w.code == "no_redundancy"));
+
+        // most-protection: mirror for 2 and 3 (3-way mirror tolerates 2),
+        // raidz3 from 4 disks (usable (N-3)S, tolerates 3).
+        let p2 = by_count[&2].plans.get(PLAN_MOST_PROTECTION).unwrap();
+        assert_eq!(p2.pools[0].topology, "mirror");
+        assert_eq!(p2.pools[0].tolerated_failures, 1);
+        let p3 = by_count[&3].plans.get(PLAN_MOST_PROTECTION).unwrap();
+        assert_eq!(p3.pools[0].topology, "mirror");
+        assert_eq!(p3.pools[0].usable_bytes, s);
+        assert_eq!(p3.pools[0].tolerated_failures, 2);
+        let p4 = by_count[&4].plans.get(PLAN_MOST_PROTECTION).unwrap();
+        assert_eq!(p4.pools[0].topology, "raidz3");
+        assert_eq!(p4.pools[0].usable_bytes, s);
+        assert_eq!(p4.pools[0].tolerated_failures, 3);
+        let p11 = by_count[&11].plans.get(PLAN_MOST_PROTECTION).unwrap();
+        assert_eq!(p11.pools[0].topology, "raidz3");
+        assert_eq!(p11.pools[0].usable_bytes, 8 * s);
+        assert_eq!(p11.pools[0].tolerated_failures, 3);
+    }
+
+    #[test]
+    fn planner_single_disk_plans_warn_about_no_redundancy() {
+        let disks = [planner_disk("/dev/sdb", 1_000_000_000_000, "HDD", "s1")];
+        let output = VolumeAdvisor::plan(&disks, &options());
+        for strategy in [PLAN_MOST_SPACE, PLAN_BALANCED, PLAN_MOST_PROTECTION] {
+            let plan = output.plans.get(strategy).unwrap();
+            assert_eq!(plan.pools[0].topology, "single");
+            assert_eq!(plan.pools[0].usable_bytes, 1_000_000_000_000);
+            assert_eq!(plan.pools[0].tolerated_failures, 0);
+            assert!(
+                plan.warnings.iter().any(|w| w.code == "single_disk"),
+                "{strategy} must warn about a single disk"
+            );
+        }
+    }
+
+    #[test]
+    fn planner_groups_similar_sizes_and_separates_odd_disks() {
+        let tb = 1_000_000_000_000u64;
+        let disks = [
+            planner_disk("/dev/sda", 4 * tb, "HDD", "a"),
+            planner_disk("/dev/sdb", 4 * tb, "HDD", "b"),
+            planner_disk("/dev/sdc", 4 * tb, "HDD", "c"),
+            planner_disk("/dev/sdd", 2 * tb, "HDD", "d"),
+        ];
+        let output = VolumeAdvisor::plan(&disks, &options());
+        assert_eq!(output.groups.len(), 2, "{:?}", output.groups);
+        assert_eq!(output.groups[0].min_size_bytes, 4 * tb);
+        assert_eq!(output.groups[0].disks.len(), 3);
+        assert_eq!(output.groups[1].min_size_bytes, 2 * tb);
+        assert_eq!(output.groups[1].disks.len(), 1);
+        let balanced = output.plans.get(PLAN_BALANCED).unwrap();
+        assert_eq!(balanced.pools.len(), 2);
+        assert_eq!(balanced.pools[0].topology, "raidz1");
+        assert_eq!(balanced.pools[0].usable_bytes, 8 * tb);
+        assert_eq!(balanced.pools[1].topology, "single");
+        assert_eq!(balanced.pools[1].usable_bytes, 2 * tb);
+        assert!(balanced.warnings.iter().any(|w| w.code == "single_disk"));
+
+        // A disk within 10% joins the group; one beyond it does not.
+        let near = 4 * tb + 300_000_000_000; // 4.3T (within 10% of 4T)
+        let far = 4 * tb + 500_000_000_000; // 4.5T (beyond 10%)
+        let disks = [
+            planner_disk("/dev/sda", 4 * tb, "HDD", "a"),
+            planner_disk("/dev/sdb", near, "HDD", "b"),
+            planner_disk("/dev/sdc", far, "HDD", "c"),
+        ];
+        let output = VolumeAdvisor::plan(&disks, &options());
+        assert_eq!(output.groups.len(), 2, "{:?}", output.groups);
+        let sizes: Vec<usize> = output.groups.iter().map(|g| g.disks.len()).collect();
+        assert!(sizes.contains(&2) && sizes.contains(&1), "{sizes:?}");
+    }
+
+    #[test]
+    fn planner_explains_unassigned_disks() {
+        let mut system = planner_disk("/dev/sda", 1_000_000_000_000, "SSD", "sys");
+        system.is_system_disk = true;
+        let mut in_pool = planner_disk("/dev/sdb", 1_000_000_000_000, "HDD", "p1");
+        in_pool.in_pool = Some("Data".to_string());
+        let mut labelled = planner_disk("/dev/sdc", 1_000_000_000_000, "HDD", "l1");
+        labelled.signatures = vec!["zfs_member".to_string()];
+        let mut importable = planner_disk("/dev/sdd", 1_000_000_000_000, "HDD", "i1");
+        importable.importable_pool = Some("oldpool".to_string());
+        let unknown = planner_disk("/dev/sde", 1_000_000_000_000, "UNKNOWN", "u1");
+        let zero = planner_disk("/dev/sdf", 0, "HDD", "z1");
+        let disks = [system, in_pool, labelled, importable, unknown, zero];
+        let output = VolumeAdvisor::plan(&disks, &options());
+        let reason = |device: &str| {
+            output
+                .unassigned
+                .iter()
+                .find(|u| u.device == device)
+                .map(|u| u.reason.clone())
+                .unwrap_or_default()
+        };
+        assert!(reason("/dev/sda").contains("system disk"));
+        assert!(reason("/dev/sdb").contains("already belongs to pool"));
+        assert!(reason("/dev/sdc").contains("ZFS pool label"));
+        assert!(reason("/dev/sdd").contains("importable pool"));
+        assert!(reason("/dev/sde").contains("kind"));
+        assert!(reason("/dev/sdf").contains("size"));
+        assert!(output.plans.is_empty());
+        assert!(output.warnings.iter().any(|w| w.code == "no_free_disks"));
+        // Every unassigned disk also carries its reason in the disk view.
+        for unassigned in &output.unassigned {
+            let view = output
+                .disks
+                .iter()
+                .find(|d| d.device == unassigned.device)
+                .unwrap();
+            assert!(!view.assigned);
+            assert_eq!(view.reason.as_deref(), Some(unassigned.reason.as_str()));
+        }
+    }
+
+    #[test]
+    fn planner_start_fresh_admits_active_pool_disks_but_not_importable_ones() {
+        let mut in_pool = planner_disk("/dev/sdb", 4_000_000_000, "HDD", "p1");
+        in_pool.in_pool = Some("Data".to_string());
+        in_pool.signatures = vec!["zfs_member".to_string()];
+        let mut importable = planner_disk("/dev/sdc", 4_000_000_000, "HDD", "i1");
+        importable.importable_pool = Some("oldpool".to_string());
+        let mut start_options = options();
+        start_options.start_fresh = true;
+        let output = VolumeAdvisor::plan(&[in_pool, importable], &start_options);
+        assert_eq!(output.groups.len(), 1);
+        assert_eq!(output.groups[0].disks.len(), 1);
+        assert_eq!(output.groups[0].disks[0].device, "/dev/sdb");
+        assert!(output.warnings.iter().any(|w| w.code == "erase_required"));
+    }
+
+    #[test]
+    fn disk_kind_empty_is_unknown_not_hdd() {
+        assert_eq!(DiskKind::parse(""), DiskKind::Unknown);
+        assert_eq!(DiskKind::parse("mystery"), DiskKind::Unknown);
+        assert_eq!(DiskKind::parse("hdd"), DiskKind::Hdd);
+        assert_eq!(DiskKind::parse("nvme"), DiskKind::Ssd);
+        let zero = PlannerDisk::default();
+        let output = VolumeAdvisor::plan(&[zero], &options());
+        assert!(output.plans.is_empty());
+        assert!(output.unassigned.iter().any(|u| u.reason.contains("kind")));
     }
 
     #[test]

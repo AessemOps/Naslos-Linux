@@ -596,7 +596,171 @@ mount-under-`/var`, and noexec notes.
 | agent `NODE_NAME` | from `spec.nodeName` | Which node this agent runs on |
 | `LDAP_*` | see api.md | LDAP connection (for OpenLDAP's ZFS-backed PVCs) |
 
-## Destructive-operation guards
+## Guided storage planner (`FR-SETUP`)
+
+`POST /api/setup/plan` (admin-only, read-only) turns the node's inventory into
+storage options; `POST /api/setup/apply` (admin-only, audited, background job)
+applies one of them through the same pool create/import paths and guards as
+the rest of the API. The Easy-mode wizard UI is a separate package (E3); the
+API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
+
+### Grouping and plans
+
+- Active pools are read through the agent's strict listing
+  (`GET /api/v1/pools?strict=true`): any failed `zpool status`/member read
+  fails the plan/apply (`502` with the strict-listing reason), and each active
+  pool's `topology` is populated from its `zpool status -L` config tree
+  (`mirror`, `raidz1`/`2`/`3`, `single`). Topology is fail-closed for mixed
+  top-level data-vdev classes (empty string, which setup refuses) and ignores
+  `logs`/`special`/`cache`/`spares`/`dedup` rows. A pool with an empty/missing
+  member list or unknown topology is refused — setup never binds a pool with
+  zero disks or destroys it without its member serials/sizes.
+- Importable pools are parsed from the `zpool import` config tree with the same
+  depth/topology rules and auxiliary-group exclusion, so importable `disks`
+  and `topology` are populated for real OpenZFS output and multi-pool imports
+  compare the imported pool's active topology against the token meaningfully.
+- Only real whole disks are considered. System disks, virtual/CD-ROM devices,
+  disks with an unknown media kind or zero size, disks in an active pool
+  (unless `startFresh` is planned), disks belonging to an importable (exported)
+  pool, and disks holding a `zfs_member` label are left out (a start-fresh
+  plan admits active-pool disks even when their old label is still visible).
+  Each unassigned disk appears in `unassigned` (and in `disks[].reason`) with a
+  human reason.
+- Eligible disks are grouped by media **kind** — `HDD` vs `SSD` (SSD and NVMe
+  are one kind) — and never mixed in a group, vdev or plan. Within a kind,
+  disks are grouped by **similar size**: the larger disk must be within 10% of
+  the smallest in the group; anything further from the group starts its own
+  group (and usually its own pool).
+- Each plan proposes one pool per group (first group gets the requested
+  `poolName`, later groups `-2`, `-3`, …; existing/importable names are
+  reserved and skipped). Useable capacity is the raw theoretical capacity
+  before ZFS overhead, based on the smallest disk in the group `S`:
+
+| Strategy | 1 disk | 2 disks | 3 disks | 4–5 disks | 6+ disks |
+| --- | --- | --- | --- | --- | --- |
+| `most-space` | single (`S`, 0 failures) | stripe (`single`, `2S`, 0) | stripe (`3S`, 0) | stripe (`NS`, 0) | stripe (`NS`, 0) |
+| `balanced` | single (`S`, 0) | mirror (`S`, 1) | RAIDZ1 (`2S`, 1) | RAIDZ1 (`(N-1)S`, 1) | RAIDZ2 (`(N-2)S`, 2) |
+| `most-protection` | single (`S`, 0) | mirror (`S`, 1) | 3-way mirror (`S`, 2) | RAIDZ3 (`S`, 3) | RAIDZ3 (`(N-3)S`, 3) |
+
+`toleratedFailures` is the number of disk failures the pool survives. The plan
+also carries `usableBytes` (sum of its pools) and warnings. Warnings cover
+unsafe layouts: `single_disk` (a one-disk pool has no redundancy),
+`no_redundancy` (a stripe of two or more disks loses data on any disk failure),
+`uneven_sizes` (disks within the 10% tolerance still reduce usable capacity to
+the smallest), `erase_required` (a plan disk carries data signatures, or is a
+start-fresh plan member of an existing pool, and needs explicit erase consent),
+`mixed_kinds` (HDD and SSD groups are planned separately), and
+`no_free_disks` when nothing is eligible.
+
+### Importable pools
+
+`importablePools` lists the agent's exported pools with name, state, topology,
+disks, matching discovered `diskDetails` (device, serial, size) and `contents`:
+managed-dataset registry labels whose `hostPath` is inside
+`/var/mnt/<pool>` (plus each VM's `<pool>/vms/<name>` dataset), shares whose
+path is inside the pool, apps attached to those registry datasets and VMs
+whose `pool` field matches; records for any other pool are excluded. ZFS
+cannot enumerate datasets inside an exported pool without importing it, so
+pre-import contents come from the API's records (after a config import or on a
+configured node).
+
+### Consent token and apply
+
+Every plan and importable pool carries a `consentToken`: an HMAC-SHA256 over a
+canonical JSON payload of the exact plan and disks (action, strategy, base pool
+name, pool names/topologies/usable bytes/tolerated failures, each disk's
+device/serial/size, the sorted bound existing-pool set with topology and
+member disks, the start-fresh flag, and `issuedAt`) keyed with 32 random bytes
+generated per API process. The key never leaves the server and is never
+logged; tokens expire 15 minutes after `issuedAt` and a restart invalidates
+outstanding tokens (re-run the planner). `POST /api/setup/apply` re-derives the
+current plan from live discovery and compares it with the token payload:
+
+| Condition | Response |
+| --- | --- |
+| Missing/forged/tampered token, malformed body, unknown plan, wrong `confirm` | `400` |
+| Strategy/pool name/`startFresh` changed, disk removed/added, disk serial or size changed (`preflight` rechecks in the job too) | `409` |
+| A plan disk has data signatures and `eraseConsent` does not name its **serial** (device paths are not accepted) | `409` |
+| A pool already exists and this is not an import without a start-fresh plan | `409` |
+| The bound existing-pool set changed (a pool appeared, vanished or changed membership) | `409` / failed preflight |
+| Token `issuedAt` is older than 15 minutes, or missing/malformed | `400` |
+| A setup apply job is already running | `409` |
+
+`eraseConsent` is a list of disk serials; any disk in the plan with signatures
+(Talos `discoveredvolumes`), including a filesystem such as `ext4`, requires its
+serial there before any job is queued or before the job's create step runs.
+
+### D11, start fresh and import
+
+D11 (defined in `docs/spec.md` §3.19 `FR-EASY`) seeds the wizard trigger from
+state; the destructive storage step runs only while no active pool exists (so
+an upgraded node with a pool is seeded as complete and never sees the wizard).
+
+- A normal `create` apply is allowed only while **no active pool exists** (D11).
+  `POST /api/setup/plan` with `startFresh:false` excludes active-pool disks and
+  reports `canCreate:false` / `existingPoolsPresent:true`.
+- `startFresh:true` is a separate plan bound into the token: it admits active
+  pool disks and requires the literal typed confirmation `"start fresh"` with
+  exact comparison (no trimming or case folding) on every start-fresh apply,
+  even on a node with no pool; the job stores and re-checks it in preflight
+  before touching anything. The job's `destroy-existing` step destroys only
+  the existing pools bound into the token (names, topology and member disks),
+  through the agent's existing destroy path (`force=true`), re-running preflight
+  immediately before each destroy. A pool that appeared, disappeared or changed
+  membership since planning aborts (`409` at apply, or a failed preflight after
+  the 202 response). Because a destroyed pool's disks can still report a ZFS
+  signature until `wipefs` runs, the create guard allows that label only for
+  the intersection of the destroyed pools' member disks and the consented
+  `wipefs` devices (still requiring the serial in `eraseConsent`); a consented
+  free disk that gains a `zfs_member` label is explicitly not covered and is
+  refused. A start-fresh plan also requires the serial in `eraseConsent` for
+  every plan disk that belongs to an existing pool, even when no signature was
+  discovered. Existing pools are never touched without this explicit plan +
+  confirmation.
+- `action:"import"` is allowed while pools exist and imports the selected
+  importable pools through the existing import path (never forced, confirm
+  empty); it never modifies an existing active pool, and a pool that is already
+  active is refused `409` rather than re-imported.
+
+### Background job and drive check
+
+A multi-group create plan creates one pool per group in sequence; the preflight
+before each later create verifies the already-created pools (topology and
+member disks), and the erase-consent recheck covers only pools not yet created
+by this job so clean disks do not need a synthetic consent after the first
+pool writes its ZFS label. Multi-pool imports verify each already-imported pool
+against its token before importing the next.
+
+`POST /api/setup/apply` validates synchronously and returns `202 {jobId, job}`;
+only one setup job runs at a time and the history keeps the running job plus
+the newest 20 finished jobs (pruned again when a job finishes). Base steps are
+`preflight`, optional `drive-check` + `revalidate`, and the destructive
+`destroy-existing` / `create-pool:<name>` / `import-pool:<name>` steps are
+derived from the preflight snapshot. Steps report
+`pending|running|succeeded|failed|skipped` with messages, timestamps and
+`progress: {completed, total}` via `GET /api/setup/jobs` and
+`GET /api/setup/jobs/{id}`. The job reuses `create_pool_with_guards` and
+`import_pool_with_guards` (the same functions the regular routes call),
+re-running preflight immediately before every step and revalidating bound disk
+device/serial/size inside those helpers right before the agent call; it adds
+no new `zpool`/`zfs` code.
+
+With `checkDrives:true`, a `drive-check` step snapshots each disk's existing
+self-test log, starts a SMART **short** test through the shared self-test start
+path (node-settings standby/scrub guards, pending marker in the self-test
+store), and polls the log before any create/import. `in_progress` always keeps
+waiting, pre-existing same-hour entries are identified by the pre-start
+snapshot and ignored, and the scheduler's `START_GRACE` applies when no
+in-progress poll was observed. After the drive check the job re-runs its full
+plan/import preflight (`revalidate`) before any destructive or import step. A
+failed or timed-out test fails the job before any destructive step; a disk
+skipped because it is in standby is recorded as `skipped` and does not block
+the apply. The timeout and poll interval default to 600 s and 5 s
+(`SETUP_DRIVE_CHECK_TIMEOUT_SECONDS`, `SETUP_DRIVE_CHECK_POLL_SECONDS`).
+
+### Destructive-operation guards
+
+
 
 Creating or extending a pool erases the selected disks, so three independent
 checks stand between a request and `wipefs --all`:

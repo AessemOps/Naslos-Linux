@@ -209,6 +209,10 @@ are in-memory (a restart abandons a running job; the app record and
 | GET | `/api/disks/health` | Per-disk SMART + ZFS health: Talos inventory merged with the agent's `smartctl` and `zpool status` data. `smartctlAvailable:false` is a normal 200 (virtio/USB/RAID); each disk may carry a `selfTest` block (last short/long result, running test) after the scheduler runs; see FR-DHK |
 | POST | `/api/disks/selftest` | Run a SMART short/long self-test now: `{device, kind}`. Refused (`409`) when the disk already has a pending test or a scrub/resilver is running (per the node setting); the agent validates the device path (FR-DHK-07) |
 | POST | `/api/disks/recommend` | `{disks:[...]}` → `VolumeAdvisor` topology recommendation |
+| POST | `/api/setup/plan` | Read-only guided storage planner (`{poolName?, startFresh?}`; FR-SETUP): free disks grouped by kind (HDD vs SSD/NVMe, never mixed) and similar size, `most-space`/`balanced`/`most-protection` plans with per-pool usable bytes and tolerated failures, unassigned reasons, unsafe-layout warnings, importable pools with their datasets/shares/apps/VMs, and a keyed HMAC consent token per plan/importable pool (binds the exact plan, disk serials/sizes, bound existing-pool set and `issuedAt`; expires after 15 min) |
+| POST | `/api/setup/apply` | Consent-bound background apply job (admin-only, audited) → `202 {jobId, job}`. Create requires the planner's `consentToken`; a changed plan/pool name/disk serial or size is `409`, a tampered token is `400`. `eraseConsent` must name each data-bearing disk by serial (`409` otherwise). A create runs only while no pool exists; `startFresh` (a start-fresh plan) + the exact `confirm:"start fresh"` (no whitespace or case normalisation) is required even on an empty node, and only the pools bound in the token may be destroyed. An `issuedAt` older than 15 minutes is rejected (`400`). `action:"import"` imports selected importable pools (allowed while pools exist) and never touches existing pools. Optional `checkDrives:true` runs SMART short tests first |
+| GET | `/api/setup/jobs` | `{jobs:[…]}` setup apply jobs (running plus recent finished) (FR-SETUP) |
+| GET | `/api/setup/jobs/{id}` | Setup job detail with step progress (`pending`/`running`/`succeeded`/`failed`/`skipped`), message and error (`404` unknown) (FR-SETUP) |
 | GET | `/api/volumes/zfs` | List ZFS pools via `naslos-agent` (`agent.ListPools`). Each pool carries `fragmentation_percent` when ZFS reports it (FR-RPT-05); the field is absent otherwise, never a synthesized zero |
 | POST | `/api/volumes/zfs` | Create pool `{name, topology, disks, options, wipeConfirmed}` via `naslos-agent` (validated: ZFS-safe name, non-empty disks, known topology; a disk with an existing filesystem needs `wipeConfirmed`, a `zfs_member` disk is refused). `encryption`/`keyformat`/`keylocation` are refused before any disk is wiped; a follow-up property failure returns `201 {partial:true, warnings, repair}` with the pool left in place |
 | GET | `/api/volumes/zfs/{name}` | Structured health data: the data device tree (`config`), IO stats, scan state, errors, parsed scrub/resilver `scanStatus`, RAIDZ `expand` progress, and the `special` vdev / `spares` / `logs` members (FR-STO-12/13/14/15/16) |
@@ -281,6 +285,93 @@ Error contract for the ZFS endpoints:
 
 The actual ZFS work is delegated to `naslos-agent` on each node:
 `chroot /host zpool …` / `chroot /host zfs …`.
+
+### Guided storage setup (`FR-SETUP`, see [storage-zfs.md](storage-zfs.md#guided-storage-planner-fr-setup))
+
+The planner is read-only and works only from the node's real inventory: Talos
+disks and signatures, the agent's active pools read via the strict listing
+(`GET /api/v1/pools?strict=true`, including each active pool's member disks and
+topology), its importable pools (topology/disks parsed from the `zpool import`
+config tree), and the API's datasets/shares/apps/VM records. A failed strict
+read (reported as `502` with the underlying reason) or an active pool with an
+empty/unknown member list or topology fails the request, never binding an
+empty disk set. Every apply is a background job; the allow-list
+of steps is fixed (`preflight`, optional `drive-check`, optional
+`destroy-existing`, then one `create-pool:<name>` or `import-pool:<name>` step per
+pool). The consent token is an HMAC-SHA256 over the exact plan payload (strategy,
+pool names, topologies, disk devices, serials and sizes) with a per-process
+random server key; it is never stored or logged. A restart invalidates
+outstanding tokens and the operator re-runs the planner.
+
+`POST /api/setup/plan` body and response (abridged):
+
+```json
+// request
+{ "poolName": "tank", "startFresh": false }
+
+// response
+{
+  "poolName": "tank",
+  "startFresh": false,
+  "generatedAt": "2026-12-18T10:00:00Z",
+  "disks": [{ "device": "/dev/sdb", "serial": "SER-A", "size": 4000787030016,
+              "kind": "HDD", "signatures": [], "hasData": false,
+              "assigned": true, "group": "HDD-4000787030016" }],
+  "groups": [{ "id": "HDD-4000787030016", "kind": "HDD",
+               "minSizeBytes": 4000787030016, "maxSizeBytes": 4000787030016,
+               "disks": [{ "device": "/dev/sdb", "serial": "SER-A", "size": 4000787030016 }] }],
+  "plans": {
+    "most-space": { "id": "most-space", "pools": [{ "name": "tank", "topology": "single",
+                     "usableBytes": 4000787030016, "toleratedFailures": 0,
+                     "warnings": [{ "code": "single_disk", "message": "..." }] }],
+                   "usableBytes": 4000787030016, "warnings": [], "consentToken": "<token>" },
+    "balanced": { "consentToken": "<token>", "...": "..." },
+    "most-protection": { "consentToken": "<token>", "...": "..." }
+  },
+  "unassigned": [{ "device": "/dev/sda", "serial": "SYS", "size": 1000000000000,
+                   "hasData": false, "reason": "system disk" }],
+  "warnings": [{ "code": "erase_required", "message": "disk /dev/sde contains data (ext4); applying requires explicit erase consent for serial SER-E" }],
+  "importablePools": [{ "name": "oldpool", "state": "ONLINE", "topology": "mirror",
+                        "disks": ["/dev/sdf"],
+                        "contents": { "datasets": ["oldpool/media"], "shares": ["media"],
+                                      "apps": [], "vms": [] },
+                        "consentToken": "<import-token>" }],
+  "existingPools": [],
+  "existingPoolsPresent": false,
+  "canCreate": true
+}
+```
+
+`POST /api/setup/apply` create body:
+
+```json
+{
+  "action": "create",
+  "plan": "balanced",
+  "poolName": "tank",
+  "consentToken": "<token from plan.balanced>",
+  "eraseConsent": ["SER-DATA"],
+  "startFresh": false,
+  "confirm": "",
+  "checkDrives": false
+}
+```
+
+Import body (one token per selected importable pool):
+
+```json
+{
+  "action": "import",
+  "importPools": [{ "name": "oldpool", "consentToken": "<token from importablePools[0]>" }],
+  "checkDrives": false
+}
+```
+
+Statuses: `202 {jobId, job}` accepted (poll `GET /api/setup/jobs/{id}`);
+`400` malformed body, unknown plan, missing/forged consent token, wrong
+`confirm` phrase; `409` plan/pool/serial/size changed, a data disk missing from
+`eraseConsent` by serial, an existing pool without start-fresh, or another setup
+job already running; `500`/`502` when Talos/agent discovery fails (fail closed).
 
 ### Local replication (FR-REP)
 
@@ -1054,14 +1145,14 @@ rule, client configuration).
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/health` | Agent health |
-| GET | `/api/v1/pools` | `zpool list` |
+| GET | `/api/v1/pools` | `zpool list` plus each active pool's member `disks` and `topology` (`mirror`/`raidz1`/`raidz2`/`raidz3`/`single`, derived from `zpool status -L`; mixed data-vdev classes report empty topology). `?strict` accepts `true`/`1`/`yes` (fail instead of returning a pool whose status/member read failed; used by disk guards and guided setup) or `false`/`0`/`no`/absent (best-effort); any other value is `400` |
 | POST | `/api/v1/pools` | Create pool `{name, topology, disks, options}` |
 | GET | `/api/v1/pools/{name}` | Structured health data (device tree, IO stats, scan, errors) |
 | GET | `/api/v1/disks/health` | Per-whole-disk SMART (read-only, `-n standby`) + ZFS vdev state/errors. Requires the agent bearer token; SMART unavailable is a 200 with `smartctlAvailable:false` |
 | POST | `/api/v1/disks/selftest` | Start a SMART self-test: `{device, kind:"short"\|"long", skipStandby?}`. The device is validated as an existing whole disk and the kind is a closed enum; a standby disk with `skipStandby` returns `{started:false, skippedStandby:true}` (FR-DHK-07) |
 | GET | `/api/v1/disks/selftest?device=<path>` | Read the self-test log (`smartctl -l selftest -j`): `{available, inProgress, remainingPercent?, entries:[{kind,status,passed,hours?,result}], message}` (FR-DHK-07) |
 | DELETE | `/api/v1/pools/{name}` | Destroy pool; the agent requires `confirm=<name>` |
-| GET | `/api/v1/pools/import` | List pools available for import (`zpool import` dry-run) |
+| GET | `/api/v1/pools/import` | List pools available for import (`zpool import` dry-run), with member `disks` and `topology` parsed from the config tree (aux groups never determine topology; mixed data-vdev classes fail closed as empty topology) |
 | POST | `/api/v1/pools/import` | Import pool(s): `{"name":"tank"}` or `{"all":true}`; `force:true` requires `confirm` equal to the name (or `all`). Always `zpool import -N`, then remap + mount |
 | GET/POST | `/api/v1/datasets/{pool}` | List / create dataset. A create may carry `key` (32 raw bytes in the JSON body) with `encryption`+`keyformat=raw`; the agent writes a 0600 tmpfs keyfile, creates and verifies the exact dataset, and removes the file. With `keyformat=passphrase` the body carries `passphrase`; the agent feeds it to `zfs create` on stdin (`keylocation=prompt`) and writes no keyfile. Neither key nor passphrase is logged, echoed or put in argv |
 | GET/POST | `/api/v1/encryption/status/{dataset}`, `/api/v1/encryption/unlock`, `/api/v1/encryption/lock` | Read `encryption`/`keystatus`/`encryptionroot`/`keyformat`/`mounted`; load a key (`{dataset, key}`) or a passphrase (`{dataset, passphrase}`, fed to `zfs load-key` on stdin); unload it (`{dataset}`). Refuses to lock a mounted dataset or descendant |
@@ -1212,6 +1303,8 @@ scheduler's own knobs are:
 | --- | --- | --- |
 | `SMART_SELFTEST_STATE` | `/var/lib/naslos/smart-selftest.json` | Per-disk scheduler state (last results, running test) |
 | `SMART_SELFTEST_INTERVAL_SECONDS` | `900` | How often the scheduler checks for a due test |
+| `SETUP_DRIVE_CHECK_TIMEOUT_SECONDS` | `600` | Guided storage setup: max seconds to wait for each disk's SMART short test when `POST /api/setup/apply` has `checkDrives:true` (FR-SETUP-06) |
+| `SETUP_DRIVE_CHECK_POLL_SECONDS` | `5` | Guided storage setup: how often that drive-check step polls the existing self-test log |
 
 Agent-side SMART controls:
 
