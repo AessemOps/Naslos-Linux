@@ -34,6 +34,7 @@ order for the full picture, or jump to the topic you need.
 | [external-directory.md](external-directory.md) | Optional external LDAP source (FR-EXT): phase-1 configuration, TLS, search bases, uid/gid mapping, AD/Kerberos roadmap | New |
 | [rbac-audit.md](rbac-audit.md) | Read-only/operator/admin role model, route classification, append-only hash-chained audit log (FR-RBAC/FR-AUD) | Phase 2 + audit v1 implemented; delegation/auth/UI phases open |
 | [shares.md](shares.md) | SMB / NFS / Time-Machine share model, generated configs | New |
+| [easy-mode.md](easy-mode.md) | Easy mode and Folders: composed dataset/share/ACL/schedule folders, transactional create, typed-confirmation delete | New |
 | [nfsv3.md](nfsv3.md) | Why NFSv3 is not served, and what would be required | Current |
 | [acl.md](acl.md) | Dataset/share ACL decision spike: POSIX presets vs NFSv4 + Samba mapping, migration fallout, recommendation | New |
 | [terminal.md](terminal.md) | Web terminal: exec scoping, RBAC, terminal namespace | New |
