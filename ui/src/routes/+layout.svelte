@@ -8,7 +8,7 @@
   import '@fontsource/fira-sans/700.css';
   import '@fontsource/fira-code/400.css';
   import '@fontsource/fira-code/500.css';
-  import { afterNavigate } from '$app/navigation';
+  import { afterNavigate, goto } from '$app/navigation';
   import { onMount } from 'svelte';
   import AppJobsDrawer from '$lib/components/AppJobsDrawer.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -17,6 +17,15 @@
   import { serviceWorkerActive } from '$lib/stores/pwa';
   import Toast from '$lib/components/Toast.svelte';
   import { closeMobileNav, sidebarCollapsed } from '$lib/stores/sidebar';
+  import { isAdmin, loadShell, setupState } from '$lib/stores/shell';
+
+  // First-run setup gate (FR-EASY-04): the admin is redirected to /setup
+  // while setup is incomplete; a non-admin sees the "setup in progress" page
+  // instead of any route. Only a positively reported `completed: false` gates
+  // a node, so an unreadable API state never traps the UI.
+  let shellReady = false;
+  let currentPath = typeof location !== 'undefined' ? location.pathname : '';
+  let redirecting = false;
 
   // Move focus to the content on every client-side navigation, but not on the
   // initial load: stealing focus there would skip the page the browser is
@@ -24,9 +33,28 @@
   afterNavigate((navigation) => {
     closeMobileNav();
     resolveConfirm(false);
+    currentPath =
+      navigation.to?.url.pathname ??
+      (typeof location !== 'undefined' ? location.pathname : currentPath);
     if (navigation.type === 'enter') return;
     document.getElementById('main-content')?.focus();
   });
+
+  $: if (
+    shellReady &&
+    $setupState &&
+    $setupState.completed === false &&
+    $isAdmin &&
+    currentPath !== '/setup' &&
+    !redirecting
+  ) {
+    redirecting = true;
+    void goto('/setup', { replaceState: true }).finally(() => {
+      redirecting = false;
+    });
+  }
+
+  $: setupInProgress = shellReady && $setupState?.completed === false && !$isAdmin;
 
   // Register the PWA service worker for built sites only. The dev server has
   // no sw.js and HMR must not be shadowed by a stale worker, so registration
@@ -36,7 +64,9 @@
   // the rejection, so it is skipped when the context is not secure and a
   // failure is only ever a debug line, never an error or an unhandled
   // rejection. The app still works without installability or the offline page.
-  onMount(() => {
+  onMount(async () => {
+    await loadShell();
+    shellReady = true;
     if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
     if (!window.isSecureContext) return;
 
@@ -75,7 +105,19 @@
     : 'lg:pl-64'}"
 >
   <main id="main-content" tabindex="-1" class="p-4 focus:outline-none sm:p-6 lg:p-8">
-    <slot />
+    {#if setupInProgress}
+      <div class="mx-auto max-w-2xl">
+        <section class="card" aria-labelledby="setup-progress-title">
+          <h1 id="setup-progress-title" class="mb-2 text-2xl font-bold">Setup in progress</h1>
+          <p class="text-gray-400">
+            An administrator is completing the first-time setup of this Naslos node. Pages will be
+            available once setup is finished.
+          </p>
+        </section>
+      </div>
+    {:else}
+      <slot />
+    {/if}
   </main>
 </div>
 

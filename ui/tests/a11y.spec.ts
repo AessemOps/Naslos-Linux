@@ -295,3 +295,75 @@ test('the cloud backup page and destination modal are axe-clean', async ({ page 
   ).toBeVisible();
   await expectAxeClean(page, 'cloud destination modal (open)');
 });
+
+// The Easy/Advanced shell (FR-EASY-04). Both modes and themes are scanned with
+// the shell endpoints mocked so the check does not depend on the node's setup
+// state (a deployed node is normally `completed: true` and Advanced).
+async function mockShellForA11y(
+  page: import('@playwright/test').Page,
+  mode: 'easy' | 'advanced',
+  completed = true
+) {
+  await page.route(/\/api\//, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/me') {
+      return route.fulfill({
+        json: { username: 'admin', groups: 'naslos_admins', email: '', displayName: 'Admin' }
+      });
+    }
+    if (path === '/api/setup/state') {
+      return route.fulfill({
+        json: {
+          completed,
+          completedAt: completed ? '2026-12-18T10:00:00Z' : null,
+          steps: {},
+          defaultMode: mode
+        }
+      });
+    }
+    if (path === '/api/account/preferences') {
+      return route.fulfill({ json: { mode, defaultMode: mode, explicit: true } });
+    }
+    if (path === '/api/apps/updates') return route.fulfill({ json: { count: 0, apps: [] } });
+    if (path === '/api/system/updates') {
+      return route.fulfill({ json: { enabled: false, available: null, stepping: { allowed: false } } });
+    }
+    return route.fulfill({ json: {} });
+  });
+}
+
+async function preferTheme(page: import('@playwright/test').Page, theme: 'dark' | 'light') {
+  await page.addInitScript((value) => {
+    try {
+      localStorage.setItem('naslos:theme', value);
+    } catch {
+      // Storage unavailable: the pre-paint default applies.
+    }
+  }, theme);
+}
+
+test('the Easy and Advanced shell is axe-clean in both themes', async ({ page }) => {
+  for (const theme of THEMES) {
+    for (const mode of ['easy', 'advanced'] as const) {
+      await preferTheme(page, theme);
+      await mockShellForA11y(page, mode, true);
+      await page.goto('/settings');
+      await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
+      await expect(page.getByRole('group', { name: 'Interface mode' })).toBeVisible();
+      await expectAxeClean(page, `shell (${mode}, ${theme} theme)`);
+      await page.unrouteAll();
+    }
+  }
+});
+
+test('the first-time setup page is axe-clean in both themes', async ({ page }) => {
+  for (const theme of THEMES) {
+    await preferTheme(page, theme);
+    await mockShellForA11y(page, 'easy', false);
+    await page.goto('/');
+    await page.waitForURL((url) => url.pathname === '/setup');
+    await expect(page.getByRole('heading', { name: 'First-time setup', exact: true })).toBeVisible();
+    await expectAxeClean(page, `setup page (${theme} theme)`);
+    await page.unrouteAll();
+  }
+});

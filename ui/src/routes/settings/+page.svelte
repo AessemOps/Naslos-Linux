@@ -1,8 +1,33 @@
 <script lang="ts">
+  import { goto } from '$app/navigation';
+  import Button from '$lib/components/Button.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
+  import { onMount } from 'svelte';
+  import { loadShell, rerunSetup, setupState } from '$lib/stores/shell';
   import { theme } from '$lib/stores/theme';
+
+  let rerunning = false;
+  let setupError = '';
+
+  onMount(() => {
+    void loadShell();
+  });
+
+  async function runSetupAgain() {
+    if (rerunning) return;
+    rerunning = true;
+    setupError = '';
+    try {
+      await rerunSetup();
+      await goto('/setup');
+    } catch (e) {
+      setupError = e instanceof Error ? e.message : String(e);
+    } finally {
+      rerunning = false;
+    }
+  }
 
   // A directory of every configuration area. The Appearance panel above the
   // grid is the only non-navigating entry: the theme toggle applies in place.
@@ -49,6 +74,35 @@
       </div>
     </div>
     <ThemeToggle />
+  </section>
+
+  <section class="card mb-6 flex flex-wrap items-center justify-between gap-4" aria-labelledby="settings-setup">
+    <div class="flex min-w-0 flex-1 items-center gap-4">
+      <div
+        class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-naslos-border bg-naslos-dark text-gray-400"
+        aria-hidden="true"
+      >
+        <Icon name="compass" size={24} />
+      </div>
+      <div class="min-w-0">
+        <h2 id="settings-setup" class="font-bold">First-time setup</h2>
+        <p class="mt-0.5 text-sm text-gray-400">
+          {#if $setupState?.completed}
+            Setup is complete. Run it again to revisit storage, folders and household defaults.
+          {:else if $setupState}
+            Setup is in progress. Continue or skip it from the setup page.
+          {:else}
+            Check or re-run the guided first-time setup.
+          {/if}
+        </p>
+        {#if setupError}
+          <p role="alert" class="mt-1 text-sm text-red-300">{setupError}</p>
+        {/if}
+      </div>
+    </div>
+    <Button variant="secondary" loading={rerunning} disabled={rerunning} on:click={runSetupAgain}>
+      Run setup again
+    </Button>
   </section>
 
   <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">

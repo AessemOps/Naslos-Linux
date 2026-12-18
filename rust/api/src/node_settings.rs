@@ -36,10 +36,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The only schema version this code writes.
 ///
 /// v2 added the SMART self-test section (FR-DHK-07), v3 added the UPS NUT client
-/// section (FR-UPS) and v4 added the disaster-recovery config-backup section
-/// (FR-CFG-08); all are defaulted, so an older document loads and is backed up
-/// before the rewrite.
-pub const SCHEMA_VERSION: u32 = 4;
+/// section (FR-UPS), v4 added the disaster-recovery config-backup section
+/// (FR-CFG-08) and v5 added first-run setup state (FR-EASY-01); the sections
+/// are defaulted, so an older document loads and is backed up before the
+/// rewrite. A document with no setup record is seeded from whether a pool
+/// already exists ([`SetupSettings::seeded`]).
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// The fixed Secret the API writes UPS NUT credentials into. The Secret is the
 /// only place a username or password is stored; node settings and the config
@@ -68,6 +70,94 @@ pub struct NodeSettings {
     /// Scheduled disaster-recovery config backups (FR-CFG-08), additive in v4.
     #[serde(default)]
     pub dr: DrSettings,
+    /// First-run guided-setup state (FR-EASY-01), additive in v5. `None` marks
+    /// a document with no setup record; `load` seeds and persists one. The
+    /// `skip_serializing_if` keeps the upgrade seed (`seed_from_helm_if_missing`)
+    /// writing a document with no setup record, so the new API seeds it from
+    /// pool presence on its first start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<SetupSettings>,
+}
+
+/// The interface mode chosen for the guided (Easy) or full (Advanced) UI.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InterfaceMode {
+    /// Guided navigation: Home, Folders, Apps, Remote access, Backup, Users,
+    /// Settings.
+    #[default]
+    Easy,
+    /// The complete grouped sidebar.
+    Advanced,
+}
+
+impl InterfaceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InterfaceMode::Easy => "easy",
+            InterfaceMode::Advanced => "advanced",
+        }
+    }
+}
+
+/// The stored state of one guided-setup step. An absent key means the step
+/// has not been visited.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StepStatus {
+    Done,
+    Skipped,
+}
+
+/// First-run setup state (FR-EASY-01).
+///
+/// The wizard steps themselves are E3; this section records whether setup is
+/// complete (and when), each step's `done`/`skipped` state, and the node's
+/// default interface mode for users who have not picked a personal preference.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupSettings {
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub steps: BTreeMap<String, StepStatus>,
+    #[serde(default = "default_interface_mode")]
+    pub default_mode: InterfaceMode,
+}
+
+fn default_interface_mode() -> InterfaceMode {
+    InterfaceMode::Easy
+}
+
+impl Default for SetupSettings {
+    fn default() -> Self {
+        Self {
+            completed: false,
+            completed_at: None,
+            steps: BTreeMap::new(),
+            default_mode: InterfaceMode::Easy,
+        }
+    }
+}
+
+impl SetupSettings {
+    /// The migration seed: an existing pool means this is an upgraded node, so
+    /// the wizard is skipped and the full interface is the default; a fresh
+    /// node starts incomplete with Easy mode.
+    pub fn seeded(existing_pool: bool, now: chrono::DateTime<chrono::Utc>) -> Self {
+        if existing_pool {
+            Self {
+                completed: true,
+                completed_at: Some(now),
+                steps: BTreeMap::new(),
+                default_mode: InterfaceMode::Advanced,
+            }
+        } else {
+            Self::default()
+        }
+    }
 }
 
 /// Scheduled SMART self-test settings (schema v2).
@@ -458,6 +548,9 @@ pub struct Export {
     #[serde(default, rename = "smartSelfTests")]
     pub smart_selftests: ExportSmartSelfTests,
     pub dr: ExportDr,
+    /// First-run setup state, including the per-step done/skipped map
+    /// (FR-EASY-01). It carries no secrets.
+    pub setup: SetupSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -492,6 +585,12 @@ pub struct ExportDr {
 }
 
 impl NodeSettings {
+    /// The setup section, defaulting to a fresh incomplete Easy node when the
+    /// field is absent (an in-memory store or a pre-migration document).
+    pub fn setup_state(&self) -> SetupSettings {
+        self.setup.clone().unwrap_or_default()
+    }
+
     pub fn export(&self) -> Export {
         Export {
             buddy: ExportBuddy {
@@ -523,6 +622,7 @@ impl NodeSettings {
                 cloud_destinations: self.dr.cloud_destinations.clone(),
                 buddy_receivers: self.dr.buddy_receivers.clone(),
             },
+            setup: self.setup_state(),
         }
     }
 }
@@ -577,6 +677,9 @@ impl Seed {
             ups: UpsSettings::default(),
             smart_selftests: SmartSelfTestSettings::default(),
             dr: DrSettings::default(),
+            // Deliberately absent so the first load seeds it from pool
+            // presence, including after a web upgrade seeded from Helm values.
+            setup: None,
         }
     }
 }
@@ -863,6 +966,64 @@ impl Store {
         Ok(())
     }
 
+    /// The setup section. A store that has not loaded a setup record yet (for
+    /// example an in-memory test store) answers the fresh incomplete Easy
+    /// state.
+    pub fn setup(&self) -> SetupSettings {
+        self.inner.lock().unwrap().setup_state()
+    }
+
+    /// Record one guided-setup step as done or skipped. The step name is a
+    /// bounded lowercase slug; the whole section is validated before writing.
+    pub fn mark_setup_step(&self, step: &str, status: StepStatus) -> Result<SetupSettings, String> {
+        self.require_loaded()?;
+        let step = validate_step_name(step)?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        let mut setup = candidate.setup_state();
+        setup.steps.insert(step, status);
+        candidate.setup = Some(setup.clone());
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(setup)
+    }
+
+    /// Mark setup complete (the wizard's finish or "Skip setup"). Recording the
+    /// timestamp is idempotent: a second complete keeps the original instant.
+    pub fn complete_setup(&self) -> Result<SetupSettings, String> {
+        self.require_loaded()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        let mut setup = candidate.setup_state();
+        if !setup.completed || setup.completed_at.is_none() {
+            setup.completed = true;
+            setup.completed_at = Some(chrono::Utc::now());
+        }
+        candidate.setup = Some(setup.clone());
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(setup)
+    }
+
+    /// Re-open the wizard from Settings. The default mode is kept; the steps
+    /// and completion marker reset so every step can run again.
+    pub fn rerun_setup(&self) -> Result<SetupSettings, String> {
+        self.require_loaded()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        let mut setup = candidate.setup_state();
+        setup.completed = false;
+        setup.completed_at = None;
+        setup.steps.clear();
+        candidate.setup = Some(setup.clone());
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(setup)
+    }
+
     pub fn smart_selftests(&self) -> SmartSelfTestSettings {
         self.inner.lock().unwrap().smart_selftests.clone()
     }
@@ -987,9 +1148,12 @@ impl Store {
     fn load(&self) -> Result<(), String> {
         self.loaded.store(false, Ordering::SeqCst);
         *self.load_error.lock().unwrap() = None;
+        let now = chrono::Utc::now();
+        let existing_pool = pools_present(&self.mount_root);
         let exists = Path::new(&self.path).exists();
         if !exists {
-            let seeded = Seed::from_env().document(&self.host_root, &self.mount_root);
+            let mut seeded = Seed::from_env().document(&self.host_root, &self.mount_root);
+            seeded.setup = Some(SetupSettings::seeded(existing_pool, now));
             // Persist the seed so the next start does not re-read Helm values.
             // A failed write is not fatal for this process: keep the seeded
             // value in memory and try again next start.
@@ -1011,8 +1175,8 @@ impl Store {
                 return Err(message);
             }
         };
-        let mut settings = match parse_document(&data) {
-            Ok(settings) => settings,
+        let (mut settings, had_setup) = match parse_document(&data) {
+            Ok(parsed) => parsed,
             Err(e) => {
                 let backup = match crate::shares::backup_corrupt_store(&self.path, &data) {
                     Ok(path) => format!(" (backup saved to {})", path.display()),
@@ -1028,6 +1192,12 @@ impl Store {
         };
         normalize(&mut settings.buddy, &self.host_root, &self.mount_root);
         settings.version = SCHEMA_VERSION;
+        // No setup record (an upgraded document, or a seed written by the web
+        // upgrader) is seeded from whether a pool already exists. An existing
+        // setup record is preserved as written.
+        if !had_setup {
+            settings.setup = Some(SetupSettings::seeded(existing_pool, now));
+        }
         // A migrated document is written back so the next start is a straight
         // read. The original bytes are copied aside first: a version-less
         // document that already carried a `buddy` object is valid v1 shape, and
@@ -1150,9 +1320,10 @@ pub fn relative_to_root(path: &str, root: &str) -> Option<String> {
     Some(rest.to_string())
 }
 
-fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
+fn parse_document(data: &[u8]) -> Result<(NodeSettings, bool), String> {
     let value: serde_json::Value =
         serde_json::from_slice(data).map_err(|e| format!("not valid JSON: {e}"))?;
+    let had_setup = value.get("setup").is_some_and(|setup| !setup.is_null());
     let version = value
         .get("version")
         .and_then(serde_json::Value::as_u64)
@@ -1187,7 +1358,40 @@ fn parse_document(data: &[u8]) -> Result<NodeSettings, String> {
         settings.smart_selftests = normalized;
     }
     settings.version = SCHEMA_VERSION;
-    Ok(settings)
+    Ok((settings, had_setup))
+}
+
+/// Whether the fixed pools mount already contains a pool directory. Used only
+/// by the setup-state migration seed: an upgraded node with storage skips the
+/// first-run wizard, a fresh node starts incomplete.
+fn pools_present(mount_root: &str) -> bool {
+    let root = mount_root.trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    std::fs::read_dir(root)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                !name.to_string_lossy().starts_with('.') && entry.path().is_dir()
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// A guided-setup step name: bounded lowercase slug so a bad path parameter
+/// cannot grow the persisted map without limit or hide control characters.
+pub fn validate_step_name(step: &str) -> Result<String, String> {
+    let step = step.trim().to_ascii_lowercase();
+    if step.is_empty()
+        || step.len() > 64
+        || !step
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err("step must be 1-64 lowercase letters, digits, '-' or '_'".to_string());
+    }
+    Ok(step)
 }
 
 /// Copy a document aside before a migration rewrite. The suffix is deliberately
@@ -1975,6 +2179,199 @@ mod tests {
         assert!(export["ups"].get("credentialsSet").is_none());
         assert!(export["ups"].get("username").is_none());
         assert!(export["ups"].get("password").is_none());
+    }
+
+    fn open_store_with_pool(dir: &tempfile::TempDir, pool: bool) -> (Store, std::path::PathBuf) {
+        let mount = dir.path().join("pools");
+        std::fs::create_dir_all(&mount).unwrap();
+        if pool {
+            std::fs::create_dir_all(mount.join("tank")).unwrap();
+        }
+        let store = Store::with_roots(
+            dir.path().join("node-settings.json").to_str().unwrap(),
+            "/var/mnt",
+            mount.to_str().unwrap(),
+        );
+        (store, mount)
+    }
+
+    #[test]
+    fn migration_seeds_a_completed_advanced_node_when_a_pool_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = br#"{"version": 4, "buddy": {"receiveEnabled": true, "receiveDataset": "tank/b", "receiveHostPath": "/var/mnt/tank/b", "receivePath": "/pools/tank/b"}, "dr": {"enabled": false}}"#;
+        std::fs::write(&path, original).unwrap();
+        let (store, _) = open_store_with_pool(&dir, true);
+        assert!(store.loaded());
+        let setup = store.setup();
+        assert!(
+            setup.completed,
+            "an existing pool means this node is already set up"
+        );
+        assert!(setup.completed_at.is_some());
+        assert_eq!(setup.default_mode, InterfaceMode::Advanced);
+        assert!(setup.steps.is_empty());
+        // The migrated document is rewritten with a backup of the v4 file.
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
+        assert_eq!(rewritten["setup"]["completed"], true);
+        assert_eq!(rewritten["setup"]["defaultMode"], "advanced");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 1);
+        // The Buddy section is still preserved across the migration.
+        assert!(store.buddy().receive_enabled);
+    }
+
+    #[test]
+    fn migration_seeds_a_fresh_node_incomplete_and_easy_when_no_pool_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = open_store_with_pool(&dir, false);
+        assert!(store.loaded());
+        let setup = store.setup();
+        assert!(!setup.completed);
+        assert!(setup.completed_at.is_none());
+        assert_eq!(setup.default_mode, InterfaceMode::Easy);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("node-settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["setup"]["completed"], false);
+        assert_eq!(raw["setup"]["defaultMode"], "easy");
+
+        // A pre-v5 document with no pool also seeds fresh Easy.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        std::fs::write(
+            &path,
+            br#"{"version": 4, "buddy": {"receiveEnabled": false}}"#,
+        )
+        .unwrap();
+        let (store, _) = open_store_with_pool(&dir, false);
+        assert_eq!(store.setup(), SetupSettings::default());
+    }
+
+    #[test]
+    fn an_existing_setup_record_is_preserved_by_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = serde_json::json!({
+            "version": SCHEMA_VERSION,
+            "setup": {
+                "completed": false,
+                "steps": {"welcome": "done", "storage": "skipped"},
+                "defaultMode": "advanced"
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let (store, _) = open_store_with_pool(&dir, true);
+        let setup = store.setup();
+        assert!(!setup.completed, "an existing record must not be re-seeded");
+        assert_eq!(setup.default_mode, InterfaceMode::Advanced);
+        assert_eq!(setup.steps.get("welcome"), Some(&StepStatus::Done));
+        assert_eq!(setup.steps.get("storage"), Some(&StepStatus::Skipped));
+        // Already current shape: no rewrite and no backup.
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 0);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn a_web_upgrade_seed_without_setup_is_seeded_on_first_load() {
+        // The web upgrader writes node-settings.json before the new API runs;
+        // that document must carry no setup record so the new API can seed it
+        // from pool presence (an upgrade must never show the wizard).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let values = serde_json::json!({
+            "buddy": {"enabled": false, "receiveHostPath": ""},
+        });
+        assert!(seed_from_helm_if_missing(path.to_str().unwrap(), &values).unwrap());
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            raw.get("setup").is_none(),
+            "the seed must not fabricate setup state"
+        );
+        assert_eq!(raw["version"], SCHEMA_VERSION);
+
+        let (store, _) = open_store_with_pool(&dir, true);
+        assert!(store.setup().completed);
+        assert_eq!(store.setup().default_mode, InterfaceMode::Advanced);
+    }
+
+    #[test]
+    fn setup_step_completion_and_rerun_persist_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = open_store_with_pool(&dir, false);
+        let generation = store.generation();
+
+        let after_step = store.mark_setup_step("Storage", StepStatus::Done).unwrap();
+        assert_eq!(after_step.steps.get("storage"), Some(&StepStatus::Done));
+        assert!(!after_step.completed);
+        store
+            .mark_setup_step("folders", StepStatus::Skipped)
+            .unwrap();
+        assert_eq!(
+            store.setup().steps.get("folders"),
+            Some(&StepStatus::Skipped)
+        );
+        // Re-marking a step replaces its state.
+        store.mark_setup_step("folders", StepStatus::Done).unwrap();
+        assert_eq!(store.setup().steps.get("folders"), Some(&StepStatus::Done));
+
+        let completed = store.complete_setup().unwrap();
+        assert!(completed.completed);
+        let first_at = completed
+            .completed_at
+            .expect("complete records a timestamp");
+        // Repeating complete keeps the original timestamp.
+        let again = store.complete_setup().unwrap();
+        assert_eq!(again.completed_at, Some(first_at));
+
+        // The export includes the setup section without secrets.
+        let export = serde_json::to_value(store.get().export()).unwrap();
+        assert_eq!(export["setup"]["completed"], true);
+        assert_eq!(export["setup"]["defaultMode"], "easy");
+        assert_eq!(export["setup"]["steps"]["storage"], "done");
+        assert_eq!(export["setup"]["steps"]["folders"], "done");
+        assert!(export["setup"]["completedAt"].is_string());
+
+        // A restart reads the same document back.
+        let reloaded = open_store(&dir);
+        assert_eq!(reloaded.setup(), completed);
+
+        // Step writes never touch Buddy's compare-and-set generation.
+        assert_eq!(store.generation(), generation);
+
+        let rerun = store.rerun_setup().unwrap();
+        assert!(!rerun.completed);
+        assert!(rerun.completed_at.is_none());
+        assert!(rerun.steps.is_empty());
+        assert_eq!(rerun.default_mode, InterfaceMode::Easy);
+        assert!(!open_store(&dir).setup().completed);
+
+        assert!(
+            store.mark_setup_step("", StepStatus::Done).is_err(),
+            "an empty step name is refused"
+        );
+        assert!(
+            store
+                .mark_setup_step("bad step!", StepStatus::Done)
+                .is_err(),
+            "a non-slug step name is refused"
+        );
     }
 
     #[test]

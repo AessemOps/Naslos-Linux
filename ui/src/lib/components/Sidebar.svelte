@@ -11,8 +11,10 @@
     toggleSidebar
   } from '$lib/stores/sidebar';
   import { refreshSystemUpdates, systemUpdates } from '$lib/stores/systemUpdates';
+  import { interfaceMode, isAdmin, loadShell, username } from '$lib/stores/shell';
   import Icon from './Icon.svelte';
   import InstallApp from './InstallApp.svelte';
+  import ModeToggle from './ModeToggle.svelte';
   import ThemeToggle from './ThemeToggle.svelte';
 
   interface NavItem {
@@ -26,7 +28,7 @@
     items: NavItem[];
   }
 
-  const navGroups: NavGroup[] = [
+  const advancedNavGroups: NavGroup[] = [
     {
       label: 'Overview',
       items: [
@@ -78,7 +80,29 @@
     }
   ];
 
-  const navItems: NavItem[] = navGroups.flatMap((g) => g.items);
+  // Easy navigation (FR-EASY-04, D10): a short, flat set of household tasks.
+  // Pages that do not exist yet link to the closest existing page until their
+  // dedicated Easy pages land (Folders in E4, Home/Apps in E5, Remote access in
+  // N5). Easy mode only hides and composes UI; the API and RBAC are unchanged.
+  const easyNavGroups: NavGroup[] = [
+    {
+      label: 'Easy',
+      items: [
+        { name: 'Home', path: '/', icon: 'dashboard' },
+        { name: 'Folders', path: '/shares', icon: 'folder' },
+        { name: 'Apps', path: '/apps', icon: 'package' },
+        { name: 'Remote access', path: '/dns', icon: 'globe' },
+        { name: 'Backup', path: '/backups', icon: 'cloud' },
+        { name: 'Users', path: '/users', icon: 'user' },
+        { name: 'Settings', path: '/settings', icon: 'settings' }
+      ]
+    }
+  ];
+
+  let navGroups: NavGroup[] = [];
+  let navItems: NavItem[] = [];
+  $: navGroups = $interfaceMode === 'easy' ? easyNavGroups : advancedNavGroups;
+  $: navItems = navGroups.flatMap((g) => g.items);
 
   // Longest-prefix match so detail routes highlight their parent: /pools/tank
   // keeps Pools lit, /settings/network keeps Settings lit, and /disks/health
@@ -93,25 +117,10 @@
     return best;
   }
 
-  // Administrative views are operator-only. The API reports the proxy-injected
-  // groups on /api/auth/me; when it cannot be read (anonymous, or the dev
-  // posture with auth off) the extra link simply stays hidden.
-  let isAdmin = false;
-  let username = '';
-
-  onMount(async () => {
-    try {
-      const res = await fetch('/api/auth/me');
-      if (!res.ok) return;
-      const data = await res.json();
-      username = data.username ?? '';
-      const groups = String(data.groups ?? '')
-        .split(',')
-        .map((g) => g.trim());
-      isAdmin = groups.includes('naslos_admins');
-    } catch {
-      // Hidden when the identity cannot be read.
-    }
+  // Identity and mode come from the shared shell store (loaded once by the
+  // layout); call again so the sidebar also works when mounted in isolation.
+  onMount(() => {
+    void loadShell();
   });
 
   onMount(() => {
@@ -313,7 +322,7 @@
       </div>
     {/each}
 
-    {#if isAdmin}
+    {#if $isAdmin && $interfaceMode === 'advanced'}
       <a
         href="/traefik/dashboard/"
         target="_blank"
@@ -334,6 +343,7 @@
   </nav>
 
   <div class="space-y-1 border-t border-naslos-border p-2">
+    <ModeToggle />
     {#if logoutError}
       <p role="alert" class="break-words px-2 py-1 text-xs text-red-300">
         {logoutError}
@@ -362,7 +372,7 @@
     >
       <ThemeToggle />
       <p class="truncate text-xs text-gray-500 {$sidebarCollapsed ? 'lg:sr-only' : ''}">
-        {#if username}{username} · {/if}Naslos v{__APP_VERSION__}
+        {#if $username}{$username} · {/if}Naslos v{__APP_VERSION__}
       </p>
     </div>
     <InstallApp />
