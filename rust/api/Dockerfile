@@ -27,23 +27,24 @@ COPY rust/vmd/src vmd/src
 RUN touch agent/src/lib.rs agent/src/main.rs api/src/lib.rs api/src/main.rs vmd/src/lib.rs vmd/src/main.rs \
     && cargo build --release --locked --package naslos-api
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # Pinned to the versions the repo runs against (node Talos v1.14.7, K8s v1.37,
 # Helm v4.3). `git` powers the chart-repository cache; `openssh-client` is for
 # SSH-authenticated sources.
-ARG KUBECTL_VERSION=v1.37.0
-ARG HELM_VERSION=v4.3.0
+ARG KUBECTL_VERSION=v1.37.4
+ARG HELM_VERSION=v4.3.3
 ARG TALOSCTL_VERSION=v1.14.7
 # SHA-256 of each downloaded artifact for the versions above (SEC-2026-G1).
 # Bump the version and the digest together; the build fails on a mismatch.
-ARG KUBECTL_SHA256=6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f
-ARG HELM_SHA256=86584a54def73570558f66f5111cc53dfed56689637ae32c1201205d494f54fb
+ARG KUBECTL_SHA256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+ARG HELM_SHA256=6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
 ARG TALOSCTL_SHA256=823deb86e20d79f08d000b266e63e4bffc772ee80364ce405bad5659bcacfb18
 
-# The pinned alpine:3.24 digest predates security rebuilds of its base packages
-# (busybox, openssl, musl). Upgrade them in the image so a Trivy gate on the
-# published image does not fail on fixes that already shipped in the 3.24 repo.
+# The pinned alpine:3.25 digest is 3.25.1 (2026-12-16); a newer base digest
+# invalidates the cached upgrade layer, and `apk upgrade` pulls security rebuilds
+# of its base packages (busybox, openssl, musl) from the 3.25 repo so a Trivy
+# gate on the published image does not fail on fixes that already shipped.
 RUN apk upgrade --no-cache \
     && apk add --no-cache ca-certificates git openssh-client \
     && wget -q -O /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
