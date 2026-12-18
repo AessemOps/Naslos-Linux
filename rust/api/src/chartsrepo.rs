@@ -793,7 +793,7 @@ impl GitBackend for GitCliBackend {
 /// Refuse a chart tree that contains anything Helm would follow outside the
 /// clone: symlinks, hard links, devices, fifos, or an oversized/very large tree.
 ///
-/// Confirmed against Helm v4.3.0: a symlinked chart file is read through, so
+/// Confirmed against Helm v4.3.0 and again v4.3.3: a symlinked chart file is read through, so
 /// `{{ .Files.Get "leak.txt" }}` renders `/var/lib/naslos/buddy-identity.json`
 /// into a manifest. Git already checks links out as plain files
 /// (`core.symlinks=false`); this also covers trees produced any other way.
