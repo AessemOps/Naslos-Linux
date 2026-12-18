@@ -672,11 +672,15 @@ remove key-bearing temporary files immediately.
 **Run in a disposable child shell or script.** Do not paste these blocks into
 your main terminal shell: failed checks use `exit 1`, and the blocks set
 `umask`/`set -u`; either would affect or close the parent shell. Start a child
-shell with `bash -u` and paste the blocks there, or concatenate the blocks into
-`/tmp/nb-drills/drill.sh` and run `bash -u /tmp/nb-drills/drill.sh`. `exit 1`
-then ends only the drill, and the shared variables (`TC`, `K`, `DOMAIN`,
-`NB_SETUP_KEY`, `NB_IP`, `WT0_PREFIX`) persist across blocks inside that
-child shell/script. All failure guards below use `exit 1` for this reason.
+shell with `bash -u` and paste the blocks there, or save the linear scratch-VM
+blocks — sections 0–3 and the non-interactive checks in sections 5–6 (keep the
+terminal A/B blocks, the `-it` debug blocks, and the blocks run on
+`<netbird-peer>` separate) — as `/tmp/nb-drill.sh` and run
+`bash -u /tmp/nb-drill.sh`. Keep the script outside `/tmp/nb-drills`, which is
+scanned for the literal placeholder. `exit 1` then ends only the drill, and the
+shared variables (`TC`, `K`, `DOMAIN`, `NB_SETUP_KEY`, `NB_IP`, `WT0_PREFIX`)
+persist across blocks inside that child shell/script. All failure guards below
+use `exit 1` for this reason.
 
 **Secret hygiene rules for this plan:**
 
