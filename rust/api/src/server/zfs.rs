@@ -947,20 +947,24 @@ pub async fn run_key_state_reconciler(state: Arc<AppState>) {
     }
 }
 
-/// Map an agent client error to HTTP: agent-side failures carry their upstream
-/// status (notably 503 degraded); transport failures (status 0) become 502.
-pub fn write_agent_error(err: &AgentError) -> Response {
+/// Map an agent client error to its HTTP status and message: agent-side
+/// failures carry their upstream status (notably 503 degraded); transport
+/// failures (status 0) become 502.
+pub(crate) fn agent_failure(err: &AgentError) -> (StatusCode, String) {
     if err.status != 0 {
-        json(
+        (
             StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            serde_json::json!({ "error": err.message }),
+            err.message.clone(),
         )
     } else {
-        json(
-            StatusCode::BAD_GATEWAY,
-            serde_json::json!({ "error": err.to_string() }),
-        )
+        (StatusCode::BAD_GATEWAY, err.to_string())
     }
+}
+
+/// Map an agent client error to HTTP.
+pub fn write_agent_error(err: &AgentError) -> Response {
+    let (status, message) = agent_failure(err);
+    json(status, serde_json::json!({ "error": message }))
 }
 
 #[allow(clippy::result_large_err)]
@@ -1008,50 +1012,78 @@ pub async fn pools_get(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-pub async fn pools_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
-    let client = match agent(&state) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let req: CreatePoolBody = match read_json(body).await {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
+/// A validated pool-create request, shared by `POST /api/volumes/zfs` and the
+/// guided setup apply job so both run exactly the same guards.
+pub(crate) struct PoolCreateArgs {
+    pub name: String,
+    pub topology: String,
+    pub disks: Vec<String>,
+    pub cache: String,
+    pub options: HashMap<String, String>,
+    pub wipe_confirmed: Vec<String>,
+}
+
+/// Validate and create a pool through the existing agent path. Every check
+/// runs before the agent is called: ZFS-safe name, valid create options,
+/// known topology, minimum disks, and the disk ownership/signature/wipe guard
+/// (`validate_add_disks`).
+pub(crate) async fn create_pool_with_guards(
+    state: &AppState,
+    req: &PoolCreateArgs,
+) -> Result<crate::agent::CreatePoolResult, (StatusCode, String)> {
+    let client = state.agent.clone().ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "agent client not configured".to_string(),
+        )
+    })?;
     if !is_valid_pool_name(&req.name) {
-        return json(
+        return Err((
             StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": format!("invalid pool name {:?}: must start with a letter or digit and contain only letters, digits, '.', '_', ':' or '-'", req.name) }),
-        );
+            format!(
+                "invalid pool name {:?}: must start with a letter or digit and contain only letters, digits, '.', '_', ':' or '-'",
+                req.name
+            ),
+        ));
     }
     if let Err(e) = validate_pool_create_options(&req.options) {
-        return bad_request(&e);
+        return Err((StatusCode::BAD_REQUEST, e));
     }
     if req.disks.is_empty() {
-        return bad_request("at least one disk is required");
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "at least one disk is required".to_string(),
+        ));
     }
     let topology = req.topology.trim().to_ascii_lowercase();
     if !valid_topologies().contains(&topology.as_str()) {
-        return bad_request(&format!(
-            "unsupported topology {:?} (supported: single, mirror, raidz1, raidz2, raidz3)",
-            req.topology
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unsupported topology {:?} (supported: single, mirror, raidz1, raidz2, raidz3)",
+                req.topology
+            ),
         ));
     }
-    if let Err(e) = validate_add_disks(&state, &topology, &req.disks, &req.wipe_confirmed).await {
-        return bad_request(&e);
+    if let Err(e) = validate_add_disks(state, &topology, &req.disks, &req.wipe_confirmed).await {
+        return Err((StatusCode::BAD_REQUEST, e));
     }
     if !req.cache.is_empty() {
         if let Err(e) = validate_add_disks(
-            &state,
+            state,
             "single",
             std::slice::from_ref(&req.cache),
             &req.wipe_confirmed,
         )
         .await
         {
-            return bad_request(&format!("cache device: {e}"));
+            return Err((StatusCode::BAD_REQUEST, format!("cache device: {e}")));
         }
         if req.disks.iter().any(|d| d.trim() == req.cache.trim()) {
-            return bad_request("the cache device cannot also be a data disk");
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "the cache device cannot also be a data disk".to_string(),
+            ));
         }
     }
     let create = CreatePoolRequest {
@@ -1061,7 +1093,26 @@ pub async fn pools_post(State(state): State<Arc<AppState>>, body: Body) -> Respo
         cache: req.cache.clone(),
         options: req.options.clone(),
     };
-    match client.create_pool(&create).await {
+    client
+        .create_pool(&create)
+        .await
+        .map_err(|e| agent_failure(&e))
+}
+
+pub async fn pools_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let req: CreatePoolBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let args = PoolCreateArgs {
+        name: req.name.clone(),
+        topology: req.topology.clone(),
+        disks: req.disks.clone(),
+        cache: req.cache.clone(),
+        options: req.options.clone(),
+        wipe_confirmed: req.wipe_confirmed.clone(),
+    };
+    match create_pool_with_guards(&state, &args).await {
         Ok(report) => json(
             StatusCode::CREATED,
             serde_json::json!({
@@ -1073,7 +1124,7 @@ pub async fn pools_post(State(state): State<Arc<AppState>>, body: Body) -> Respo
                 "repair": report.repair,
             }),
         ),
-        Err(e) => write_agent_error(&e),
+        Err((status, message)) => json(status, serde_json::json!({ "error": message })),
     }
 }
 
@@ -1113,11 +1164,41 @@ pub async fn import_get(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// Validate and import one pool through the existing agent path. Shared by
+/// `POST /api/volumes/zfs/import` and the guided setup apply job; the forced
+/// import confirmation rule is the same in both.
+pub(crate) async fn import_pool_with_guards(
+    state: &AppState,
+    name: &str,
+    force: bool,
+    confirm: &str,
+) -> Result<(), (StatusCode, String)> {
+    let client = state.agent.clone().ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "agent client not configured".to_string(),
+        )
+    })?;
+    let confirm = confirm.trim().to_string();
+    if force && confirm != name.trim() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a forced import requires confirm=<pool name>; it can take over a pool another node still serves".to_string(),
+        ));
+    }
+    let name = import_pool_name(ImportBody {
+        name: name.to_string(),
+        force,
+        confirm: confirm.clone(),
+    })
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    client
+        .import_pool(&name, force, &confirm)
+        .await
+        .map_err(|e| agent_failure(&e))
+}
+
 pub async fn import_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
-    let client = match agent(&state) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
     // A malformed body must not degrade to an empty name: the agent refuses
     // that (it requires an explicit `all`), but the API should say so itself
     // instead of hiding the decode error (AUD-2611-T4-1).
@@ -1125,23 +1206,12 @@ pub async fn import_post(State(state): State<Arc<AppState>>, body: Body) -> Resp
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    let force = req.force;
-    let confirm = req.confirm.trim().to_string();
-    if force && confirm != req.name.trim() {
-        return bad_request(
-            "a forced import requires confirm=<pool name>; it can take over a pool another node still serves",
-        );
-    }
-    let name = match import_pool_name(req) {
-        Ok(name) => name,
-        Err(e) => return bad_request(&e),
-    };
-    match client.import_pool(&name, force, &confirm).await {
+    match import_pool_with_guards(&state, &req.name, req.force, &req.confirm).await {
         Ok(()) => json(
             StatusCode::OK,
-            serde_json::json!({ "status": "pool imported", "pool": name }),
+            serde_json::json!({ "status": "pool imported", "pool": req.name }),
         ),
-        Err(e) => write_agent_error(&e),
+        Err((status, message)) => json(status, serde_json::json!({ "error": message })),
     }
 }
 
@@ -2223,7 +2293,7 @@ pub async fn pool_detach_post(
     }
 }
 
-async fn validate_add_disks(
+pub(crate) async fn validate_add_disks(
     state: &AppState,
     topology: &str,
     disks: &[String],

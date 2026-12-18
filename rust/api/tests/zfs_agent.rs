@@ -201,6 +201,7 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
         updates: None,
         mcp: naslos_api::mcp::McpState::for_test(),
         reporting: Arc::new(naslos_api::reporting::Reporter::disabled()),
+        setup: Arc::new(naslos_api::server::setup::SetupState::for_test()),
     })
 }
 
@@ -399,6 +400,7 @@ async fn no_agent_configured_is_502() {
         updates: None,
         mcp: naslos_api::mcp::McpState::for_test(),
         reporting: Arc::new(naslos_api::reporting::Reporter::disabled()),
+        setup: Arc::new(naslos_api::server::setup::SetupState::for_test()),
     });
     let (status, _b) = call(state, "GET", "/api/volumes/zfs", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -1661,6 +1663,7 @@ async fn zvols_without_an_agent_are_502() {
         updates: None,
         mcp: naslos_api::mcp::McpState::for_test(),
         reporting: Arc::new(naslos_api::reporting::Reporter::disabled()),
+        setup: Arc::new(naslos_api::server::setup::SetupState::for_test()),
     });
     let (status, _b) = call(state, "GET", "/api/zvols", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);

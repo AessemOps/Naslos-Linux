@@ -31,6 +31,7 @@ pub mod providers;
 pub mod quotas;
 pub mod replication;
 pub mod reports;
+pub mod setup;
 pub mod share_acl;
 pub mod shares;
 pub mod storage_schedules;
@@ -175,6 +176,12 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route("/api/disks/health", get(disks::disks_health_get))
         .route("/api/disks/selftest", post(disks::disks_selftest_post))
         .route("/api/disks/recommend", post(disks::disks_recommend))
+        // Guided storage setup (FR-SETUP): read-only planner, consent-bound
+        // apply job and job polling. Admin-only like every other owner route.
+        .route("/api/setup/plan", post(setup::setup_plan_post))
+        .route("/api/setup/apply", post(setup::setup_apply_post))
+        .route("/api/setup/jobs", get(setup::setup_jobs_get))
+        .route("/api/setup/jobs/{id}", get(setup::setup_job_detail_get))
         .route(
             "/api/volumes/zfs",
             get(zfs::pools_get).post(zfs::pools_post),
@@ -848,6 +855,13 @@ mod tests {
             (
                 axum::http::Method::POST,
                 "/api/shares/mcp-probe/acl/preview".to_string(),
+            ),
+            (axum::http::Method::POST, "/api/setup/plan".to_string()),
+            (axum::http::Method::POST, "/api/setup/apply".to_string()),
+            (axum::http::Method::GET, "/api/setup/jobs".to_string()),
+            (
+                axum::http::Method::GET,
+                "/api/setup/jobs/mcp-probe".to_string(),
             ),
             (axum::http::Method::GET, "/api/disks/health".to_string()),
             (axum::http::Method::POST, "/api/disks/selftest".to_string()),

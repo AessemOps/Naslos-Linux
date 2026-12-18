@@ -325,6 +325,7 @@ fn state_with_agent_and_kube(
         updates: None,
         mcp: naslos_api::mcp::McpState::for_test(),
         reporting: Arc::new(naslos_api::reporting::Reporter::disabled()),
+        setup: Arc::new(naslos_api::server::setup::SetupState::for_test()),
     })
 }
 

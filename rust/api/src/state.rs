@@ -133,6 +133,9 @@ pub struct AppState {
     /// Bounded historical reporting (FR-RPT). Disabled or unopenable stores
     /// answer "history unavailable" and never affect live metrics.
     pub reporting: Arc<crate::reporting::Reporter>,
+    /// Guided storage setup (FR-SETUP): the per-process consent HMAC key and
+    /// the in-memory apply job manager.
+    pub setup: Arc<crate::server::setup::SetupState>,
 }
 
 /// Holds the current catalog snapshot; refresh replaces it atomically.
@@ -362,6 +365,7 @@ impl AppState {
             updates: crate::system::Checker::from_env().map(Arc::new),
             mcp: crate::mcp::McpState::from_env(),
             reporting: Arc::new(crate::reporting::Reporter::from_env()),
+            setup: Arc::new(crate::server::setup::SetupState::new()?),
         })
     }
 
@@ -422,6 +426,7 @@ impl AppState {
             updates: None,
             mcp: crate::mcp::McpState::for_test(),
             reporting: Arc::new(crate::reporting::Reporter::disabled()),
+            setup: Arc::new(crate::server::setup::SetupState::for_test()),
         }
     }
 }

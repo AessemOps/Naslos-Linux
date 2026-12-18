@@ -1374,6 +1374,78 @@ never by name: the agent runs only
 - **FR-QUO-07** — Object-count quotas (`userobjquota`/`groupobjquota`) are
   `[OPEN]`: the UI and API expose only byte quotas (FR-QUO-04).
 
+### 3.1.7 Guided storage setup (`FR-SETUP`)
+
+- **FR-SETUP-01** — `POST /api/setup/plan` MUST be admin-only and read-only.
+  It MUST group eligible free whole disks by media kind (HDD versus SSD/NVMe,
+  never mixed in a group, vdev or plan) and by similar size (the larger disk
+  within 10% of the group's smallest), offer `most-space`, `balanced` and
+  `most-protection` plans, report usable bytes and tolerated failures per pool,
+  explain every unassigned disk (system disk, pool member, importable pool
+  member, ZFS label, unknown kind/size), warn about unsafe layouts (single
+  disk, stripe/no redundancy, uneven sizes, erase-required data disks, mixed
+  kinds), and list importable pools with the datasets, shares, apps and VMs
+  known from the API's records. Each plan and importable pool MUST carry a
+  consent token. *(tests:
+  `talos::tests::planner_groups_by_kind_and_never_mixes_hdd_with_ssd_or_nvme`,
+  `talos::tests::planner_plan_math_covers_mirror_and_raidz_levels`,
+  `talos::tests::planner_single_disk_plans_warn_about_no_redundancy`,
+  `talos::tests::planner_groups_similar_sizes_and_separates_odd_disks`,
+  `talos::tests::planner_explains_unassigned_disks`,
+  `setup_planner::plan_groups_kinds_and_sizes_and_lists_importable_contents`)*
+- **FR-SETUP-02** — `POST /api/setup/apply` MUST be admin-only and audited and
+  MUST run as a background job with polling (`GET /api/setup/jobs`,
+  `GET /api/setup/jobs/{id}`) reporting ordered steps and progress. It MUST
+  reuse the existing pool create and pool import code paths and their disk
+  guards (no new `zpool`/`zfs` code) and MUST require a keyed HMAC consent
+  token binding the exact plan, pool names, topologies and disk serials/sizes.
+  The HMAC key MUST be generated server-side and never returned or logged; a
+  tampered or malformed token MUST be `400`, and a changed plan, pool name,
+  `startFresh` flag or disk set MUST be `409`. *(tests:
+  `setup::tests::hmac_matches_rfc_4231_case_2`,
+  `setup::tests::sign_and_verify_round_trip`,
+  `setup::tests::changing_a_plan_pool_or_serial_changes_the_signature`,
+  `setup::tests::tampering_or_a_different_key_is_rejected`,
+  `setup_planner::apply_create_runs_the_job_with_step_progress_and_uses_the_create_path`,
+  `setup_planner::apply_refuses_a_changed_plan_serial_or_tampered_token`,
+  `setup_planner::import_refuses_a_changed_importable_pool`)*
+- **FR-SETUP-03** — The wizard and apply MUST NEVER erase a disk without
+  explicit consent that names that disk. A disk in the plan carrying data
+  signatures MUST be refused with `409` unless `eraseConsent` contains that
+  disk's **serial** (a device path MUST NOT satisfy it); the job's preflight
+  MUST recheck the same condition before any destructive step. *(tests:
+  `setup_planner::erase_consent_must_name_the_data_disk_by_serial`,
+  `talos::tests::planner_explains_unassigned_disks`)*
+- **FR-SETUP-04** — A disk changed after planning MUST abort apply. If a disk
+  in the token's plan is missing, changed serial or size, left the free set, or
+  another disk appeared/plan topology changed, apply MUST answer `409` and the
+  job preflight MUST fail before creating or importing anything. *(tests:
+  `setup_planner::apply_refuses_a_changed_plan_serial_or_tampered_token`,
+  `setup_planner::import_refuses_a_changed_importable_pool`)*
+- **FR-SETUP-05** — Existing pools MUST NEVER be touched unless the operator
+  chose a start-fresh plan and passed the typed confirmation `"start fresh"`.
+  A normal create apply MUST run only while no pool exists (D11) and MUST
+  answer `409` when an active pool is present. A start-fresh plan MUST be bound
+  into the token; apply without the exact typed confirmation MUST be `400`, and
+  with it the job may destroy existing pools through the existing destroy path
+  before creating the new pool. An import apply MAY run while pools exist,
+  MUST NOT alter existing pools, and MUST refuse a pool that is already active
+  (`409`). *(tests:
+  `setup_planner::existing_pools_block_create_until_start_fresh_with_typed_confirmation`,
+  `setup_planner::import_is_allowed_while_a_pool_exists_and_uses_the_import_path`,
+  `setup_planner::setup_routes_are_admin_only`)*
+- **FR-SETUP-06** — Apply MUST support optional `checkDrives:true`, running
+  SMART short tests through the existing self-test start path and self-test
+  store before any create/import step. A failed or timed-out test MUST fail
+  the job before any destructive step; a disk skipped because it is in standby
+  MUST be recorded as skipped and MUST NOT block the apply. *(tests:
+  `setup_planner::check_drives_failure_blocks_apply_and_standby_is_skipped`)*
+- **FR-SETUP-07** — Only one setup apply job MUST run at a time (`409` for a
+  second request), job history MUST keep the running job plus the newest 20
+  finished jobs, and an unknown job id MUST be `404`. *(tests:
+  `server::setup::tests::job_manager_refuses_a_second_running_job`,
+  `server::setup::tests::job_steps_report_progress_and_failure`)*
+
 ### 3.2 Identity & SSO (`FR-IDN`)
 
 - **FR-IDN-01** — Users and groups MUST be stored in OpenLDAP under
@@ -3893,6 +3965,10 @@ TCP 3493; there is no USB handling and no new privileged pod. See
 | `/api/disks` | GET | Node disks |
 | `/api/disks/health` | GET | Per-disk SMART + ZFS health (FR-DHK) |
 | `/api/disks/recommend` | POST | Topology advisor |
+| `/api/setup/plan` | POST | Read-only storage planner: disk groups, `most-space`/`balanced`/`most-protection` plans with usable bytes and tolerated failures, unassigned reasons, warnings, importable pools + contents, per-plan consent tokens (FR-SETUP-01) |
+| `/api/setup/apply` | POST | Consent-bound background apply job (`202`; `400`/`409`; admin-only, audited; reuses pool create/import guards; erase consent by serial; start-fresh typed confirmation; optional SMART short-test precheck) (FR-SETUP-02...06) |
+| `/api/setup/jobs` | GET | Setup apply jobs: running plus newest 20 finished (FR-SETUP-02/07) |
+| `/api/setup/jobs/{id}` | GET | Setup job detail with ordered steps and progress (`404` unknown) (FR-SETUP-02/07) |
 | `/api/volumes/zfs` | GET | Pools (live via agent) |
 | `/api/volumes/zfs/import` | POST | Import existing pool |
 | `/api/volumes/zfs/{pool}` | GET, DELETE | Pool health / destroy |

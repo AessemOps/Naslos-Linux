@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// Virtual block devices are exposed under /dev but are not disks an operator
 /// can plug in: ZFS zvols (`zd*`), loop/ram/zram, device-mapper and software
 /// RAID. The disk inventory and health page must never offer them for a pool.
-fn is_virtual_device(device: &str) -> bool {
+pub(crate) fn is_virtual_device(device: &str) -> bool {
     let name = device.strip_prefix("/dev/").unwrap_or(device);
     name.starts_with("zd")
         || name.starts_with("loop")
@@ -110,6 +110,139 @@ struct SelfTestBody {
     skip_standby: Option<bool>,
 }
 
+/// Start a SMART self-test now under the scheduler's guards. Shared by the
+/// manual route and the guided setup "check drives first" step; the kind is a
+/// closed enum and the device is validated by the agent, so no caller string
+/// reaches `smartctl` as an option.
+pub(crate) async fn start_selftest_now(
+    state: &AppState,
+    device: &str,
+    kind: crate::agent::SelfTestKind,
+    skip_standby: Option<bool>,
+) -> Result<crate::agent::SelfTestStart, (StatusCode, String)> {
+    let Some(agent) = state.agent.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the agent is unavailable".to_string(),
+        ));
+    };
+    let settings = state.node_settings.smart_selftests();
+    let skip_standby = skip_standby.unwrap_or(settings.skip_standby);
+
+    // No overlap: refuse when this disk already has a pending test.
+    if let Some(existing) = state.smart_selftests.get(device) {
+        if let Some(pending) = existing.pending {
+            if !crate::smart_selftest_schedule::is_stale(&pending, chrono::Utc::now()) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "a {} self-test is already running on {}",
+                        pending.kind, device
+                    ),
+                ));
+            }
+        }
+    }
+
+    // No overlap even when the stored pending marker is missing (a restart, or
+    // a start whose marker was lost): the device's own log is the source of
+    // truth. Attempting a start here would fail AND, worse, could clear state
+    // the scheduler still needs.
+    if state
+        .smart_selftests
+        .get(device)
+        .is_none_or(|e| e.pending.is_none())
+    {
+        if let Ok(log) = agent.self_test_log(device).await {
+            if let Some(running) = crate::smart_selftest_schedule::running_kind(&log) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("a {} self-test is already running on {}", running, device),
+                ));
+            }
+        }
+    }
+
+    // No test while a pool is scrubbing/resilvering (unless the operator turned
+    // the guard off), matching the scheduler.
+    if settings.skip_during_scrub {
+        if let Ok(pools) = agent.list_pools().await {
+            let mut healths = Vec::with_capacity(pools.len());
+            for pool in &pools {
+                if let Ok(health) = agent.pool_health(&pool.name).await {
+                    healths.push(health);
+                }
+            }
+            if crate::smart_selftest_schedule::scrub_or_resilver_running(&healths) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "a scrub or resilver is running; a self-test would compete for the disks"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    let now = chrono::Utc::now();
+    // Record the disk's power-on hours at start so the result poll can tell this
+    // run's log entry from a previous one.
+    let start_hours = agent.disk_health().await.ok().and_then(|report| {
+        report
+            .disks
+            .into_iter()
+            .find(|d| d.device == device)
+            .and_then(|d| d.smart.power_on_hours)
+    });
+    let _ = state.smart_selftests.update(device, |entry| {
+        entry.pending = Some(crate::smart_selftest_schedule::PendingTest {
+            kind: kind.as_str().to_string(),
+            started_at: now,
+            start_hours,
+        });
+    });
+
+    match agent.start_self_test(device, kind, skip_standby).await {
+        Ok(result) => {
+            if result.started {
+                let _ = state.smart_selftests.update(device, |entry| {
+                    if kind == crate::agent::SelfTestKind::Long {
+                        entry.last_long_started = Some(now);
+                    } else {
+                        entry.last_short_started = Some(now);
+                    }
+                });
+            } else {
+                // A refused start can still leave a test running (or one was
+                // already running between our check and this call). Only clear
+                // the marker when the log really shows nothing in progress.
+                let running = agent
+                    .self_test_log(device)
+                    .await
+                    .ok()
+                    .and_then(|log| crate::smart_selftest_schedule::running_kind(&log));
+                let _ = state.smart_selftests.update(device, |entry| {
+                    if running.is_some() {
+                        if kind == crate::agent::SelfTestKind::Long {
+                            entry.last_long_started = Some(now);
+                        } else {
+                            entry.last_short_started = Some(now);
+                        }
+                    } else {
+                        entry.pending = None;
+                    }
+                });
+            }
+            Ok(result)
+        }
+        Err(e) => {
+            let _ = state.smart_selftests.update(device, |entry| {
+                entry.pending = None;
+            });
+            Err((StatusCode::BAD_REQUEST, e.message))
+        }
+    }
+}
+
 /// `POST /api/disks/selftest` — run a SMART self-test now (FR-DHK-07).
 ///
 /// This bypasses the cadence but not the safety checks: a disk mid-test is
@@ -129,140 +262,12 @@ pub async fn disks_selftest_post(State(state): State<Arc<AppState>>, body: Body)
             serde_json::json!({ "error": "kind must be \"short\" or \"long\"" }),
         );
     };
-    let Some(agent) = state.agent.as_ref() else {
-        return json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "error": "the agent is unavailable" }),
-        );
-    };
-    let settings = state.node_settings.smart_selftests();
-    let skip_standby = req.skip_standby.unwrap_or(settings.skip_standby);
-
-    // No overlap: refuse when this disk already has a pending test.
-    if let Some(existing) = state.smart_selftests.get(&req.device) {
-        if let Some(pending) = existing.pending {
-            if !crate::smart_selftest_schedule::is_stale(&pending, chrono::Utc::now()) {
-                return json(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({
-                        "error": format!(
-                            "a {} self-test is already running on {}",
-                            pending.kind, req.device
-                        )
-                    }),
-                );
-            }
-        }
-    }
-
-    // No overlap even when the stored pending marker is missing (a restart, or
-    // a start whose marker was lost): the device's own log is the source of
-    // truth. Attempting a start here would fail AND, worse, could clear state
-    // the scheduler still needs.
-    if state
-        .smart_selftests
-        .get(&req.device)
-        .is_none_or(|e| e.pending.is_none())
-    {
-        if let Ok(log) = agent.self_test_log(&req.device).await {
-            if let Some(running) = crate::smart_selftest_schedule::running_kind(&log) {
-                return json(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({
-                        "error": format!(
-                            "a {} self-test is already running on {}",
-                            running, req.device
-                        )
-                    }),
-                );
-            }
-        }
-    }
-
-    // No test while a pool is scrubbing/resilvering (unless the operator turned
-    // the guard off), matching the scheduler.
-    if settings.skip_during_scrub {
-        if let Ok(pools) = agent.list_pools().await {
-            let mut healths = Vec::with_capacity(pools.len());
-            for pool in &pools {
-                if let Ok(health) = agent.pool_health(&pool.name).await {
-                    healths.push(health);
-                }
-            }
-            if crate::smart_selftest_schedule::scrub_or_resilver_running(&healths) {
-                return json(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({
-                        "error": "a scrub or resilver is running; a self-test would compete for the disks"
-                    }),
-                );
-            }
-        }
-    }
-
-    let now = chrono::Utc::now();
-    // Record the disk's power-on hours at start so the result poll can tell this
-    // run's log entry from a previous one.
-    let start_hours = agent.disk_health().await.ok().and_then(|report| {
-        report
-            .disks
-            .into_iter()
-            .find(|d| d.device == req.device)
-            .and_then(|d| d.smart.power_on_hours)
-    });
-    let _ = state.smart_selftests.update(&req.device, |entry| {
-        entry.pending = Some(crate::smart_selftest_schedule::PendingTest {
-            kind: kind.as_str().to_string(),
-            started_at: now,
-            start_hours,
-        });
-    });
-
-    match agent.start_self_test(&req.device, kind, skip_standby).await {
-        Ok(result) => {
-            if result.started {
-                let _ = state.smart_selftests.update(&req.device, |entry| {
-                    if kind == SelfTestKind::Long {
-                        entry.last_long_started = Some(now);
-                    } else {
-                        entry.last_short_started = Some(now);
-                    }
-                });
-            } else {
-                // A refused start can still leave a test running (or one was
-                // already running between our check and this call). Only clear
-                // the marker when the log really shows nothing in progress.
-                let running = agent
-                    .self_test_log(&req.device)
-                    .await
-                    .ok()
-                    .and_then(|log| crate::smart_selftest_schedule::running_kind(&log));
-                let _ = state.smart_selftests.update(&req.device, |entry| {
-                    if running.is_some() {
-                        if kind == SelfTestKind::Long {
-                            entry.last_long_started = Some(now);
-                        } else {
-                            entry.last_short_started = Some(now);
-                        }
-                    } else {
-                        entry.pending = None;
-                    }
-                });
-            }
-            json(
-                StatusCode::OK,
-                serde_json::to_value(result).unwrap_or_default(),
-            )
-        }
-        Err(e) => {
-            let _ = state.smart_selftests.update(&req.device, |entry| {
-                entry.pending = None;
-            });
-            json(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": e.message }),
-            )
-        }
+    match start_selftest_now(&state, &req.device, kind, req.skip_standby).await {
+        Ok(result) => json(
+            StatusCode::OK,
+            serde_json::to_value(result).unwrap_or_default(),
+        ),
+        Err((status, message)) => json(status, serde_json::json!({ "error": message })),
     }
 }
 

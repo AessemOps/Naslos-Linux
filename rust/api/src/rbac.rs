@@ -167,6 +167,12 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/disks/health", ADMIN),
     route!("POST", "/api/disks/selftest", ADMIN),
     route!("POST", "/api/disks/recommend", ADMIN),
+    // Guided storage setup (FR-SETUP): planner, consent-bound apply job and
+    // job polling. Admin-only; D10 keeps API and RBAC unchanged for Easy mode.
+    route!("POST", "/api/setup/plan", ADMIN),
+    route!("POST", "/api/setup/apply", ADMIN),
+    route!("GET", "/api/setup/jobs", ADMIN),
+    route!("GET", "/api/setup/jobs/{id}", ADMIN),
     route!("GET", "/api/volumes/zfs", ADMIN),
     route!("POST", "/api/volumes/zfs", ADMIN),
     route!("GET", "/api/volumes/zfs/import", ADMIN),
@@ -525,6 +531,7 @@ fn is_action_verb(segment: &str) -> bool {
             | "offline"
             | "online"
             | "password"
+            | "plan"
             | "prune"
             | "reboot"
             | "reconcile"
@@ -725,6 +732,25 @@ mod tests {
         assert_eq!(
             route_template(&Method::PUT, "/api/datasets/quotas"),
             "/api/datasets/quotas"
+        );
+    }
+
+    #[test]
+    fn storage_planner_routes_are_admin_only() {
+        for (method, path) in [
+            (Method::POST, "/api/setup/plan"),
+            (Method::POST, "/api/setup/apply"),
+            (Method::GET, "/api/setup/jobs"),
+            (Method::GET, "/api/setup/jobs/abc123"),
+        ] {
+            assert_eq!(minimum_role(&method, path), Role::Admin, "{method} {path}");
+            assert!(is_explicitly_classified(&method, path), "{method} {path}");
+            assert_ne!(minimum_role(&method, path), Role::Baseline);
+        }
+        assert_eq!(action_name(&Method::POST, "/api/setup/plan"), "setup.plan");
+        assert_eq!(
+            action_name(&Method::POST, "/api/setup/apply"),
+            "setup.apply"
         );
     }
 

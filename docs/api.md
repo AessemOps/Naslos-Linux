@@ -207,6 +207,10 @@ are in-memory (a restart abandons a running job; the app record and
 | GET | `/api/disks/health` | Per-disk SMART + ZFS health: Talos inventory merged with the agent's `smartctl` and `zpool status` data. `smartctlAvailable:false` is a normal 200 (virtio/USB/RAID); each disk may carry a `selfTest` block (last short/long result, running test) after the scheduler runs; see FR-DHK |
 | POST | `/api/disks/selftest` | Run a SMART short/long self-test now: `{device, kind}`. Refused (`409`) when the disk already has a pending test or a scrub/resilver is running (per the node setting); the agent validates the device path (FR-DHK-07) |
 | POST | `/api/disks/recommend` | `{disks:[...]}` → `VolumeAdvisor` topology recommendation |
+| POST | `/api/setup/plan` | Read-only guided storage planner (`{poolName?, startFresh?}`; FR-SETUP): free disks grouped by kind (HDD vs SSD/NVMe, never mixed) and similar size, `most-space`/`balanced`/`most-protection` plans with per-pool usable bytes and tolerated failures, unassigned reasons, unsafe-layout warnings, importable pools with their datasets/shares/apps/VMs, and a keyed HMAC consent token per plan/importable pool |
+| POST | `/api/setup/apply` | Consent-bound background apply job (admin-only, audited) → `202 {jobId, job}`. Create requires the planner's `consentToken`; a changed plan/pool name/disk serial or size is `409`, a tampered token is `400`. `eraseConsent` must name each data-bearing disk by serial (`409` otherwise). A create runs only while no pool exists; `startFresh` (a start-fresh plan) + `confirm:"start fresh"` is required to replace existing pools. `action:"import"` imports selected importable pools (allowed while pools exist) and never touches existing pools. Optional `checkDrives:true` runs SMART short tests first |
+| GET | `/api/setup/jobs` | `{jobs:[…]}` setup apply jobs (running plus recent finished) (FR-SETUP) |
+| GET | `/api/setup/jobs/{id}` | Setup job detail with step progress (`pending`/`running`/`succeeded`/`failed`/`skipped`), message and error (`404` unknown) (FR-SETUP) |
 | GET | `/api/volumes/zfs` | List ZFS pools via `naslos-agent` (`agent.ListPools`). Each pool carries `fragmentation_percent` when ZFS reports it (FR-RPT-05); the field is absent otherwise, never a synthesized zero |
 | POST | `/api/volumes/zfs` | Create pool `{name, topology, disks, options, wipeConfirmed}` via `naslos-agent` (validated: ZFS-safe name, non-empty disks, known topology; a disk with an existing filesystem needs `wipeConfirmed`, a `zfs_member` disk is refused). `encryption`/`keyformat`/`keylocation` are refused before any disk is wiped; a follow-up property failure returns `201 {partial:true, warnings, repair}` with the pool left in place |
 | GET | `/api/volumes/zfs/{name}` | Structured health data: the data device tree (`config`), IO stats, scan state, errors, parsed scrub/resilver `scanStatus`, RAIDZ `expand` progress, and the `special` vdev / `spares` / `logs` members (FR-STO-12/13/14/15/16) |
@@ -279,6 +283,88 @@ Error contract for the ZFS endpoints:
 
 The actual ZFS work is delegated to `naslos-agent` on each node:
 `chroot /host zpool …` / `chroot /host zfs …`.
+
+### Guided storage setup (`FR-SETUP`, see [storage-zfs.md](storage-zfs.md#guided-storage-planner-fr-setup))
+
+The planner is read-only and works only from the node's real inventory: Talos
+disks and signatures, the agent's active/importable pools, and the API's
+datasets/shares/apps/VM records. Every apply is a background job; the allow-list
+of steps is fixed (`preflight`, optional `drive-check`, optional
+`destroy-existing`, then one `create-pool:<name>` or `import-pool:<name>` step per
+pool). The consent token is an HMAC-SHA256 over the exact plan payload (strategy,
+pool names, topologies, disk devices, serials and sizes) with a per-process
+random server key; it is never stored or logged. A restart invalidates
+outstanding tokens and the operator re-runs the planner.
+
+`POST /api/setup/plan` body and response (abridged):
+
+```json
+// request
+{ "poolName": "tank", "startFresh": false }
+
+// response
+{
+  "poolName": "tank",
+  "startFresh": false,
+  "generatedAt": "2026-12-18T10:00:00Z",
+  "disks": [{ "device": "/dev/sdb", "serial": "SER-A", "size": 4000787030016,
+              "kind": "HDD", "signatures": [], "hasData": false,
+              "assigned": true, "group": "HDD-4000787030016" }],
+  "groups": [{ "id": "HDD-4000787030016", "kind": "HDD",
+               "minSizeBytes": 4000787030016, "maxSizeBytes": 4000787030016,
+               "disks": [{ "device": "/dev/sdb", "serial": "SER-A", "size": 4000787030016 }] }],
+  "plans": {
+    "most-space": { "id": "most-space", "pools": [{ "name": "tank", "topology": "single",
+                     "usableBytes": 4000787030016, "toleratedFailures": 0,
+                     "warnings": [{ "code": "single_disk", "message": "..." }] }],
+                   "usableBytes": 4000787030016, "warnings": [], "consentToken": "<token>" },
+    "balanced": { "consentToken": "<token>", "...": "..." },
+    "most-protection": { "consentToken": "<token>", "...": "..." }
+  },
+  "unassigned": [{ "device": "/dev/sda", "serial": "SYS", "size": 1000000000000,
+                   "hasData": false, "reason": "system disk" }],
+  "warnings": [{ "code": "erase_required", "message": "disk /dev/sde contains data (ext4); applying requires explicit erase consent for serial SER-E" }],
+  "importablePools": [{ "name": "oldpool", "state": "ONLINE", "topology": "mirror",
+                        "disks": ["/dev/sdf"],
+                        "contents": { "datasets": ["oldpool/media"], "shares": ["media"],
+                                      "apps": [], "vms": [] },
+                        "consentToken": "<import-token>" }],
+  "existingPools": [],
+  "existingPoolsPresent": false,
+  "canCreate": true
+}
+```
+
+`POST /api/setup/apply` create body:
+
+```json
+{
+  "action": "create",
+  "plan": "balanced",
+  "poolName": "tank",
+  "consentToken": "<token from plan.balanced>",
+  "eraseConsent": ["SER-DATA"],
+  "startFresh": false,
+  "confirm": "",
+  "checkDrives": false
+}
+```
+
+Import body (one token per selected importable pool):
+
+```json
+{
+  "action": "import",
+  "importPools": [{ "name": "oldpool", "consentToken": "<token from importablePools[0]>" }],
+  "checkDrives": false
+}
+```
+
+Statuses: `202 {jobId, job}` accepted (poll `GET /api/setup/jobs/{id}`);
+`400` malformed body, unknown plan, missing/forged consent token, wrong
+`confirm` phrase; `409` plan/pool/serial/size changed, a data disk missing from
+`eraseConsent` by serial, an existing pool without start-fresh, or another setup
+job already running; `500`/`502` when Talos/agent discovery fails (fail closed).
 
 ### Local replication (FR-REP)
 

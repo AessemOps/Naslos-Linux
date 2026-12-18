@@ -48,6 +48,16 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   dataset's compression, recordsize, atime, quota, refquota, reservation,
   `special_small_blocks` and snapdir through an allow-listed API, and browse
   its snapshots to create, hold, release, clone or destroy them.
+- **Guided storage setup.** A read-only planner (`POST /api/setup/plan`)
+  groups free disks by media kind (HDD vs SSD/NVMe) and similar size, offers
+  `most-space`, `balanced` and `most-protection` layouts with usable bytes,
+  tolerated failures, unassigned-disk reasons and unsafe-layout warnings, and
+  lists importable pools with their datasets, shares, apps and VMs. Applying a
+  plan (`POST /api/setup/apply`) is an admin-only audited background job bound
+  to an HMAC consent token over the exact plan and disk serials; it refuses a
+  changed disk, requires explicit erase consent by serial, never touches
+  existing pools without a typed start-fresh confirmation, and can run SMART
+  short tests first (FR-SETUP; the wizard UI is E3).
 - **Grow or repair a pool without rebuilding it.** Widen a RAIDZ vdev by one
   disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare with
   optional **auto-replace** (the extension ships `zed` but starts no ZED
