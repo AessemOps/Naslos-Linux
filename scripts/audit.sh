@@ -9,6 +9,12 @@
 set -u
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# Shared strict YAML loader for rendered charts (scripts/audit_yaml.py).
+NASLOS_AUDIT_SCRIPTS="$root/scripts"
+export NASLOS_AUDIT_SCRIPTS
+# Importing the helper must not leave scripts/__pycache__/ in the tree.
+PYTHONDONTWRITEBYTECODE=1
+export PYTHONDONTWRITEBYTECODE
 fails=0
 
 run() {
@@ -48,7 +54,8 @@ check_security_rendering() {
   fi
   python3 - "$f" <<'PY'
 import base64, sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 def find(kind, name):
     for d in docs:
         if d.get("kind") == kind and d["metadata"]["name"] == name:
@@ -205,6 +212,18 @@ aut_cert_volume = next(v for v in aut_spec["volumes"] if v["name"] == "certifica
 assert aut_cert_volume["secret"]["secretName"] == "naslos-openldap-ca", aut_cert_volume
 ca_secret = find("Secret", "naslos-openldap-ca")
 assert ca_secret and list(ca_secret.get("data", ca_secret.get("stringData", {}))) == ["ca.crt"], ca_secret
+# A fresh install (no lookup) must render the server TLS Secret itself, with the
+# same CA the CA-only Secret publishes; OpenLDAP, the API and the bootstrap hook
+# all mount it, so its absence deadlocks the install.
+def secret_values(s):
+    if s.get("stringData"):
+        return s["stringData"]
+    return {k: base64.b64decode(v).decode() for k, v in (s.get("data") or {}).items()}
+tls_secret = find("Secret", "naslos-openldap-tls")
+assert tls_secret, "naslos-openldap-tls missing from a fresh-install render"
+tls_data = secret_values(tls_secret)
+assert sorted(tls_data) == ["ca.crt", "ldap.crt", "ldap.key"], sorted(tls_data)
+assert tls_data["ca.crt"] == secret_values(ca_secret).get("ca.crt"), "LDAP TLS and CA Secrets disagree on the CA"
 # R-037: OpenLDAP receives its admin password as a file, and the backup Job is
 # hardened and never mounts a service-account token.
 sts = find("StatefulSet", "naslos-openldap")
@@ -337,7 +356,8 @@ check_all_off_volumes() {
   fi
   python3 - "$f" <<'PY'
 import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 dp = next((d for d in docs if d.get("kind") == "Deployment"), None)
 assert dp, "no API Deployment rendered"
 spec = dp["spec"]["template"]["spec"]
@@ -502,7 +522,8 @@ check_authelia_sso_fragments() {
   fi
   python3 - "$f" <<'PY'
 import re, sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 def find(kind, name):
     for d in docs:
         if d.get("kind") == kind and d["metadata"]["name"] == name:
@@ -629,7 +650,8 @@ check_network_policies() {
   fi
   python3 - "$f" <<'PY'
 import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 nps = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "NetworkPolicy"}
 required = ["naslos-default-deny", "naslos-agent-ingress", "naslos-workload-egress"]
 for name in required:
@@ -1014,7 +1036,8 @@ check_system_upgrade_render() {
   done
   python3 - "$f" "$root/charts/naslos/values.yaml" <<'PY' || rc=1
 import re, sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 values = yaml.safe_load(open(sys.argv[2]))
 
 def find(kind, name):
@@ -1186,7 +1209,8 @@ PY
   fi
   python3 - "$f2" "$key" <<'PY' || rc=1
 import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 key = sys.argv[2]
 
 def find(kind, name):
@@ -1244,7 +1268,8 @@ PY
   fi
   python3 - "$f3" "$src" <<'PY' || rc=1
 import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 src = sys.argv[2]
 
 def find(kind, name):
@@ -1467,6 +1492,7 @@ if have helm; then
   # silently generates stock Talos + flannel (the patch file is what ships).
   run "talos patch ships cilium (AUDIT-M4)" check_talos_patch
   run "grafana stays removed (AUDIT-H4/PF-M3)" check_no_grafana
+  run "strict chart-render YAML loader self-test" python3 "$root/scripts/audit_yaml.py"
   run "security hardening renders (auth/KEK)" check_security_rendering
   run "api deployment renders with every optional feature off" check_all_off_volumes
   run "build integrity (checksums, host keys, lockfile)" check_build_integrity
