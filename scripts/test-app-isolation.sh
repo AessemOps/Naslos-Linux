@@ -14,6 +14,10 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 chart="$root/charts/naslos"
+# Strict render loader shared with scripts/audit.sh (rejects duplicate keys).
+NASLOS_AUDIT_SCRIPTS="$root/scripts"
+PYTHONDONTWRITEBYTECODE=1
+export NASLOS_AUDIT_SCRIPTS PYTHONDONTWRITEBYTECODE
 
 if ! command -v helm >/dev/null 2>&1; then
   echo "helm not found; skipping app-isolation chart assertions" >&2
@@ -32,7 +36,8 @@ python3 - "$out" <<'PY'
 import sys
 import yaml
 
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os; sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 
 def fail(msg):
     print(f"FAIL: {msg}")
@@ -245,7 +250,8 @@ python3 - "$out" "$plugin_dir" <<'PY'
 import sys
 import yaml
 
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os; sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 for d in docs:
     name = d.get("metadata", {}).get("name", "")
     if d.get("kind") == "ConfigMap" and "local-plugin-naslos-cookie-strip" in name:

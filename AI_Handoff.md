@@ -260,6 +260,20 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **1.0 exit-criteria drills still open:** an N-1→N web upgrade on an
   **installer-profile** node (the production node is `values-vm`, so this needs
   a scratch install), a 7-day soak (in progress since the 0.7.89 deploy, 2026-12-14), and the drills below.
+- **Scratch VM (2026-12-18):** a local QEMU/libvirt guest `naslos-scratch`
+  (4 vCPU / 8 GiB, 40 GiB OS disk plus three empty 20 GiB data disks for ZFS
+  drills), installed with the headless installer engine from the 0.7.89 pack
+  (installer profile). Its talosconfig, kubeconfig, recovery ZIP and admin
+  credentials stay on the operator workstation, never in the repo.
+- **Fresh-install hang (0.7.1–0.7.89, fixed in #387):** a missing `---` in
+  `openldap-secrets.yaml` meant a fresh install never created
+  `naslos-openldap-tls`, so OpenLDAP, the API and the LDAP bootstrap hook hung
+  on the mount and the Helm install timed out. Existing nodes are unaffected
+  (upgrades re-emit the existing Secret). On the scratch VM the Secret was
+  hand-created from the release manifest (CA verified identical to
+  `naslos-openldap-ca`) and the install resumed. **Owed:** a patch release
+  carrying the fix plus a lockstep `naslos-vX.Y.Z` installer, then a clean
+  re-install of the scratch VM from that pack (the fresh-install exit drill).
 - **OpenLDAP `command` override:** the StatefulSet still carries the old
   temporary `ulimit -Sn 8192` command override (the permanent cap is in the
   0.7.65 image). Helm's three-way merge keeps the live-only field; it is

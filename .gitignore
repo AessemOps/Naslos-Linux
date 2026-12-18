@@ -58,3 +58,5 @@ bootstrap/vm/talos-secrets.json
 
 # Kilo runtime/working directory
 .kilo/
+__pycache__/
+*.py[cod]
