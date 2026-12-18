@@ -669,6 +669,15 @@ VM first.
 key only at the `read -rs` prompt, record only minimal redacted outputs, and
 remove key-bearing temporary files immediately.
 
+**Run in a disposable child shell or script.** Do not paste these blocks into
+your main terminal shell: failed checks use `exit 1`, and the blocks set
+`umask`/`set -u`; either would affect or close the parent shell. Start a child
+shell with `bash -u` and paste the blocks there, or concatenate the blocks into
+`/tmp/nb-drills/drill.sh` and run `bash -u /tmp/nb-drills/drill.sh`. `exit 1`
+then ends only the drill, and the shared variables (`TC`, `K`, `DOMAIN`,
+`NB_SETUP_KEY`, `NB_IP`, `WT0_PREFIX`) persist across blocks inside that
+child shell/script. All failure guards below use `exit 1` for this reason.
+
 **Secret hygiene rules for this plan:**
 
 - Run with `umask 077` and keep `/tmp/nb-drills` mode `700`.
@@ -684,9 +693,10 @@ remove key-bearing temporary files immediately.
   placeholder `<netbird-setup-key>` remains in any generated file.
 
 All commands use explicit scratch paths and variables. Do not rely on a default
-kubeconfig/talosconfig (it may point elsewhere). Run from a bash shell; `jq`
-queries assume the repo workstation tooling (Python3 or `talosctl get ...`
-table output are fine fallbacks if `jq` is missing).
+kubeconfig/talosconfig (it may point elsewhere). Run inside the disposable
+`bash -u` child shell/script above; `jq` queries assume the repo workstation
+tooling (Python3 or `talosctl get ...` table output are fine fallbacks if `jq`
+is missing).
 
 ### 0. Variables, preflight and domain
 
@@ -735,12 +745,16 @@ $TC upgrade \
   | tee /tmp/nb-drills/upgrade-same-version.txt
 
 # Wait for the node and Kubernetes to return.
+READY=0
 for i in $(seq 1 60); do
   if $TC version >/dev/null 2>&1 && $K get nodes --no-headers 2>/dev/null | grep -q ' Ready '; then
+    READY=1
     break
   fi
   sleep 10
 done
+[ "$READY" -eq 1 ] || { echo "FAIL: scratch VM did not return Ready after upgrade"; exit 1; }
+unset READY
 
 $TC version | tee /tmp/nb-drills/version-after.txt
 $K get nodes -o wide
@@ -849,20 +863,30 @@ $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-config.
 rm -f /tmp/nb-drills/netbird-config.yaml
 
 # Wait for wt0 to appear.
+READY=0
 for i in $(seq 1 45); do
-  $TC get addresses | grep -Eq '[[:space:]]wt0([[:space:]]|$)' && break
+  if ADDR=$($TC get addresses 2>/dev/null) \
+     && printf '%s\n' "$ADDR" | grep -Eq '[[:space:]]wt0([[:space:]]|$)'; then
+    READY=1
+    break
+  fi
   sleep 2
 done
+[ "$READY" -eq 1 ] || { echo "FAIL: wt0 did not appear after config apply"; exit 1; }
+unset READY ADDR
 ```
 
 **D2 status/table output:**
 
 ```bash
-$TC get addresses | tee /tmp/nb-drills/addresses.txt
-WT0_PREFIX=$($TC get addresses -o json | jq -sr '.[] | select(.spec.linkName == "wt0") | .spec.address' | grep -m1 '\.')
+ADDRJSON=$($TC get addresses -o json) || { echo "FAIL: get addresses -o json failed"; exit 1; }
+printf '%s' "$ADDRJSON" > /tmp/nb-drills/addresses.json
+WT0_PREFIX=$(printf '%s' "$ADDRJSON" | jq -sr '.[] | select(.spec.linkName == "wt0") | .spec.address' | grep -m1 '\.' || true)
+[ -n "$WT0_PREFIX" ] || { echo "FAIL: wt0 address missing from addresses JSON"; unset ADDRJSON; exit 1; }
 export WT0_PREFIX
 export NB_IP=${WT0_PREFIX%/*}
 echo "WT0_PREFIX=$WT0_PREFIX NB_IP=$NB_IP"
+unset ADDRJSON
 
 $TC read /proc/uptime | tee /tmp/nb-drills/uptime-after-apply.txt
 $TC service ext-netbird status | tee /tmp/nb-drills/service-status.txt
@@ -891,7 +915,7 @@ with a non-empty `specVersion`; the machine config has exactly 1
 `NB_SETUP_KEY` occurrence; the NetBird dashboard shows the new NAS peer
 connected, in group `naslos`, with IP `NB_IP`. **D7 pass:** capture the exact
 resource JSON shapes/IDs in `/tmp/nb-drills/svc-ext-netbird.json`,
-`cfg-status.json`, `addresses.txt`, and `extensions.json` for N2 parser tests.
+`cfg-status.json`, `addresses.json`, and `extensions.json` for N2 parser tests.
 
 **D2 second apply — config change restarts service, no reboot, no env
 concatenation:** Talos strategic merge concatenates `environment`, so replace
@@ -925,13 +949,15 @@ $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-config-
 rm -f /tmp/nb-drills/netbird-config-change.yaml
 $TC read /proc/uptime | tee /tmp/nb-drills/uptime-after-change.txt
 $TC get extensionserviceconfigstatuses -o json | tee /tmp/nb-drills/cfg-status-after-change.json
-$TC get addresses | grep -w wt0
+ADDR=$($TC get addresses) || { echo "FAIL: get addresses failed"; exit 1; }
+printf '%s\n' "$ADDR" | grep -qw wt0 || { echo "FAIL: wt0 missing after config change"; exit 1; }
+unset ADDR
 MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
 S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
-K=$(printf '%s\n' "$MC" | grep -c 'NB_LOG_LEVEL=debug' || true)
-echo "counts: NB_SETUP_KEY=$S (expected 1, not 2), NB_LOG_LEVEL=debug=$K (expected 1)"
-[ "$S" -eq 1 ] && [ "$K" -eq 1 ] || { echo "FAIL: unexpected machine config counts"; exit 1; }
-unset MC S K
+DBG=$(printf '%s\n' "$MC" | grep -c 'NB_LOG_LEVEL=debug' || true)
+echo "counts: NB_SETUP_KEY=$S (expected 1, not 2), NB_LOG_LEVEL=debug=$DBG (expected 1)"
+[ "$S" -eq 1 ] && [ "$DBG" -eq 1 ] || { echo "FAIL: unexpected machine config counts"; exit 1; }
+unset MC S DBG
 netbird status --detail   # run on <netbird-peer>; peer should remain/return online
 ```
 
@@ -946,7 +972,9 @@ reboot. Record the before/after `specVersion`.
 
 ```bash
 # Files on the host; never write config.json to disk or print its values.
-$TC list -l /var/lib/netbird | tee /tmp/nb-drills/var-lib-netbird.txt
+FILES=$($TC list -l /var/lib/netbird) || { echo "FAIL: list /var/lib/netbird failed"; exit 1; }
+printf '%s\n' "$FILES" | tee /tmp/nb-drills/var-lib-netbird.txt
+unset FILES
 CFG=$($TC read /var/lib/netbird/config.json) || { echo "FAIL: config.json read failed"; exit 1; }
 printf '%s' "$CFG" | jq 'keys'
 printf '%s' "$CFG" \
@@ -997,7 +1025,9 @@ fi
 $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-no-key.yaml
 sleep 10
 $TC read /proc/uptime
-$TC get addresses | grep -w wt0
+ADDR=$($TC get addresses) || { echo "FAIL: get addresses failed"; exit 1; }
+printf '%s\n' "$ADDR" | grep -qw wt0 || { echo "FAIL: wt0 missing after key removal"; exit 1; }
+unset ADDR
 $TC service ext-netbird status
 MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
 S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
@@ -1023,13 +1053,22 @@ Reboot persistence test:
 ```bash
 $TC reboot
 # Wait for Talos + Kubernetes, then for wt0 to return.
+READY=0
 for i in $(seq 1 90); do
-  if $TC version >/dev/null 2>&1 && $TC get addresses 2>/dev/null | grep -Eq '[[:space:]]wt0([[:space:]]|$)'; then
+  if $TC version >/dev/null 2>&1 \
+     && ADDR=$($TC get addresses 2>/dev/null) \
+     && printf '%s\n' "$ADDR" | grep -Eq '[[:space:]]wt0([[:space:]]|$)'; then
+    READY=1
     break
   fi
   sleep 10
 done
-$TC get addresses | tee /tmp/nb-drills/addresses-after-reboot.txt
+[ "$READY" -eq 1 ] || { echo "FAIL: scratch VM did not return with wt0 after reboot"; exit 1; }
+unset READY
+ADDR=$($TC get addresses) || { echo "FAIL: get addresses failed"; exit 1; }
+printf '%s\n' "$ADDR" | tee /tmp/nb-drills/addresses-after-reboot.txt >/dev/null
+printf '%s\n' "$ADDR" | grep -qw wt0 || { echo "FAIL: wt0 missing after reboot"; exit 1; }
+unset ADDR
 $TC service ext-netbird status | tee /tmp/nb-drills/service-after-reboot.txt
 MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
 S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
@@ -1253,8 +1292,10 @@ $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-delete.
 sleep 10
 $TC read /proc/uptime
 SVC=$($TC get svc -o json) || { echo "FAIL: get svc failed"; exit 1; }
-printf '%s' "$SVC" | jq -s '[.[] | select(.metadata.id == "ext-netbird")] | length'
-unset SVC
+N=$(printf '%s' "$SVC" | jq -s '[.[] | select(.metadata.id == "ext-netbird")] | length') || { echo "FAIL: jq parse failed"; unset SVC; exit 1; }
+echo "ext-netbird resource count=$N (expected 0)"
+[ "$N" -eq 0 ] || { echo "FAIL: ext-netbird still present"; unset SVC N; exit 1; }
+unset SVC N
 ADDR=$($TC get addresses) || { echo "FAIL: get addresses failed"; exit 1; }
 if printf '%s\n' "$ADDR" | grep -qw wt0; then
   echo "FAIL: wt0 still present"
@@ -1278,7 +1319,9 @@ key-free replacement, which reconnects with the persisted identity:
 ```bash
 $TC patch machineconfig --mode=no-reboot --patch @/tmp/nb-drills/netbird-no-key.yaml
 sleep 10
-$TC get addresses | grep -w wt0
+ADDR=$($TC get addresses) || { echo "FAIL: get addresses failed"; exit 1; }
+printf '%s\n' "$ADDR" | grep -qw wt0 || { echo "FAIL: wt0 missing after restore"; exit 1; }
+unset ADDR
 MC=$($TC get machineconfig v1alpha1 -o jsonpath='{.spec}') || { echo "FAIL: get machineconfig failed"; exit 1; }
 S=$(printf '%s\n' "$MC" | grep -c 'NB_SETUP_KEY' || true)
 echo "NB_SETUP_KEY count after restore=$S (expected 0)"
