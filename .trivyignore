@@ -14,6 +14,20 @@ CVE-2026-78661 exp:2027-01-31
 # Go stdlib MaxBytesReader HTTP/1 server issue (fixed in Go 1.26.11/1.27.4,
 # 2026-11-20): same vendored-client rationale as the block above.
 CVE-2026-97054 exp:2027-01-31
+# Go stdlib and golang.org/x/net issues fixed in Go 1.26.12/1.27.5 and x/net
+# 0.64 (2026-12-18): the pinned helm/kubectl/talosctl client binaries above
+# ship the older toolchains; same CLI-client rationale as the block above.
+CVE-2026-97044 exp:2027-01-31
+CVE-2026-97047 exp:2027-01-31
+CVE-2026-97048 exp:2027-01-31
+CVE-2026-97049 exp:2027-01-31
+CVE-2026-97050 exp:2027-01-31
+CVE-2026-97053 exp:2027-01-31
+# alpine:3.25 busybox 1.38.0-r9 (fixed in 1.38.0-r12): the API image runs
+# `apk upgrade` at build time, but r12 was not yet in the base repository at
+# the 2026-12-18 scan. The runtime image is the Rust API server and never uses
+# busybox wget/FTP; drop when the base digest ships r12.
+CVE-2026-124747 exp:2027-01-31
 # hickory-resolver 0.24 O(n^2) encoding: client-only against two hard-coded
 # public resolvers for DDNS discovery (see rust/deny.toml).
 GHSA-5j98-2g5x-46v6 exp:2027-03-31
