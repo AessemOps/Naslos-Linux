@@ -9,6 +9,9 @@
 set -u
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# Shared strict YAML loader for rendered charts (scripts/audit_yaml.py).
+NASLOS_AUDIT_SCRIPTS="$root/scripts"
+export NASLOS_AUDIT_SCRIPTS
 fails=0
 
 run() {
@@ -48,21 +51,8 @@ check_security_rendering() {
   fi
   python3 - "$f" <<'PY'
 import base64, sys, yaml
-# A missing `---` between two templates merges them into one document; PyYAML
-# silently keeps the last duplicate key, so the first object vanishes from the
-# render (the 0.7.1-0.7.89 naslos-openldap-tls fresh-install hang). Reject
-# duplicate mapping keys across the whole render.
-class StrictLoader(yaml.SafeLoader):
-    pass
-def _no_dup_mapping(loader, node, deep=False):
-    seen = set()
-    for key_node, _ in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        assert key not in seen, f"duplicate YAML key {key!r} at {key_node.start_mark} (missing '---' between templates?)"
-        seen.add(key)
-    return loader.construct_mapping(node, deep=deep)
-StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_dup_mapping)
-docs = [d for d in yaml.load_all(open(sys.argv[1]), Loader=StrictLoader) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 def find(kind, name):
     for d in docs:
         if d.get("kind") == kind and d["metadata"]["name"] == name:
@@ -222,11 +212,15 @@ assert ca_secret and list(ca_secret.get("data", ca_secret.get("stringData", {}))
 # A fresh install (no lookup) must render the server TLS Secret itself, with the
 # same CA the CA-only Secret publishes; OpenLDAP, the API and the bootstrap hook
 # all mount it, so its absence deadlocks the install.
+def secret_values(s):
+    if s.get("stringData"):
+        return s["stringData"]
+    return {k: base64.b64decode(v).decode() for k, v in (s.get("data") or {}).items()}
 tls_secret = find("Secret", "naslos-openldap-tls")
 assert tls_secret, "naslos-openldap-tls missing from a fresh-install render"
-tls_data = tls_secret.get("stringData", {})
+tls_data = secret_values(tls_secret)
 assert sorted(tls_data) == ["ca.crt", "ldap.crt", "ldap.key"], sorted(tls_data)
-assert tls_data["ca.crt"] == ca_secret["stringData"]["ca.crt"], "LDAP TLS and CA Secrets disagree on the CA"
+assert tls_data["ca.crt"] == secret_values(ca_secret).get("ca.crt"), "LDAP TLS and CA Secrets disagree on the CA"
 # R-037: OpenLDAP receives its admin password as a file, and the backup Job is
 # hardened and never mounts a service-account token.
 sts = find("StatefulSet", "naslos-openldap")
@@ -359,7 +353,8 @@ check_all_off_volumes() {
   fi
   python3 - "$f" <<'PY'
 import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 dp = next((d for d in docs if d.get("kind") == "Deployment"), None)
 assert dp, "no API Deployment rendered"
 spec = dp["spec"]["template"]["spec"]
@@ -524,7 +519,8 @@ check_authelia_sso_fragments() {
   fi
   python3 - "$f" <<'PY'
 import re, sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 def find(kind, name):
     for d in docs:
         if d.get("kind") == kind and d["metadata"]["name"] == name:
@@ -651,7 +647,8 @@ check_network_policies() {
   fi
   python3 - "$f" <<'PY'
 import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 nps = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "NetworkPolicy"}
 required = ["naslos-default-deny", "naslos-agent-ingress", "naslos-workload-egress"]
 for name in required:
@@ -1036,7 +1033,8 @@ check_system_upgrade_render() {
   done
   python3 - "$f" "$root/charts/naslos/values.yaml" <<'PY' || rc=1
 import re, sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 values = yaml.safe_load(open(sys.argv[2]))
 
 def find(kind, name):
@@ -1208,7 +1206,8 @@ PY
   fi
   python3 - "$f2" "$key" <<'PY' || rc=1
 import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 key = sys.argv[2]
 
 def find(kind, name):
@@ -1266,7 +1265,8 @@ PY
   fi
   python3 - "$f3" "$src" <<'PY' || rc=1
 import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
 src = sys.argv[2]
 
 def find(kind, name):

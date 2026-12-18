@@ -2864,8 +2864,9 @@ implemented here).
   `naslos-openldap-tls` Secrets when they do not exist and MUST preserve an
   existing Secret's bytes across upgrades (lookup-guarded, no rotation), so a
   bare `helm install` needs no out-of-band step and an upgrade does not re-key
-  OpenLDAP. *(audit `check_authelia_ldap_secret`; `helm template` first-install
-  render)*
+  OpenLDAP. *(audit `check_authelia_ldap_secret`; audit `check_security_rendering`:
+  a duplicate-key-rejecting load of the first-install render plus the
+  `naslos-openldap-tls` key set and CA-equality assertions)*
 - **FR-INSTALL-06** — The installer MUST create the first administrator through
   the existing owner-gated `POST /api/users`, from inside the `naslos-terminal`
   pod (reading the `naslos-proxy` Secret and sending `Remote-User` /
