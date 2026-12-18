@@ -289,8 +289,11 @@ The actual ZFS work is delegated to `naslos-agent` on each node:
 ### Guided storage setup (`FR-SETUP`, see [storage-zfs.md](storage-zfs.md#guided-storage-planner-fr-setup))
 
 The planner is read-only and works only from the node's real inventory: Talos
-disks and signatures, the agent's active/importable pools, and the API's
-datasets/shares/apps/VM records. Every apply is a background job; the allow-list
+disks and signatures, the agent's active pools read via the strict listing
+(`GET /api/v1/pools?strict=true`, including each active pool's member disks and
+topology), its importable pools, and the API's datasets/shares/apps/VM records.
+A failed strict read or an active pool with an empty/unknown member list or
+topology fails the request (`502`), never binding an empty disk set. Every apply is a background job; the allow-list
 of steps is fixed (`preflight`, optional `drive-check`, optional
 `destroy-existing`, then one `create-pool:<name>` or `import-pool:<name>` step per
 pool). The consent token is an HMAC-SHA256 over the exact plan payload (strategy,
@@ -1140,7 +1143,7 @@ rule, client configuration).
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/health` | Agent health |
-| GET | `/api/v1/pools` | `zpool list` |
+| GET | `/api/v1/pools` | `zpool list` plus each active pool's member `disks` and `topology` (`mirror`/`raidz1`/`raidz2`/`raidz3`/`single`, derived from `zpool status -L`). `?strict=true` fails instead of returning a pool whose status/member read failed (used by disk guards and guided setup) |
 | POST | `/api/v1/pools` | Create pool `{name, topology, disks, options}` |
 | GET | `/api/v1/pools/{name}` | Structured health data (device tree, IO stats, scan, errors) |
 | GET | `/api/v1/disks/health` | Per-whole-disk SMART (read-only, `-n standby`) + ZFS vdev state/errors. Requires the agent bearer token; SMART unavailable is a 200 with `smartctlAvailable:false` |

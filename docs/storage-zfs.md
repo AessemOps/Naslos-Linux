@@ -606,6 +606,13 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
 
 ### Grouping and plans
 
+- Active pools are read through the agent's strict listing
+  (`GET /api/v1/pools?strict=true`): any failed `zpool status`/member read
+  fails the plan/apply (`502`), and each active pool's `topology` is populated
+  from its `zpool status -L` config tree (`mirror`, `raidz1`/`2`/`3`, `single`).
+  A pool with an empty/missing member list or unknown topology is refused —
+  setup never binds a pool with zero disks or destroys it without its member
+  serials/sizes.
 - Only real whole disks are considered. System disks, virtual/CD-ROM devices,
   disks with an unknown media kind or zero size, disks in an active pool
   (unless `startFresh` is planned), disks belonging to an importable (exported)
@@ -710,6 +717,13 @@ an upgraded node with a pool is seeded as complete and never sees the wizard).
   active is refused `409` rather than re-imported.
 
 ### Background job and drive check
+
+A multi-group create plan creates one pool per group in sequence; the preflight
+before each later create verifies the already-created pools (topology and
+member disks), and the erase-consent recheck covers only pools not yet created
+by this job so clean disks do not need a synthetic consent after the first
+pool writes its ZFS label. Multi-pool imports verify each already-imported pool
+against its token before importing the next.
 
 `POST /api/setup/apply` validates synchronously and returns `202 {jobId, job}`;
 only one setup job runs at a time and the history keeps the running job plus

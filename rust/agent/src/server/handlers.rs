@@ -81,11 +81,22 @@ pub async fn health() -> Response {
 
 // ---- Pools ---------------------------------------------------------------
 
-pub async fn pools_get(State(state): State<Arc<AppState>>) -> Response {
+pub async fn pools_get(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<QueryMap>,
+) -> Response {
     let Some(zfs) = state.zfs.as_ref() else {
         return zfs_unavailable();
     };
-    match zfs.pools().await {
+    let strict = query
+        .get("strict")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let result = if strict {
+        zfs.pools_strict().await
+    } else {
+        zfs.pools().await
+    };
+    match result {
         Ok(pools) => json_response(StatusCode::OK, &pools),
         Err(e) => write_client_error(&e),
     }

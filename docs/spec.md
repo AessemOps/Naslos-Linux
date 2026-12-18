@@ -1391,15 +1391,21 @@ allows the destructive storage step only while no active pool exists.
   disk, stripe/no redundancy, uneven sizes, erase-required data or start-fresh
   pool-member disks, mixed kinds), and list importable pools with the datasets
   (managed-dataset registry records under the pool's host path), shares, apps
-  and VMs known from the API's records. Each plan and importable pool MUST
-  carry a consent token. *(tests:
+  and VMs known from the API's records. Active pools MUST come from the strict
+  agent listing (`GET /api/v1/pools?strict=true`), whose topology is derived
+  from the `zpool status -L` config tree with the same mirror/raidz1-3/single
+  names as the importable parser; a plan/apply MUST fail closed when that
+  listing fails or any active pool has an empty/unknown member list or
+  topology. Each plan and importable pool MUST carry a consent token. *(tests:
   `talos::tests::planner_groups_by_kind_and_never_mixes_hdd_with_ssd_or_nvme`,
   `talos::tests::planner_plan_math_covers_mirror_and_raidz_levels`,
   `talos::tests::planner_single_disk_plans_warn_about_no_redundancy`,
   `talos::tests::planner_groups_similar_sizes_and_separates_odd_disks`,
   `talos::tests::planner_explains_unassigned_disks`,
   `talos::tests::disk_kind_empty_is_unknown_not_hdd`,
-  `setup_planner::plan_groups_kinds_and_sizes_and_lists_importable_contents`)*
+  `setup_planner::plan_groups_kinds_and_sizes_and_lists_importable_contents`,
+  `operations::tests::active_pool_topology_comes_from_the_status_config_tree`,
+  `zfs_topology::active_pool_listing_reports_topology_for_pools_and_pools_strict`)*
 - **FR-SETUP-02** — `POST /api/setup/apply` MUST be admin-only and audited and
   MUST run as a background job with polling (`GET /api/setup/jobs`,
   `GET /api/setup/jobs/{id}`) reporting ordered steps (derived from the
@@ -1420,7 +1426,9 @@ allows the destructive storage step only while no active pool exists.
   `setup::tests::an_expired_or_future_token_is_rejected`,
   `setup_planner::apply_create_runs_the_job_with_step_progress_and_uses_the_create_path`,
   `setup_planner::apply_refuses_a_changed_plan_serial_or_tampered_token`,
-  `setup_planner::apply_is_audited_and_a_degraded_audit_log_refuses_it`)*
+  `setup_planner::apply_is_audited_and_a_degraded_audit_log_refuses_it`,
+  `setup_planner::two_group_create_apply_succeeds_without_erase_consent`,
+  `setup_planner::two_pool_import_apply_succeeds`)*
 - **FR-SETUP-03** — The wizard and apply MUST NEVER erase a disk without
   explicit consent that names that disk. A disk in the plan carrying data
   signatures MUST be refused with `409` unless `eraseConsent` contains that
@@ -1430,15 +1438,18 @@ allows the destructive storage step only while no active pool exists.
   the same condition before any destructive step and before each create. *(tests:
   `setup_planner::erase_consent_must_name_the_data_disk_by_serial`,
   `setup_planner::start_fresh_requires_erase_consent_for_in_pool_disks_even_without_signatures`,
+  `setup_planner::strict_discovery_refuses_an_active_pool_with_no_readable_members`,
   `talos::tests::planner_start_fresh_admits_active_pool_disks_but_not_importable_ones`)*
 - **FR-SETUP-04** — A disk changed after planning MUST abort apply. If a disk
   in the token's plan is missing, changed serial or size, left the free set,
   or another disk appeared/plan topology changed, apply MUST answer `409` and
   the job preflight MUST fail. The job MUST re-run the plan/preflight after
   the optional drive-check window and immediately before every destroy,
-  create or import step, and the create/import helpers MUST revalidate each
-  plan disk's device, serial and size against the consent payload immediately
-  before calling the agent. *(tests:
+  create or import step (erase-consent revalidation covers only pools not yet
+  created by this job, so a valid multi-pool create is not blocked by the first
+  pool's fresh `zfs_member` signatures), and the create/import helpers MUST
+  revalidate each plan disk's device, serial and size against the consent
+  payload immediately before calling the agent. *(tests:
   `setup_planner::apply_refuses_a_changed_plan_serial_or_tampered_token`,
   `setup_planner::import_refuses_a_changed_importable_pool`,
   `setup_planner::disk_change_during_drive_check_aborts_create_after_202`,
@@ -1465,6 +1476,7 @@ allows the destructive storage step only while no active pool exists.
   `setup_planner::start_fresh_token_is_409_when_a_pool_appeared_after_planning`,
   `setup_planner::start_fresh_refuses_a_free_consented_disk_that_gains_a_zfs_label`,
   `setup_planner::import_is_allowed_while_a_pool_exists_and_uses_the_import_path`,
+  `setup_planner::start_fresh_destroys_multiple_bound_existing_pools`,
   `setup_planner::setup_routes_are_admin_only`)*
 - **FR-SETUP-06** — Apply MUST support optional `checkDrives:true`, running
   SMART short tests through the existing self-test start path and self-test

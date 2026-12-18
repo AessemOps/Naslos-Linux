@@ -127,16 +127,17 @@ fn record_pool_failure(report: &mut PoolCreateReport, step: &str, err: String, r
 }
 
 impl ZfsClient {
-    /// All pools with their member disks. A pool whose status cannot be read
-    /// is still listed, without its disks (display path only — use
-    /// `pools_strict` before acting on the result).
+    /// All pools with their member disks and active vdev topology. A pool
+    /// whose status cannot be read is still listed, without its disks/topology
+    /// (display path only — use `pools_strict` before acting on the result).
     pub async fn pools(&self) -> ZfsResult<Vec<Pool>> {
         let mut pools = self.pool_rows().await?;
         for pool in &mut pools {
-            // Parse `zpool status` for member disks so the disk wizard can mark
-            // disks already in a pool.
-            if let Ok(disks) = self.pool_disks(&pool.name).await {
+            // Parse `zpool status -L` for member disks and the vdev topology so
+            // the disk wizard and guided setup can mark/bind them.
+            if let Ok((disks, topology)) = self.pool_membership(&pool.name).await {
                 pool.disks = if disks.is_empty() { None } else { Some(disks) };
+                pool.topology = topology;
             }
         }
         // Fragmentation is a numeric `zpool list` property; it is attached
@@ -148,12 +149,15 @@ impl ZfsClient {
         Ok(pools)
     }
 
-    /// Every pool with its members; fails if any `zpool status` fails.
+    /// Every pool with its members and topology; fails if any `zpool status`
+    /// fails. Used by guards and the guided setup discovery, which must not
+    /// act on a pool whose members could not be read.
     pub async fn pools_strict(&self) -> ZfsResult<Vec<Pool>> {
         let mut pools = self.pool_rows().await?;
         for pool in &mut pools {
-            let disks = self.pool_disks(&pool.name).await?;
+            let (disks, topology) = self.pool_membership(&pool.name).await?;
             pool.disks = if disks.is_empty() { None } else { Some(disks) };
+            pool.topology = topology;
         }
         Ok(pools)
     }
@@ -230,6 +234,13 @@ impl ZfsClient {
     /// partuuid, so a pool imported by partuuid still yields usable `/dev/…`
     /// paths instead of bare GUIDs (which the parser below discards).
     pub async fn pool_disks(&self, name: &str) -> ZfsResult<Vec<String>> {
+        Ok(self.pool_membership(name).await?.0)
+    }
+
+    /// Member devices and the active vdev topology from one `zpool status -L`
+    /// read. The topology uses the same mirror/raidz1-3/single naming as the
+    /// importable parser, derived from the config tree.
+    async fn pool_membership(&self, name: &str) -> ZfsResult<(Vec<String>, String)> {
         validate_pool_name(name)?;
         let out = match self
             .host_exec(ZPOOL_BIN, &args(&["status", "-L", name]))
@@ -271,7 +282,8 @@ impl ZfsClient {
             }
             disks.push(dev);
         }
-        Ok(disks)
+        let health = parse_pool_health(name, &out);
+        Ok((disks, topology_from_health(&health)))
     }
 
     /// Detailed `zpool status` output.
@@ -1398,6 +1410,40 @@ fn parse_count(value: &str) -> u64 {
     value.parse().unwrap_or(0)
 }
 
+/// Active pool topology from the parsed `zpool status -L` tree: the top-level
+/// data vdev rows under the pool row. Uses the same mirror / raidz1-3 /
+/// single names as the importable-pool parser so existing-pool topology can be
+/// bound and compared by the guided setup.
+pub fn topology_from_health(health: &PoolHealth) -> String {
+    let Some(root) = health.config.first() else {
+        return String::new();
+    };
+    let Some(children) = root.devices.as_ref() else {
+        return String::new();
+    };
+    let mut topology = String::new();
+    for child in children {
+        let name = child.name.as_str();
+        let derived = if name.starts_with("mirror") {
+            "mirror"
+        } else if name.starts_with("raidz3") {
+            "raidz3"
+        } else if name.starts_with("raidz2") {
+            "raidz2"
+        } else if name.starts_with("raidz") {
+            "raidz1"
+        } else if child.devices.is_none() && name != root.name {
+            "single"
+        } else {
+            ""
+        };
+        if !derived.is_empty() {
+            topology = derived.to_string();
+        }
+    }
+    topology
+}
+
 /// Non-leaf `zpool status` config rows that group spare/log/special vdevs.
 fn is_vdev_group(name: &str) -> bool {
     matches!(
@@ -1436,6 +1482,37 @@ mod tests {
         assert_eq!(options.get("xattr").map(String::as_str), Some("sa"));
         assert!(!options.values().any(|v| v == "posixacl"));
         assert_eq!(options.get("compression").map(String::as_str), Some("zstd"));
+    }
+
+    #[test]
+    fn active_pool_topology_comes_from_the_status_config_tree() {
+        let mirror = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  mirror-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", mirror)),
+            "mirror"
+        );
+
+        let raidz1 = mirror.replace("mirror-0", "raidz1-0");
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", &raidz1)),
+            "raidz1"
+        );
+        let raidz2 = mirror.replace("mirror-0", "raidz2-0");
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", &raidz2)),
+            "raidz2"
+        );
+        let raidz3 = mirror.replace("mirror-0", "raidz3-0");
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", &raidz3)),
+            "raidz3"
+        );
+
+        let single = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  sdb ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", single)),
+            "single"
+        );
     }
 
     #[test]

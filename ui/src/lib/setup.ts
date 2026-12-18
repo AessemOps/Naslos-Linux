@@ -125,7 +125,7 @@ export interface SetupApplyRequest {
   /** Serials of data-bearing disks the operator explicitly consented to erase. */
   eraseConsent?: string[];
   startFresh?: boolean;
-  /** Must be exactly 'start fresh' when replacing existing pools. */
+  /** Must be exactly 'start fresh' whenever startFresh is true (even with no existing pools). */
   confirm?: string;
   importPools?: SetupImportSelection[];
   checkDrives?: boolean;

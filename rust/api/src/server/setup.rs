@@ -410,10 +410,32 @@ async fn gather_live(state: &AppState) -> Result<LiveCluster, ApiErr> {
             "agent client not configured".to_string(),
         )
     })?;
+    // Strict reading for planning/apply: a pool whose status/member read
+    // failed must not be bound with an empty disk list or planned around.
     let pools = agent
-        .list_pools()
+        .list_pools_strict()
         .await
         .map_err(|e| super::zfs::agent_failure(&e))?;
+    for pool in &pools {
+        if pool.disks.is_empty() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "existing pool {:?} has no readable member disks; refusing to plan or apply",
+                    pool.name
+                ),
+            ));
+        }
+        if pool.topology.trim().is_empty() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "existing pool {:?} has no readable topology; refusing to plan or apply",
+                    pool.name
+                ),
+            ));
+        }
+    }
     let importable = agent
         .list_importable_pools()
         .await
@@ -1102,6 +1124,7 @@ fn check_erase_consent(
     planner_disks: &[PlannerDisk],
     consent: &[String],
     start_fresh: bool,
+    skip_pools: &[String],
 ) -> Result<(), String> {
     let map: HashMap<&str, &PlannerDisk> = planner_disks
         .iter()
@@ -1113,6 +1136,9 @@ fn check_erase_consent(
         .filter(|serial| !serial.is_empty())
         .collect();
     for pool in &expected.pools {
+        if skip_pools.contains(&pool.name) {
+            continue;
+        }
         for disk in &pool.disks {
             let Some(pd) = map.get(disk.device.as_str()) else {
                 continue;
@@ -1309,6 +1335,7 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         &snapshot.planner_disks,
         &req.erase_consent,
         req.start_fresh,
+        &[],
     )
     .map_err(|message| (StatusCode::CONFLICT, message))?;
 
@@ -1726,6 +1753,7 @@ fn validate_plan_disks_for_preflight(
         planner_disks,
         &prepared.erase_consent_serials,
         prepared.start_fresh,
+        &progress.created_pools,
     )?;
     Ok(())
 }

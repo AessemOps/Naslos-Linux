@@ -26,9 +26,10 @@ pub const CONSENT_TOKEN_VERSION: u32 = 1;
 pub const CONSENT_TOKEN_TTL_SECONDS: i64 = 15 * 60;
 const HMAC_BLOCK: usize = 64;
 
-/// The canonical plan a consent token binds. Every field is deterministic
-/// (ordered vectors, no timestamps) so recomputing the current plan produces
-/// the same payload byte-for-byte.
+/// The canonical plan a consent token binds. Every plan field is deterministic
+/// (ordered vectors) so recomputing the current plan produces the same payload
+/// byte-for-byte; `issuedAt` is the one timestamp and comparison helpers mask
+/// it (after `ConsentSigner::verify` has enforced the 15-minute expiry).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsentPayload {

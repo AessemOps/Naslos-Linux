@@ -808,6 +808,26 @@ async fn remove_log_refuses_when_the_pool_has_no_logs() {
 }
 
 #[tokio::test]
+async fn active_pool_listing_reports_topology_for_pools_and_pools_strict() {
+    let host = FakeHost::new();
+    let runner = make_runner(&status(false, false));
+    let c = make_client(&host, runner);
+
+    let pools = c.pools().await.expect("list pools");
+    assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].topology, "raidz2");
+
+    let strict = c.pools_strict().await.expect("strict list pools");
+    assert_eq!(strict.len(), 1);
+    assert_eq!(strict[0].topology, "raidz2");
+    assert_eq!(
+        strict[0].disks.as_ref().map(Vec::len),
+        Some(4),
+        "strict listing keeps the members"
+    );
+}
+
+#[tokio::test]
 async fn pools_expose_the_fragmentation_percent() {
     let host = FakeHost::new();
     let runner = make_runner(&status(false, false));
