@@ -745,7 +745,8 @@ and the operator's DNS or `/etc/hosts` entry must move to it; see
 `available` is the verified candidate (`version`, `notesUrl`, `talosVersion`,
 `kubernetesVersion`, `apiImage`) or `null`. The API never returns the pack
 sha256 in this response; the Job receives it as the administrator-approved
-value. All routes are admin-only (owner router).
+value. All routes are admin-only (owner router), except the read-only
+`GET /api/setup/state` which is baseline (`naslos_users`; FR-EASY-02).
 
 ### System config export/import (`FR-CFG`, see [spec.md §3.15](spec.md#315-system-config-exportimport-fr-cfg))
 

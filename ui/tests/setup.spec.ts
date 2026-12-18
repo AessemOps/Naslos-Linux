@@ -133,6 +133,7 @@ test('an admin with completed setup stays on the requested page', async ({ page 
   await mockShell(page, { completed: true, preferredMode: null, defaultMode: 'advanced' });
   await page.goto('/settings');
 
+  await expect(page.getByRole('group', { name: 'Interface mode' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   expect(new URL(page.url()).pathname).toBe('/settings');
 });
@@ -222,6 +223,7 @@ test('a non-admin cannot see the Admin-only Run setup again action', async ({ pa
     defaultMode: 'easy'
   });
   await page.goto('/settings');
+  await expect(page.getByRole('group', { name: 'Interface mode' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Run setup again' })).toHaveCount(0);
   await expect(page.getByText('Only an administrator can re-run setup.')).toBeVisible();

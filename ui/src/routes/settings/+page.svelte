@@ -1,11 +1,16 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
   import Button from '$lib/components/Button.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
   import { onMount } from 'svelte';
-  import { isAdmin, loadShell, rerunSetup, setupState } from '$lib/stores/shell';
+  import {
+    identityLoaded,
+    isAdmin,
+    loadShell,
+    rerunSetup,
+    setupState
+  } from '$lib/stores/shell';
   import { theme } from '$lib/stores/theme';
 
   let rerunning = false;
@@ -20,8 +25,8 @@
     rerunning = true;
     setupError = '';
     try {
+      // Once completed flips false the layout's admin redirect takes over.
       await rerunSetup();
-      await goto('/setup');
     } catch (e) {
       setupError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -100,11 +105,11 @@
         {/if}
       </div>
     </div>
-    {#if $isAdmin}
+    {#if $identityLoaded && $isAdmin}
       <Button variant="secondary" loading={rerunning} disabled={rerunning} on:click={runSetupAgain}>
         Run setup again
       </Button>
-    {:else}
+    {:else if $identityLoaded}
       <p class="text-sm text-gray-400">Only an administrator can re-run setup.</p>
     {/if}
   </section>

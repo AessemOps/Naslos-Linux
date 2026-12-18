@@ -1266,16 +1266,23 @@ mod tests {
         assert_eq!(value["completed"], false);
         assert_eq!(value["steps"], serde_json::json!({}));
 
-        // Every setup write is audited with a stable action name.
+        // Every successful setup write is audited with a stable action name.
+        // Filter to boss's succeeded end records so denied viewer attempts
+        // cannot satisfy the assertion.
         let names: Vec<String> = audit_records(&state)
             .into_iter()
-            .filter(|record| record["action"]["phase"] == "begin")
+            .filter(|record| {
+                record["action"]["phase"] == "end"
+                    && record["actor"]["name"] == "boss"
+                    && record["outcome"]["state"] == "succeeded"
+                    && record["outcome"]["httpStatus"] == 200
+            })
             .filter_map(|record| record["action"]["name"].as_str().map(ToString::to_string))
             .collect();
         for expected in ["setup.steps.update", "setup.complete", "setup.rerun"] {
             assert!(
                 names.iter().any(|name| name == expected),
-                "missing audit action {expected}: {names:?}"
+                "missing successful admin audit action {expected}: {names:?}"
             );
         }
 

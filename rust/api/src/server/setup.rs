@@ -150,13 +150,14 @@ pub async fn reconcile_setup_seed_once(state: &AppState) -> SetupSeedOutcome {
     };
     match agent.list_pools().await {
         Ok(pools) => match seed_setup_from_pools(state, !pools.is_empty()) {
-            Ok(_) => {
+            Ok(Some(_)) => {
                 tracing::info!(
                     "first-run setup seeded from the agent pool listing (pools: {})",
                     pools.len()
                 );
                 SetupSeedOutcome::Seeded
             }
+            Ok(None) => SetupSeedOutcome::NotNeeded,
             Err(e) => {
                 tracing::warn!("could not persist the first-run setup seed: {e}");
                 SetupSeedOutcome::WaitingForAgent

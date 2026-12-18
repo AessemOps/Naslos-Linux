@@ -13,6 +13,7 @@
   import { onMount } from 'svelte';
   import AppJobsDrawer from '$lib/components/AppJobsDrawer.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+  import LoadingState from '$lib/components/LoadingState.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import { resolveConfirm } from '$lib/stores/confirm';
   import { serviceWorkerActive } from '$lib/stores/pwa';
@@ -136,7 +137,9 @@
     : 'lg:pl-64'}"
 >
   <main id="main-content" tabindex="-1" class="p-4 focus:outline-none sm:p-6 lg:p-8">
-    {#if setupInProgress}
+    {#if !shellReady}
+      <LoadingState label="Loading..." />
+    {:else if setupInProgress}
       <div class="mx-auto max-w-2xl">
         <section class="card" aria-labelledby="setup-progress-title">
           <h1 id="setup-progress-title" class="mb-2 text-2xl font-bold">Setup in progress</h1>
