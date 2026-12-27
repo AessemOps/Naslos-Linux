@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { zonedTimeToUtcRunAt } from '../src/lib/easy/timezone';
 
 // First-run setup wizard (FR-EASY-10…15). Every API response is mocked and
 // every flow starts on the local `vite preview` build; no live node is touched.
@@ -749,6 +750,20 @@ function preferTheme(page: Page, theme: 'dark' | 'light') {
     }
   }, theme);
 }
+
+test('timezone conversion uses the local calendar date across a DST boundary', () => {
+  // 2026-03-28T23:30Z is already 2026-03-29 00:30 in Berlin, and the local
+  // DST jump happens at 02:00 that morning: local 03:30 is 01:30 UTC.
+  expect(
+    zonedTimeToUtcRunAt('03:30', 'Europe/Berlin', new Date('2026-03-28T23:30:00Z'))
+  ).toBe('01:30');
+  expect(
+    zonedTimeToUtcRunAt('02:30', 'Europe/Berlin', new Date('2026-01-15T12:00:00Z'))
+  ).toBe('01:30');
+  expect(
+    zonedTimeToUtcRunAt('02:30', 'America/New_York', new Date('2026-07-15T12:00:00Z'))
+  ).toBe('06:30');
+});
 
 test('welcome shows the health cards and moves to server basics', async ({ page }) => {
   const mock = await mockWizard(page, { steps: {} });

@@ -100,33 +100,72 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }
 
+interface WallClock {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+}
+
+function wallClockToUtcDate(local: WallClock, timezone: string): Date {
+  const targetAsUtc = Date.UTC(
+    local.year,
+    local.month - 1,
+    local.day,
+    local.hour,
+    local.minute,
+    0,
+    0
+  );
+  let candidate = targetAsUtc;
+  const seen = new Set<number>();
+  // Resolve the offset for the candidate instant itself; two passes settle the
+  // common DST boundary because the offset can change between the guess and
+  // the actual UTC instant.
+  for (let pass = 0; pass < 3; pass += 1) {
+    if (seen.has(candidate)) break;
+    seen.add(candidate);
+    const offset = timezoneOffsetMinutes(new Date(candidate), timezone);
+    const next = targetAsUtc - offset * 60000;
+    if (next === candidate) break;
+    candidate = next;
+  }
+  return new Date(candidate);
+}
+
+function parseLocalTime(localTime: string): { hour: number; minute: number } | null {
+  const match = /^(\d{1,2}):(\d{2})$/.exec((localTime ?? '').trim());
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) return null;
+  return { hour, minute };
+}
+
 /**
- * Convert a wall-clock `HH:MM` in the node timezone to the `HH:MM` UTC value a
- * new schedule stores. Two passes settle daylight-saving boundaries for the
- * common zones; an unparseable input defaults to `02:00`.
+ * Convert a wall-clock `HH:MM` on the reference's local calendar date in the
+ * node timezone to the `HH:MM` UTC value a new schedule stores. An
+ * unparseable input defaults to `02:00`.
  */
 export function zonedTimeToUtcRunAt(
   localTime: string,
   timezone: string,
   reference: Date = new Date()
 ): string {
-  const match = /^(\d{1,2}):(\d{2})$/.exec((localTime ?? '').trim());
-  if (!match) return '02:00';
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  if (hour > 23 || minute > 59) return '02:00';
-  const baseUtc = Date.UTC(
-    reference.getUTCFullYear(),
-    reference.getUTCMonth(),
-    reference.getUTCDate(),
-    hour,
-    minute
+  const time = parseLocalTime(localTime);
+  const local = zonedParts(reference, timezone);
+  if (!time || !local) return '02:00';
+  const out = wallClockToUtcDate(
+    {
+      year: local.year,
+      month: local.month,
+      day: local.day,
+      hour: time.hour,
+      minute: time.minute
+    },
+    timezone
   );
-  const firstOffset = timezoneOffsetMinutes(reference, timezone);
-  let candidate = baseUtc - firstOffset * 60000;
-  const secondOffset = timezoneOffsetMinutes(new Date(candidate), timezone);
-  candidate = baseUtc - secondOffset * 60000;
-  const out = new Date(candidate);
   return `${pad2(out.getUTCHours())}:${pad2(out.getUTCMinutes())}`;
 }
 
