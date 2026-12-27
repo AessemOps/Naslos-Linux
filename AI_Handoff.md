@@ -292,8 +292,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     the `/setup` placeholder.
   - #390 — NetBird spike (N0): `docs/netbird.md` with findings, N1–N5
     implications and a scratch-VM drill plan. Items 4 (hostPort 443 over
-    `wt0`) and 5 (Talos API/dashboard over NetBird) are **unverified until
-    that drill runs**. Item 3 is refuted: the web upgrader will not move a
+    `wt0`) and 5 (Talos API/dashboard over NetBird) were unverified at merge;
+    the 2026-12-27 scratch drill partially verified them (see
+    `docs/netbird.md` "Scratch VM live drill results"). Item 3 is refuted: the web upgrader will not move a
     node to a new schematic at the same Talos version, so N1 pairs the
     NetBird schematic (`e9b08940…0c21`) with a Talos v1.14.8 bump.
   - #392 — Easy Home and Easy Apps (E5, FR-EASY-20…22): Home cards (storage,
@@ -314,7 +315,15 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     `Makefile`, `scripts/build-sidecar.sh`, `desktop/ui/src/lib/steps.ts`
     and their test fixtures) must be refreshed in the same-version installer
     release (see the PR body). The live boot check (`netbird` listed by
-    `talosctl get extensions`) is pending the scratch-VM drill.
+    `talosctl get extensions`) was confirmed on the scratch VM on 2026-12-27
+    (upgrade from v1.14.7 to the v1.14.8 schematic, `netbird 0.82.0`; enrolled
+    on `wt0`, key removed by document replacement and persisted across a
+    reboot; Traefik `:443` and the Talos API `:50000` answer on the overlay
+    IP from the node). See `docs/netbird.md` "Scratch VM live drill results".
+    **Still open (peer path):** a second NetBird peer for the source IP
+    Traefik sees, the policy check, the negative re-enrolment-without-key and
+    dashboard peer-deletion checks, the overlay certSAN, and API resilience
+    with Traefik/kube-apiserver stopped.
   - #389 — Storage planner (E2, FR-SETUP-01…07): read-only
     `POST /api/setup/plan`, consent-token-bound `POST /api/setup/apply` (erase
     consent by serial, typed `start fresh`, import, optional SMART drive
