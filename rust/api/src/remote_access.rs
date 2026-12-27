@@ -443,6 +443,10 @@ impl Manager {
                             );
                             record.previous_config.clear();
                             record.replace_done = true;
+                            record.purge_done = false;
+                            record.settings_done = false;
+                            record.attempts = 0;
+                            record.retry_at = None;
                             record.phase = Phase::Reverting;
                             record.last_error = Some(
                                 "refused a machine-config snapshot that could not be sanitized"
@@ -636,12 +640,20 @@ impl Manager {
     /// Finish a settled enrolment: clear pending and derive the alert
     /// baseline from the actual live observation. Returns the transition (if
     /// any) for the caller to raise, atomically with the pending check.
-    fn complete_settle(&self, observed_connected: bool) -> Option<AlertTransition> {
+    fn complete_settle(&self, observed_connected: Option<bool>) -> Option<AlertTransition> {
         let mut runtime = self.runtime.lock().unwrap();
         runtime.pending = None;
         runtime.epoch = runtime.epoch.wrapping_add(1);
-        let (transition, next) = alert_transition(runtime.last_connected, true, observed_connected);
-        runtime.last_connected = next;
+        let transition = match observed_connected {
+            Some(connected) => {
+                let (transition, next) = alert_transition(runtime.last_connected, true, connected);
+                runtime.last_connected = next;
+                transition
+            }
+            // A failed live read is not an observed down transition: keep the
+            // existing baseline and emit no alert.
+            None => None,
+        };
         self.persist(&runtime.pending);
         transition
     }
@@ -1033,19 +1045,52 @@ pub fn has_netbird_extension(raw: &str) -> bool {
     false
 }
 
+fn split_yaml_documents(raw: &str) -> Vec<(String, String)> {
+    let mut docs = Vec::new();
+    let mut separator = String::new();
+    let mut body = String::new();
+    for line in raw.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if bare == "---" {
+            if !body.is_empty() || !separator.is_empty() {
+                docs.push((std::mem::take(&mut separator), std::mem::take(&mut body)));
+            }
+            separator = line.to_string();
+        } else {
+            body.push_str(line);
+        }
+    }
+    if !body.is_empty() || !separator.is_empty() {
+        docs.push((separator, body));
+    }
+    docs
+}
+
 /// Remove any pre-existing `NB_SETUP_KEY` from a machine-config snapshot
-/// before persisting or restoring it. A key-free document keeps its other
+/// before persisting or restoring it. Only the netbird
+/// `ExtensionServiceConfig` document is rewritten; every other document and
+/// separator is kept byte-for-byte. A key-free document keeps its other
 /// environment entries (or gets `NB_LOG_LEVEL=info` if removing the key would
 /// leave it empty).
 pub fn strip_setup_key_from_config(raw: &str) -> Result<String, String> {
-    let mut docs = Vec::new();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
     let mut changed = false;
-    for doc in serde_yaml::Deserializer::from_str(raw) {
-        let mut value = serde_yaml::Value::deserialize(doc)
+    let mut out = String::new();
+    for (separator, body) in split_yaml_documents(raw) {
+        if body.trim().is_empty() {
+            out.push_str(&separator);
+            out.push_str(&body);
+            continue;
+        }
+        let mut value: serde_yaml::Value = serde_yaml::from_str(&body)
             .map_err(|e| format!("could not sanitize the machine config snapshot: {e}"))?;
-        if value.get("kind").and_then(|v| v.as_str()) == Some("ExtensionServiceConfig")
-            && value.get("name").and_then(|v| v.as_str()) == Some(EXTENSION_NAME)
-        {
+        let is_netbird = value.get("kind").and_then(|v| v.as_str())
+            == Some("ExtensionServiceConfig")
+            && value.get("name").and_then(|v| v.as_str()) == Some(EXTENSION_NAME);
+        let mut doc_changed = false;
+        if is_netbird {
             if let Some(env) = value
                 .get_mut("environment")
                 .and_then(|v| v.as_sequence_mut())
@@ -1057,22 +1102,13 @@ pub fn strip_setup_key_from_config(raw: &str) -> Result<String, String> {
                         .is_some_and(|entry| entry.starts_with("NB_SETUP_KEY="))
                 });
                 if env.len() != before {
+                    doc_changed = true;
                     changed = true;
                 }
                 if env.is_empty() && before > 0 {
                     env.push(serde_yaml::Value::String("NB_LOG_LEVEL=info".to_string()));
                 }
             }
-        }
-        docs.push(value);
-    }
-    if !changed {
-        return Ok(raw.to_string());
-    }
-    for value in &docs {
-        if value.get("kind").and_then(|v| v.as_str()) == Some("ExtensionServiceConfig")
-            && value.get("name").and_then(|v| v.as_str()) == Some(EXTENSION_NAME)
-        {
             if let Some(env) = value.get("environment").and_then(|v| v.as_sequence()) {
                 if env.iter().any(|item| {
                     item.as_str()
@@ -1085,16 +1121,17 @@ pub fn strip_setup_key_from_config(raw: &str) -> Result<String, String> {
                 }
             }
         }
-    }
-    let mut out = String::new();
-    for (index, value) in docs.iter().enumerate() {
-        if index > 0 {
-            out.push_str("---\n");
+        out.push_str(&separator);
+        if doc_changed {
+            let rendered = serde_yaml::to_string(&value)
+                .map_err(|e| format!("could not encode the sanitized machine config: {e}"))?;
+            out.push_str(&rendered);
+        } else {
+            out.push_str(&body);
         }
-        out.push_str(
-            &serde_yaml::to_string(value)
-                .map_err(|e| format!("could not encode the sanitized machine config: {e}"))?,
-        );
+    }
+    if !changed {
+        return Ok(raw.to_string());
     }
     Ok(out)
 }
@@ -1477,10 +1514,6 @@ async fn finish_finalizing(state: &Arc<AppState>, record: &ChangeRecord) {
 
 /// `PUT /api/remote-access/netbird`.
 pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusView, ApiError> {
-    state
-        .node_settings
-        .require_loaded()
-        .map_err(ApiError::internal)?;
     let PutRequest {
         setup_key,
         management_url: requested_url,
@@ -1488,6 +1521,10 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
     } = request;
     let key = SetupKey(setup_key);
     validate_setup_key(key.expose()).map_err(ApiError::bad_request)?;
+    state
+        .node_settings
+        .require_loaded()
+        .map_err(ApiError::internal)?;
     let management_url = match requested_url
         .as_deref()
         .map(str::trim)
@@ -1616,10 +1653,6 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
     status(state).await
 }
 
-fn cleanup_phase_is_stuck(phase: Phase) -> bool {
-    matches!(phase, Phase::Failed | Phase::Finalizing | Phase::Reverting)
-}
-
 async fn delete_rollback_failure(
     state: &Arc<AppState>,
     snapshot: &str,
@@ -1631,9 +1664,12 @@ async fn delete_rollback_failure(
     let manager = &state.remote_access;
     match manager.node.replace(snapshot, MODE_LIVE).await {
         Ok(()) => {
+            // Only a terminal Failed record is force-cleared. Retryable
+            // Finalizing/Reverting records keep their budget and stages so
+            // the watchdog finishes the cleanup.
             if had_record
                 .as_ref()
-                .is_some_and(|record| cleanup_phase_is_stuck(record.phase))
+                .is_some_and(|record| record.phase == Phase::Failed)
             {
                 manager.set_pending(None);
             }
@@ -1643,34 +1679,41 @@ async fn delete_rollback_failure(
             }
         }
         Err(rollback_error) => {
-            let already_failed = had_record
-                .as_ref()
-                .is_some_and(|record| record.phase == Phase::Failed);
-            if already_failed {
-                // A Failed record is the terminal escape hatch: surface both
-                // errors but never create another stuck pending record.
-                manager.set_pending(None);
-            } else {
-                let now = Utc::now();
-                manager.set_pending(Some(ChangeRecord {
-                    id: new_id(),
-                    phase: Phase::Reverting,
-                    management_url: previous_settings.management_url.clone(),
-                    previous_settings,
-                    previous_config: snapshot.to_string(),
-                    previous_cert_sans: Vec::new(),
-                    applied_at: now,
-                    deadline: now,
-                    settle_ready_at: None,
-                    replace_done: false,
-                    purge_done: false,
-                    settings_done: false,
-                    attempts: 0,
-                    retry_at: None,
-                    last_error: Some(truncate_error(&format!(
-                        "DELETE rollback failed: {rollback_error}"
-                    ))),
-                }));
+            match had_record {
+                Some(record) if record.phase == Phase::Failed => {
+                    // A Failed record is the terminal escape hatch: surface
+                    // both errors but never create another stuck record.
+                    manager.set_pending(None);
+                }
+                Some(record) => {
+                    // Keep the existing record's target, stage flags and
+                    // attempt budget; count the failed rollback against it
+                    // and leave it retryable.
+                    let message = format!("DELETE rollback failed: {rollback_error}");
+                    note_cleanup_failure(state, &record.id, &message);
+                }
+                None => {
+                    let now = Utc::now();
+                    manager.set_pending(Some(ChangeRecord {
+                        id: new_id(),
+                        phase: Phase::Reverting,
+                        management_url: previous_settings.management_url.clone(),
+                        previous_settings,
+                        previous_config: snapshot.to_string(),
+                        previous_cert_sans: Vec::new(),
+                        applied_at: now,
+                        deadline: now,
+                        settle_ready_at: None,
+                        replace_done: false,
+                        purge_done: false,
+                        settings_done: false,
+                        attempts: 0,
+                        retry_at: None,
+                        last_error: Some(truncate_error(&format!(
+                            "DELETE rollback failed: {rollback_error}"
+                        ))),
+                    }));
+                }
             }
             ApiError {
                 status,
@@ -1857,9 +1900,9 @@ pub async fn advance_pending(state: &Arc<AppState>) {
         Phase::Settling => {
             let now = Utc::now();
             let live = read_live(manager.node.as_ref()).await.ok();
-            let observed_connected = live.as_ref().is_some_and(|live| live.connected);
+            let observed_connected = live.as_ref().map(|live| live.connected);
             let ready_at = snapshot.settle_ready_at.unwrap_or(snapshot.deadline);
-            let connected_after_min = now >= ready_at && observed_connected;
+            let connected_after_min = now >= ready_at && observed_connected == Some(true);
             let expired = now >= snapshot.deadline;
             if connected_after_min || expired {
                 let _guard = manager.config_lock.lock().await;

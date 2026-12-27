@@ -452,9 +452,11 @@ admin-only and audited:
   cleared settings before clearing pending state or observing the disabled
   transition. A purge or settings failure never restores a key-bearing
   document. If rollback fails, DELETE returns both errors and preserves a
-  retryable recovery record; DELETE also force-clears a terminal `failed` or
-  stuck pending record after surfacing the error, so it is always the API
-  escape hatch. It does **not** delete the peer on the NetBird management server —
+  retryable recovery record (an existing record keeps its target, stage flags
+  and attempt budget, which the failed rollback consumes); DELETE force-clears
+  only a terminal `failed` record after surfacing the error, leaving retryable
+  `Finalizing`/`Reverting` records for the watchdog, and is the escape hatch
+  once a Failed record exists. It does **not** delete the peer on the NetBird management server —
   Naslos stores no NetBird API token (D8), so the peer stays listed offline
   until you remove it in the NetBird dashboard. A later Connect needs a fresh
   setup key. An FR-NET network change and a remote-access change
@@ -485,8 +487,9 @@ admin-only and audited:
   `remote_access_cleanup_failed`, stops blocking FR-NET, and PUT returns `409`
   pointing at DELETE, which force-clears the record after surfacing any error.
   The 10–30 s settle window suppresses false lost/restored alerts across the
-  post-enrolment replacement restart and derives the alert baseline from the
-  live observation atomically with completion. The pending change snapshot
+  post-enrolment replacement restart; its completion derives the alert
+  baseline from the live observation atomically with completion, and a failed
+  live read at the deadline keeps the existing baseline and emits no alert. The pending change snapshot
   lives in `REMOTE_ACCESS_STATE` (`/var/lib/naslos/remote-access.json`, mode
   `0600`, no key; a pre-existing `NB_SETUP_KEY` is stripped semantically before
   snapshotting; an unsanitizable snapshot is quarantined while cleanup still

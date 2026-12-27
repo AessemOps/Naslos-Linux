@@ -559,13 +559,18 @@ status GET, persists per-stage cleanup completion (replace/purge/settings) so
 completed stages are never re-applied, retries with bounded exponential
 backoff (2–120 s, cap 8) and enters a terminal `failed` state that raises
 `remote_access_cleanup_failed`, stops blocking FR-NET, and remains clearable
-via DELETE. The settle window derives the alert baseline from the live
-observation atomically with completion and ignores stale status samples. The
+via DELETE (which force-clears only a terminal Failed record; failed rollbacks
+preserve an existing retryable record's target, stage flags and attempt
+budget). The settle window derives the alert baseline from the live
+observation atomically with completion, ignores stale status samples and keeps
+the baseline unchanged when the live read fails. The
 setup key and key-bearing patch string are volatile-wiped with a drop guard
 and compiler fence, `PrivateTempFile` zero-fills the patch file before unlink
 on success and write-error paths (logging wipe failures), and a pre-existing
-`NB_SETUP_KEY` is stripped semantically from snapshots (escaped key names
-removed, unrelated prefixes kept; unsanitizable snapshots quarantined). The
+`NB_SETUP_KEY` is stripped semantically from snapshots (only the netbird
+document is rewritten, other documents stay byte-for-byte; escaped key names
+removed, unrelated prefixes kept; unsanitizable snapshots quarantined with
+stage flags/attempts reset). The
 scratch-VM drill is still the coordinator's post-review step (the UI page is
 N5).
 

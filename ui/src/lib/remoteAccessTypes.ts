@@ -27,4 +27,7 @@ export interface RemoteAccessSettings {
 }
 
 /** Remote-access alert event ids added in N2. */
-export type RemoteAccessAlertEvent = 'remote_access_lost' | 'remote_access_restored';
+export type RemoteAccessAlertEvent =
+  | 'remote_access_lost'
+  | 'remote_access_restored'
+  | 'remote_access_cleanup_failed';

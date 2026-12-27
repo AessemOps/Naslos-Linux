@@ -4239,17 +4239,23 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `ExtensionServiceConfig` environment entries (so an escaped key name such
   as `NB_SETUP\u005fKEY=...` is removed while an unrelated
   `NB_SETUP_KEY_LEGACY=...` is kept) from any persisted or restored snapshot;
-  a persisted snapshot that cannot be sanitized MUST be quarantined without
-  persisting the raw value, and cleanup MUST still purge the Secret and
-  restore settings. The API MUST NOT read, write or print
-  `/var/lib/netbird/config.json`.
+  only the netbird document is rewritten and every other document/separator
+  stays byte-for-byte. A persisted snapshot that cannot be sanitized MUST be
+  quarantined without persisting the raw value (resetting `purge_done`,
+  `settings_done`, `attempts` and `retry_at`, keeping `replace_done = true`
+  and empty `previous_config`), and cleanup MUST still purge the Secret and
+  restore settings. The setup key is wrapped before `require_loaded`/key
+  validation so those early returns also wipe it. The API MUST NOT read, write
+  or print `/var/lib/netbird/config.json`.
   *(tests: `setup_key_validation_bounds_and_charset_without_echoing_the_key`,
   `put_applies_guardedly_and_replacement_drops_the_key`,
   `write_temp_is_0600_in_a_private_directory_and_deletes_on_drop`,
   `write_temp_zero_fills_the_patch_before_unlink`,
   `strip_setup_key_removes_the_key_and_keeps_a_valid_environment`,
+  `strip_setup_key_rewrites_only_the_netbird_document`,
   `pre_existing_setup_key_is_stripped_from_the_snapshot_and_never_restored`,
   `sanitize_failure_on_load_quarantines_snapshot_and_still_purges`,
+  `load_quarantine_resets_finalizing_flags_and_high_attempts`,
   `patch_errors_never_echo_the_setup_key`,
   `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
 - **FR-NB-03** — `PUT /api/remote-access/netbird` MUST bound (maximum 256
@@ -4287,13 +4293,17 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   (2 s doubling to 120 s) with an attempt cap (8); on exhaustion the record
   MUST enter a terminal `failed` state that emits `remote_access_cleanup_failed`,
   stops blocking FR-NET, keeps the API status readable, and makes PUT return
-  `409` pointing at DELETE; DELETE MUST force-clear a Failed or stuck record
-  after surfacing the error so the operator always has an API path out. An
-  interrupted persisted `Applying`/`Verifying` record MUST recover on restart.
-  `DELETE` MUST remove the document with a guarded patch that restores a
-  key-free snapshot if the patch, purge or settings write fails; a failed
-  rollback MUST surface both errors and preserve a retryable recovery record
-  (or force-clear an already Failed record). *(tests:
+  `409` pointing at DELETE; DELETE MUST force-clear a terminal `Failed` record
+  after surfacing the error so the operator always has an API path out, while
+  leaving retryable `Finalizing`/`Reverting` records (with their stage flags
+  and attempt budget) for the watchdog. An interrupted persisted
+  `Applying`/`Verifying` record MUST recover on restart. `DELETE` MUST remove
+  the document with a guarded patch that restores a key-free snapshot if the
+  patch, purge or settings write fails; a failed rollback MUST surface both
+  errors and preserve the existing record's target, stage flags and attempts
+  (counting the rollback failure against its budget) or build a snapshot
+  recovery record only when no record existed, and force-clear only a `Failed`
+  record. *(tests:
   `put_reverts_the_snapshot_and_purges_the_key_on_apply_failure`,
   `guarded_timeout_reverts_and_purges_the_key`,
   `replacement_failure_reverts_and_purges_the_key`,
@@ -4307,6 +4317,8 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `delete_failure_restores_the_previous_document`,
   `delete_purge_failure_restores_a_key_free_snapshot`,
   `delete_rollback_failure_surfaces_both_errors_and_preserves_retry`,
+  `delete_rollback_failure_preserves_existing_record_target_flags_and_attempts`,
+  `delete_rollback_success_keeps_retryable_finalizing_and_reverting_records`,
   `delete_force_clears_a_failed_record_even_when_rollback_fails`,
   `api_restart_recovers_a_persisted_applying_record`,
   `api_restart_recovers_a_persisted_verifying_record`,
@@ -4357,8 +4369,9 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   recorded loss emits `remote_access_restored` and a still-down completion
   does not duplicate `remote_access_lost`) and MUST be atomic with the pending
   check/observe so a status read that started before completion cannot emit a
-  stale transition. Terminal cleanup failure MUST raise
-  `remote_access_cleanup_failed`. `REMOTE_ACCESS_POLL_SECONDS` MUST be bounded
+  stale transition. A failed live status read at settle completion MUST keep
+  the existing baseline and emit no transition. Terminal cleanup failure MUST
+  raise `remote_access_cleanup_failed`. `REMOTE_ACCESS_POLL_SECONDS` MUST be bounded
   (default 10 s, clamp 2–300 s) and the guarded-apply watchdog MUST still
   advance inside the `try` window independently of that poll. The v5→v6
   settings migration MUST preserve all existing sections and back up the v5
@@ -4368,6 +4381,7 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `complete_settle_derives_baseline_from_observation_and_emits_restored`,
   `reenrolment_after_a_recorded_loss_restores_the_true_baseline`,
   `settle_completion_discards_a_stale_status_sample`,
+  `settle_deadline_failed_live_read_keeps_baseline_and_emits_no_alert`,
   `cleanup_backoff_is_exponential_and_capped`,
   `a_v5_document_migrates_to_v6_with_remote_access_default_and_backup`,
   `alert_spec` event/severity assertions; integration test route flow)*
