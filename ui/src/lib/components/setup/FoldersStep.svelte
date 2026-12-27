@@ -211,7 +211,6 @@
     <div class="callout callout-warn">
       No storage pool exists yet, so there is nowhere to create folders. Finish storage first, or
       skip this step and create folders later.
-      <a class="text-naslos-link underline" href="/pools">Open Pools</a>
     </div>
   {:else}
     {#if createError}

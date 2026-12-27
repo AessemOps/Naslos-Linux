@@ -52,8 +52,7 @@
   {/if}
 
   <p class="mt-3 text-xs text-gray-500">
-    More channels and the event list are in
-    <a class="text-naslos-link underline" href="/notifications">Notifications</a>.
+    More channels and the event list are available in Notifications after setup.
   </p>
 
   <StepActions

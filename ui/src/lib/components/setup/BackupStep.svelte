@@ -22,9 +22,9 @@
         Copy your data to another Naslos node you trust. The other node only ever sees encrypted
         backups.
       </p>
-      <div class="mt-4">
-        <a class="btn btn-secondary btn-sm" href="/backups">Open Buddy backup</a>
-      </div>
+      <p class="mt-4 text-sm text-gray-400">
+        Open Backup after setup to connect another Naslos node.
+      </p>
     </section>
 
     <section class="card" aria-labelledby="setup-backup-cloud">
@@ -35,9 +35,9 @@
       <p class="mt-2 text-sm text-gray-400">
         Send encrypted backups to Backblaze B2, Amazon S3, Cloudflare R2 or MinIO.
       </p>
-      <div class="mt-4">
-        <a class="btn btn-secondary btn-sm" href="/backups/cloud">Open cloud backup</a>
-      </div>
+      <p class="mt-4 text-sm text-gray-400">
+        Open Backup after setup to add a cloud destination.
+      </p>
     </section>
   </div>
 

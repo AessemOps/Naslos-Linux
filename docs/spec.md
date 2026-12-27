@@ -4326,7 +4326,8 @@ Home/Apps (E5) compose those APIs without changing them.
   presets through `POST /api/folders`; People adds household users through
   `POST /api/users` with the `naslos_users` group; Alerts reuses the existing
   SMTP/ntfy notification settings components (including test-send); Backup
-  links to the Buddy and cloud pages. Each is skippable per FR-EASY-10.
+  describes Buddy and cloud backup and points to Backup after setup. Each is
+  skippable per FR-EASY-10.
   *(tests: `ui/tests/setup-wizard.spec.ts` — job progress, folders presets,
   people, alerts SMTP save/test-send, skip/backup links)*
 - **FR-EASY-15** — The Apps step MUST define starter packs and filter them

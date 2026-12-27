@@ -779,9 +779,8 @@
           </fieldset>
         {:else if availablePlanIds(plan).length === 0}
           <div class="callout callout-warn mt-4">
-            No free disks were found for a new pool. Check
-            <a class="text-naslos-link underline" href="/disks">Disks</a> in Advanced mode, or skip
-            setup and add storage later.
+            No free disks were found for a new pool. You can check Disks in Advanced mode after
+            setup, or skip setup and add storage later.
           </div>
           {#if (plan.unassigned ?? []).length > 0}
             <ul class="mt-3 space-y-1 text-xs text-gray-400">

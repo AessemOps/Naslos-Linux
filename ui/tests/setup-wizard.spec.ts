@@ -859,8 +859,8 @@ test('skip persists the skipped status and advances; remote access is a skippabl
     { step: 'alerts', status: 'skipped' },
     { step: 'remote', status: 'skipped' }
   ]);
-  await expect(page.getByRole('link', { name: 'Open Buddy backup' })).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Open cloud backup' })).toBeVisible();
+  await expect(page.getByText('Open Backup after setup to connect another Naslos node.')).toBeVisible();
+  await expect(page.getByText('Open Backup after setup to add a cloud destination.')).toBeVisible();
 });
 
 test('storage consent names disks by model and serial, never sends unticked serials, and polls job progress', async ({

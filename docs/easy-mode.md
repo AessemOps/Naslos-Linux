@@ -307,7 +307,7 @@ focus to its heading, and step and job progress are announced through
 | People | Adds household accounts through the existing users API with the standard `naslos_users` group. |
 | Alerts | Reuses the existing SMTP and ntfy settings components (including their test-send buttons) and links to Notifications for more channels. |
 | Remote access | A skippable placeholder that says **Set up later in Remote access**. It sits behind `$lib/easy/remoteAccess.ts`, calls no NetBird API, and N5 will fill it in. |
-| Backup | Links to the existing Buddy and cloud backup pages; skippable. |
+| Backup | Describes Buddy and cloud backup; open them from Backup after setup; skippable. |
 | Apps | Starter packs filtered against the live `GET /api/catalog` snapshot. Each pack lists only charts that exist right now; an app absent from the catalog is omitted and a pack with none is hidden. Install opens the existing Easy install dialog with its catalog defaults. |
 | Finish | Shows per-step progress and calls `POST /api/setup/complete`, then opens the dashboard. |
 
