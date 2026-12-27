@@ -4284,9 +4284,10 @@ Home/Apps (E5) compose those APIs without changing them.
   and change nothing. The `server` section MUST be included in
   `GET /api/system/settings` and the config export, and config import MUST
   accept it and report a skip when it differs (API-owned). The timezone MUST
-  be used for display and for new-schedule defaults (the pool schedule modal
-  seeds its default run-at from it), while Talos and every stored schedule
-  remain in UTC. *(tests: `node_settings::tests::a_v5_document_gains_server_settings_losslessly`,
+  seed new-schedule defaults (the pool schedule modal derives its default UTC
+  run-at from it) and the setup preview; normal timestamp displays remain
+  browser-local, the display name is stored for future use, and Talos and every
+  stored schedule remain in UTC. *(tests: `node_settings::tests::a_v5_document_gains_server_settings_losslessly`,
   `node_settings::tests::server_settings_are_validated_and_exported`,
   `server::tests::server_settings_round_trip_and_are_validated`,
   `server::config_import::tests::node_settings_skip_report_tracks_guard_changes_and_is_labelled`,

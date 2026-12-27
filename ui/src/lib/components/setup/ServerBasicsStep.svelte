@@ -121,8 +121,9 @@
 
 <div>
   <p class="mb-5 text-sm text-gray-400">
-    Give this server a friendly name and pick the timezone the household sees. Times are shown in
-    this timezone and new schedules start from it; the node itself keeps running on UTC.
+    Give this server a friendly name and choose the timezone new schedules start from. The preview
+    below uses this timezone; normal timestamps stay in your browser's timezone and the node itself
+    keeps running on UTC.
   </p>
 
   {#if loading}
