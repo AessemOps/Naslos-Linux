@@ -589,8 +589,7 @@ fn build_tls_config(
     server_name: &str,
     ca_cert_path: &str,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = crate::rustls_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     if !ca_cert_path.is_empty() {
         let pem = std::fs::read(ca_cert_path)
@@ -608,7 +607,9 @@ fn build_tls_config(
         }
     }
     let _ = server_name;
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("building the LDAP TLS configuration: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))

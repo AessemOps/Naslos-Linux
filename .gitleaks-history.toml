@@ -41,3 +41,11 @@ regexes = [
   '''naslos-[a-z-]+:(sha-)?[0-9a-f]{7,64}''',
   '''ghcr\.io/aessemops/naslos-[a-z-]+@sha256:[0-9a-f]{64}''',
 ]
+
+# NetBird merge-gate fixture: the placeholder setup key used to prove a
+# pre-existing NB_SETUP_KEY is stripped from snapshots. It was renamed in the
+# next commit, but the earlier commit remains in this branch's history.
+[[allowlists]]
+description = "NetBird test fixture placeholder setup key"
+regexTarget = "match"
+regexes = ['''OLDKEY\-12345''']
