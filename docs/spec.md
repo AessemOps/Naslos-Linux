@@ -4591,8 +4591,9 @@ Home/Apps (E5) compose those APIs without changing them.
   `dashboardUrl` (managed hostname when present, else the raw NetBird IP),
   `rescueDashboardUrl` (`https://<netbird-ip>` when connected),
   `managementDns` (the persisted record ownership/status/error document,
-  including the record's `credentialsSecret`/`providerConfig` identity so
-  cleanup can use the old provider), `managementRouteError`,
+  including the record's `credentialsSecret`/safe-filtered `providerConfig`
+  identity, `refreshPending` flag and error so cleanup can use the old
+  provider without exposing legacy credential fields), `managementRouteError`,
   `managementCertSanError` and `managementAutheliaError` (last route, certSAN
   or raw-IP Authelia sync reconcile failures, or null); a GET MUST be
   read-only (reconciliation belongs to the poll/domain/DELETE paths); it MUST
@@ -4663,9 +4664,13 @@ Home/Apps (E5) compose those APIs without changing them.
   out-of-band delete/edit/conflict is detected and corrected or reported.
   A refresh failure after create/update MUST return an error state carrying
   the NEW record id, ownership, zone, fqdn and target (never adopt it as
-  foreign). The persisted `DnsState` MUST snapshot `provider`, `zone`,
-  `recordId`, `credentialsSecret` and `providerConfig`; cleanup MUST use that
-  old identity even if the domain record changed, and a legacy state that
+  foreign), with `refreshPending` forcing refresh retries on the following
+  reconciles until it succeeds; a previous owned record on a domain move MUST
+  still be deleted even if the new record's refresh is pending. The persisted
+  `DnsState` MUST snapshot `provider`, `zone`, `recordId`, `credentialsSecret`
+  and safe-filtered `providerConfig` (MUST omit legacy secret/credential-looking
+  values from persistence and API responses); cleanup MUST use that old
+  identity even if the domain record changed, and a legacy state that
   cannot be identified MUST be released instead of permanently blocking
   DELETE. Config import MUST run the same cleanup-before-overwrite under the
   reconcile lock (skipping/failing the domain change on cleanup failure).
@@ -4692,6 +4697,11 @@ Home/Apps (E5) compose those APIs without changing them.
   `deleting_a_domain_aborts_on_dns_cleanup_failure_before_removal`,
   `error_state_preserves_the_previous_record_identity`,
   `refresh_failure_keeps_created_record_owned_and_deletable`,
+  `refresh_failure_on_update_is_retried_until_ok`,
+  `provider_config_serialization_filters_legacy_credentials`,
+  `secret_write_failure_after_cleanup_restores_secret_and_recreates_record`,
+  `domain_store_upsert_failure_after_cleanup_restores_secret_and_recreates_record`,
+  `config_import_upsert_failure_after_cleanup_reconciles_the_old_record`,
   `identity_domain_uses_the_persisted_provider_and_secret`,
   `config_import_provider_change_cleans_up_before_overwrite`,
   `legacy_provider_mismatch_state_is_released_so_delete_is_not_blocked`,
@@ -4748,8 +4758,10 @@ Home/Apps (E5) compose those APIs without changing them.
   updated on connect/IP change and removed on disconnect/disable, so the
   raw-IP dashboard can complete login; the raw-host sync MUST be retried on
   every reconcile until it succeeds and its failure MUST be surfaced as
-  `managementAutheliaError` (connect, IP change and disconnect). The Easy
-  Home remote-access card MUST
+  `managementAutheliaError` (connect, IP change and disconnect). The
+  desired/applied raw host and error MUST be persisted in
+  `REMOTE_ACCESS_STATE` so a pending addition or stale-host cleanup survives a
+  restart and is reconciled at startup. The Easy Home remote-access card MUST
   be admin-gated (no request for non-admins), explain that no DNS name can be
   published without a managed domain, and offer the raw-IP dashboard URL and
   the raw-IP Talos API endpoint `<netbird-ip>:50000` as rescue access.
@@ -4758,6 +4770,8 @@ Home/Apps (E5) compose those APIs without changing them.
   `raw_ip_host_gets_an_exact_cookie_and_no_wildcard_rules`,
   `raw_netbird_ip_is_wired_into_authelia_and_removed_on_disconnect`,
   `raw_sso_sync_failures_retry_and_are_surfaced_for_connect_ip_change_and_disconnect`,
+  `raw_sso_pending_cleanup_survives_restart`,
+  `status_and_state_file_redact_legacy_provider_config_credentials`,
   `ui/tests/easy-home.spec.ts` rescue and non-admin cases)*
 - **FR-NB-12** — The Talos machine-config patch for the VM and the installer
   template MUST pin `cluster.etcd.advertisedSubnets` and `listenSubnets` to

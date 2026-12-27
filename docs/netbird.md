@@ -681,8 +681,11 @@ rescue path and Talos address pinning are in place:
   legacy-mismatch repair path, refresh-failure ownership preservation,
   validation-before-cleanup for rejected domain updates, same-provider
   credential rotation cleanup, retrying raw-IP Authelia sync with status
-  errors, non-claiming certSAN ownership with bounded re-verification, and
-  reconcile/watchdog lock ordering.
+  errors, non-claiming certSAN ownership with bounded re-verification,
+  reconcile/watchdog lock ordering, safe-filtered persisted DNS provider
+  identity with rollback on post-cleanup Secret/store failures, retried
+  pending zone refreshes, persistent raw-IP Authelia sync state across
+  restarts, and ordering assertions in the rotation/provider-change tests.
 
 **Live caveats from the 2026-12-27 drill:** pin etcd/kubelet address subnets
 (LAN CIDR) so the control plane does not advertise on `wt0`; `svc ext-netbird`
