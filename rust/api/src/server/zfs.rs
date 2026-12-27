@@ -1091,7 +1091,7 @@ pub(crate) async fn create_pool_with_guards(
             ),
         ));
     }
-    if let Err(e) = validate_add_disks_with_labels(
+    validate_add_disks_with_labels(
         state,
         &topology,
         &req.disks,
@@ -1099,10 +1099,7 @@ pub(crate) async fn create_pool_with_guards(
         &req.allow_destroyed_zfs_labels,
         &req.expected_disks,
     )
-    .await
-    {
-        return Err(e);
-    }
+    .await?;
     if !req.cache.is_empty() {
         if let Err((status, message)) = validate_add_disks(
             state,
