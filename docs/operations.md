@@ -476,7 +476,10 @@ admin-only and audited:
   Private apps (that is N4). Provider/credential changes delete the old owned
   record with the old provider BEFORE overwriting the domain (502 on failure),
   domain DELETE aborts 502 on cleanup failure, and out-of-band provider
-  deletes/edits/conflicts are detected on a bounded re-verify cadence.
+  deletes/edits/conflicts are detected on a bounded re-verify cadence; config
+  import runs the same cleanup-before-overwrite, a refresh failure keeps the
+  new record identity/ownership, and a legacy unidentifiable provider mismatch
+  releases the state instead of blocking DELETE.
 - **Dashboard routes (FR-NB-10):** the API renders `nas.<domain>` routes for
   the UI, API, Authelia portal and HTTP→HTTPS redirect, allowed by
   `ipAllowList.sourceRange` ONLY from the LAN CIDR(s)
@@ -491,7 +494,8 @@ admin-only and audited:
   the primary host's existing routes. Authelia gets a `group:naslos_admins`
   `two_factor` rule ahead of every `one_factor` catch-all for every SSO
   domain (apex and `*.<domain>`), including promoted domains; the portal
-  Service uses `AUTHELIA_NAMESPACE`.
+  Service uses `AUTHELIA_NAMESPACE`. Raw-IP Authelia sync failures are
+  retried and surfaced as `managementAutheliaError`.
 - **Rescue:** with a managed domain, the API adds `nas.<domain>` to
   `machine.certSANs` (only when uncovered) so the Talos API mTLS verifies by
   name; the dashboard uses `https://nas.<domain>`. A node without a managed
@@ -511,8 +515,10 @@ admin-only and audited:
   an etcd address re-pick. CertSAN, status, management DNS and routes all use
   the same selected managed domain; adding/removing/promoting/changing the
   domain after enrolment reconciles the guarded `machine.certSANs` list (with
-  a previous-list revert snapshot). All reconciles and domain changes/DELETE
-  cleanup are serialized under one lock, and GET status is read-only.
+  a previous-list revert snapshot; a pre-existing SAN is never claimed or
+  removed, and the list is re-verified on a bounded cadence). All reconciles,
+  domain changes/DELETE cleanup and watchdog/revert transitions are serialized
+  under the reconcile→config lock order, and GET status is read-only.
 - **If the management server or peer is unreachable:** remote access is not
   required for LAN administration. From the LAN, use the web UI or the Talos
   API to disconnect/reconnect; no reboot is needed because the extension

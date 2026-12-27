@@ -788,6 +788,22 @@ impl DnsService {
         state
     }
 
+    /// Build the provider identity captured with the record. When present it
+    /// is authoritative even if the domain record has since changed provider,
+    /// credentials Secret or provider config (review finding 1b).
+    fn identity_domain(state: &DnsState) -> Option<Domain> {
+        if state.provider.is_empty() || state.credentials_secret.is_empty() {
+            return None;
+        }
+        Some(Domain {
+            base_domain: state.base_domain.clone(),
+            dns_provider: state.provider.clone(),
+            credentials_secret: state.credentials_secret.clone(),
+            provider_config: state.provider_config.clone(),
+            ..Default::default()
+        })
+    }
+
     async fn delete_state(&self, state: &DnsState) -> Result<(), String> {
         if !state.owned || state.record_id.is_empty() {
             return Ok(());
@@ -797,14 +813,18 @@ impl DnsService {
         } else {
             state.base_domain.clone()
         };
-        let domain = self.domains.get(&base)?;
-        if !state.provider.is_empty() && state.provider != domain.dns_provider {
-            return Err(format!(
-                "refusing to delete record {} with provider {:?}: the domain now uses {:?}",
-                state.record_id, state.provider, domain.dns_provider
-            ));
-        }
-        let api = self.api_for(&domain).await?;
+        let api = if let Some(identity) = Self::identity_domain(state) {
+            self.api_for(&identity).await?
+        } else {
+            let domain = self.domains.get(&base)?;
+            if !state.provider.is_empty() && state.provider != domain.dns_provider {
+                return Err(format!(
+                    "provider mismatch: refusing to delete record {} with provider {:?}: the domain now uses {:?}",
+                    state.record_id, state.provider, domain.dns_provider
+                ));
+            }
+            self.api_for(&domain).await?
+        };
         api.delete(&state.zone, &state.record_id).await?;
         api.refresh(&state.zone).await?;
         Ok(())
@@ -1024,6 +1044,8 @@ impl AppDns for DnsService {
             error: String::new(),
             updated_at: Some(chrono::Utc::now()),
             base_domain: base,
+            credentials_secret: domain.credentials_secret.clone(),
+            provider_config: domain.provider_config.clone(),
         };
 
         // Only after the new record exists and the new state is built, remove
@@ -1121,12 +1143,7 @@ impl DnsService {
                     Err(e) => return fail(e),
                 },
             };
-        if changed {
-            if let Err(e) = api.refresh(&zone).await {
-                return fail(e);
-            }
-        }
-        DnsState {
+        let mut state = DnsState {
             fqdn: fqdn.to_string(),
             target: ip,
             provider: domain.dns_provider.clone(),
@@ -1137,7 +1154,21 @@ impl DnsService {
             error: String::new(),
             updated_at: Some(chrono::Utc::now()),
             base_domain: base,
+            credentials_secret: domain.credentials_secret.clone(),
+            provider_config: domain.provider_config.clone(),
+        };
+        if changed {
+            if let Err(e) = api.refresh(&state.zone).await {
+                // The create/update already happened: keep the new record's
+                // identity/ownership so a retry does not adopt it as foreign
+                // and cleanup can still delete it (review finding 2).
+                state.status = "error".to_string();
+                state.error = e;
+                state.updated_at = Some(chrono::Utc::now());
+                return state;
+            }
         }
+        state
     }
 }
 
@@ -1384,6 +1415,7 @@ mod tests {
         next_id: Mutex<u32>,
         refreshed: Mutex<u32>,
         writes: Mutex<u32>,
+        fail_refresh: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1433,6 +1465,9 @@ mod tests {
         }
         async fn refresh(&self, _zone: &str) -> Result<(), String> {
             *self.refreshed.lock().unwrap() += 1;
+            if self.fail_refresh.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("zone refresh failed".into());
+            }
             Ok(())
         }
     }
@@ -1565,6 +1600,8 @@ mod tests {
             error: String::new(),
             updated_at: None,
             base_domain: "old.example.test".into(),
+            credentials_secret: "old-creds".into(),
+            provider_config: std::collections::HashMap::new(),
         };
         let service = DnsService::new(
             None,
@@ -1595,6 +1632,72 @@ mod tests {
         assert_eq!(failed.record_id, "42");
         assert!(failed.owned);
         assert_eq!(failed.target, "100.64.7.9");
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_keeps_created_record_owned_and_deletable() {
+        let service = DnsService::new(
+            None,
+            "naslos-apps",
+            Arc::new(crate::certs::Store::new("")),
+            None,
+        );
+        let api = FakeRecordApi::default();
+        api.fail_refresh
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut domain = test_domain("ovh");
+        domain.credentials_secret = "creds".into();
+        let failed = service
+            .reconcile_host_with_api(&api, &domain, "nas.example.test", "100.64.7.9", None)
+            .await;
+        assert_eq!(failed.status, "error");
+        assert!(failed.error.contains("zone refresh failed"));
+        assert!(
+            failed.owned,
+            "a created record stays owned on refresh failure"
+        );
+        assert!(!failed.record_id.is_empty(), "its id must be preserved");
+        assert_eq!(failed.zone, "example.test");
+        assert_eq!(failed.fqdn, "nas.example.test");
+        assert_eq!(failed.credentials_secret, "creds");
+        assert_eq!(api.records.lock().unwrap().len(), 1);
+
+        // Retry after the refresh failure keeps the same owned record instead
+        // of adopting it as a foreign record.
+        api.fail_refresh
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let recovered = service
+            .reconcile_host_with_api(
+                &api,
+                &domain,
+                "nas.example.test",
+                "100.64.7.9",
+                Some(&failed),
+            )
+            .await;
+        assert_eq!(recovered.status, "ok");
+        assert!(recovered.owned);
+        assert_eq!(recovered.record_id, failed.record_id);
+        assert_eq!(*api.writes.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn identity_domain_uses_the_persisted_provider_and_secret() {
+        let state = DnsState {
+            base_domain: "example.test".into(),
+            provider: "ovh".into(),
+            credentials_secret: "old-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let identity = DnsService::identity_domain(&state).unwrap();
+        assert_eq!(identity.dns_provider, "ovh");
+        assert_eq!(identity.credentials_secret, "old-creds");
+        assert_eq!(identity.provider_config["endpoint"], "ovh-eu");
+        assert!(DnsService::identity_domain(&DnsState::default()).is_none());
     }
 
     type Captured = Arc<Mutex<Vec<(String, String)>>>;

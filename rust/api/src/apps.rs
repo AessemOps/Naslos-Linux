@@ -215,6 +215,21 @@ pub struct DnsState {
         skip_serializing_if = "String::is_empty"
     )]
     pub base_domain: String,
+    /// The credentials Secret and provider config identity used to create the
+    /// record, so cleanup can still use the OLD provider client after the
+    /// domain record changes provider/credentials (FR-NB-09).
+    #[serde(
+        rename = "credentialsSecret",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub credentials_secret: String,
+    #[serde(
+        rename = "providerConfig",
+        default,
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
+    pub provider_config: std::collections::HashMap<String, String>,
 }
 
 /// A partial exposure update. Omitted fields keep their stored value instead

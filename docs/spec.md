@@ -4495,11 +4495,13 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   (`nas.<domain>` when a managed DNS domain exists), the primary
   `dashboardUrl` (managed hostname when present, else the raw NetBird IP),
   `rescueDashboardUrl` (`https://<netbird-ip>` when connected),
-  `managementDns` (the persisted record ownership/status/error document),
-  `managementRouteError` (last route reconcile failure, or null) and
-  `managementCertSanError` (last certSAN reconcile failure, or null); a GET
-  MUST be read-only (reconciliation belongs to the poll/domain/DELETE paths);
-  it MUST NEVER return the key. *(tests:
+  `managementDns` (the persisted record ownership/status/error document,
+  including the record's `credentialsSecret`/`providerConfig` identity so
+  cleanup can use the old provider), `managementRouteError`,
+  `managementCertSanError` and `managementAutheliaError` (last route, certSAN
+  or raw-IP Authelia sync reconcile failures, or null); a GET MUST be
+  read-only (reconciliation belongs to the poll/domain/DELETE paths); it MUST
+  NEVER return the key. *(tests:
   `status_mapping_covers_running_stopped_absent_and_wt0`,
   `put_applies_guardedly_and_replacement_drops_the_key`,
   `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`,
@@ -4510,8 +4512,13 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   name is not already covered by `machine.certSANs` or the node
   hostname/FQDN, and the prior certSAN list MUST be part of the revert
   snapshot. A node without a managed domain MUST get no new certSAN and only
-  rescue access by IP (D8). *(tests:
+  rescue access by IP (D8). Only a SAN the API itself added is owned and later
+  removed (a pre-existing SAN MUST survive disable/domain change), and the
+  machine config MUST be re-verified on a bounded cadence (every sixth poll)
+  to repair an out-of-band removal. *(tests:
   `cert_san_is_added_only_for_an_uncovered_managed_domain`,
+  `preexisting_cert_san_is_never_claimed_or_removed`,
+  `cert_san_is_reverified_and_repaired_after_out_of_band_removal`,
   `put_reverts_the_snapshot_and_purges_the_key_on_apply_failure`)*
 - **FR-NB-08** — While remote access is enabled, a bounded periodic status
   poll MUST raise `remote_access_lost` when `wt0` or `ext-netbird` goes down
@@ -4559,6 +4566,14 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `managementDns.error` and retried on the poll cadence. The fast path MUST
   re-query the provider on a bounded cadence (every sixth poll) so an
   out-of-band delete/edit/conflict is detected and corrected or reported.
+  A refresh failure after create/update MUST return an error state carrying
+  the NEW record id, ownership, zone, fqdn and target (never adopt it as
+  foreign). The persisted `DnsState` MUST snapshot `provider`, `zone`,
+  `recordId`, `credentialsSecret` and `providerConfig`; cleanup MUST use that
+  old identity even if the domain record changed, and a legacy state that
+  cannot be identified MUST be released instead of permanently blocking
+  DELETE. Config import MUST run the same cleanup-before-overwrite under the
+  reconcile lock (skipping/failing the domain change on cleanup failure).
   A failed error state MUST preserve the previous record's identity
   (`fqdn`/`provider`/`baseDomain`/`zone`/`recordId`/`owned`), never
   overwriting it with the desired record's identity. Changing a domain's
@@ -4581,6 +4596,12 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `provider_change_to_an_unsupported_provider_and_domain_move_cleanup`,
   `deleting_a_domain_aborts_on_dns_cleanup_failure_before_removal`,
   `error_state_preserves_the_previous_record_identity`,
+  `refresh_failure_keeps_created_record_owned_and_deletable`,
+  `identity_domain_uses_the_persisted_provider_and_secret`,
+  `config_import_provider_change_cleans_up_before_overwrite`,
+  `legacy_provider_mismatch_state_is_released_so_delete_is_not_blocked`,
+  `provider_change_decision_tracks_resolved_credentials_and_config`,
+  `same_provider_credential_rotation_deletes_the_old_record_before_writing`,
   `status_is_read_only_and_does_not_trigger_dns_reconcile`,
   `overlapping_reconciles_are_serialized_into_one_create`,
   `delete_serializes_with_inflight_reconcile_and_stale_live_cannot_recreate`)*
@@ -4630,7 +4651,10 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   as an exact-host Authelia session cookie and access-control rules (admin
   `two_factor` ahead of `one_factor`, no wildcard) in the runtime fragments,
   updated on connect/IP change and removed on disconnect/disable, so the
-  raw-IP dashboard can complete login. The Easy Home remote-access card MUST
+  raw-IP dashboard can complete login; the raw-host sync MUST be retried on
+  every reconcile until it succeeds and its failure MUST be surfaced as
+  `managementAutheliaError` (connect, IP change and disconnect). The Easy
+  Home remote-access card MUST
   be admin-gated (no request for non-admins), explain that no DNS name can be
   published without a managed domain, and offer the raw-IP dashboard URL and
   the raw-IP Talos API endpoint `<netbird-ip>:50000` as rescue access.
@@ -4638,6 +4662,7 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `raw_ip_rescue_route_uses_default_tls_and_netbird_allowlist`,
   `raw_ip_host_gets_an_exact_cookie_and_no_wildcard_rules`,
   `raw_netbird_ip_is_wired_into_authelia_and_removed_on_disconnect`,
+  `raw_sso_sync_failures_retry_and_are_surfaced_for_connect_ip_change_and_disconnect`,
   `ui/tests/easy-home.spec.ts` rescue and non-admin cases)*
 - **FR-NB-12** — The Talos machine-config patch for the VM and the installer
   template MUST pin `cluster.etcd.advertisedSubnets` and `listenSubnets` to
@@ -4654,6 +4679,9 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `{{NODE_SUBNET}}` intact. *(tests:
   `cert_san_uses_the_same_managed_domain_and_reconciles_domain_changes`,
   `cert_san_is_added_only_for_an_uncovered_managed_domain`,
+  `preexisting_cert_san_is_never_claimed_or_removed`,
+  `cert_san_is_reverified_and_repaired_after_out_of_band_removal`,
+  `watchdog_revert_serializes_against_reconcile_and_wins`,
   `scripts/audit.sh` `check_talos_patch`,
   `scripts/render-installer-template.sh --check`; `talosctl gen config`
   patch rendering during implementation)*
@@ -4767,7 +4795,7 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
 | `/api/network/changes` | POST | Start a guarded network change (`202`; `409` while pending or during an upgrade) |
 | `/api/network/changes/{id}` | GET | Change phase, target address, deadline and error |
 | `/api/network/changes/{id}/revert` | POST | Apply the saved previous config now (`202`) |
-| `/api/remote-access/netbird` | GET | Read-only NetBird status: enabled, management URL, `ext-netbird` service state, `wt0` NetBird IP, connected, last apply/poll, `setupKeyPending`, `managedDomain`, `managementHostname`, `dashboardUrl`, `rescueDashboardUrl`, `managementDns`, `managementRouteError`, `managementCertSanError`; never the key (FR-NB-06/09/11) |
+| `/api/remote-access/netbird` | GET | Read-only NetBird status: enabled, management URL, `ext-netbird` service state, `wt0` NetBird IP, connected, last apply/poll, `setupKeyPending`, `managedDomain`, `managementHostname`, `dashboardUrl`, `rescueDashboardUrl`, `managementDns`, `managementRouteError`, `managementCertSanError`, `managementAutheliaError`; never the key (FR-NB-06/09/11) |
 | `/api/remote-access/netbird` | PUT | Enrol NetBird with a one-off `{setupKey, managementUrl?, allowPrivateManagementUrl?}` (admin, audited, key never echoed); validates URL/SSRF and applies the guarded `ExtensionServiceConfig` (FR-NB-02…05) |
 | `/api/remote-access/netbird` | DELETE | Remove the `ExtensionServiceConfig` document, purge the setup-key Secret, clear settings, remove the owned `nas.<domain>` A record and dashboard routes; no server-side peer deletion claim (FR-NB-01/04/09/10) |
 | `/api/buddy/v1/status` `/backups` | GET | Receiver report to a peer: free space, stored bytes, quota, sources, last backup (§3.8) |

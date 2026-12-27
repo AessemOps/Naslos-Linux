@@ -55,8 +55,16 @@ pub struct Client {
 
 impl Client {
     pub fn new(namespace: &str) -> Self {
+        Self::with_binary(
+            std::env::var("KUBECTL_BIN").unwrap_or_else(|_| "kubectl".to_string()),
+            namespace,
+        )
+    }
+
+    /// Build a client with an explicit kubectl binary (used by fake clients).
+    pub fn with_binary(binary: impl Into<String>, namespace: &str) -> Self {
         Self {
-            binary: std::env::var("KUBECTL_BIN").unwrap_or_else(|_| "kubectl".to_string()),
+            binary: binary.into(),
             kubeconfig: crate::helm::resolve_api_kubeconfig(),
             namespace: namespace.to_string(),
         }

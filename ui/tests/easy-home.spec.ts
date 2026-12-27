@@ -114,7 +114,8 @@ function defaultData(): HomeData {
       rescueDashboardUrl: null,
       managementDns: null,
       managementRouteError: null,
-      managementCertSanError: null
+      managementCertSanError: null,
+      managementAutheliaError: null
     }
   };
 }
@@ -594,7 +595,8 @@ test('remote access without a managed domain explains the limitation and offers 
         rescueDashboardUrl: 'https://100.64.7.9',
         managementDns: null,
         managementRouteError: null,
-        managementCertSanError: null
+        managementCertSanError: null,
+        managementAutheliaError: null
       }
     }
   });

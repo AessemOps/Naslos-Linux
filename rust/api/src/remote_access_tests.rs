@@ -194,6 +194,16 @@ impl Node for FakeNode {
         Ok(())
     }
     async fn replace(&self, config: &str, mode: &str) -> Result<(), String> {
+        let blocks = self
+            .block_mode
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|m| m == "replace");
+        if blocks {
+            self.block_started.notify_one();
+            self.block_release.notified().await;
+        }
         if self.fail_replace.load(Ordering::SeqCst) {
             return Err("simulated replace failure".into());
         }
@@ -2235,6 +2245,7 @@ struct FakeManagementDnsInner {
     deletes: u32,
     reconciles: u32,
     requested: Vec<String>,
+    events: Vec<String>,
 }
 
 #[derive(Default)]
@@ -2299,6 +2310,9 @@ impl FakeManagementDns {
     }
     fn requested_fqdns(&self) -> Vec<String> {
         self.inner.lock().unwrap().requested.clone()
+    }
+    fn events(&self) -> Vec<String> {
+        self.inner.lock().unwrap().events.clone()
     }
     fn external_delete(&self, fqdn: &str) {
         self.inner
@@ -2385,6 +2399,8 @@ impl FakeManagementDns {
             error: String::new(),
             updated_at: Some(Utc::now()),
             base_domain: base_domain.to_string(),
+            credentials_secret: String::new(),
+            provider_config: Default::default(),
         };
         let conflicting = inner
             .records
@@ -2436,6 +2452,7 @@ impl FakeManagementDns {
                     record_type: "A".into(),
                 });
                 inner.creates += 1;
+                inner.events.push(format!("create:{fqdn}"));
                 make(id, true)
             }
         };
@@ -2487,6 +2504,20 @@ impl crate::dnsrecords::ManagementDns for FakeManagementDns {
         if !state.owned || state.record_id.is_empty() {
             return Ok(());
         }
+        let provider = {
+            let provider = self.provider.lock().unwrap().clone();
+            if provider.is_empty() {
+                "ovh".to_string()
+            } else {
+                provider
+            }
+        };
+        if !state.provider.is_empty() && state.provider != provider {
+            return Err(format!(
+                "provider mismatch: refusing to delete record {} with provider {:?}: the domain now uses {:?}",
+                state.record_id, state.provider, provider
+            ));
+        }
         let mut inner = self.inner.lock().unwrap();
         let before = inner.records.len();
         inner
@@ -2494,6 +2525,7 @@ impl crate::dnsrecords::ManagementDns for FakeManagementDns {
             .retain(|record| !(record.id == state.record_id && record.owned));
         if inner.records.len() != before {
             inner.deletes += 1;
+            inner.events.push(format!("delete:{}", state.record_id));
         }
         Ok(())
     }
@@ -2502,17 +2534,29 @@ impl crate::dnsrecords::ManagementDns for FakeManagementDns {
 #[derive(Default)]
 struct FakeSso {
     calls: StdMutex<Vec<(Vec<String>, Vec<String>)>>,
+    attempts: AtomicUsize,
+    fail_sync: AtomicBool,
 }
 
 impl FakeSso {
     fn last(&self) -> Option<(Vec<String>, Vec<String>)> {
         self.calls.lock().unwrap().last().cloned()
     }
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+    fn set_fail(&self, fail: bool) {
+        self.fail_sync.store(fail, Ordering::SeqCst);
+    }
 }
 
 #[async_trait::async_trait]
 impl crate::authelia::Syncer for FakeSso {
     async fn sync(&self, domains: &[String], raw_hosts: &[String]) -> Result<(), String> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_sync.load(Ordering::SeqCst) {
+            return Err("simulated Authelia sync failure".into());
+        }
         self.calls
             .lock()
             .unwrap()
@@ -2529,6 +2573,18 @@ fn state_with_sso(node: Arc<FakeNode>, keys: Arc<FakeKeys>, sso: Arc<FakeSso>) -
     state.node_settings = Arc::new(SettingsStore::new(""));
     state.remote_access = Manager::new(node, keys, "");
     state.sso = Some(sso as Arc<dyn crate::authelia::Syncer>);
+    Arc::new(state)
+}
+
+fn state_with_kube(
+    node: Arc<FakeNode>,
+    keys: Arc<FakeKeys>,
+    kube: Arc<crate::kube::Client>,
+) -> Arc<AppState> {
+    let mut state = AppState::for_test("test-secret");
+    state.node_settings = Arc::new(SettingsStore::new(""));
+    state.remote_access = Manager::new(node, keys, "");
+    state.kube = Some(kube);
     Arc::new(state)
 }
 
@@ -2987,7 +3043,6 @@ async fn provider_change_deletes_the_old_owned_record_before_overwriting() {
     // Retry succeeds: old ovh record is deleted, cloudflare domain stored and
     // the connected poll creates the new record through the new provider.
     fake.fail_delete.store(false, Ordering::SeqCst);
-    fake.set_provider("cloudflare");
     assert_eq!(put_domain(&state, switch).await, axum::http::StatusCode::OK);
     assert_eq!(
         state.domains.get("example.test").unwrap().dns_provider,
@@ -3034,8 +3089,8 @@ async fn provider_change_to_an_unsupported_provider_and_domain_move_cleanup() {
         Some("100.64.7.9")
     );
 
-    // Cloudflare -> an unsupported provider deletes the old owned record
-    // before the update is rejected, rather than orphaning it.
+    // Cloudflare -> an unsupported provider is REJECTED before any DNS or
+    // Secret mutation: the live record and state stay intact.
     let unsupported = json!({
         "baseDomain": "example.test",
         "dnsProvider": "not-a-provider",
@@ -3045,9 +3100,12 @@ async fn provider_change_to_an_unsupported_provider_and_domain_move_cleanup() {
         put_domain(&state, unsupported).await,
         axum::http::StatusCode::BAD_REQUEST
     );
-    assert!(state.remote_access.dns_state().is_none());
-    assert!(fake.target_for("nas.example.test").is_none());
-    assert_eq!(fake.counts().2, 1, "old record deleted with old provider");
+    assert!(state.remote_access.dns_state().is_some());
+    assert_eq!(
+        fake.target_for("nas.example.test").as_deref(),
+        Some("100.64.7.9")
+    );
+    assert_eq!(fake.counts().2, 0, "rejected update must not delete DNS");
 
     // Domain move: reconnect creates a record, then selection moves to a new
     // managed domain; the old owned record is deleted with its own identity.
@@ -3289,4 +3347,437 @@ async fn cert_san_uses_the_same_managed_domain_and_reconciles_domain_changes() {
     crate::remote_access::reconcile_now(&state).await;
     let cfg = MachineConfig::parse(&node.state.lock().unwrap().config).unwrap();
     assert!(!cfg.cert_sans.iter().any(|san| san.starts_with("nas.")));
+}
+
+#[tokio::test]
+async fn same_provider_credential_rotation_deletes_the_old_record_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("kubectl");
+    std::fs::write(&script, "#!/bin/sh\ncat >/dev/null 2>&1 || true\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let kube = Arc::new(crate::kube::Client::with_binary(
+        script.to_string_lossy().to_string(),
+        "naslos-apps",
+    ));
+    let state = state_with_kube(node.clone(), keys, kube);
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "ovh".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            sso: true,
+            primary: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    assert!(state.remote_access.dns_state().is_some());
+
+    let rotation = json!({
+        "baseDomain": "example.test",
+        "dnsProvider": "ovh",
+        "fields": {
+            "applicationKey": "rotated-key",
+            "applicationSecret": "rotated-secret",
+            "consumerKey": "rotated-consumer"
+        },
+        "environment": "staging"
+    });
+    assert_eq!(
+        put_domain(&state, rotation).await,
+        axum::http::StatusCode::OK
+    );
+    let events = fake.events();
+    let delete_at = events
+        .iter()
+        .position(|event| event.starts_with("delete:"))
+        .expect("old record deleted on rotation");
+    let last_create_at = events
+        .iter()
+        .rposition(|event| event.starts_with("create:"))
+        .expect("new record created after rotation");
+    assert!(
+        delete_at < last_create_at,
+        "rotation must delete the old record before writing/recreating: {events:?}"
+    );
+    assert!(
+        state
+            .domains
+            .get("example.test")
+            .unwrap()
+            .credentials_secret
+            == "naslos-domain-example-test-creds"
+    );
+    assert!(state.remote_access.dns_state().is_some());
+}
+
+#[tokio::test]
+async fn config_import_provider_change_cleans_up_before_overwrite() {
+    let doc_for = |provider: &str| {
+        json!({
+            "kind": "naslos-config-export",
+            "schemaVersion": 1,
+            "generatedAt": "2026-11-22T00:00:00Z",
+            "naslosVersion": "0.6.0",
+            "baseDomain": "",
+            "shares": [],
+            "storageSchedules": [],
+            "buddySchedules": [],
+            "domains": [{
+                "baseDomain": "example.test",
+                "dnsProvider": provider,
+                "providerConfig": { "proxied": "false" },
+                "acmeEmail": "ops@example.test",
+                "environment": "staging",
+                "primary": false,
+                "sso": true,
+                "appRecordsDdnsEntry": null
+            }],
+            "ddnsEntries": [],
+            "apps": [],
+            "datasetRegistry": []
+        })
+    };
+    // Success: old ovh record removed before the cloudflare domain overwrite.
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "ovh".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            sso: true,
+            primary: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    assert!(state.remote_access.dns_state().is_some());
+    node.set_live(Vec::new(), Vec::new());
+    let query = crate::server::config_import::ImportQuery {
+        apply: Some("true".into()),
+        confirm: "apply".into(),
+    };
+    let response = crate::server::config_import::import_bytes(
+        &state,
+        &query,
+        doc_for("cloudflare").to_string().as_bytes(),
+    )
+    .await;
+    assert!(response.status().is_success());
+    assert_eq!(
+        state.domains.get("example.test").unwrap().dns_provider,
+        "cloudflare"
+    );
+    assert_eq!(fake.counts().2, 1, "old ovh record deleted");
+    assert!(fake.target_for("nas.example.test").is_none());
+
+    // Failure: cleanup failure keeps the old domain and retryable state.
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "ovh".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            sso: true,
+            primary: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    node.set_live(Vec::new(), Vec::new());
+    fake.fail_delete.store(true, Ordering::SeqCst);
+    let _ = crate::server::config_import::import_bytes(
+        &state,
+        &query,
+        doc_for("cloudflare").to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        state.domains.get("example.test").unwrap().dns_provider,
+        "ovh",
+        "failed cleanup must not overwrite the imported domain"
+    );
+    assert!(state.remote_access.dns_state().is_some());
+    assert_eq!(state.remote_access.dns_state().unwrap().status, "error");
+}
+
+#[tokio::test]
+async fn legacy_provider_mismatch_state_is_released_so_delete_is_not_blocked() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "cloudflare".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            sso: true,
+            primary: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let fake = Arc::new(FakeManagementDns::default());
+    fake.set_provider("cloudflare");
+    set_fake_dns(&state, fake.clone());
+    state.remote_access.set_dns_state(Some(DnsState {
+        fqdn: "nas.example.test".into(),
+        target: "100.64.7.9".into(),
+        provider: "ovh".into(),
+        zone: "example.test".into(),
+        record_id: "42".into(),
+        owned: true,
+        status: "ok".into(),
+        error: String::new(),
+        updated_at: Some(Utc::now()),
+        base_domain: "example.test".into(),
+        credentials_secret: String::new(),
+        provider_config: Default::default(),
+    }));
+    crate::remote_access::remove_managed_dns_records(&state)
+        .await
+        .expect("legacy mismatch must not permanently block DELETE");
+    assert!(state.remote_access.dns_state().is_none());
+}
+
+#[tokio::test]
+async fn raw_sso_sync_failures_retry_and_are_surfaced_for_connect_ip_change_and_disconnect() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let sso = Arc::new(FakeSso::default());
+    let state = state_with_sso(node.clone(), keys, sso.clone());
+    add_dns_domain(&state, "example.test");
+    sso.set_fail(true);
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(&state).await;
+    let view = super::status(&state).await.unwrap();
+    assert!(view
+        .management_authelia_error
+        .as_deref()
+        .is_some_and(|e| e.contains("simulated Authelia sync failure")));
+    assert!(sso.last().is_none());
+    let attempts = sso.attempts();
+    sso.set_fail(false);
+    tick(&state).await;
+    let view = super::status(&state).await.unwrap();
+    assert_eq!(view.management_authelia_error, None);
+    assert_eq!(sso.last().unwrap().1, vec!["100.64.7.9".to_string()]);
+    assert!(sso.attempts() > attempts, "failure must be retried");
+
+    // IP change failure + retry.
+    sso.set_fail(true);
+    node.set_live(
+        runnable_services(),
+        vec![json!({
+            "metadata": { "id": "wt0" },
+            "spec": { "linkName": "wt0", "address": "100.64.9.10/16" }
+        })],
+    );
+    tick(&state).await;
+    assert!(super::status(&state)
+        .await
+        .unwrap()
+        .management_authelia_error
+        .is_some());
+    sso.set_fail(false);
+    tick(&state).await;
+    assert_eq!(sso.last().unwrap().1, vec!["100.64.9.10".to_string()]);
+    assert_eq!(
+        super::status(&state)
+            .await
+            .unwrap()
+            .management_authelia_error,
+        None
+    );
+
+    // Disconnect removal failure + retry.
+    sso.set_fail(true);
+    node.set_live(Vec::new(), Vec::new());
+    tick(&state).await;
+    assert!(super::status(&state)
+        .await
+        .unwrap()
+        .management_authelia_error
+        .is_some());
+    sso.set_fail(false);
+    tick(&state).await;
+    assert!(sso.last().unwrap().1.is_empty());
+    assert_eq!(
+        super::status(&state)
+            .await
+            .unwrap()
+            .management_authelia_error,
+        None
+    );
+}
+
+#[tokio::test]
+async fn preexisting_cert_san_is_never_claimed_or_removed() {
+    let covered = MACHINE_CONFIG.replace(
+        "    - 10.0.0.9\n",
+        "    - 10.0.0.9\n    - nas.example.test\n",
+    );
+    let node = FakeNode::new(&covered);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(&state).await;
+    assert!(
+        state.remote_access.managed_cert_san().is_none(),
+        "a pre-existing SAN must not be claimed as owned"
+    );
+
+    // Move to another managed domain: the new SAN is added, the pre-existing
+    // one is left untouched.
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "second.example.test".into(),
+            dns_provider: "ovh".into(),
+            sso: true,
+            primary: false,
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .domains
+        .update("example.test", |d| {
+            d.primary = false;
+            d.sso = false;
+            d.updated_at = Some(chrono::Utc::now());
+        })
+        .unwrap();
+    crate::remote_access::reconcile_now(&state).await;
+    let cfg = MachineConfig::parse(&node.state.lock().unwrap().config).unwrap();
+    assert!(cfg
+        .cert_sans
+        .iter()
+        .any(|san| san.eq_ignore_ascii_case("nas.example.test")));
+    assert!(cfg
+        .cert_sans
+        .iter()
+        .any(|san| san.eq_ignore_ascii_case("nas.second.example.test")));
+
+    // Disabling removes only the SAN we added; the pre-existing SAN survives.
+    crate::remote_access::delete(&state).await.unwrap();
+    let cfg = MachineConfig::parse(&node.state.lock().unwrap().config).unwrap();
+    assert!(cfg
+        .cert_sans
+        .iter()
+        .any(|san| san.eq_ignore_ascii_case("nas.example.test")));
+    assert!(!cfg
+        .cert_sans
+        .iter()
+        .any(|san| san.eq_ignore_ascii_case("nas.second.example.test")));
+}
+
+#[tokio::test]
+async fn cert_san_is_reverified_and_repaired_after_out_of_band_removal() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    connect_and_tick(&state, &node).await;
+    assert!(state.remote_access.managed_cert_san().is_some());
+    let cfg = MachineConfig::parse(&node.state.lock().unwrap().config).unwrap();
+    assert!(cfg
+        .cert_sans
+        .iter()
+        .any(|san| san.eq_ignore_ascii_case("nas.example.test")));
+    let patches_before = node.patches().len();
+
+    // Out-of-band removal of the SAN from the machine config.
+    node.set_config(MACHINE_CONFIG);
+    for _ in 0..super::CERT_SAN_VERIFY_INTERVAL_POLLS {
+        tick(&state).await;
+    }
+    let cfg = MachineConfig::parse(&node.state.lock().unwrap().config).unwrap();
+    assert!(
+        cfg.cert_sans
+            .iter()
+            .any(|san| san.eq_ignore_ascii_case("nas.example.test")),
+        "bounded re-verify must repair the removed SAN"
+    );
+    assert!(node.patches().len() > patches_before);
+}
+
+#[tokio::test]
+async fn watchdog_revert_serializes_against_reconcile_and_wins() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    state
+        .node_settings
+        .update_remote_access(RemoteAccessSettings {
+            enabled: true,
+            management_url: DEFAULT_MANAGEMENT_URL.to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    node.set_live(runnable_services(), wt0_addresses());
+    let mut record = stored_record("revert-race", Phase::Reverting, DEFAULT_MANAGEMENT_URL);
+    record.previous_settings = RemoteAccessSettings::default();
+    record.previous_config = MACHINE_CONFIG.to_string();
+    state.remote_access.set_pending(Some(record));
+    node.block_mode("replace");
+
+    let advance_state = state.clone();
+    let advancing = tokio::spawn(async move { advance_pending(&advance_state).await });
+    node.wait_patch_started().await;
+    let reconcile_state = state.clone();
+    let reconciling = tokio::spawn(async move {
+        reconcile_remote_services(&reconcile_state, true, Some("100.64.7.9")).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert_eq!(
+        fake.counts().0,
+        0,
+        "reconcile must wait for the revert rather than publish with enabled=true"
+    );
+    node.release_patch();
+    advancing.await.unwrap();
+    reconciling.await.unwrap();
+    assert!(!state.node_settings.remote_access().enabled);
+    assert!(
+        state.remote_access.dns_state().is_none(),
+        "reconcile after the revert must see enabled=false"
+    );
+    assert_eq!(fake.counts().0, 0);
 }

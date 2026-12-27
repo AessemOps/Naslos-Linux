@@ -56,6 +56,8 @@ const CLEANUP_ERROR_MAX_CHARS: usize = 300;
 /// Re-query the DNS provider for out-of-band edits/deletes on a bounded
 /// cadence (FR-NB-09; 6 polls at the default 10 s is one minute).
 const DNS_VERIFY_INTERVAL_POLLS: u64 = 6;
+/// Re-read `machine.certSANs` on the same bounded cadence (review finding 7).
+const CERT_SAN_VERIFY_INTERVAL_POLLS: u64 = 6;
 
 /// A guarded remote-access API error, mapped to an HTTP status by the handler.
 #[derive(Debug, Clone)]
@@ -367,9 +369,15 @@ struct Runtime {
     managed_cert_san: Option<String>,
     /// Last certSAN reconcile error, surfaced in status.
     cert_san_error: Option<String>,
-    /// Exact raw NetBird IP currently wired into Authelia's session cookies and
-    /// access-control rules for the D8 rescue dashboard.
-    raw_sso_host: Option<String>,
+    /// Last desired/verified certSAN value and whether verification succeeded.
+    cert_san_seen: Option<String>,
+    cert_san_verified: bool,
+    cert_san_verify_count: u64,
+    /// Desired exact raw NetBird IP for Authelia fragments, plus the last
+    /// successfully applied host and the last sync error (review finding 5).
+    raw_sso_desired: Option<String>,
+    raw_sso_applied: Option<String>,
+    raw_sso_error: Option<String>,
     /// Poll counter for bounded out-of-band DNS verification.
     dns_verify_count: u64,
     /// Signature of the dashboard routes last applied successfully.
@@ -418,7 +426,12 @@ impl Manager {
                 dns: None,
                 managed_cert_san: None,
                 cert_san_error: None,
-                raw_sso_host: None,
+                cert_san_seen: None,
+                cert_san_verified: false,
+                cert_san_verify_count: 0,
+                raw_sso_desired: None,
+                raw_sso_applied: None,
+                raw_sso_error: None,
                 dns_verify_count: 0,
                 route_key: None,
                 route_error: None,
@@ -605,19 +618,68 @@ impl Manager {
         self.runtime.lock().unwrap().cert_san_error = error.map(|e| truncate_error(&e));
     }
 
-    /// The exact raw NetBird IP currently wired into Authelia's fragments.
+    /// The exact raw NetBird IP that Authelia fragments should include (the
+    /// desired target, even while a sync retry is pending).
     pub fn raw_sso_host(&self) -> Option<String> {
-        self.runtime.lock().unwrap().raw_sso_host.clone()
+        self.runtime.lock().unwrap().raw_sso_desired.clone()
     }
 
-    /// Update the raw IP host; returns true when the synced value changed.
-    fn set_raw_sso_host(&self, host: Option<String>) -> bool {
+    fn set_raw_sso_desired(&self, host: Option<String>) {
+        self.runtime.lock().unwrap().raw_sso_desired = host;
+    }
+
+    /// Whether the desired raw host has not been applied successfully yet
+    /// (changed host or a previous failure).
+    fn raw_sso_sync_pending(&self) -> bool {
+        let runtime = self.runtime.lock().unwrap();
+        runtime.raw_sso_error.is_some() || runtime.raw_sso_desired != runtime.raw_sso_applied
+    }
+
+    fn commit_raw_sso_applied(&self) {
         let mut runtime = self.runtime.lock().unwrap();
-        if runtime.raw_sso_host == host {
+        runtime.raw_sso_applied = runtime.raw_sso_desired.clone();
+        runtime.raw_sso_error = None;
+    }
+
+    fn set_raw_sso_error(&self, error: Option<String>) {
+        self.runtime.lock().unwrap().raw_sso_error = error.map(|e| truncate_error(&e));
+    }
+
+    fn raw_sso_error(&self) -> Option<String> {
+        self.runtime.lock().unwrap().raw_sso_error.clone()
+    }
+
+    /// Whether the last certSAN reconcile is settled for this desired value.
+    fn cert_san_consistent(&self, desired: Option<&str>) -> bool {
+        let runtime = self.runtime.lock().unwrap();
+        if !runtime.cert_san_verified || runtime.cert_san_seen.as_deref() != desired {
             return false;
         }
-        runtime.raw_sso_host = host;
-        true
+        match desired {
+            Some(wanted) => runtime
+                .managed_cert_san
+                .as_deref()
+                .is_none_or(|managed| managed.eq_ignore_ascii_case(wanted)),
+            None => runtime.managed_cert_san.is_none(),
+        }
+    }
+
+    fn cert_san_verify_due(&self) -> bool {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.cert_san_verify_count = runtime.cert_san_verify_count.wrapping_add(1);
+        runtime
+            .cert_san_verify_count
+            .is_multiple_of(CERT_SAN_VERIFY_INTERVAL_POLLS)
+    }
+
+    fn mark_cert_san_reconciled(&self, desired: Option<String>, managed: Option<String>) {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.cert_san_verified = true;
+        runtime.cert_san_seen = desired;
+        if runtime.managed_cert_san != managed {
+            runtime.managed_cert_san = managed;
+            self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+        }
     }
 
     /// Whether this poll should re-query the provider for out-of-band changes.
@@ -925,6 +987,8 @@ pub struct StatusView {
     pub management_route_error: Option<String>,
     /// Last error reconciling the Talos API certSAN list, if any.
     pub management_cert_san_error: Option<String>,
+    /// Last error syncing the raw-IP exact host into Authelia, if any.
+    pub management_authelia_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1548,6 +1612,16 @@ async fn remove_managed_dns_records_locked(state: &AppState) -> Result<(), Strin
             manager.set_dns_state(None);
             Ok(())
         }
+        Err(error) if error.starts_with("provider mismatch:") => {
+            // Legacy state from before identity snapshots: the old provider
+            // client can no longer be reconstructed, so release the state
+            // rather than permanently blocking domain DELETE / update.
+            tracing::warn!(
+                "clearing legacy management DNS state after a provider mismatch: {error}"
+            );
+            manager.set_dns_state(None);
+            Ok(())
+        }
         Err(error) => {
             let mut failed = previous;
             failed.status = "error".to_string();
@@ -1848,7 +1922,8 @@ async fn reconcile_managed_cert_san(state: &AppState) -> Result<(), String> {
 }
 
 /// Lock-held (config lock) certSAN reconcile with a revert snapshot on patch
-/// failure.
+/// failure. Only a SAN this API actually added is claimed/removed; a
+/// pre-existing SAN is observed but never taken over (review finding 6).
 async fn reconcile_managed_cert_san_locked(state: &AppState) -> Result<(), String> {
     let manager = &state.remote_access;
     if !manager.node.configured() {
@@ -1861,7 +1936,8 @@ async fn reconcile_managed_cert_san_locked(state: &AppState) -> Result<(), Strin
         None
     };
     let current_managed = manager.managed_cert_san();
-    if desired == current_managed {
+    let consistent = manager.cert_san_consistent(desired.as_deref());
+    if consistent && manager.cert_san_error().is_none() && !manager.cert_san_verify_due() {
         return Ok(());
     }
     let raw = manager
@@ -1884,7 +1960,10 @@ async fn reconcile_managed_cert_san_locked(state: &AppState) -> Result<(), Strin
             }
         }
     }
-    let mut new_managed = desired.clone();
+    let mut new_managed = match (&current_managed, &desired) {
+        (Some(old), Some(wanted)) if old.eq_ignore_ascii_case(wanted) => Some(old.clone()),
+        _ => None,
+    };
     if let Some(wanted) = desired.as_deref() {
         let covered = sans.iter().any(|san| san.eq_ignore_ascii_case(wanted))
             || cfg
@@ -1906,8 +1985,6 @@ async fn reconcile_managed_cert_san_locked(state: &AppState) -> Result<(), Strin
         let patch = serde_json::to_string(&json!({ "machine": { "certSANs": sans } }))
             .map_err(|e| format!("encoding the certSAN patch: {e}"))?;
         if let Err(e) = manager.node.patch(&patch, MODE_LIVE).await {
-            // Attempt to restore the previous certSAN list; a failed patch is
-            // normally atomic, but this is the guard/revert snapshot.
             if let Ok(revert) =
                 serde_json::to_string(&json!({ "machine": { "certSANs": previous_sans } }))
             {
@@ -1916,8 +1993,24 @@ async fn reconcile_managed_cert_san_locked(state: &AppState) -> Result<(), Strin
             return Err(format!("patching the machine certSANs: {e}"));
         }
     }
-    manager.set_managed_cert_san(new_managed);
+    manager.mark_cert_san_reconciled(desired, new_managed);
     Ok(())
+}
+
+/// Sync the raw-IP exact host into Authelia, retrying on every reconcile until
+/// a sync succeeds and surfacing failures in status (review finding 5).
+async fn sync_raw_sso_host(state: &AppState) {
+    let manager = &state.remote_access;
+    if !manager.raw_sso_sync_pending() {
+        return;
+    }
+    match crate::server::domains::sync_sso_state(state).await {
+        Ok(()) => manager.commit_raw_sso_applied(),
+        Err(e) => {
+            tracing::warn!("syncing the raw-IP Authelia host failed: {e}");
+            manager.set_raw_sso_error(Some(e));
+        }
+    }
 }
 
 /// Reconcile DNS, dashboard routes, Authelia raw-IP host and certSAN.
@@ -1941,11 +2034,8 @@ async fn reconcile_remote_services_inner(
     } else {
         None
     };
-    if state.remote_access.set_raw_sso_host(raw_host) {
-        if let Err(e) = crate::server::domains::sync_sso_state(state).await {
-            tracing::warn!("syncing the raw-IP Authelia host failed: {e}");
-        }
-    }
+    state.remote_access.set_raw_sso_desired(raw_host);
+    sync_raw_sso_host(state.as_ref()).await;
     if let Err(e) = reconcile_managed_cert_san(state.as_ref()).await {
         tracing::warn!("remote access certSAN reconcile failed: {e}");
         state.remote_access.set_cert_san_error(Some(e));
@@ -1977,11 +2067,8 @@ async fn cleanup_remote_services_after_disable(state: &Arc<AppState>) {
         tracing::warn!("removing NetBird dashboard routes failed: {e}");
         manager.record_route_error(e);
     }
-    if manager.set_raw_sso_host(None) {
-        if let Err(e) = crate::server::domains::sync_sso_state(state.as_ref()).await {
-            tracing::warn!("removing the raw-IP Authelia host failed: {e}");
-        }
-    }
+    manager.set_raw_sso_desired(None);
+    sync_raw_sso_host(state.as_ref()).await;
     if let Err(e) = reconcile_managed_cert_san_locked(state.as_ref()).await {
         tracing::warn!("removing the managed certSAN failed: {e}");
         manager.set_cert_san_error(Some(e));
@@ -2168,6 +2255,7 @@ pub async fn status(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         management_dns: manager.dns_state(),
         management_route_error: manager.route_error(),
         management_cert_san_error: manager.cert_san_error(),
+        management_authelia_error: manager.raw_sso_error(),
     })
 }
 
@@ -2628,7 +2716,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
     };
     match snapshot.phase {
         Phase::Applying => {
-            let _guard = manager.config_lock.lock().await;
+            let _guards = manager.lock_operation().await;
             let Some(current) = manager.pending_record() else {
                 return;
             };
@@ -2646,7 +2734,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
                 .and_then(|values| netbird_ip(&values))
                 .is_some();
             if on_wire {
-                let _guard = manager.config_lock.lock().await;
+                let _guards = manager.lock_operation().await;
                 let Some(current) = manager.pending_record() else {
                     return;
                 };
@@ -2674,7 +2762,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
                     }
                 }
             } else if Utc::now() >= snapshot.deadline {
-                let _guard = manager.config_lock.lock().await;
+                let _guards = manager.lock_operation().await;
                 let Some(current) = manager.pending_record() else {
                     return;
                 };
@@ -2685,7 +2773,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
             }
         }
         Phase::Finalizing => {
-            let _guard = manager.config_lock.lock().await;
+            let _guards = manager.lock_operation().await;
             let Some(current) = manager.pending_record() else {
                 return;
             };
@@ -2705,7 +2793,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
             let connected_after_min = now >= ready_at && observed_connected == Some(true);
             let expired = now >= snapshot.deadline;
             if connected_after_min || expired {
-                let _guard = manager.config_lock.lock().await;
+                let _guards = manager.lock_operation().await;
                 let Some(current) = manager.pending_record() else {
                     return;
                 };
@@ -2717,7 +2805,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
             }
         }
         Phase::Reverting => {
-            let _guard = manager.config_lock.lock().await;
+            let _guards = manager.lock_operation().await;
             let Some(current) = manager.pending_record() else {
                 return;
             };

@@ -31,6 +31,7 @@ export interface RemoteAccessStatus {
   managementDns: ManagementDnsState | null;
   managementRouteError: string | null;
   managementCertSanError: string | null;
+  managementAutheliaError: string | null;
 }
 
 /** Body of `PUT /api/remote-access/netbird`; the key is write-only and never returned. */

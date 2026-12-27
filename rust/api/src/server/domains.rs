@@ -618,11 +618,25 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
     let submitted_fields = fields.unwrap_or_default();
     let enforce_credentials =
         !supplied_credentials_only && (existing.is_none() || provider_changed);
-    let cleanup_managed_dns = existing.as_ref().is_some_and(|prev| {
-        prev.dns_provider != domain.dns_provider
-            || prev.credentials_secret != domain.credentials_secret
-            || (supplied_credentials_only && prev.provider_config != domain.provider_config)
-    });
+    // Resolve and validate EVERYTHING before taking the reconcile lock or
+    // deleting any live managed DNS record: a rejected update must be
+    // non-destructive (review findings 3/4).
+    let resolved = match resolve_domain_fields(
+        state,
+        &mut domain,
+        &submitted_fields,
+        existing.as_ref(),
+        enforce_credentials,
+        provider_changed,
+        supplied_credentials_only,
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => return bad_request(&e),
+    };
+    if let Err(e) = domain.validate() {
+        return bad_request(&e);
+    }
+    let cleanup_managed_dns = existing.is_some() && resolved.changes_secret_or_config;
     // Hold the reconcile lock across cleanup, credential Secret writes,
     // cert-manager apply and the store upsert so poll/status cannot race a
     // provider/credential switch with the old or new credentials.
@@ -642,20 +656,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
             );
         }
     }
-    if let Err(e) = apply_domain_fields(
-        state,
-        &mut domain,
-        &submitted_fields,
-        existing.as_ref(),
-        enforce_credentials,
-        provider_changed,
-        supplied_credentials_only,
-    )
-    .await
-    {
-        return bad_request(&e);
-    }
-    if let Err(e) = domain.validate() {
+    if let Err(e) = write_resolved_domain_fields(state, &mut domain, &resolved).await {
         return bad_request(&e);
     }
     let now = chrono::Utc::now();
@@ -723,12 +724,19 @@ fn provider_change_requires_fields(provider: &crate::providers::Provider) -> boo
     provider.fields_for("cert").iter().any(|field| field.secret)
 }
 
-/// Split a submitted field map into the non-secret providerConfig and a
-/// credential Secret. The resolver runs on every write for cert-manager
-/// providers; `create_or_changed` enforces the provider's required secret
-/// fields when there is no stored credential model to fall back on.
-#[allow(clippy::too_many_arguments)]
-async fn apply_domain_fields(
+/// Resolved provider fields/config before any Secret write or DNS cleanup.
+struct ResolvedDomainFields {
+    secret_name: String,
+    secret_values: HashMap<String, String>,
+    removed_secret_keys: Vec<String>,
+    changes_secret_or_config: bool,
+}
+
+/// Resolve and validate the provider, providerConfig, solver and credential
+/// Secret name WITHOUT writing the Secret, certs, DNS or the domain store.
+/// Callers must run this and `domain.validate()` before taking the reconcile
+/// lock or deleting any existing managed DNS record (review findings 3/4).
+fn resolve_domain_fields(
     state: &Arc<AppState>,
     domain: &mut Domain,
     fields: &HashMap<String, String>,
@@ -736,7 +744,12 @@ async fn apply_domain_fields(
     create_or_changed: bool,
     provider_changed: bool,
     supplied_credentials_only: bool,
-) -> Result<(), String> {
+) -> Result<ResolvedDomainFields, String> {
+    let previous_config = existing.map(|d| d.provider_config.clone());
+    let previous_credentials = existing
+        .map(|d| d.credentials_secret.clone())
+        .unwrap_or_default();
+    let previous_provider = existing.map(|d| d.dns_provider.clone()).unwrap_or_default();
     let p = state
         .providers
         .get(&domain.dns_provider)
@@ -752,7 +765,18 @@ async fn apply_domain_fields(
             // The raw solver replaces any provider-rendered credential config.
             domain.provider_config.clear();
         }
-        return Ok(());
+        let config_changed = previous_config
+            .as_ref()
+            .is_some_and(|prev| *prev != domain.provider_config);
+        return Ok(ResolvedDomainFields {
+            secret_name: String::new(),
+            secret_values: HashMap::new(),
+            removed_secret_keys: Vec::new(),
+            changes_secret_or_config: provider_changed
+                || previous_provider != domain.dns_provider
+                || previous_credentials != domain.credentials_secret
+                || config_changed,
+        });
     }
     // An operator-supplied Secret name must stay inside the Naslos convention
     // (SEC-2026-D12). Validate it before resolving fields or writing a Secret,
@@ -769,8 +793,13 @@ async fn apply_domain_fields(
     } else if provider_changed {
         None
     } else {
-        existing.map(|d| d.provider_config.clone())
+        previous_config.clone()
     };
+    let secret_fields_submitted = fields.keys().any(|key| {
+        p.fields_for("cert")
+            .iter()
+            .any(|field| field.secret && &field.key == key)
+    });
     let resolved = p.resolve_fields(
         "cert",
         fields,
@@ -779,13 +808,42 @@ async fn apply_domain_fields(
         create_or_changed,
     )?;
     domain.provider_config = resolved.config.clone();
-
     let secret_name = if domain.credentials_secret.is_empty() {
         format!("naslos-domain-{}-creds", sanitize_name(&domain.base_domain))
     } else {
         domain.credentials_secret.clone()
     };
     p.validate_solver(&secret_name, &resolved.config)?;
+    if !resolved.secret_values.is_empty() {
+        domain.credentials_secret = secret_name.clone();
+    }
+    if (!resolved.secret_values.is_empty() || !resolved.removed_secret_keys.is_empty())
+        && state.kube.is_none()
+    {
+        return Err("cannot reach the Kubernetes API to store credentials".to_string());
+    }
+    let config_changed = previous_config
+        .as_ref()
+        .is_some_and(|prev| *prev != domain.provider_config);
+    Ok(ResolvedDomainFields {
+        secret_name,
+        secret_values: resolved.secret_values,
+        removed_secret_keys: resolved.removed_secret_keys,
+        changes_secret_or_config: provider_changed
+            || previous_provider != domain.dns_provider
+            || previous_credentials != domain.credentials_secret
+            || config_changed
+            || secret_fields_submitted,
+    })
+}
+
+/// Write the resolved credential Secret keys AFTER validation and AFTER any
+/// old owned management DNS record has been deleted.
+async fn write_resolved_domain_fields(
+    state: &Arc<AppState>,
+    domain: &mut Domain,
+    resolved: &ResolvedDomainFields,
+) -> Result<(), String> {
     if resolved.secret_values.is_empty() && resolved.removed_secret_keys.is_empty() {
         return Ok(());
     }
@@ -793,16 +851,20 @@ async fn apply_domain_fields(
         return Err("cannot reach the Kubernetes API to store credentials".to_string());
     };
     if !resolved.secret_values.is_empty() {
-        kube.write_secret(&state.apps_namespace, &secret_name, &resolved.secret_values)
-            .await
-            .map_err(|e| format!("storing credentials: {e}"))?;
-        domain.credentials_secret = secret_name.clone();
+        kube.write_secret(
+            &state.apps_namespace,
+            &resolved.secret_name,
+            &resolved.secret_values,
+        )
+        .await
+        .map_err(|e| format!("storing credentials: {e}"))?;
+        domain.credentials_secret = resolved.secret_name.clone();
     }
     if !resolved.removed_secret_keys.is_empty() {
         crate::ddns::remove_secret_keys(
             kube,
             &state.apps_namespace,
-            &secret_name,
+            &resolved.secret_name,
             &resolved.removed_secret_keys,
         )
         .await
@@ -849,6 +911,74 @@ mod tests {
         assert_eq!(value["solverConfigured"], true);
         assert_eq!(value["providerConfig"]["endpoint"], "ovh-eu");
         assert!(value.get("solver").is_none(), "{text}");
+    }
+
+    #[test]
+    fn provider_change_decision_tracks_resolved_credentials_and_config() {
+        // Guard that a same-provider credential rotation or non-secret config
+        // change (e.g. endpoint) is treated as a change, while an unchanged
+        // omission is not.
+        let mut state = AppState::for_test("test-secret");
+        state.kube = Some(Arc::new(crate::kube::Client::with_binary(
+            "true",
+            "naslos-apps",
+        )));
+        let state = Arc::new(state);
+        let prev = Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "ovh".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let mut same = prev.clone();
+        let resolved_same = resolve_domain_fields(
+            &state,
+            &mut same,
+            &std::collections::HashMap::new(),
+            Some(&prev),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!resolved_same.changes_secret_or_config);
+
+        let mut rotated = prev.clone();
+        let fields = std::collections::HashMap::from([
+            ("applicationKey".to_string(), "new-key".to_string()),
+            ("applicationSecret".to_string(), "new-secret".to_string()),
+            ("consumerKey".to_string(), "new-consumer".to_string()),
+        ]);
+        let resolved_rotation = resolve_domain_fields(
+            &state,
+            &mut rotated,
+            &fields,
+            Some(&prev),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(resolved_rotation.changes_secret_or_config);
+
+        let mut endpoint = prev.clone();
+        let endpoint_fields =
+            std::collections::HashMap::from([("endpoint".to_string(), "ovh-ca".to_string())]);
+        let resolved_endpoint = resolve_domain_fields(
+            &state,
+            &mut endpoint,
+            &endpoint_fields,
+            Some(&prev),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(resolved_endpoint.changes_secret_or_config);
     }
 
     #[test]
