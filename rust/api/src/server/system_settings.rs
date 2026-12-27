@@ -32,6 +32,7 @@ fn settings_document(state: &AppState) -> serde_json::Value {
     let dr = state.node_settings.dr();
     let setup = state.node_settings.setup();
     let server = state.node_settings.server();
+    let remote_access = state.node_settings.remote_access();
     let escrow: Vec<serde_json::Value> = crate::dr::ESCROW_ITEMS
         .iter()
         .map(|(id, label)| {
@@ -84,6 +85,11 @@ fn settings_document(state: &AppState) -> serde_json::Value {
         "server": {
             "displayName": server.display_name,
             "timezone": server.timezone,
+        },
+        "remoteAccess": {
+            "enabled": remote_access.enabled,
+            "managementUrl": remote_access.management_url,
+            "lastApply": remote_access.last_apply,
         },
         "dr": {
             "enabled": dr.enabled,

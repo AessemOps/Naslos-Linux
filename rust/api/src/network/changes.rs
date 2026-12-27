@@ -150,6 +150,10 @@ struct Stored {
     pending: Option<ChangeRecord>,
 }
 
+/// A hook that reports whether an unrelated node-configuration mutation is
+/// pending (currently the remote-access manager).
+pub type PendingCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Owns the pending change record and advances it.
 pub struct Manager {
     path: String,
@@ -158,17 +162,38 @@ pub struct Manager {
     /// Serializes the watchdog and an operator revert so a revert always wins
     /// over an in-flight confirmation.
     running: tokio::sync::Mutex<()>,
+    /// Shared with the remote-access manager so full-machine-config snapshots
+    /// and patches from the two surfaces can never interleave.
+    config_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    peer_pending: PendingCheck,
     cancel: AtomicBool,
 }
 
 impl Manager {
     /// Build from a state path and a node backend; loads any saved record.
     pub fn new(path: &str, node: std::sync::Arc<dyn Node>) -> std::sync::Arc<Self> {
+        Self::new_with_shared_lock(
+            path,
+            node,
+            std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            std::sync::Arc::new(|| false),
+        )
+    }
+
+    /// Build with a shared node-configuration lock and a peer-pending check.
+    pub fn new_with_shared_lock(
+        path: &str,
+        node: std::sync::Arc<dyn Node>,
+        config_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+        peer_pending: PendingCheck,
+    ) -> std::sync::Arc<Self> {
         let manager = Self {
             path: path.to_string(),
             state: Mutex::new(None),
             node,
             running: tokio::sync::Mutex::new(()),
+            config_lock,
+            peer_pending,
             cancel: AtomicBool::new(false),
         };
         manager.load();
@@ -180,13 +205,29 @@ impl Manager {
         talos: Option<std::sync::Arc<crate::talos::TalosClient>>,
         kube: Option<std::sync::Arc<crate::kube::Client>>,
     ) -> std::sync::Arc<Self> {
+        Self::from_env_with(
+            talos,
+            kube,
+            std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            std::sync::Arc::new(|| false),
+        )
+    }
+
+    /// Build from the environment with the process-wide node-config mutation
+    /// lock and the remote-access pending check shared.
+    pub fn from_env_with(
+        talos: Option<std::sync::Arc<crate::talos::TalosClient>>,
+        kube: Option<std::sync::Arc<crate::kube::Client>>,
+        config_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+        peer_pending: PendingCheck,
+    ) -> std::sync::Arc<Self> {
         let path = std::env::var("NETWORK_STATE")
             .unwrap_or_else(|_| "/var/lib/naslos/network.json".to_string());
         let node: std::sync::Arc<dyn Node> = match talos {
             Some(client) => std::sync::Arc::new(super::TalosNode::new(client, kube)),
             None => std::sync::Arc::new(super::UnavailableNode),
         };
-        let manager = Self::new(&path, node);
+        let manager = Self::new_with_shared_lock(&path, node, config_lock, peer_pending);
         super::watchdog::spawn(manager.clone());
         manager
     }
@@ -249,6 +290,22 @@ impl Manager {
         if self.pending().is_some() {
             return Err(StartError::conflict(
                 "a network change is already pending; wait for it to finish or revert it",
+            ));
+        }
+        if (self.peer_pending)() {
+            return Err(StartError::conflict(
+                "a remote access change is pending; wait for it to finish before changing the network",
+            ));
+        }
+        let _config = self.config_lock.lock().await;
+        if self.pending().is_some() {
+            return Err(StartError::conflict(
+                "a network change is already pending; wait for it to finish or revert it",
+            ));
+        }
+        if (self.peer_pending)() {
+            return Err(StartError::conflict(
+                "a remote access change is pending; wait for it to finish before changing the network",
             ));
         }
         let raw = self
@@ -321,6 +378,7 @@ impl Manager {
         // Ask an in-flight verification to stop before it confirms.
         self.cancel.store(true, Ordering::SeqCst);
         let _guard = self.running.lock().await;
+        let _config = self.config_lock.lock().await;
         self.cancel.store(false, Ordering::SeqCst);
         let record = self
             .snapshot()
@@ -340,6 +398,7 @@ impl Manager {
     /// unit tests; there is no timer inside this module.
     pub async fn tick(&self) {
         let _guard = self.running.lock().await;
+        let _config = self.config_lock.lock().await;
         let Some(record) = self.pending() else {
             return;
         };

@@ -199,6 +199,12 @@ async fn main() {
         tokio::spawn(async move { naslos_api::ups_runtime::run(ups_state).await });
     }
 
+    // NetBird remote-access watchdog and status/alert poll (FR-NB).
+    {
+        let remote_state = state.clone();
+        tokio::spawn(async move { naslos_api::remote_access::run(remote_state).await });
+    }
+
     // Buddy receive is API-owned (D1): revalidate the saved dataset through the
     // agent and rebuild the receiver with the live mountpoint after a restart.
     {

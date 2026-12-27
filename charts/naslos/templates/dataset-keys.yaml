@@ -8,12 +8,14 @@ Authelia or Buddy secrets (docs/dataset-encryption.md). No workload runs here,
 and the keep annotation is load-bearing: datasets live on the host, so deleting
 the namespace on uninstall would destroy the only key copy.
 
-The same namespace is the key-custody home for the two credential classes that
+The same namespace is the key-custody home for the credential classes that
 only the API consumes and that must never sit beside untrusted workloads:
-cloud-destination S3 credentials (`naslos-cloud-cred-*`, docs/cloud-backup.md)
-and DDNS provider credentials (`naslos-ddns-*`, docs/dynamic-dns.md). Domain /
-cert-manager credentials stay in the apps namespace because the Issuer there
-references them by name.
+cloud-destination S3 credentials (`naslos-cloud-cred-*`, docs/cloud-backup.md),
+DDNS provider credentials (`naslos-ddns-*`, docs/dynamic-dns.md) and the
+one-off NetBird setup key (`naslos-netbird-setup`, docs/netbird.md, FR-NB-02).
+No extra RBAC rule is needed for the setup key: the existing namespaced Secret
+CRUD rule already covers it. Domain / cert-manager credentials stay in the apps
+namespace because the Issuer there references them by name.
 */}}
 {{- if .Values.api.enabled }}
 {{- $keys := .Values.datasetEncryption.keysNamespace | default "naslos-keys" }}
