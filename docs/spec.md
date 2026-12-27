@@ -1412,8 +1412,15 @@ allows the destructive storage step only while no active pool exists.
   `operations::tests::active_pool_topology_comes_from_the_status_config_tree`,
   `operations::tests::topology_fails_closed_on_mixed_vdev_classes_and_ignores_aux_groups`,
   `zfs_topology::active_pool_listing_reports_topology_for_pools_and_pools_strict`,
-  `zfs_topology::importable_listing_parses_topology_and_disks_from_the_config_tree`,
+  `zfs_topology::importable_listing_reads_real_openzfs_import_output`,
+  `zfs_topology::importable_listing_fails_closed_on_an_unresolved_alias`,
+  `zfs_topology::importable_listing_reads_real_raidz_and_degraded_output`,
+  `zfs_topology::importable_listing_ignores_aux_groups_in_real_output`,
+  `zfs_topology::active_pool_status_l_reports_topology_and_members_from_real_output`,
+  `zfs_topology::exported_pool_aliases_block_create_and_add`,
   `zfs_topology::pools_strict_fails_on_a_status_error_while_pools_is_best_effort`,
+  `setup_planner::strict_discovery_refuses_an_active_pool_with_no_readable_members`,
+  `setup_planner::strict_listing_failure_is_502_and_list_pools_strict_sends_strict_true`,
   `http_contract::pools_get_strict_query_validation_and_status_failure`)*
 - **FR-SETUP-02** — `POST /api/setup/apply` MUST be admin-only and audited and
   MUST run as a background job with polling (`GET /api/setup/jobs`,
@@ -1447,8 +1454,6 @@ allows the destructive storage step only while no active pool exists.
   the same condition before any destructive step and before each create. *(tests:
   `setup_planner::erase_consent_must_name_the_data_disk_by_serial`,
   `setup_planner::start_fresh_requires_erase_consent_for_in_pool_disks_even_without_signatures`,
-  `setup_planner::strict_discovery_refuses_an_active_pool_with_no_readable_members`,
-  `setup_planner::strict_listing_failure_is_502_and_list_pools_strict_sends_strict_true`,
   `talos::tests::planner_start_fresh_admits_active_pool_disks_but_not_importable_ones`)*
 - **FR-SETUP-04** — A disk changed after planning MUST abort apply. If a disk
   in the token's plan is missing, changed serial or size, left the free set,
@@ -4224,8 +4229,8 @@ operator and read-only users receive `403` on owner routes.
 | Route | Methods | Notes |
 | --- | --- | --- |
 | `/health` | GET | Liveness |
-| `/api/v1/pools` | GET | `zpool list` plus each active pool's member `disks` and `topology` (`mirror`/`raidz1`/`raidz2`/`raidz3`/`single`, from the `zpool status -L` config tree). `?strict=true` (`true`/`1`/`yes`) fails if any `zpool status`/member read fails; `false`/`0`/`no`/absent is best-effort; any other value is `400` |
-| `/api/v1/pools/import` | POST | `zpool import`; GET lists importable pools with member `disks` and `topology` parsed from the `zpool import` config tree (mixed data-vdev classes fail closed as empty topology) |
+| `/api/v1/pools` | GET | `zpool list` plus each active pool's member `disks` and `topology` (`mirror`/`raidz1`/`raidz2`/`raidz3`/`single`, from the `zpool status -L` config tree; member aliases resolve under the host `/dev` or fail closed). `?strict=true` (`true`/`1`/`yes`) fails if any `zpool status`/member read fails, mapped to `502` with a sanitized failure reason; `false`/`0`/`no`/absent is best-effort; any other value is `400` |
+| `/api/v1/pools/import` | GET, POST | `zpool import`; GET lists importable pools with member `disks` and `topology` parsed from the `zpool import` config tree (member aliases resolve to kernel disks or fail closed; mixed data-vdev classes fail closed as empty topology) |
 | `/api/v1/pools/{name}` | GET, DELETE | Status/iostat / destroy |
 | `/api/v1/pools/{pool}/scrub` | POST | Start `zpool scrub <validated pool>` (FR-STO-11) |
 | `/api/v1/disks/health` | GET | Per-disk SMART + ZFS health (FR-DHK) |

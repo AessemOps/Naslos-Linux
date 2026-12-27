@@ -608,17 +608,21 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
 
 - Active pools are read through the agent's strict listing
   (`GET /api/v1/pools?strict=true`): any failed `zpool status`/member read
-  fails the plan/apply (`502` with the strict-listing reason), and each active
-  pool's `topology` is populated from its `zpool status -L` config tree
-  (`mirror`, `raidz1`/`2`/`3`, `single`). Topology is fail-closed for mixed
-  top-level data-vdev classes (empty string, which setup refuses) and ignores
-  `logs`/`special`/`cache`/`spares`/`dedup` rows. A pool with an empty/missing
-  member list or unknown topology is refused — setup never binds a pool with
-  zero disks or destroys it without its member serials/sizes.
-- Importable pools are parsed from the `zpool import` config tree with the same
-  depth/topology rules and auxiliary-group exclusion, so importable `disks`
-  and `topology` are populated for real OpenZFS output and multi-pool imports
-  compare the imported pool's active topology against the token meaningfully.
+  fails the plan/apply (`502` with the sanitized strict-listing reason), and
+  each active pool's `topology` is populated from its `zpool status -L` config
+  tree (`mirror`, `raidz1`/`2`/`3`, `single`). Topology is fail-closed for
+  mixed or unrecognised top-level vdev classes (empty string, which setup
+  refuses) and ignores `logs`/`special`/`cache`/`spares`/`dedup` rows. Member
+  aliases resolve to their kernel whole disk under the host `/dev` (or the
+  listing fails closed). A pool with an empty/missing member list or unknown
+  topology is refused — setup never binds a pool with zero disks or destroys
+  it without its member serials/sizes.
+- Importable pools are parsed from the real `zpool import` config tree (no
+  header row; one-token cache/spare members; numeric GUIDs for missing devices
+  dropped) with the same depth/topology rules, alias resolution and
+  auxiliary-group exclusion, so importable `disks` and `topology` are
+  populated for real OpenZFS output and multi-pool imports compare the
+  imported pool's active topology against the token meaningfully.
 - Only real whole disks are considered. System disks, virtual/CD-ROM devices,
   disks with an unknown media kind or zero size, disks in an active pool
   (unless `startFresh` is planned), disks belonging to an importable (exported)
@@ -767,7 +771,10 @@ checks stand between a request and `wipefs --all`:
 
 1. **API: disk ownership and signatures.** The disk list comes from Talos
    (`get disks` / `get discoveredvolumes`), the system disk is excluded, and a
-   disk that belongs to any pool is refused even with `force`. Signatures are
+   disk that belongs to any pool is refused even with `force`. Ownership is
+   read through the agent's strict listing; a failed strict read keeps the
+   agent's status (`502`/`503`), and a strict pool with no parsed member disks
+   fails closed. Signatures are
    attributed to their parent disk: a disk holding a **`zfs_member`** label is
    refused outright ("import or destroy that pool first"), and any other
    filesystem requires the disk to appear in the request's `wipeConfirmed`
