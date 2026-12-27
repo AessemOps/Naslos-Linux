@@ -51,6 +51,7 @@ struct MockState {
     on_selftest_start: Mutex<Option<TalosMutation>>,
     on_selftest_start_pools: Mutex<Option<Value>>,
     on_delete: Mutex<HashMap<String, TalosMutation>>,
+    on_create: Mutex<HashMap<String, TalosMutation>>,
 }
 
 impl MockState {
@@ -74,6 +75,7 @@ impl MockState {
             on_selftest_start: Mutex::new(None),
             on_selftest_start_pools: Mutex::new(None),
             on_delete: Mutex::new(HashMap::new()),
+            on_create: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -123,6 +125,10 @@ async fn spawn_agent(state: Arc<MockState>) -> String {
                                 "disks": disks,
                             }));
                             *pools = Value::Array(list);
+                        }
+                        let mutation = state.on_create.lock().unwrap().remove(&name);
+                        if let Some((talos, disks, signatures)) = mutation {
+                            talos.set_test_discovery(disks, signatures);
                         }
                         (
                             StatusCode::CREATED,
@@ -1569,17 +1575,15 @@ async fn strict_listing_failure_is_502_and_list_pools_strict_sends_strict_true()
 async fn two_group_create_apply_succeeds_without_erase_consent() {
     let mock = MockState::new();
     let base = spawn_agent(mock.clone()).await;
-    let talos = make_talos(
-        vec![
-            system_disk(),
-            disk("/dev/sdb", 4 * TB, "H1", "HDD"),
-            disk("/dev/sdc", 4 * TB, "H2", "HDD"),
-            disk("/dev/nvme0n1", TB, "S1", "SSD"),
-            disk("/dev/nvme1n1", TB, "S2", "SSD"),
-        ],
-        HashMap::new(),
-    );
-    let state = make_state(&base, talos);
+    let all_disks = vec![
+        system_disk(),
+        disk("/dev/sdb", 4 * TB, "H1", "HDD"),
+        disk("/dev/sdc", 4 * TB, "H2", "HDD"),
+        disk("/dev/nvme0n1", TB, "S1", "SSD"),
+        disk("/dev/nvme1n1", TB, "S2", "SSD"),
+    ];
+    let talos = make_talos(all_disks.clone(), HashMap::new());
+    let state = make_state(&base, talos.clone());
     let (plan, token) = plan_token(&state, "balanced", false).await;
     assert_eq!(
         plan["plans"]["balanced"]["pools"].as_array().unwrap().len(),
@@ -1593,6 +1597,22 @@ async fn two_group_create_apply_succeeds_without_erase_consent() {
         .as_str()
         .unwrap()
         .to_string();
+    // After the first pool is created, Talos discovery reports its disks as
+    // zfs_member (and the mock's active-pool list owns them). Without the
+    // `progress.created_pools` skip in check_erase_consent the second
+    // preflight would refuse these "data" disks for lacking eraseConsent.
+    let mut first_signatures = HashMap::new();
+    for disk in plan["plans"]["balanced"]["pools"][0]["disks"]
+        .as_array()
+        .unwrap()
+    {
+        let device = disk["device"].as_str().unwrap().to_string();
+        first_signatures.insert(device, vec!["zfs_member".to_string()]);
+    }
+    mock.on_create
+        .lock()
+        .unwrap()
+        .insert(first_name.clone(), (talos, all_disks, first_signatures));
 
     let (status, accepted) = apply_create(&state, "balanced", &token, json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
@@ -1627,7 +1647,7 @@ async fn two_pool_import_apply_succeeds() {
             "name": "alpha",
             "state": "ONLINE",
             "topology": "mirror",
-            "disks": ["/dev/sdf"]
+            "disks": ["/dev/sdf", "/dev/sfe"]
         },
         {
             "name": "beta",
@@ -1641,6 +1661,7 @@ async fn two_pool_import_apply_succeeds() {
         vec![
             system_disk(),
             disk("/dev/sdf", 2 * TB, "A1", "HDD"),
+            disk("/dev/sfe", 2 * TB, "A2", "HDD"),
             disk("/dev/sdg", 2 * TB, "B1", "HDD"),
         ],
         HashMap::new(),
@@ -1687,6 +1708,81 @@ async fn two_pool_import_apply_succeeds() {
     assert_eq!(imports[1]["name"], "beta");
     assert!(mock.deletes.lock().unwrap().is_empty());
     assert!(mock.creates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn real_shaped_two_pool_import_apply_succeeds() {
+    // The two importable pools have the shape the real agent emits for the
+    // captured OpenZFS `zpool import` output: a by-id-resolved two-disk mirror
+    // and a kernel-named single-disk pool.
+    let mock = MockState::new();
+    *mock.importable.lock().unwrap() = json!([
+        {
+            "name": "fxmirror",
+            "state": "ONLINE",
+            "topology": "mirror",
+            "disks": ["/dev/sdd", "/dev/sde"]
+        },
+        {
+            "name": "fxsingle",
+            "state": "ONLINE",
+            "topology": "single",
+            "disks": ["/dev/sdf"]
+        }
+    ]);
+    let base = spawn_agent(mock.clone()).await;
+    let talos = make_talos(
+        vec![
+            system_disk(),
+            disk("/dev/sdd", 20 * TB, "H1", "HDD"),
+            disk("/dev/sde", 20 * TB, "H2", "HDD"),
+            disk("/dev/sdf", 20 * TB, "H3", "HDD"),
+        ],
+        HashMap::new(),
+    );
+    let state = make_state(&base, talos);
+    let plan = plan_body(&state, false).await;
+    let importable = plan["importablePools"].as_array().unwrap();
+    assert_eq!(importable.len(), 2, "{importable:?}");
+    let mirror_entry = importable.iter().find(|p| p["name"] == "fxmirror").unwrap();
+    let single_entry = importable.iter().find(|p| p["name"] == "fxsingle").unwrap();
+    assert_eq!(mirror_entry["topology"], "mirror");
+    assert_eq!(mirror_entry["diskDetails"].as_array().unwrap().len(), 2);
+    assert_eq!(single_entry["topology"], "single");
+    assert_eq!(single_entry["diskDetails"].as_array().unwrap().len(), 1);
+    let mirror_token = mirror_entry["consentToken"].as_str().unwrap().to_string();
+    let single_token = single_entry["consentToken"].as_str().unwrap().to_string();
+
+    let (status, accepted) = call(
+        state.clone(),
+        "POST",
+        "/api/setup/apply",
+        Some(json!({
+            "action": "import",
+            "importPools": [
+                { "name": "fxmirror", "consentToken": mirror_token },
+                { "name": "fxsingle", "consentToken": single_token },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = wait_job(&state, accepted["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    let step_ids: Vec<&str> = job["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        step_ids,
+        vec!["preflight", "import-pool:fxmirror", "import-pool:fxsingle"]
+    );
+    let imports = mock.imports.lock().unwrap();
+    assert_eq!(imports.len(), 2, "{imports:?}");
+    assert_eq!(imports[0]["name"], "fxmirror");
+    assert_eq!(imports[1]["name"], "fxsingle");
 }
 
 #[tokio::test]
