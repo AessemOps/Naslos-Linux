@@ -122,6 +122,8 @@
       plan = data;
       startFresh = Boolean(data.startFresh);
       poolName = data.poolName || nextPoolName || 'tank';
+      const importableNames = new Set((data.importablePools ?? []).map((pool) => pool.name));
+      selectedImports = selectedImports.filter((name) => importableNames.has(name));
       const ids = availablePlanIds(data);
       if (!ids.includes(selectedPlanId)) {
         selectedPlanId = ids.includes('balanced') ? 'balanced' : ids[0] ?? 'balanced';
@@ -169,7 +171,7 @@
   $: importBlockedReason = (() => {
     if (mode !== 'import') return '';
     if (!plan) return 'The plan is not loaded yet.';
-    if (selectedImports.length === 0) return 'Choose at least one pool to import.';
+    if (selectedImportPools.length === 0) return 'Choose at least one pool to import.';
     if (plan.existingPoolsPresent && !keepExistingPools) {
       return 'Tick the box to keep your existing pools untouched before importing.';
     }
@@ -192,7 +194,7 @@
   function openReview() {
     applyError = '';
     if (mode === 'import') {
-      if (selectedImports.length === 0) {
+      if (selectedImportPools.length === 0) {
         applyError = 'Choose at least one pool to import.';
         return;
       }
@@ -690,7 +692,7 @@
             <div class="mt-3 flex flex-wrap items-center gap-3">
               <Button
                 variant="secondary"
-                disabled={selectedImports.length === 0}
+                disabled={selectedImportPools.length === 0}
                 on:click={() => {
                   mode = 'import';
                   openReview();
@@ -850,7 +852,7 @@
         <div class="mt-6 flex flex-wrap items-center gap-3 border-t border-naslos-border pt-4">
           <Button variant="secondary" on:click={() => dispatch('back')}>Back</Button>
           {#if mode === 'import'}
-            <Button disabled={selectedImports.length === 0} on:click={openReview}>
+            <Button disabled={selectedImportPools.length === 0} on:click={openReview}>
               Review import
             </Button>
           {:else}

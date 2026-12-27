@@ -1208,6 +1208,30 @@ test('a 404 job poll stops retrying and shows a terminal error', async ({ page }
   expect(mock.jobReads).toHaveLength(1);
 });
 
+test('a re-plan drops import selections that are no longer importable', async ({ page }) => {
+  const gone = importPlan();
+  gone.importablePools = [];
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [importPlan(), gone],
+    applySequence: [
+      { status: 409, body: { error: 'pool oldpool changed since planning; re-run POST /api/setup/plan' } }
+    ]
+  });
+  await page.goto('/setup');
+  await page.getByRole('checkbox', { name: /oldpool/ }).check();
+  await page.getByRole('button', { name: 'Review import' }).click();
+  await page.getByRole('checkbox', { name: /Keep existing pools untouched/ }).check();
+  await page.getByRole('button', { name: 'Import pool' }).click();
+
+  await expect(page.getByTestId('setup-storage-replan')).toContainText('changed since planning');
+  await expect.poll(() => mock.planCalls.length).toBe(2);
+  await expect(page.getByRole('heading', { name: 'Storage is already set up' })).toBeVisible();
+  await expect(page.getByText('oldpool', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Review import' })).toHaveCount(0);
+  expect(mock.applyBodies).toHaveLength(1);
+});
+
 test('folders creates the selected presets through POST /api/folders', async ({ page }) => {
   const mock = await mockWizard(page, {
     steps: { welcome: 'done', server: 'done', storage: 'done' },
