@@ -1,0 +1,14 @@
+  pool: fxraidz
+    id: 8918521524244472881
+ state: DEGRADED
+status: One or more devices contains corrupted data.
+action: The pool can be imported despite missing or damaged devices.  The
+	fault tolerance of the pool may be compromised if imported.
+   see: https://openzfs.github.io/openzfs-docs/msg/ZFS-8000-4J
+config:
+
+	fxraidz     DEGRADED
+	  raidz1-0  DEGRADED
+	    sda     ONLINE
+	    sdb     ONLINE
+	    sdc     UNAVAIL
