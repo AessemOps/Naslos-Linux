@@ -13,6 +13,7 @@
   let loading = true;
   let error = '';
   let installedError = '';
+  let installedLoading = false;
   let packs: StarterPackView[] = [];
   let installed = new Set<string>();
   let installApp = '';
@@ -27,15 +28,18 @@
   }
 
   async function loadInstalled() {
-    installedError = '';
+    installedLoading = true;
     try {
       const installedList = await api<Array<{ name?: string }>>('/api/apps');
       applyInstalled(installedList);
+      installedError = '';
     } catch (e) {
       installedError =
         e instanceof ApiError && e.status === 403
           ? 'Only an administrator can check installed apps.'
           : 'Could not check which apps are already installed. Retry before installing.';
+    } finally {
+      installedLoading = false;
     }
   }
 
@@ -43,6 +47,7 @@
     loading = true;
     error = '';
     installedError = '';
+    installedLoading = true;
     const [catalogResult, installedResult] = await Promise.allSettled([
       api<unknown>('/api/catalog'),
       api<Array<{ name?: string }>>('/api/apps')
@@ -59,10 +64,12 @@
     }
     if (installedResult.status === 'fulfilled') {
       applyInstalled(installedResult.value);
+      installedError = '';
     } else {
       installed = new Set();
       installedError = 'Could not check which apps are already installed. Retry before installing.';
     }
+    installedLoading = false;
     loading = false;
   }
 
@@ -100,7 +107,13 @@
       data-testid="setup-apps-installed-error"
     >
       <span>{installedError}</span>
-      <Button variant="secondary" size="sm" on:click={loadInstalled}>Retry installed apps</Button>
+      <Button
+        variant="secondary"
+        size="sm"
+        loading={installedLoading}
+        disabled={installedLoading}
+        on:click={loadInstalled}>Retry installed apps</Button
+      >
     </div>
   {/if}
 
@@ -138,7 +151,7 @@
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={Boolean(installedError)}
+                    disabled={installedLoading || Boolean(installedError)}
                     aria-label={`Install ${app.displayName}`}
                     on:click={() => openInstall(app.name)}>Install</Button
                   >

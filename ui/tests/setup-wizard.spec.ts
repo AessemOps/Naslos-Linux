@@ -449,6 +449,7 @@ interface WizardMockOptions {
   settingsPutGate?: Promise<void>;
   applyGate?: Promise<void>;
   foldersGetGate?: Promise<void>;
+  appsGetGate?: Promise<void>;
 }
 
 async function mockWizard(page: Page, options: WizardMockOptions = {}) {
@@ -643,7 +644,10 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
         }
       ]);
     }
-    if (path === '/api/apps' && method === 'GET') return json(installedApps);
+    if (path === '/api/apps' && method === 'GET') {
+      if (options.appsGetGate) await options.appsGetGate;
+      return json(installedApps);
+    }
     if (path === '/api/apps' && method === 'POST') {
       const body = request.postDataJSON() as any;
       appInstalls.push(body);
@@ -1602,9 +1606,10 @@ test('starter packs only offer live catalog charts and install through the Easy 
   await expect(page.getByText(/Install of Jellyfin failed/)).toHaveCount(0);
 });
 
-test('apps keeps an installed-list failure visible and retryable before installing', async ({
+test('apps keeps an installed-list failure visible and disables Install while retrying', async ({
   page
 }) => {
+  const gate = deferred();
   await mockWizard(page, {
     steps: {
       welcome: 'done',
@@ -1616,7 +1621,8 @@ test('apps keeps an installed-list failure visible and retryable before installi
       remote: 'skipped',
       backup: 'skipped'
     },
-    failOnce: ['/api/apps']
+    failOnce: ['/api/apps'],
+    appsGetGate: gate.promise
   });
   await page.goto('/setup');
   await expect(page.getByRole('heading', { name: 'Apps', exact: true })).toBeVisible();
@@ -1626,6 +1632,10 @@ test('apps keeps an installed-list failure visible and retryable before installi
   await expect(page.getByRole('button', { name: 'Install Jellyfin' })).toBeDisabled();
 
   await page.getByRole('button', { name: 'Retry installed apps' }).click();
+  await expect(page.getByRole('button', { name: 'Retry installed apps' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Install Jellyfin' })).toBeDisabled();
+  await expect(page.getByTestId('setup-apps-installed-error')).toBeVisible();
+  gate.resolve(undefined);
   await expect(page.getByTestId('setup-apps-installed-error')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Install Jellyfin' })).toBeEnabled();
 });
