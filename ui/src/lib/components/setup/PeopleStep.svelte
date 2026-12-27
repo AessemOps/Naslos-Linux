@@ -76,10 +76,12 @@
       password = '';
       await loadUsers();
     } catch (e) {
-      formError =
+      const message =
         e instanceof ApiError
           ? e.message
           : 'Could not add this person. Check the API connection.';
+      await loadUsers();
+      formError = `Could not add this person (the account may have been created; the list was refreshed): ${message}`;
     } finally {
       saving = false;
     }

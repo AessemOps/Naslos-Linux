@@ -440,6 +440,7 @@ interface WizardMockOptions {
   pools?: string[];
   settings?: { displayName?: string; timezone?: string };
   failOnce?: string[];
+  userFailure?: { status: number; error: string; creates?: boolean };
 }
 
 async function mockWizard(page: Page, options: WizardMockOptions = {}) {
@@ -660,6 +661,10 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
       const body = request.postDataJSON() as any;
       userCreates.push(body);
       const user = { uid: body.uid, displayName: body.displayName, email: body.email, enabled: true, groups: body.groups ?? [] };
+      if (options.userFailure) {
+        if (options.userFailure.creates) users = [...users, user];
+        return json({ error: options.userFailure.error }, options.userFailure.status);
+      }
       users = [...users, user];
       return json(user, 201);
     }
@@ -1317,6 +1322,28 @@ test('people adds a household user with the standard group', async ({ page }) =>
   ]);
   await page.getByRole('button', { name: 'Continue' }).click();
   await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible();
+});
+
+test('a partial user creation failure refreshes the account list and says the account may exist', async ({
+  page
+}) => {
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done', storage: 'done', folders: 'skipped' },
+    userFailure: { status: 500, error: 'password sync failed', creates: true }
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'People', exact: true })).toBeVisible();
+
+  await page.getByLabel('Username').fill('anna');
+  await page.getByLabel('First name').fill('Anna');
+  await page.getByLabel('Last name').fill('Example');
+  await page.getByLabel('Password').fill('CorrectHorse1!');
+  await page.getByRole('button', { name: 'Add person' }).click();
+
+  await expect(page.getByRole('alert')).toContainText('the account may have been created');
+  await expect(page.getByRole('alert')).toContainText('password sync failed');
+  await expect(page.getByText('Anna Example')).toBeVisible();
+  expect(mock.userCreates).toHaveLength(1);
 });
 
 test('alerts reuses the existing SMTP settings and test-send endpoint', async ({ page }) => {
