@@ -205,7 +205,15 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   `/setup` page until setup is complete, while a node that already has a pool
   is seeded as set up in Advanced. Setup state is API-owned and included in the
   config export; Easy mode only hides and composes UI, leaving the API and RBAC
-  unchanged.
+  unchanged. Easy **Home** shows plain-language health cards for storage health
+  and capacity, the latest Buddy/cloud/replication backup, remote access (not
+  set up until NetBird remote access lands), software updates and an alerts
+  summary, each with loading/error/empty states and a link to the right page.
+  Easy **Apps** is a curated catalog grid with one-step install, a folder
+  picker built from datasets that have an SMB share, and exposure in plain
+  words — Only at home, Home + my devices (enabled once Remote access is
+  available) and Anyone on the Internet — mapped onto the existing exposure
+  flags (see [docs/easy-mode.md](docs/easy-mode.md)).
 
 ### Operations and automation
 
@@ -336,6 +344,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |
 | [vm-lan-bridge](docs/vm-lan-bridge.md) | VM LAN bridge design spike (FR-VMT-04) |
+| [netbird](docs/netbird.md) | NetBird remote access spike (N0): Talos extension, schematic ID, policy, drill plan |
 | [buddy-backup](docs/buddy-backup.md) | Owner-to-owner encrypted backup: enrollment, verify, restore |
 | [cloud-backup](docs/cloud-backup.md) | S3-compatible encrypted ZFS backup: providers, setup, DR |
 | [disaster-recovery](docs/disaster-recovery.md) | Fresh install → config import → pool import → cloud restore, and secret recovery |
