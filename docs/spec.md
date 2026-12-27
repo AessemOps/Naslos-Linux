@@ -3945,91 +3945,138 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   both themes. *(tests: `ui/tests/setup.spec.ts`,
   `ui/tests/a11y.spec.ts` Easy/Advanced shell and setup-page scans)*
 - **FR-EASY-05** — `POST /api/folders` MUST compose one folder in order:
-  (1) create the ZFS dataset `<pool>/<name>`, (2) create an enabled, browseable
-  SMB share rooted at that dataset's mountpoint (with the optional
-  `timeMachine` flag), (3) apply a permission preset through the existing ACL
-  preset API and its allow-list/service-account guards, and (4) when
-  `keepVersions=true`, create an enabled daily snapshot schedule on the dataset
-  at `02:00` keeping the newest 7 snapshots by default (an optional `keep`
-  between 1 and 365). The body is `{name, pool, preset, timeMachine?,
-  keepVersions?, keep?}`; `name` must satisfy both the share-name and dataset
-  component rules and `preset` must be an existing allow-listed preset (unknown
-  presets are `400`). Easy mode presents the presets `private`, `group-read`
-  and `group-write` as **Only me**, **Household can read** and **Household can
-  read and write**, where "household" is the standard users group the ACL
-  editor resolves; no new preset is invented. Preflight MUST reject a missing
-  pool (`404`), an existing target dataset or share name, or a path already
-  served by another share (`409`) BEFORE any mutation. If any step fails, the
-  handler MUST roll back every resource this request created in reverse order
-  (schedule, share, dataset — the ACL has no standalone resource and is removed
-  with the newly created dataset), and MUST NEVER destroy or modify a
-  pre-existing dataset, share, schedule or ACL. Rollback of the dataset is
-  non-recursive so nothing created concurrently beneath it is destroyed. A
-  failed rollback MUST be reported explicitly in the response with a
-  `leftBehind` array of `{kind, name, error}` entries and an error message
-  naming what was left behind, and MUST write an audit event
-  `folders.rollback.failed` with `failedStep`, `cause`, `rolledBack` and
-  `leftBehind`. The route is admin-only and audited as `folders.create` by the
-  normal middleware. *(tests: `rust/api/tests/folders.rs`
+  (1) create the ZFS dataset `<pool>/<name>`, (1b) provision that dataset root
+  to the share service identity (`10001:10000`, mode `02770`, or inherited
+  ownership when the agent cannot chown, rejecting symlinks and paths outside
+  `/var/mnt`) through the agent (`POST /api/v1/shares/dataset-owner`, matching
+  `set_share_owner`), (2) create an enabled, browseable SMB share rooted at
+  that dataset's mountpoint (with the optional `timeMachine` flag), (3) apply
+  a permission preset through the existing ACL preset API and its allow-list /
+  service-account guards, and (4) when `keepVersions=true`, create an enabled
+  daily snapshot schedule on the dataset at `02:00` keeping the newest 7
+  snapshots by default (an optional `keep` between 1 and 365). The body is
+  `{name, pool, preset, timeMachine?, keepVersions?, keep?}`; `name` must
+  satisfy both the share-name and dataset component rules and `preset` must be
+  an existing allow-listed preset (unknown presets are `400`). Easy mode
+  presents the presets `private`, `group-read` and `group-write` as **Only
+  me**, **Household can read** and **Household can read and write**, where
+  "household" is the standard users group the ACL editor resolves; no new
+  preset is invented. Preflight MUST reject a missing pool (`404`), either
+  store (`shares` or `samba_users`) failing to load (`503`), an existing
+  target dataset or share name (`409`), or any share path overlapping the new
+  path in either direction (ancestor, descendant or equal; `paths_overlap`,
+  `409`) BEFORE any mutation. The whole sequence MUST hold one per-folder lock
+  shared with delete. The created dataset's GUID and the created share's full
+  identity MUST be captured immediately; rollback MUST roll back every resource
+  this request created in reverse order (schedule, share, dataset — the ACL
+  has no standalone resource and is removed with the newly created dataset)
+  and MUST NEVER destroy or modify a pre-existing dataset, share, schedule or
+  ACL. The share rollback MUST use an APPLY_LOCK-held delete-if-unchanged
+  helper (refusing to touch a replaced or modified share), and if that share
+  rollback fails the dataset rollback MUST be aborted. The dataset rollback is
+  non-recursive and MUST destroy ONLY when the current dataset's GUID equals
+  the captured GUID (via the expected-GUID destroy helper), so a replacement
+  created under the same name is untouched. A failed rollback MUST be reported
+  explicitly in the response with a `leftBehind` array of `{kind, name, error}`
+  entries and an error message naming what was left behind, and MUST write an
+  audit event `folders.rollback.failed` with `failedStep`, `cause`,
+  `rolledBack` and `leftBehind`. A successful create MUST return a non-null
+  `folder` built from the created dataset/share/schedule (never from a
+  re-list); if the created schedule's id cannot be determined, the request
+  MUST delete the schedule it created for that target and report the outcome
+  (`rolledBack` if removed, `leftBehind` if refused). The route is admin-only
+  and audited as `folders.create` by the normal middleware. *(tests:
+  `rust/api/tests/folders.rs`
   `create_folder_composes_resources_audits_and_deletes`,
+  `create_provisions_fresh_root_for_share_identity_before_acl`,
+  `create_owner_step_failure_rolls_back_dataset`,
   `create_folder_with_time_machine_and_no_versions`,
+  `create_success_never_returns_null_folder_when_relist_fails`,
   `rollback_when_share_step_fails_leaves_nothing_behind`,
   `rollback_when_acl_step_fails_removes_share_and_dataset`,
   `rollback_when_schedule_step_fails_restores_share_and_dataset_only`,
   `failed_rollback_reports_left_behind_and_audits`,
+  `failed_rollback_when_dataset_is_replaced_leaves_replacement_untouched`,
+  `failed_rollback_when_share_is_replaced_leaves_replacement_and_dataset`,
   `create_preflight_rejects_existing_dataset_share_and_bad_preset`,
-  `schedule_steps_validate_keep_bounds`)*
-- **FR-EASY-06** — `GET /api/folders` MUST list every dataset whose cleaned
-  mountpoint is the cleaned path of at least one share as a folder (one folder
-  per dataset, choosing the lexicographically first share at that mountpoint),
-  and MUST return every other dataset in an `advanced` array; a share rooted in
-  a subfolder does not classify its dataset as a folder. The response MUST be
-  `{folders: [{name (share name), dataset, pool, path, used, avail, share,
-  timeMachine, keepVersions, schedule}], advanced: [Dataset]}` with arrays
-  never `null`. A folder's `schedule` is its exact-target enabled snapshot
-  schedule (if any) and `keepVersions` is `true` when such a schedule exists.
-  The route MUST be admin-only like `GET /api/shares` and `GET /api/datasets`,
-  MUST answer `503` when the share store did not load (never misclassify
-  shares as advanced), and maps agent failures through the normal agent error
-  shape. *(tests: `list_classifies_folders_and_advanced_items`,
+  `create_preflight_rejects_overlapping_ancestor_and_descendant_shares`,
+  `create_preflight_rejects_unloaded_samba_users_store`,
+  `schedule_steps_validate_keep_bounds`; unit tests
+  `unknown_created_schedule_cleanup_removes_only_new_target_schedules`,
+  `restore_schedules_checked_reports_a_refused_restore`)*
+- **FR-EASY-06** — `GET /api/folders` MUST classify a dataset as a folder when
+  its cleaned mountpoint is served by at least one **enabled, browseable SMB**
+  share (`protocol == Smb && enabled && browseable`) rooted exactly at that
+  mountpoint; NFS, disabled and non-browseable shares do not classify it. One
+  folder is returned per dataset, choosing the matching share by plain name
+  order (`a.name.cmp(&b.name)`), and every other dataset MUST be returned in
+  an `advanced` array (a share rooted in a subfolder, an ancestor share on a
+  parent dataset, or a share on a descendant path does not classify the
+  dataset as a folder). The response MUST be `{folders: [{name (share name),
+  dataset, pool, path, used, avail, share, timeMachine, keepVersions,
+  schedule}], advanced: [Dataset]}` with arrays never `null`. A folder's
+  `schedule` is its enabled exact-target snapshot schedule (if any; disabled
+  schedules do not count and an enabled match is preferred when several exist)
+  and `keepVersions` is `true` when such an enabled schedule exists. The route
+  MUST be admin-only like `GET /api/shares` and `GET /api/datasets`, MUST answer
+  `503` when the share store did not load (never misclassify shares as
+  advanced), and maps agent failures through the normal agent error shape.
+  *(tests: `list_classifies_folders_and_advanced_items`,
+  `classification_requires_exact_enabled_browseable_smb_share`,
+  `disabled_schedule_is_not_keep_versions`,
   `create_folder_composes_resources_audits_and_deletes`)*
 - **FR-EASY-07** — `DELETE /api/folders/{name}?confirm=<folder name>` MUST
   require `confirm` to equal the folder (share) name exactly before any
   mutation (`400` otherwise), MUST be admin-only and audited as
-  `folders.delete` with target `name`, and MUST only act on a share whose path
-  is a dataset's mountpoint (`409` for a subfolder share). It MUST reuse the
-  existing share-delete apply/rollback path and the dataset-destroy guards
-  (VM-owned datasets, app-attached registry records, other overlapping shares,
-  running replication/cloud jobs, zvol/pool-root refusals, and the agent's
-  hold/child refusals): the preflight checks the dataset destroy guards with
-  the folder's own share excluded, then removes the folder's exact-target
-  snapshot schedule(s), deletes the share, and destroys the dataset recursively
-  (its Keep-versions snapshots and child datasets belong to the folder). If
-  schedule removal, share deletion or dataset destruction fails, every resource
-  already removed by the request MUST be restored (share and schedules) and the
-  failure reported with `leftBehind`; an incomplete restore writes
-  `folders.rollback.failed`. Pre-existing datasets, shares and schedules not
-  owned by the folder MUST NOT be touched. *(tests:
-  `delete_requires_typed_confirmation_and_preserves_resources`,
+  `folders.delete` with target `name`, and MUST only act on an enabled,
+  browseable SMB share whose path is a dataset's mountpoint (`409` for NFS,
+  disabled, non-browseable or subfolder shares). The whole delete MUST hold the
+  same per-folder lock as create. It MUST preflight the existing dataset-destroy
+  guards with the folder's own share excluded (VM-owned datasets,
+  app-attached registry records, other overlapping shares, running
+  replication/cloud jobs, zvol/pool-root refusals) and refuse with a plain
+  preflight error (no `failedStep`/`rolledBack`, no mutations). It captures
+  the dataset GUID, then removes only the folder's enabled exact-target
+  snapshot schedule(s), treating a not-found removal as already removed,
+  restores only the schedules whose `remove` succeeded using `put_checked`
+  (reporting any refused restore), deletes the share through the APPLY_LOCK
+  compare-and-delete helper, and destroys the dataset recursively bound to the
+  captured GUID (its Keep-versions snapshots and child datasets belong to the
+  folder; agent-side hold refusals surface as errors). If schedule removal,
+  share deletion or dataset destruction fails, every resource already removed
+  by the request MUST be restored (share and schedules) and the failure
+  reported with `leftBehind`; an incomplete restore writes
+  `folders.rollback.failed`. A failed `restore(previous)` in the share handlers
+  MUST be surfaced in the error, never discarded. Pre-existing datasets, shares
+  and schedules not owned by the folder MUST NOT be touched, and concurrent
+  deletes of the same folder MUST NOT resurrect a removed schedule.
+  *(tests: `delete_requires_typed_confirmation_and_preserves_resources`,
   `delete_reuses_app_attached_dataset_guard`,
   `delete_reuses_other_share_guard`,
   `delete_refuses_a_share_that_is_not_a_dataset_root`,
+  `delete_refuses_nfs_disabled_and_non_browseable_shares`,
   `delete_restores_share_and_schedule_when_destroy_fails`,
   `delete_reuses_share_delete_guard_and_keeps_schedule_on_apply_failure`,
+  `delete_is_recursive_and_destroys_child_datasets`,
+  `concurrent_double_delete_does_not_resurrect_schedule`,
   `folder_routes_are_admin_only`)*
 - **FR-EASY-08** — The UI MUST provide an Easy-mode Folders page at `/folders`,
   linked from the Easy navigation entry (Advanced modes keep the existing
   Datasets and Shares pages unchanged), which lists folders and advanced
-  datasets, and offers a create wizard seeded from the available pools with
-  the presets **Documents**, **Photos**, **Media**, **Backups** and **Time
-  Machine** (the last setting the Time Machine flag), the permission choices
-  from FR-EASY-05, a **Keep versions** toggle, and the optional Time Machine
-  flag. Wizard failures MUST keep the wizard open and show the API's explicit
-  error (including any rollback `leftBehind` names). Deleting a folder MUST use
-  a typed confirmation of the exact folder name and surface delete failures.
-  The page, wizard and confirmation MUST be axe-clean in both themes, verified
-  by the mocked Playwright spec `ui/tests/folders.spec.ts` (run in the
-  `mocked` project so no live node is required). *(tests:
+  datasets, renders the share protocol from `folder.share.protocol`, and
+  offers a create wizard seeded from the available pools with the presets
+  **Documents**, **Photos**, **Media**, **Backups** and **Time Machine** (the
+  last setting the Time Machine flag), the permission choices from FR-EASY-05,
+  a **Keep versions** toggle, and the optional Time Machine flag. A failed
+  pool load MUST keep the pool cache retryable and show a **Retry** control;
+  client-side name validation MUST use its own field error while API errors
+  are shown only in the top alert. Wizard failures MUST keep the wizard open
+  and show the API's explicit error (including any rollback `leftBehind`
+  names). Deleting a folder MUST use a typed confirmation of the exact folder
+  name and surface delete failures. The page, wizard and confirmation MUST be
+  axe-clean in both themes, verified by the mocked Playwright spec
+  `ui/tests/folders.spec.ts` (run in the `mocked` project so no live node is
+  required, with a preview-reachability skip guard). *(tests:
   `ui/tests/folders.spec.ts`)*
 
 ---
@@ -4109,8 +4156,8 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
 | `/api/shares/{name}` | PUT, DELETE | Update / delete |
 | `/api/shares/paths` | GET | Shareable dataset paths + ZFS base |
 | `/api/shares/status` | GET | Rendered revision + what the node has applied |
-| `/api/folders` | GET, POST | Easy-mode folders: list folders + advanced datasets / compose dataset, SMB share, ACL preset and optional keep-versions schedule transactionally (FR-EASY-05/06) |
-| `/api/folders/{name}` | DELETE | Delete a folder (`?confirm=<folder name>`; typed confirmation, share-delete and dataset-destroy guards; FR-EASY-07) |
+| `/api/folders` | GET, POST | Easy-mode folders: list enabled browseable SMB-rooted folders + advanced datasets / compose dataset, root ownership, SMB share, ACL preset and optional keep-versions schedule transactionally (FR-EASY-05/06) |
+| `/api/folders/{name}` | DELETE | Delete a folder (`?confirm=<folder name>`; typed confirmation, compare-and-delete share and GUID-bound dataset-destroy guards, schedule cleanup/restore; FR-EASY-07) |
 | `/api/virt/capabilities` | GET | Node virtualization preflight (FR-VMT-01) |
 | `/api/virt/vms` | GET, POST | VM records merged with live state / create (dataset + record + push) |
 | `/api/virt/vms/{name}` | GET, PUT, DELETE | Detail / update (pool, `disk.format`, `disk.bus`, `disk.sourceImage` immutable; size change 409) / delete (`?confirm=<name>`; fail closed unless vmd reports `stopped`) |
@@ -4273,7 +4320,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `account.spec.ts` — self-service account | FR-IDN-21 (identity, password form, the 2FA portal link, and a client-side mismatch that never calls the API; FR-IDN-19/20 need a live LDAP drill) |
 | `setup.spec.ts` — first-run setup and Easy/Advanced shell | FR-EASY-03/04 (admins redirect to `/setup` only while incomplete, non-admins see setup-in-progress, failed identity is not non-admin, focus refresh recovers both sides, Skip setup completes and releases the redirect, Settings re-runs the wizard only for admins, Easy/Advanced nav and the server-side preference toggle; all shell APIs mocked so the spec is deterministic on a `completed=true` node) |
 | `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
-| `folders.spec.ts` — Easy Folders page (mocked) | FR-EASY-08 (Easy nav reaches `/folders`, folders and advanced datasets listed, wizard preset/permission/keep-versions request, rollback left-behind error shown, typed-confirmation delete, axe-clean in both themes; every API mocked) |
+| `folders.spec.ts` — Easy Folders page (mocked) | FR-EASY-08 (Easy nav reaches `/folders`, folders and advanced datasets listed, wizard preset/permission/keep-versions request, pool retry, protocol from payload, API error only in top alert, rollback left-behind error shown, typed-confirmation delete, axe-clean in both themes; every API mocked, preview skip guard) |
 
 Share serving, the account mirror and group access involve the node, so they
 are additionally verified against the live VM (not by Playwright):

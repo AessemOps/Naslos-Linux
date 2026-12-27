@@ -19,9 +19,11 @@ household entry point for storage. A **folder** is one composed object:
   kept by default).
 
 The underlying operations are the existing dataset, share, ACL and
-storage-schedule APIs. Nothing about RBAC changes: create and delete are
-admin-only and audited, and the list uses the same admin read scope as shares
-and datasets.
+storage-schedule APIs plus the agent's dataset-root ownership step
+(`POST /api/v1/shares/dataset-owner`, which sets `10001:10000` mode `02770`
+through the same symlink-safe helper as `set_share_owner`). Nothing about RBAC
+changes: create and delete are admin-only and audited, and the list uses the
+same admin read scope as shares and datasets.
 
 ### Create wizard
 
@@ -53,19 +55,31 @@ first-run setup flow, not in the folder wizard).
 
 ### Transactional create
 
-`POST /api/folders` preflights the pool, target name/path collisions and the
-share store before creating anything. It then runs:
+`POST /api/folders` holds a per-folder lock for the whole sequence. It
+preflights the pool, both share stores (`shares` and `samba_users` must have
+loaded), target name/path collisions and any share path overlapping the new
+path in either direction (ancestor, descendant or equal via `paths_overlap`)
+before creating anything. It then runs:
 
-1. create the dataset;
-2. create and apply the SMB share;
-3. apply the ACL preset (inherit) through the existing permission handler and
+1. create the dataset and capture its GUID;
+2. give the fresh dataset root the share service ownership and mode
+   (`10001:10000`, `02770`) through the agent, before any ACL guard reads it;
+3. create and apply the SMB share and capture its full identity;
+4. apply the ACL preset (inherit) through the existing permission handler and
    its service-account guards;
-4. create the snapshot schedule when Keep versions is on.
+5. create the snapshot schedule when Keep versions is on.
 
 If a step fails, everything this request created is rolled back in reverse
-order (schedule → share → dataset; the ACL lives on the new dataset root and is
-removed with it). Only resources created in this request are touched;
-pre-existing datasets, shares, ACLs and schedules stay exactly as they were.
+order: delete the schedule (if its id cannot be determined, the schedule
+created for that target is deleted and reported), delete the share only if it
+is still the exact share this request created (APPLY_LOCK compare-and-delete),
+and destroy the dataset non-recursively only if its current GUID still equals
+the captured GUID (the ACL lives on the new dataset root and is removed with
+it). If the share rollback fails (for example someone replaced or repointed the
+share), dataset rollback is aborted and both resources are reported. Only
+resources created in this request are touched; pre-existing datasets, shares,
+ACLs and schedules stay exactly as they were. A successful create returns the
+folder built from the created objects, never `null`.
 
 A failed rollback is reported explicitly: the response's `error` names what
 was left behind, `leftBehind` lists `{kind, name, error}` entries, and the API
@@ -77,13 +91,19 @@ error so the operator knows exactly which resources need manual cleanup.
 
 `GET /api/folders` returns:
 
-- `folders`: datasets whose mountpoint is served by a share rooted at that
-  mountpoint (one folder per dataset, named after its lexicographically first
-  share), with the share details, pool, path, usage, Time Machine flag,
-  Keep-versions state and snapshot schedule;
+- `folders`: datasets whose mountpoint is served by an **enabled, browseable
+  SMB** share rooted exactly at that mountpoint (one folder per dataset, named
+  after the matching share in plain name order), with the share details, pool,
+  path, usage, Time Machine flag, Keep-versions state and snapshot schedule.
+  Disabled schedules do not count as Keep versions; an enabled match wins;
 - `advanced`: every other dataset, including datasets with only subfolder
+  shares, NFS/disabled/non-browseable shares, or only ancestor/descendant
   shares. The page shows these read-only as **Other datasets (advanced)** and
   links to the existing Datasets page.
+
+The card renders the protocol from `folder.share.protocol`. The wizard keeps a
+failed pool load retryable with a **Retry** control, shows client-side name
+errors on the name field, and shows API errors only in the top alert.
 
 The Advanced-mode Datasets and Shares pages are unchanged and remain the place
 for custom datasets, NFS shares, subfolder shares, quotas and lifecycle work.
@@ -93,22 +113,32 @@ for custom datasets, NFS shares, subfolder shares, quotas and lifecycle work.
 Deleting a folder requires typing the exact folder name into the confirmation
 dialog. `DELETE /api/folders/{name}?confirm=<name>` refuses a missing or
 mismatched confirmation before touching anything, refuses a share that is not
-a dataset-root folder, and reuses the existing share-delete and dataset-destroy
-guards:
+an enabled, browseable SMB share at a dataset root, and reuses the existing
+share-delete and dataset-destroy guards under the same per-folder lock as
+create:
 
 - the dataset destroy guard runs with the folder's own share excluded: VM
   datasets, datasets attached to an app, other shares overlapping the path,
-  running replication/cloud jobs, and pool roots/zvols block the delete;
+  running replication/cloud jobs, and pool roots/zvols block the delete in
+  preflight before any mutation;
+- the dataset GUID is captured and the destroy is bound to it, so a
+  replacement dataset under the same name is never destroyed;
+- the share is removed with an APPLY_LOCK compare-and-delete helper (a
+  replaced/repointed share is refused and reported); a failed
+  `restore(previous)` in the share handlers is surfaced, never ignored;
+- the folder's own enabled exact-target snapshot schedules are removed (only
+  successful removals are tracked; not-found is already removed) and restored
+  with `put_checked` if a later step fails, reporting any refused restore;
 - held snapshots and agent-side refusals surface as errors;
-- the folder's own exact-target snapshot schedule is removed along with the
-  share and dataset, and child datasets plus Keep-versions snapshots inside it
-  are destroyed with the folder.
+- child datasets plus Keep-versions snapshots inside the folder are destroyed
+  recursively with it.
 
-If share deletion or dataset destruction fails, the share and schedules removed
-by the attempt are restored; an incomplete restore is reported in
-`leftBehind` and audited. A successful delete removes the dataset (including
-its Keep-versions snapshots and child datasets), the share, and the folder's
-schedule.
+If share deletion or dataset destruction fails, the share and removed
+schedules are restored; an incomplete restore is reported in `leftBehind` and
+audited. Concurrent deletes of the same folder are serialized and never
+resurrect a removed schedule. A successful delete removes the dataset
+(including its Keep-versions snapshots and child datasets), the share, and the
+folder's schedule.
 
 ### API
 
@@ -124,12 +154,16 @@ Admin-only, audited (`folders.create`, `folders.delete`,
 
 ### Verification
 
-- Rust integration tests: `rust/api/tests/folders.rs` (transactional rollback
-  at every step boundary with pre-existing resources untouched, failed-rollback
-  reporting and audit, list classification, typed-confirmation delete and
-  reused guards, admin-only RBAC).
+- Rust integration tests: `rust/api/tests/folders.rs` (fresh root ownership
+  provisioning, transactional rollback at every step boundary with
+  pre-existing resources untouched, GUID/share swap races, failed-rollback
+  reporting and audit, list classification including NFS/disabled/
+  non-browseable/ancestor/descendant/multiple shares and disabled schedules,
+  typed-confirmation delete, recursive child destroy, concurrent double delete,
+  admin-only RBAC) plus the `folders::tests` schedule cleanup/restore unit tests.
 - Mocked Playwright: `ui/tests/folders.spec.ts` (Easy navigation, list, wizard
-  presets/permissions/Keep versions, rollback error display, typed-confirmation
-  delete, axe-clean in dark and light themes). Run it with
+  presets/permissions/Keep versions, pool retry, protocol rendering, API-error
+  placement, rollback error display, typed-confirmation delete, axe-clean in
+  dark and light themes, preview-reachability skip guard). Run it with
   `npm run test:mocked` or `./node_modules/.bin/playwright test
   tests/folders.spec.ts --project=mocked` against `vite preview`.

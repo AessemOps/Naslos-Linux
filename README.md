@@ -195,7 +195,7 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   is seeded as set up in Advanced. Setup state is API-owned and included in the
   config export; Easy mode only hides and composes UI, leaving the API and RBAC
   unchanged. The Easy **Folders** page creates a folder as one composed object
-  — a ZFS dataset, an SMB share (optional Time Machine), an ACL permission
+  — a ZFS dataset, an enabled browseable SMB share (optional Time Machine), an ACL permission
   preset ("Only me", "Household can read", "Household can read and write") and
   optional daily versions — through a preset wizard (Documents, Photos, Media,
   Backups, Time Machine), rolls every step back if a later one fails and
