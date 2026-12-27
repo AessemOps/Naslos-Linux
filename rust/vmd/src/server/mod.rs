@@ -182,13 +182,17 @@ mod tests {
     fn tls_path_installs_a_process_crypto_provider() {
         // Regression for the released 0.4.1 binary: with both rustls crypto
         // providers compiled (axum-server pulls ring, reqwest pulls aws-lc-rs),
-        // ServerConfig::builder() panics when no process provider is
-        // installed. If tls_config ever stops installing one, this panics
+        // building a config from the process default fails when no provider is
+        // installed. If tls_config ever stops installing one, this fails
         // again; with it, the config build resolves through the installed
         // provider. install_default is idempotent, so a provider installed by
         // an earlier test in this binary does not mask a dropped install.
         ensure_crypto_provider();
-        let _ = rustls::ServerConfig::builder();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("ensure_crypto_provider must install a process crypto provider");
+        let _ = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("the installed provider must support the safe default protocol versions");
     }
 
     fn test_server() -> Server {

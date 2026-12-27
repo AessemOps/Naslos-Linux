@@ -65,6 +65,24 @@ pub mod webhook;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+/// Install the process-level rustls crypto provider (ring, like the vmd
+/// crate) and return it. Load-bearing: the dependency graph enables both the
+/// ring and aws-lc-rs providers (axum-server pulls one, reqwest the other), so
+/// rustls refuses to guess at the first config build. `install_default` is
+/// idempotent.
+pub(crate) fn rustls_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(ring_crypto_provider)
+}
+
+#[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
+fn ring_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Serialize like Go's `json.NewEncoder.Encode`: JSON plus a trailing newline.
 pub fn json(status: StatusCode, value: serde_json::Value) -> Response {
     let mut body = serde_json::to_vec(&value).unwrap_or_default();
