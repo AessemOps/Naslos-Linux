@@ -613,10 +613,12 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
   tree (`mirror`, `raidz1`/`2`/`3`, `single`). Topology is fail-closed for
   mixed or unrecognised top-level vdev classes (empty string, which setup
   refuses) and ignores `logs`/`special`/`cache`/`spares`/`dedup` rows. Member
-  aliases resolve to their kernel whole disk under the host `/dev` (or the
-  listing fails closed). A pool with an empty/missing member list or unknown
-  topology is refused — setup never binds a pool with zero disks or destroys
-  it without its member serials/sizes.
+  aliases resolve to their kernel whole disk through any `/dev/disk/*` scheme,
+  `/dev/mapper` or `/dev` (or the listing fails closed); synthetic vdev labels
+  such as dRAID distributed spares are skipped. A pool with an empty/missing
+  member list or unknown topology is refused — setup never binds a pool with
+  zero disks or destroys it without its member serials/sizes, and the agent's
+  strict listing itself rejects such pools.
 - Importable pools are parsed from the real `zpool import` config tree (no
   header row; one-token cache/spare members; numeric GUIDs for missing devices
   dropped) with the same depth/topology rules, alias resolution and
