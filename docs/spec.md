@@ -4066,7 +4066,11 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   After a destroy failure the API MUST re-list the datasets and restore the
   share/schedules ONLY when the dataset still has the captured GUID and
   mountpoint; otherwise it MUST NOT restore them and MUST report them in
-  `notRestored` (and the same audit detail). A failed `restore(previous)` in
+  `notRestored` (and the same audit detail). If the re-list itself fails (the
+  dataset generation cannot be verified), it MUST likewise restore nothing,
+  and every `notRestored` entry, the error text and the
+  `folders.rollback.failed` audit MUST carry `could not verify the dataset
+  generation: <error>`. A failed `restore(previous)` in
   the share handlers MUST be surfaced in the error, never discarded.
   Pre-existing datasets, shares and schedules not owned by the folder MUST NOT
   be touched, and concurrent deletes of the same folder MUST NOT resurrect a
@@ -4081,6 +4085,7 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `delete_is_recursive_and_destroys_child_datasets`,
   `delete_destroy_failure_after_dataset_replacement_does_not_restore`,
   `delete_destroy_failure_after_dataset_disappears_does_not_restore`,
+  `delete_destroy_failure_with_unverifiable_generation_reports_why`,
   `delete_removes_disabled_schedules_and_restores_them_on_failure`,
   `delete_reports_a_schedule_remove_save_failure`,
   `concurrent_double_delete_does_not_resurrect_schedule`,
@@ -4153,8 +4158,8 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   as a folder, and the code-point-smallest share name (Rust `str::cmp` Unicode
   code-point order) names a dataset with several matches), derived UI-side
   from `GET /api/datasets`, `GET /api/shares`
-  and `GET /api/datasets/registry` without depending on the unmerged
-  `/api/folders` endpoint. Each folder MUST map to its registry record by
+  and `GET /api/datasets/registry` without depending on the `/api/folders`
+  endpoint. Each folder MUST map to its registry record by
   normalised `hostPath === mountpoint` and multi-selection MUST be sent as the
   registry record `name`s in `datasets` (never bare ZFS dataset names).
   Folders without a registry record MUST be shown disabled with "Not

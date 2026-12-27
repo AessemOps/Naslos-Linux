@@ -673,8 +673,10 @@ are restored with `put_checked` (a refused restore is reported in
 in the error. If dataset destruction fails, the datasets are re-listed and the
 share and tracked schedules are restored ONLY when the dataset still has the
 captured GUID and mountpoint; otherwise they are NOT restored and the response
-lists them in `notRestored` (also in the `folders.rollback.failed` audit). An
-incomplete restore is reported in `leftBehind` and audited
+lists them in `notRestored` (also in the `folders.rollback.failed` audit). If
+the re-list itself fails, nothing is restored and every `notRestored` entry,
+the error and the audit carry `could not verify the dataset generation:
+<error>`. An incomplete restore is reported in `leftBehind` and audited
 `folders.rollback.failed`.
 Concurrent deletes are serialised by the per-folder lock and never resurrect a
 schedule.
