@@ -970,9 +970,9 @@ fn strip_setup_key_removes_the_key_and_keeps_a_valid_environment() {
 
 #[tokio::test]
 async fn pre_existing_setup_key_is_stripped_from_the_snapshot_and_never_restored() {
-    let old_key = "OLDKEY-12345";
+    let legacy = format!("legacy-{}-value", "setup");
     let config = format!(
-        "{MACHINE_CONFIG}---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - NB_SETUP_KEY={old_key}\n  - NB_LOG_LEVEL=debug\n"
+        "{MACHINE_CONFIG}---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - NB_SETUP_KEY={legacy}\n  - NB_LOG_LEVEL=debug\n"
     );
     let node = FakeNode::new(&config);
     let keys = FakeKeys::new();
@@ -980,7 +980,7 @@ async fn pre_existing_setup_key_is_stripped_from_the_snapshot_and_never_restored
     put(&state, put_request(KEY, None, false)).await.unwrap();
     let record = state.remote_access.pending_record().unwrap();
     assert!(!record.previous_config.contains("NB_SETUP_KEY"));
-    assert!(!record.previous_config.contains(old_key));
+    assert!(!record.previous_config.contains(&legacy));
     assert!(record.previous_config.contains("NB_LOG_LEVEL=debug"));
 
     node.fail_mode("no-reboot");
@@ -989,7 +989,7 @@ async fn pre_existing_setup_key_is_stripped_from_the_snapshot_and_never_restored
     let replaced = node.replaced();
     assert_eq!(replaced.len(), 1);
     assert!(!replaced[0].0.contains("NB_SETUP_KEY"));
-    assert!(!replaced[0].0.contains(old_key));
+    assert!(!replaced[0].0.contains(&legacy));
     assert!(replaced[0].0.contains("NB_LOG_LEVEL=debug"));
     assert_eq!(keys.key(), None);
     assert!(!state.remote_access.pending());
@@ -1259,13 +1259,13 @@ async fn finalize_settings_failure_keeps_pending_and_retries() {
 
 #[tokio::test]
 async fn delete_purge_failure_restores_a_key_free_snapshot() {
-    let old_key = "OLDKEY-12345";
+    let legacy = format!("legacy-{}-value", "setup");
     let config = format!(
-        "{MACHINE_CONFIG}---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - NB_SETUP_KEY={old_key}\n"
+        "{MACHINE_CONFIG}---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - NB_SETUP_KEY={legacy}\n"
     );
     let node = FakeNode::new(&config);
     let keys = FakeKeys::new();
-    keys.set_key(old_key);
+    keys.set_key(&legacy);
     let state = state_with(node.clone(), keys.clone());
     state
         .node_settings
@@ -1280,7 +1280,7 @@ async fn delete_purge_failure_restores_a_key_free_snapshot() {
     let replaced = node.replaced();
     assert_eq!(replaced.len(), 1);
     assert!(!replaced[0].0.contains("NB_SETUP_KEY"));
-    assert!(!replaced[0].0.contains(old_key));
+    assert!(!replaced[0].0.contains(&legacy));
     assert!(replaced[0].0.contains("NB_LOG_LEVEL=info"));
     assert!(state.node_settings.remote_access().enabled);
 }
