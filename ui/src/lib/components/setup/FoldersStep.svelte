@@ -82,6 +82,7 @@
 
   let loading = true;
   let loadError = '';
+  let foldersError = '';
   let pools: string[] = [];
   let pool = '';
   let existing = new Set<string>();
@@ -91,38 +92,65 @@
   let createError = '';
   let results: Record<string, { status: 'created' | 'error' | 'exists'; message?: string }> = {};
 
+  function applyFolders(folderData: FoldersResponse) {
+    existing = new Set(
+      (Array.isArray(folderData?.folders) ? folderData.folders : [])
+        .map((folder) => folder?.name ?? '')
+        .filter(Boolean)
+    );
+    const nextResults: typeof results = {};
+    for (const preset of PRESETS) {
+      if (existing.has(preset.name)) nextResults[preset.id] = { status: 'exists' };
+    }
+    results = nextResults;
+  }
+
+  async function loadFolders() {
+    foldersError = '';
+    try {
+      const folderData = await api<FoldersResponse>('/api/folders');
+      applyFolders(folderData);
+    } catch (e) {
+      foldersError =
+        e instanceof ApiError
+          ? `Could not load existing folders: ${e.message}`
+          : 'Could not load existing folders. Check the API connection.';
+    }
+  }
+
   async function load() {
     loading = true;
     loadError = '';
-    try {
-      const [poolData, folderData] = await Promise.all([
-        api<Array<{ name?: string }>>('/api/volumes/zfs'),
-        api<FoldersResponse>('/api/folders').catch(() => ({ folders: [] }))
-      ]);
+    foldersError = '';
+    const [poolResult, folderResult] = await Promise.allSettled([
+      api<Array<{ name?: string }>>('/api/volumes/zfs'),
+      api<FoldersResponse>('/api/folders')
+    ]);
+    if (poolResult.status === 'fulfilled') {
+      const poolData = poolResult.value;
       pools = (Array.isArray(poolData) ? poolData : [])
         .map((entry) => entry?.name ?? '')
         .filter(Boolean);
       if (!pool && pools.length > 0) pool = pools[0];
-      existing = new Set(
-        (Array.isArray(folderData?.folders) ? folderData.folders : [])
-          .map((folder) => folder?.name ?? '')
-          .filter(Boolean)
-      );
-      for (const preset of PRESETS) {
-        if (existing.has(preset.name)) {
-          results[preset.id] = { status: 'exists' };
-        }
-      }
-      results = { ...results };
-    } catch (e) {
+    } else {
       pools = [];
+      const e = poolResult.reason;
       loadError =
         e instanceof ApiError
           ? e.message
           : 'Could not load storage pools. Check the API connection.';
-    } finally {
-      loading = false;
     }
+    if (folderResult.status === 'fulfilled') {
+      applyFolders(folderResult.value);
+    } else {
+      existing = new Set();
+      const e = folderResult.reason;
+      foldersError =
+        e instanceof ApiError
+          ? `Could not load existing folders: ${e.message}`
+          : 'Could not load existing folders. Check the API connection.';
+    }
+    loading = false;
     try {
       const settings = await api<{ server?: { timezone?: string } }>('/api/system/settings');
       timezone = normalizeComparableTimezone(settings?.server?.timezone ?? '');
@@ -154,6 +182,7 @@
       return;
     }
     creating = true;
+    const chosenPool = pool;
     let failed = 0;
     for (const preset of chosen) {
       if (existing.has(preset.name)) continue;
@@ -163,7 +192,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             name: preset.name,
-            pool,
+            pool: chosenPool,
             preset: preset.preset,
             timeMachine: preset.timeMachine,
             keepVersions: preset.keepVersions
@@ -202,28 +231,42 @@
 
   {#if loading}
     <p class="text-sm text-gray-400" role="status" aria-busy="true">Loading storage pools…</p>
-  {:else if loadError}
-    <div role="alert" class="callout callout-bad mb-4 flex flex-wrap items-center justify-between gap-2">
-      <span>{loadError}</span>
-      <Button variant="secondary" size="sm" on:click={load}>Retry</Button>
-    </div>
-  {:else if pools.length === 0}
-    <div class="callout callout-warn">
-      No storage pool exists yet, so there is nowhere to create folders. Finish storage first, or
-      skip this step and create folders later.
-    </div>
   {:else}
-    {#if createError}
-      <div role="alert" class="callout callout-bad mb-4">{createError}</div>
+    {#if loadError}
+      <div role="alert" class="callout callout-bad mb-4 flex flex-wrap items-center justify-between gap-2">
+        <span>{loadError}</span>
+        <Button variant="secondary" size="sm" on:click={load}>Retry</Button>
+      </div>
     {/if}
+    {#if foldersError}
+      <div
+        role="alert"
+        class="callout callout-bad mb-4 flex flex-wrap items-center justify-between gap-2"
+        data-testid="setup-folders-error"
+      >
+        <span>{foldersError}</span>
+        <Button variant="secondary" size="sm" on:click={loadFolders}>Retry folder list</Button>
+      </div>
+    {/if}
+    {#if loadError}
+      <!-- The pool load error above is the actionable state. -->
+    {:else if pools.length === 0}
+      <div class="callout callout-warn">
+        No storage pool exists yet, so there is nowhere to create folders. Finish storage first, or
+        skip this step and create folders later.
+      </div>
+    {:else}
+      {#if createError}
+        <div role="alert" class="callout callout-bad mb-4">{createError}</div>
+      {/if}
 
-    <FormField label="Storage pool" id="setup-folders-pool" hint="Where the new folders are created.">
-      <select id="setup-folders-pool" class="input w-full" bind:value={pool}>
-        {#each pools as name (name)}
-          <option value={name}>{name}</option>
-        {/each}
-      </select>
-    </FormField>
+      <FormField label="Storage pool" id="setup-folders-pool" hint="Where the new folders are created.">
+        <select id="setup-folders-pool" class="input w-full" bind:value={pool} disabled={creating}>
+          {#each pools as name (name)}
+            <option value={name}>{name}</option>
+          {/each}
+        </select>
+      </FormField>
 
     <fieldset class="mt-4">
       <legend class="label">Choose folders to create</legend>
@@ -268,18 +311,25 @@
 
     <p class="mt-3 text-xs text-gray-500">{versionDetail}</p>
 
-    <div class="mt-4 flex flex-wrap items-center gap-3">
-      <Button variant="secondary" loading={creating} disabled={creating} on:click={createSelected}>
-        Create selected folders
-      </Button>
-      <button type="button" class="text-sm text-naslos-link hover:underline" on:click={selectAllPresets}>
-        Select all
-      </button>
-    </div>
+      <div class="mt-4 flex flex-wrap items-center gap-3">
+        <Button
+          variant="secondary"
+          loading={creating}
+          disabled={creating || Boolean(foldersError)}
+          on:click={createSelected}
+        >
+          Create selected folders
+        </Button>
+        <button type="button" class="text-sm text-naslos-link hover:underline" on:click={selectAllPresets}>
+          Select all
+        </button>
+      </div>
+    {/if}
   {/if}
 
   <StepActions
     skippable
+    busy={creating}
     nextLabel="Continue"
     on:back={() => dispatch('back')}
     on:next={() => dispatch('next')}

@@ -189,6 +189,7 @@
 
   <StepActions
     skippable
+    busy={saving}
     nextLabel="Continue"
     on:back={() => dispatch('back')}
     on:next={() => dispatch('next')}
