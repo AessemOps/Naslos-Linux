@@ -815,6 +815,37 @@ test('welcome shows the health cards and moves to server basics', async ({ page 
   expect(mock.stepPuts).toEqual([{ step: 'welcome', status: 'done' }]);
 });
 
+test('welcome surfaces partial system and VM failures and recovers on retry', async ({ page }) => {
+  await mockWizard(page, {
+    steps: {},
+    failOnce: [
+      '/api/system/version',
+      '/api/dashboard',
+      '/api/virt/capabilities',
+      '/api/virt/vms'
+    ]
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'First-time setup', exact: true })).toBeVisible();
+  await expect(page.getByTestId('setup-health-system')).toContainText('Could not read the Naslos/Talos versions');
+  await expect(page.getByTestId('setup-health-system')).toContainText('Could not read host information');
+  await expect(page.getByTestId('setup-health-system')).toContainText('This server is ready');
+  await expect(page.getByTestId('setup-health-vms')).toContainText('Could not read virtual-machine support');
+  await expect(page.getByTestId('setup-health-vms')).toContainText('Could not read the virtual machines');
+  await expect(page.getByTestId('setup-health-vms')).toContainText('Unknown RAM');
+  await expect(page.getByTestId('setup-health-storage')).toContainText('2 free disks ready for storage');
+
+  await page.getByRole('button', { name: 'Retry checks' }).click();
+  await expect(page.getByTestId('setup-health-system')).not.toContainText('Could not read');
+  await expect(page.getByTestId('setup-health-system')).toContainText('test-node');
+  await expect(page.getByTestId('setup-health-system')).toContainText('1.0.0');
+  await expect(page.getByTestId('setup-health-vms')).not.toContainText('Could not read');
+  await expect(page.getByTestId('setup-health-vms')).toContainText('KVM is available');
+  await expect(page.getByTestId('setup-health-vms')).toContainText('16 GiB RAM');
+  await expect(page.getByTestId('setup-health-vms')).toContainText('4 cores');
+  await expect(page.getByRole('button', { name: 'Retry checks' })).toHaveCount(0);
+});
+
 test('server basics saves the display name and timezone in node settings', async ({ page }) => {
   const mock = await mockWizard(page, {
     steps: { welcome: 'done' },

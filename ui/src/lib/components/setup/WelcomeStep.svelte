@@ -53,15 +53,18 @@
       ]);
 
     if (versionResult.status === 'fulfilled') version = versionResult.value ?? null;
-    else version = null;
+    else {
+      version = null;
+      systemError = 'Could not read the Naslos/Talos versions.';
+    }
     if (dashboardResult.status === 'fulfilled') {
       const data = dashboardResult.value;
       dashboard = data && typeof data === 'object' ? data : null;
     } else {
       dashboard = null;
-    }
-    if (versionResult.status === 'rejected' && dashboardResult.status === 'rejected') {
-      systemError = 'Could not read the system information.';
+      systemError = systemError
+        ? `${systemError} Could not read host information.`
+        : 'Could not read host information.';
     }
 
     if (disksResult.status === 'fulfilled' && Array.isArray(disksResult.value)) {
@@ -88,6 +91,9 @@
       vms = vmsResult.value;
     } else {
       vms = [];
+      vmsError = vmsError
+        ? `${vmsError} Could not read the virtual machines.`
+        : 'Could not read the virtual machines.';
     }
     loading = false;
   }
@@ -127,9 +133,10 @@
       <h3 id="setup-health-system" class="text-lg font-bold">System</h3>
       {#if loading}
         <p class="mt-1 text-sm text-gray-400" role="status" aria-busy="true">Checking the system…</p>
-      {:else if systemError}
-        <p class="mt-1 text-sm text-red-300" role="alert">{systemError}</p>
       {:else}
+        {#if systemError}
+          <p class="mt-1 text-sm text-red-300" role="alert">{systemError}</p>
+        {/if}
         <p class="mt-1 text-sm text-gray-400">
           {dashboard?.system?.hostname || 'This server'} is ready.
         </p>
@@ -208,9 +215,10 @@
       {:else}
         {#if vmsError}
           <p class="mt-1 text-sm text-red-300" role="alert">{vmsError}</p>
-        {:else}
+        {/if}
+        {#if capabilities}
           <p class="mt-1 text-sm text-gray-400">
-            KVM is {capabilities?.kvm ? 'available' : 'not available'} on this node.
+            KVM is {capabilities.kvm ? 'available' : 'not available'} on this node.
           </p>
         {/if}
         <p class="mt-2 text-sm text-gray-400">
