@@ -286,6 +286,11 @@
     }
   }
 
+  function describedBy(id: string, hasError: boolean): string | undefined {
+    const ids = [`${id}-hint`, hasError ? `${id}-error` : ''].filter(Boolean);
+    return ids.length ? ids.join(' ') : undefined;
+  }
+
   function protocolLabel(protocol: string): string {
     const value = (protocol || 'smb').toLowerCase();
     if (value === 'smb') return 'SMB';
@@ -485,6 +490,8 @@
         autocomplete="off"
         spellcheck="false"
         bind:value={folderName}
+        aria-describedby={describedBy('folder-name', !!nameError)}
+        aria-invalid={nameError ? 'true' : undefined}
         on:input={() => {
           if (nameError) nameError = '';
         }}
@@ -503,6 +510,8 @@
         class="input w-full"
         bind:value={pool}
         disabled={loadingPools || pools.length === 0}
+        aria-describedby={describedBy('folder-pool', !!poolsError)}
+        aria-invalid={poolsError ? 'true' : undefined}
       >
         {#if pools.length === 0}
           <option value="">{loadingPools ? 'Loading…' : 'No storage pool available'}</option>

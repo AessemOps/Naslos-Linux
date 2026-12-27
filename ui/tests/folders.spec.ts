@@ -335,9 +335,24 @@ test('pools load failure can be retried and errors go to the top alert only', as
 
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('alert')).toContainText('pool lookup failed');
+  await expect(dialog.locator('#folder-pool')).toHaveAttribute(
+    'aria-describedby',
+    'folder-pool-hint folder-pool-error'
+  );
+  await expect(dialog.locator('#folder-pool')).toHaveAttribute('aria-invalid', 'true');
+  await expect(dialog.locator('#folder-name')).toHaveAttribute(
+    'aria-describedby',
+    'folder-name-hint'
+  );
+  await expect(dialog.locator('#folder-name')).not.toHaveAttribute('aria-invalid', 'true');
   await expect(dialog.getByRole('button', { name: 'Create folder' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
   await expect(dialog.locator('#folder-pool')).toHaveValue('tank');
+  await expect(dialog.locator('#folder-pool')).toHaveAttribute(
+    'aria-describedby',
+    'folder-pool-hint'
+  );
+  await expect(dialog.locator('#folder-pool')).not.toHaveAttribute('aria-invalid', 'true');
   await expect(dialog.getByRole('button', { name: 'Create folder' })).toBeEnabled();
 
   // An API error is shown once, in the top alert, not duplicated on the name
@@ -360,6 +375,11 @@ test('pools load failure can be retried and errors go to the top alert only', as
   await dialog.getByRole('button', { name: 'Create folder' }).click();
   await expect(dialog.getByRole('alert')).toHaveCount(1);
   await expect(dialog.locator('#folder-name-error')).toContainText('Use letters');
+  await expect(dialog.locator('#folder-name')).toHaveAttribute(
+    'aria-describedby',
+    'folder-name-hint folder-name-error'
+  );
+  await expect(dialog.locator('#folder-name')).toHaveAttribute('aria-invalid', 'true');
   await expect(dialog.locator('.callout-bad')).toHaveCount(0);
   expect(mock.createBodies).toHaveLength(1);
 });
