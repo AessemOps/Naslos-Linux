@@ -107,7 +107,13 @@ const datasets = [
     keystatus: 'available'
   },
   { name: 'tank/occupied', mountpoint: '/var/mnt/tank/occupied', mounted: true, keystatus: 'available' },
-  { name: 'tank/case', mountpoint: '/var/mnt/tank/case', mounted: true, keystatus: 'available' }
+  { name: 'tank/case', mountpoint: '/var/mnt/tank/case', mounted: true, keystatus: 'available' },
+  {
+    name: 'tank/codepoint',
+    mountpoint: '/var/mnt/tank/codepoint',
+    mounted: true,
+    keystatus: 'available'
+  }
 ];
 
 const shares = [
@@ -189,7 +195,7 @@ const shares = [
     enabled: true,
     browseable: true
   },
-  // Two matching shares whose names differ only by case: code-unit ordering
+  // Two matching shares whose names differ only by case: code-point ordering
   // (uppercase before lowercase) selects Zeta, while localeCompare may not.
   {
     name: 'Zeta',
@@ -201,6 +207,22 @@ const shares = [
   {
     name: 'alpha',
     path: '/var/mnt/tank/case',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  // Supplementary U+1F600 (emoji) vs BMP U+FF21 (fullwidth A): Unicode
+  // code-point order puts U+FF21 first, unlike UTF-16 code-unit order.
+  {
+    name: '\u{1F600}',
+    path: '/var/mnt/tank/codepoint',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: '\uFF21',
+    path: '/var/mnt/tank/codepoint',
     protocol: 'smb',
     enabled: true,
     browseable: true
@@ -218,7 +240,13 @@ const registry = [
     attachedTo: []
   },
   { name: 'occupied-app', hostPath: '/var/mnt/tank/occupied', shared: false, attachedTo: ['sonarr'] },
-  { name: 'case-app', hostPath: '/var/mnt/tank/case', shared: false, attachedTo: [] }
+  { name: 'case-app', hostPath: '/var/mnt/tank/case', shared: false, attachedTo: [] },
+  {
+    name: 'codepoint-app',
+    hostPath: '/var/mnt/tank/codepoint',
+    shared: false,
+    attachedTo: []
+  }
 ];
 
 const domains = {
@@ -455,12 +483,20 @@ test('the folder picker lists enabled browseable SMB folders and uses registry n
   await expect(occupied).toBeDisabled();
   await expect(scoped.getByText(/Attached to sonarr/)).toBeVisible();
 
-  // Two mixed-case shares at one mountpoint: code-unit ordering chooses Zeta.
+  // Two mixed-case shares at one mountpoint: code-point ordering chooses Zeta.
   const caseFolder = scoped.getByRole('checkbox', { name: /tank\/case/ });
   await expect(caseFolder).toBeEnabled();
   await expect(caseFolder).toHaveValue('case-app');
   await expect(scoped.getByRole('checkbox', { name: /Zeta/ })).toBeVisible();
   await expect(scoped.getByRole('checkbox', { name: /alpha/ })).toHaveCount(0);
+
+  // Supplementary U+1F600 vs BMP U+FF21 at one mountpoint: code-point order
+  // chooses U+FF21 (UTF-16 code-unit order would pick the emoji first).
+  const codepointFolder = scoped.getByRole('checkbox', { name: /tank\/codepoint/ });
+  await expect(codepointFolder).toBeEnabled();
+  await expect(codepointFolder).toHaveValue('codepoint-app');
+  await expect(scoped.getByRole('checkbox', { name: /\uFF21/ })).toBeVisible();
+  await expect(scoped.getByRole('checkbox', { name: /\u{1F600}/u })).toHaveCount(0);
 
   // Not folders: no share, non-SMB share at a mountpoint, subfolder-only share,
   // disabled SMB share, and a non-browseable SMB share.

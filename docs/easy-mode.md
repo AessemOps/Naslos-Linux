@@ -82,9 +82,9 @@ unchanged. Easy mode replaces the page with a curated catalog grid:
   share whose cleaned path equals the dataset's cleaned mountpoint**. A
   non-SMB, disabled or non-browseable share does not count, and a share rooted
   in a subfolder does not classify its dataset as a folder; when several
-  shares match one dataset the share with the code-unit-smallest name (Rust
-  `str::cmp`, not locale collation) names it. Each folder is matched to its
-  dataset-registry record by
+  shares match one dataset the share with the code-point-smallest name (Rust
+  `str::cmp` Unicode code-point order, not locale collation or UTF-16 code
+  units) names it. Each folder is matched to its dataset-registry record by
   normalised `hostPath === mountpoint`, and the selection sent as `datasets`
   is the **registry record `name`** (`POST /api/apps` rejects raw ZFS dataset
   names). Folders without a registry record are shown disabled with
@@ -142,8 +142,9 @@ run against a local `vite preview` build with no node or session (see
   failure + Retry and no-base-domain states, app-detail empty state for both an
   empty body and a `404`, the
   enabled/browseable exact-mountpoint folder rule (including subfolder-only,
-  disabled, non-browseable and NFS exclusion and the mixed-case code-unit
-  tie-break), registry-name mapping and disabled unregistered/locked/occupied
+  disabled, non-browseable and NFS exclusion and the mixed-case plus
+  supplementary-character code-point tie-break), registry-name mapping and
+  disabled unregistered/locked/occupied
   folders, PUID/PGID override only with a folder, Local/Public exposure
   mapping, unsafe Public exposure with `auth: false`, Public and Private
   disabled when both auth and TLS are off (including when N4 reports Private

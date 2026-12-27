@@ -91,6 +91,7 @@ function defaultData(): HomeData {
       current: '0.7.89',
       checkedAt: '2026-12-18T09:30:00Z',
       available: null,
+      blocked: 'no newer release',
       stepping: { allowed: false, reason: '' }
     },
     notifications: { enabled: false },

@@ -67,9 +67,17 @@ function usableMountpoint(path: string): boolean {
   return path !== '' && path !== '.' && path !== '/';
 }
 
-/** Compare strings by UTF-16 code unit (Rust `str::cmp`), not locale. */
-function codeUnitCompare(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+/** Compare strings by Unicode code point (Rust `str::cmp`), not UTF-16 units or locale. */
+function codePointCompare(a: string, b: string): number {
+  const aPoints = Array.from(a);
+  const bPoints = Array.from(b);
+  const shared = Math.min(aPoints.length, bPoints.length);
+  for (let index = 0; index < shared; index += 1) {
+    const aPoint = aPoints[index].codePointAt(0) ?? 0;
+    const bPoint = bPoints[index].codePointAt(0) ?? 0;
+    if (aPoint !== bPoint) return aPoint < bPoint ? -1 : 1;
+  }
+  return aPoints.length < bPoints.length ? -1 : aPoints.length > bPoints.length ? 1 : 0;
 }
 
 /**
@@ -112,7 +120,7 @@ export function foldersFromDatasetsAndShares(
   }
   for (const list of sharesByPath.values()) {
     list.sort((a, b) =>
-      codeUnitCompare(
+      codePointCompare(
         String(typeof a.name === 'string' ? a.name : ''),
         String(typeof b.name === 'string' ? b.name : '')
       )
@@ -126,7 +134,7 @@ export function foldersFromDatasetsAndShares(
         record && typeof record.name === 'string' && record.name && typeof record.hostPath === 'string'
     )
     .slice()
-    .sort((a, b) => codeUnitCompare(String(a.name), String(b.name)));
+    .sort((a, b) => codePointCompare(String(a.name), String(b.name)));
   for (const record of sortedRegistry) {
     const hostPath = cleanFolderPath(record.hostPath as string);
     if (!usableMountpoint(hostPath) || registryByPath.has(hostPath)) continue;
@@ -167,7 +175,7 @@ export function foldersFromDatasetsAndShares(
     });
   }
 
-  return folders.sort((a, b) => codeUnitCompare(a.dataset, b.dataset));
+  return folders.sort((a, b) => codePointCompare(a.dataset, b.dataset));
 }
 
 /**
