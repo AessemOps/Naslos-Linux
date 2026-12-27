@@ -1,0 +1,21 @@
+  pool: fxaux
+ state: ONLINE
+config:
+
+	NAME        STATE     READ WRITE CKSUM
+	fxaux       ONLINE       0     0     0
+	  mirror-0  ONLINE       0     0     0
+	    sda     ONLINE       0     0     0
+	    sdb     ONLINE       0     0     0
+	special	
+	  mirror-2  ONLINE       0     0     0
+	    zd16    ONLINE       0     0     0  block size: 4096B configured, 16384B native
+	    zd32    ONLINE       0     0     0  block size: 4096B configured, 16384B native
+	logs	
+	  zd0       ONLINE       0     0     0  block size: 4096B configured, 16384B native
+	cache
+	  zd48      ONLINE       0     0     0  block size: 4096B configured, 16384B native
+	spares
+	  zd64      AVAIL   
+
+errors: No known data errors

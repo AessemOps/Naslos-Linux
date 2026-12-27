@@ -2,8 +2,8 @@
 //! `zfs/operations.go`).
 
 use super::devices::{
-    args2, canonical_dev, disk_in_use, is_whole_disk, normalize_vdev_topology, validate_pool_name,
-    vdev_label, vdev_minimum_disks, whole_disk_path,
+    args2, canonical_dev, disk_in_use, is_kernel_device_node, normalize_vdev_topology,
+    validate_pool_name, vdev_label, vdev_minimum_disks, whole_disk_path,
 };
 use super::types::{
     ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand, PoolHealth, PoolIOStats, PoolScan,
@@ -127,16 +127,17 @@ fn record_pool_failure(report: &mut PoolCreateReport, step: &str, err: String, r
 }
 
 impl ZfsClient {
-    /// All pools with their member disks. A pool whose status cannot be read
-    /// is still listed, without its disks (display path only — use
-    /// `pools_strict` before acting on the result).
+    /// All pools with their member disks and active vdev topology. A pool
+    /// whose status cannot be read is still listed, without its disks/topology
+    /// (display path only — use `pools_strict` before acting on the result).
     pub async fn pools(&self) -> ZfsResult<Vec<Pool>> {
         let mut pools = self.pool_rows().await?;
         for pool in &mut pools {
-            // Parse `zpool status` for member disks so the disk wizard can mark
-            // disks already in a pool.
-            if let Ok(disks) = self.pool_disks(&pool.name).await {
+            // Parse `zpool status -L` for member disks and the vdev topology so
+            // the disk wizard and guided setup can mark/bind them.
+            if let Ok((disks, topology)) = self.pool_membership(&pool.name).await {
                 pool.disks = if disks.is_empty() { None } else { Some(disks) };
+                pool.topology = topology;
             }
         }
         // Fragmentation is a numeric `zpool list` property; it is attached
@@ -148,12 +149,21 @@ impl ZfsClient {
         Ok(pools)
     }
 
-    /// Every pool with its members; fails if any `zpool status` fails.
+    /// Every pool with its members and topology; fails if any `zpool status`
+    /// fails. Used by guards and the guided setup discovery, which must not
+    /// act on a pool whose members could not be read.
     pub async fn pools_strict(&self) -> ZfsResult<Vec<Pool>> {
         let mut pools = self.pool_rows().await?;
         for pool in &mut pools {
-            let disks = self.pool_disks(&pool.name).await?;
-            pool.disks = if disks.is_empty() { None } else { Some(disks) };
+            let (disks, topology) = self.pool_membership(&pool.name).await?;
+            if disks.is_empty() {
+                return Err(ZfsError::Other(format!(
+                    "pool {:?} has no readable member disks",
+                    pool.name
+                )));
+            }
+            pool.disks = Some(disks);
+            pool.topology = topology;
         }
         Ok(pools)
     }
@@ -230,48 +240,34 @@ impl ZfsClient {
     /// partuuid, so a pool imported by partuuid still yields usable `/dev/…`
     /// paths instead of bare GUIDs (which the parser below discards).
     pub async fn pool_disks(&self, name: &str) -> ZfsResult<Vec<String>> {
+        Ok(self.pool_membership(name).await?.0)
+    }
+
+    /// Member devices and the active vdev topology from one `zpool status -L`
+    /// read. The topology uses the same mirror/raidz1-3/single naming as the
+    /// importable parser, derived from the config tree.
+    async fn pool_membership(&self, name: &str) -> ZfsResult<(Vec<String>, String)> {
         validate_pool_name(name)?;
         let out = match self
             .host_exec(ZPOOL_BIN, &args(&["status", "-L", name]))
             .await
         {
             Ok(out) => out,
-            Err(e) => return Err(ZfsError::Other(e.message)),
+            Err(e) => {
+                let output = e.output.trim();
+                let reason = if output.is_empty() {
+                    e.message
+                } else {
+                    format!("{output} ({})", e.message)
+                };
+                return Err(ZfsError::Other(format!("zpool status -L {name}: {reason}")));
+            }
         };
 
+        let health = parse_pool_health_with_groups(name, &out);
         let mut disks = Vec::new();
-        let mut in_config = false;
-        let mut header_seen = false;
-        for line in out.split('\n') {
-            let trimmed = line.trim();
-            if trimmed == "config:" {
-                in_config = true;
-                continue;
-            }
-            if !in_config {
-                continue;
-            }
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !header_seen {
-                header_seen = true;
-                continue;
-            }
-            let fields: Vec<&str> = trimmed.split_whitespace().collect();
-            if fields.len() < 2 {
-                continue;
-            }
-            let mut dev = fields[0].to_string();
-            if dev == name || dev.contains('-') || dev.contains(':') {
-                continue;
-            }
-            if !dev.starts_with("/dev/") {
-                dev = format!("/dev/{dev}");
-            }
-            disks.push(dev);
-        }
-        Ok(disks)
+        collect_pool_member_disks(&self.host_root, &health.config, name, &mut disks)?;
+        Ok((disks, topology_from_health(&health)))
     }
 
     /// Detailed `zpool status` output.
@@ -600,6 +596,12 @@ impl ZfsClient {
     }
 
     /// Pools that can be imported but are not active (`zpool import` dry run).
+    ///
+    /// Each pool block's `config:` tree has the same depth rules as `zpool
+    /// status` (OpenZFS prints the pool row, top-level vdevs and members at
+    /// increasing indentation). Topology comes from [`topology_from_health`]
+    /// and members from the same tree, so auxiliary `logs`/`special`/`cache`/
+    /// `spares`/`dedup` rows contribute member disks but never topology.
     pub async fn list_importable(&self) -> ZfsResult<Vec<ImportablePool>> {
         let out = match self.host_exec(ZPOOL_BIN, &args(&["import"])).await {
             Ok(out) => out,
@@ -618,83 +620,24 @@ impl ZfsClient {
         };
 
         let mut pools: Vec<ImportablePool> = Vec::new();
-        let mut cur: Option<ImportablePool> = None;
-        let mut in_config = false;
-        let mut header_seen = false;
-
-        for line in out.split('\n') {
-            let trimmed = line.trim();
-
-            if let Some(rest) = trimmed.strip_prefix("pool:") {
-                if let Some(c) = cur.take() {
-                    pools.push(c);
+        let mut cur_name: Option<String> = None;
+        let mut block = String::new();
+        for line in out.lines() {
+            if let Some(rest) = line.trim().strip_prefix("pool:") {
+                if let Some(name) = cur_name.take() {
+                    pools.push(parse_importable_block(&self.host_root, &name, &block)?);
                 }
-                cur = Some(ImportablePool {
-                    name: rest.trim().to_string(),
-                    ..Default::default()
-                });
-                in_config = false;
-                header_seen = false;
-                continue;
-            }
-            let Some(c) = cur.as_mut() else { continue };
-
-            if !in_config {
-                if let Some(idx) = trimmed.find(':') {
-                    if idx > 0 {
-                        let key = trimmed[..idx].trim();
-                        let val = trimmed[idx + 1..].trim();
-                        if key == "state" {
-                            c.state = val.to_string();
-                        }
-                    }
-                }
-                if trimmed == "config:" {
-                    in_config = true;
-                    header_seen = false;
-                }
-                continue;
-            }
-
-            // Inside config: skip empty lines and the header, then parse devices.
-            if trimmed.is_empty() {
-                if header_seen {
-                    in_config = false;
-                }
-                continue;
-            }
-            if !header_seen {
-                header_seen = true;
-                continue;
-            }
-            let fields: Vec<&str> = trimmed.split_whitespace().collect();
-            if fields.len() < 2 {
-                continue;
-            }
-            let mut dev = fields[0].to_string();
-            let indent = line.len() - line.trim_start().len();
-
-            if indent <= 1 {
-                if dev.starts_with("mirror") {
-                    c.topology = "mirror".into();
-                } else if dev.starts_with("raidz3") {
-                    c.topology = "raidz3".into();
-                } else if dev.starts_with("raidz2") {
-                    c.topology = "raidz2".into();
-                } else if dev.starts_with("raidz") {
-                    c.topology = "raidz1".into();
-                } else if dev != c.name {
-                    c.topology = "single".into();
-                }
-            } else if !dev.contains('-') && !dev.starts_with(&c.name) {
-                if !dev.starts_with("/dev/") {
-                    dev = format!("/dev/{dev}");
-                }
-                c.disks.get_or_insert_with(Vec::new).push(dev);
+                block.clear();
+                block.push_str(line);
+                block.push('\n');
+                cur_name = Some(rest.trim().to_string());
+            } else if cur_name.is_some() {
+                block.push_str(line);
+                block.push('\n');
             }
         }
-        if let Some(c) = cur {
-            pools.push(c);
+        if let Some(name) = cur_name.take() {
+            pools.push(parse_importable_block(&self.host_root, &name, &block)?);
         }
         Ok(pools)
     }
@@ -1086,8 +1029,14 @@ fn parse_pool_health_with(name: &str, out: &str, keep_groups: bool) -> PoolHealt
             continue;
         }
         if !header_seen {
+            let fields: Vec<&str> = trimmed.split_whitespace().collect();
             header_seen = true;
-            continue;
+            // `zpool status` prints a `NAME STATE READ WRITE CKSUM` header;
+            // `zpool import` prints no header and starts directly with the
+            // pool row. Skip only the real header, never the pool row.
+            if fields.first().copied() == Some("NAME") && fields.get(1).copied() == Some("STATE") {
+                continue;
+            }
         }
         let fields: Vec<&str> = trimmed.split_whitespace().collect();
         if fields.len() < 5 {
@@ -1099,6 +1048,16 @@ fn parse_pool_health_with(name: &str, out: &str, keep_groups: bool) -> PoolHealt
             }
             let indent = line.len() - line.trim_start().len();
             if fields.len() == 1 && is_vdev_group(fields[0]) {
+                entries.push((
+                    indent,
+                    PoolDevice {
+                        name: fields[0].to_string(),
+                        ..Default::default()
+                    },
+                ));
+            } else if fields.len() == 1 {
+                // `zpool import` prints cache/spare members as a single token
+                // with no state/state counters.
                 entries.push((
                     indent,
                     PoolDevice {
@@ -1375,27 +1334,254 @@ fn build_device_tree(
 }
 
 fn canonical_zfs_device(host_root: &Path, name: &str) -> Option<String> {
-    let candidate = if name.starts_with("/dev/") {
-        name.to_string()
-    } else if is_whole_disk(name) || whole_disk_path(&format!("/dev/{name}")).is_some() {
-        // Whole disks and partitions (`sdc`, `sdc2`); GUIDs and vdev labels
-        // (`mirror-0`, `cache`) are rejected.
-        format!("/dev/{name}")
-    } else {
-        return None;
-    };
-    canonical_dev(host_root, &candidate).ok().or_else(|| {
-        let bare = candidate.trim_start_matches("/dev/");
-        if is_whole_disk(bare) || whole_disk_path(&candidate).is_some() {
-            Some(candidate)
-        } else {
-            None
+    resolve_member_device(host_root, name).ok().flatten()
+}
+
+/// Whether a kernel device name is a zvol node (`zd0`, `zd16`). Zvols are
+/// block devices but not selectable whole disks.
+fn is_zvol_device(name: &str) -> bool {
+    name.strip_prefix("zd")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether a config-tree leaf is a synthetic vdev label rather than a device
+/// path (OpenZFS dRAID distributed spare `draid<P>-<V>-<S>`, or the
+/// `indirect-N`/`removing-N`/`replacing-N`/`spare-N` synthetic rows).
+fn is_synthetic_vdev_label(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("draid") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            return true;
         }
-    })
+    }
+    ["indirect-", "removing-", "replacing-", "spare-"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        })
+}
+
+/// Resolve one config-tree leaf name to a kernel device under `/dev`.
+///
+/// The rules are deliberately one ordered algorithm:
+///
+/// 1. Probe first. An absolute `/dev/...` name is canonicalised directly.
+///    Every other non-empty slash-free name other than `.` or `..` —
+///    **including all-digit names, `zd0`-shaped names, kernel-shaped names
+///    like `sda` or `nvme-eui.x`, and vdev-group/synthetic-looking names** —
+///    is probed against every one-level `/dev/disk/<scheme>/<name>` under
+///    host_root, `/dev/mapper/<name>` and `/dev/<name>`. Names containing
+///    `/`, or equal to `.` or `..`, are never joined onto scheme directories
+///    (a slash-free single component such as `data..backup` is still probed).
+///    Each candidate goes through `canonical_dev` (it must stay under host
+///    `/dev`) and is kept only when it lands on a strict kernel device node
+///    (`is_kernel_device_node`).
+/// 2. All distinct canonical devices are compared literally: more than one
+///    fails closed with `ambiguous pool member alias`. A partition alias and
+///    a whole-disk alias for the same disk are therefore deliberately
+///    ambiguous (safe, never a silent pick).
+/// 3. Exactly one distinct device is returned.
+/// 4. If nothing resolved, a slash-free strict-grammar kernel name (or
+///    `/dev/<kernel>`) falls back to `/dev/<kernel>` so hermetic hosts
+///    without a `/dev` tree still work.
+/// 5. Only after all of the above, an unresolved leaf returns `Ok(None)` when
+///    it is a bare (slash-free) numeric GUID, a zvol (`zdN`, `/dev/zdN`,
+///    `/dev/zvol/...`), a relative dataset row (contains `/`, does not start
+///    with `/`, has no `..` component), a vdev-group name (`logs`/`cache`/
+///    `spares`/`spare`/`special`/`dedup`) or a synthetic vdev label (dRAID
+///    distributed spare `draid<P>-<V>-<S>` and `indirect-`/`removing-`/
+///    `replacing-`/`spare-N`).
+/// 6. Everything else — including empty names, `.`/`..` traversal names and
+///    absolute non-`/dev` paths such as `/etc/passwd` or `/dev/<digits>` —
+///    fails closed with `cannot resolve pool member`.
+fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String>> {
+    let name = raw.trim();
+    let mut candidates: Vec<String> = Vec::new();
+    if name.starts_with("/dev/") {
+        candidates.push(name.to_string());
+    } else if !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains('/')
+        && name != "."
+        && name != ".."
+    {
+        if let Ok(entries) = std::fs::read_dir(host_root.join("dev/disk")) {
+            let mut schemes: Vec<String> = entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            schemes.sort();
+            for scheme in schemes {
+                candidates.push(format!("/dev/disk/{scheme}/{name}"));
+            }
+        }
+        candidates.push(format!("/dev/mapper/{name}"));
+        candidates.push(format!("/dev/{name}"));
+    }
+    let mut resolved: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for candidate in &candidates {
+        if let Ok(canonical) = canonical_dev(host_root, candidate) {
+            if let Some(bare) = canonical.strip_prefix("/dev/") {
+                if is_kernel_device_node(bare) {
+                    resolved.insert(canonical);
+                }
+            }
+        }
+    }
+    if resolved.len() > 1 {
+        let devices: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        return Err(ZfsError::Other(format!(
+            "ambiguous pool member alias {raw:?}: resolves to multiple devices ({})",
+            devices.join(", ")
+        )));
+    }
+    if let Some(path) = resolved.into_iter().next() {
+        return Ok(Some(path));
+    }
+    let bare_name = name.strip_prefix("/dev/").unwrap_or(name);
+    if !bare_name.contains('/') && is_kernel_device_node(bare_name) {
+        return Ok(Some(format!("/dev/{bare_name}")));
+    }
+    if !name.contains('/') && !bare_name.is_empty() && bare_name.chars().all(|c| c.is_ascii_digit())
+    {
+        return Ok(None);
+    }
+    if is_zvol_device(bare_name) || name.starts_with("/dev/zvol/") {
+        return Ok(None);
+    }
+    let is_relative_dataset_row = name.contains('/')
+        && !name.starts_with('/')
+        && !name.split('/').any(|component| component == "..");
+    if is_relative_dataset_row {
+        return Ok(None);
+    }
+    if is_vdev_group(name) || is_synthetic_vdev_label(name) {
+        return Ok(None);
+    }
+    Err(ZfsError::Other(format!(
+        "cannot resolve pool member {raw:?} to a device on this node"
+    )))
 }
 
 fn parse_count(value: &str) -> u64 {
     value.parse().unwrap_or(0)
+}
+
+fn parse_importable_block(host_root: &Path, name: &str, block: &str) -> ZfsResult<ImportablePool> {
+    let health = parse_pool_health_with_groups(name, block);
+    let mut disks = Vec::new();
+    collect_pool_member_disks(host_root, &health.config, name, &mut disks)?;
+    Ok(ImportablePool {
+        name: name.to_string(),
+        state: health.state.clone(),
+        topology: topology_from_health(&health),
+        disks: if disks.is_empty() { None } else { Some(disks) },
+    })
+}
+
+fn collect_pool_member_disks(
+    host_root: &Path,
+    devices: &[PoolDevice],
+    pool: &str,
+    out: &mut Vec<String>,
+) -> ZfsResult<()> {
+    collect_pool_member_disks_at(host_root, devices, pool, out, true)
+}
+
+fn collect_pool_member_disks_at(
+    host_root: &Path,
+    devices: &[PoolDevice],
+    pool: &str,
+    out: &mut Vec<String>,
+    top_level: bool,
+) -> ZfsResult<()> {
+    for (index, device) in devices.iter().enumerate() {
+        // Only the top-level root row is skipped by pool name; a leaf whose
+        // disk alias happens to equal the pool name is still resolved.
+        if top_level && index == 0 && device.name == pool {
+            if let Some(children) = &device.devices {
+                collect_pool_member_disks_at(host_root, children, pool, out, false)?;
+            }
+            continue;
+        }
+        if let Some(children) = &device.devices {
+            // A non-leaf row is a data vdev (mirror/raidz/…) or an auxiliary
+            // group (logs/special/cache/spares/dedup).
+            collect_pool_member_disks_at(host_root, children, pool, out, false)?;
+            continue;
+        }
+        let Some(path) = resolve_member_device(host_root, &device.name)? else {
+            continue;
+        };
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Active/importable pool topology from a parsed `zpool status -L` /
+/// `zpool import` config tree: the top-level data vdev rows under the pool
+/// row (auxiliary non-leaf `logs`/`special`/`cache`/`spares`/`dedup` rows are
+/// ignored). Groups are classified structurally: a group has children, while
+/// a leaf named `logs` is a single-disk data vdev. Uses the same mirror /
+/// raidz1-3 / single names as the pool planners. Mixed or unrecognised
+/// top-level vdev classes fail closed with an empty string rather than
+/// letting the last row overstate redundancy.
+pub fn topology_from_health(health: &PoolHealth) -> String {
+    let Some(root) = health.config.first() else {
+        return String::new();
+    };
+    let Some(children) = root.devices.as_ref() else {
+        return String::new();
+    };
+    let mut found: Option<&'static str> = None;
+    for child in children {
+        if is_vdev_group(&child.name) && child.devices.is_some() {
+            continue;
+        }
+        let Some(class) = data_vdev_class(child) else {
+            return String::new();
+        };
+        match found {
+            None => found = Some(class),
+            Some(existing) if existing != class => return String::new(),
+            Some(_) => {}
+        }
+    }
+    found.unwrap_or("").to_string()
+}
+
+fn data_vdev_class(child: &PoolDevice) -> Option<&'static str> {
+    let Some(children) = child.devices.as_ref() else {
+        // A leaf under the pool row is a single-disk top-level vdev, even if
+        // its alias is literally `logs`, `cache` or another group name.
+        return Some("single");
+    };
+    if children.is_empty() && !is_vdev_group(&child.name) {
+        return Some("single");
+    }
+    let name = child.name.as_str();
+    if is_vdev_group(name) {
+        return None;
+    }
+    if name.starts_with("mirror") {
+        Some("mirror")
+    } else if name.starts_with("raidz3") {
+        Some("raidz3")
+    } else if name.starts_with("raidz2") {
+        Some("raidz2")
+    } else if name.starts_with("raidz") {
+        Some("raidz1")
+    } else {
+        None
+    }
 }
 
 /// Non-leaf `zpool status` config rows that group spare/log/special vdevs.
@@ -1436,6 +1622,567 @@ mod tests {
         assert_eq!(options.get("xattr").map(String::as_str), Some("sa"));
         assert!(!options.values().any(|v| v == "posixacl"));
         assert_eq!(options.get("compression").map(String::as_str), Some("zstd"));
+    }
+
+    #[test]
+    fn active_pool_topology_comes_from_the_status_config_tree() {
+        let mirror = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  mirror-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", mirror)),
+            "mirror"
+        );
+
+        let raidz1 = mirror.replace("mirror-0", "raidz1-0");
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", &raidz1)),
+            "raidz1"
+        );
+        let raidz2 = mirror.replace("mirror-0", "raidz2-0");
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", &raidz2)),
+            "raidz2"
+        );
+        let raidz3 = mirror.replace("mirror-0", "raidz3-0");
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", &raidz3)),
+            "raidz3"
+        );
+
+        let single = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  sdb ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", single)),
+            "single"
+        );
+    }
+
+    #[test]
+    fn topology_fails_closed_on_mixed_vdev_classes_and_ignores_aux_groups() {
+        let two_mirrors = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  mirror-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\t  mirror-1 ONLINE 0 0 0\n\t    sdd ONLINE 0 0 0\n\t    sde ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", two_mirrors)),
+            "mirror"
+        );
+
+        let mirror_plus_single = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  mirror-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\t  sdd ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", mirror_plus_single)),
+            "",
+            "a mirror mixed with a single-disk stripe vdev must not overstate redundancy"
+        );
+
+        let mixed_raidz = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  mirror-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\t  raidz1-1 ONLINE 0 0 0\n\t    sdd ONLINE 0 0 0\n\t    sde ONLINE 0 0 0\n\nerrors: No known data errors\n";
+        assert_eq!(
+            topology_from_health(&parse_pool_health("tank", mixed_raidz)),
+            ""
+        );
+
+        let with_aux = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n\t  raidz2-0 ONLINE 0 0 0\n\t    sdb ONLINE 0 0 0\n\t    sdc ONLINE 0 0 0\n\t    sdd ONLINE 0 0 0\n\t    sde ONLINE 0 0 0\n\tlogs\n\t  sdf ONLINE 0 0 0\n\tspecial\n\t  mirror-1 ONLINE 0 0 0\n\t    sdg ONLINE 0 0 0\n\t    sdh ONLINE 0 0 0\n\tcache\n\t  sdi ONLINE 0 0 0\n\tspares\n\t  sdj AVAIL\n\nerrors: No known data errors\n";
+        let topology = topology_from_health(&parse_pool_health_with_groups("tank", with_aux));
+        assert_eq!(
+            topology, "raidz2",
+            "aux groups must not become the data topology"
+        );
+    }
+
+    fn test_dev(name: &str, devices: Option<Vec<PoolDevice>>) -> PoolDevice {
+        PoolDevice {
+            name: name.to_string(),
+            devices,
+            ..Default::default()
+        }
+    }
+
+    fn test_health(config: Vec<PoolDevice>) -> PoolHealth {
+        PoolHealth {
+            name: "tank".to_string(),
+            config,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn topology_fails_closed_on_unclassified_top_level_vdevs() {
+        let mirror = || Some(vec![test_dev("sda", None), test_dev("sdb", None)]);
+        let draid = test_health(vec![test_dev(
+            "tank",
+            Some(vec![
+                test_dev("mirror-0", mirror()),
+                test_dev("draid1-0:abc", Some(vec![test_dev("sdc", None)])),
+            ]),
+        )]);
+        assert_eq!(topology_from_health(&draid), "");
+
+        let replacing = test_health(vec![test_dev(
+            "tank",
+            Some(vec![
+                test_dev("mirror-0", mirror()),
+                test_dev(
+                    "replacing-0",
+                    Some(vec![test_dev("sda", None), test_dev("sdc", None)]),
+                ),
+            ]),
+        )]);
+        assert_eq!(topology_from_health(&replacing), "");
+
+        let alias_leaf = test_health(vec![test_dev(
+            "tank",
+            Some(vec![
+                test_dev("mirror-0", mirror()),
+                test_dev("/dev/disk/by-id/wwn-0x5000", None),
+            ]),
+        )]);
+        assert_eq!(topology_from_health(&alias_leaf), "");
+    }
+
+    #[test]
+    fn single_disk_topology_accepts_alias_mapper_and_group_named_leaves() {
+        for leaf in [
+            "/dev/disk/by-id/ata-SCRATCH",
+            "/dev/disk/by-path/pci-0000:00:1f.2-ata-1",
+            "dm-0",
+            "/dev/dm-0",
+            "logs",
+            "cache",
+            "spares",
+            "special",
+            "dedup",
+        ] {
+            let health = test_health(vec![test_dev("tank", Some(vec![test_dev(leaf, None)]))]);
+            assert_eq!(topology_from_health(&health), "single", "{leaf}");
+        }
+    }
+
+    #[test]
+    fn resolver_obeys_the_documented_rules_table() {
+        #[derive(Clone, Copy)]
+        enum Root {
+            Main,
+            SchemeOnly,
+            Empty,
+        }
+        enum Expected {
+            Device(&'static str),
+            Fallback,
+            Skip,
+            Ambiguous,
+            FailClosed,
+        }
+
+        let main = tempfile::tempdir().unwrap();
+        let root = main.path();
+        for scheme in ["by-id", "by-label", "by-partlabel", "by-vdev", "by-path"] {
+            std::fs::create_dir_all(root.join("dev/disk").join(scheme)).unwrap();
+        }
+        std::fs::create_dir_all(root.join("dev/mapper")).unwrap();
+        for name in [
+            "sda",
+            "sda1",
+            "sdb",
+            "sdc",
+            "nvme0n1",
+            "hda",
+            "hda1",
+            "mmcblk0",
+            "mmcblk0p1",
+            "xvda",
+            "xvda1",
+            "dm-0",
+            "null",
+            "zd0",
+            "file",
+        ] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        std::fs::write(root.join("outside"), b"").unwrap();
+        let link = |path: &str, target: &str| {
+            std::os::unix::fs::symlink(target, root.join(path)).unwrap();
+        };
+        link("dev/disk/by-id/nvme-eui.0025388b2190b0c8", "../../nvme0n1");
+        link("dev/disk/by-partlabel/sda", "../../sdc");
+        link("dev/disk/by-partlabel/logs", "../../sda");
+        link("dev/disk/by-label/1234", "../../sda");
+        link("dev/disk/by-partlabel/zd0", "../../sda");
+        link("dev/disk/by-vdev/5678", "../../sdb");
+        link("dev/disk/by-vdev/zd1", "../../sdb");
+        link("dev/mapper/cache", "../sdb");
+        link("dev/mapper/dm-alias", "../dm-0");
+        link("dev/disk/by-label/x", "../../sda1");
+        link("dev/disk/by-id/x", "../../sda");
+        link("dev/disk/by-id/x-part1", "../../sda1");
+        link("dev/disk/by-id/y", "../../sda");
+        link("dev/disk/by-id/y-part1", "../../sda1");
+        link("dev/disk/by-label/partonly", "../../sda1");
+        link("dev/disk/by-vdev/draid1-0-0", "../../sdb");
+        link("dev/disk/by-vdev/spare-1", "../../sdb");
+        link("dev/disk/by-label/Ω", "../../sda");
+        link("dev/disk/by-label/fxowned", "../../sda");
+        link("dev/disk/by-vdev/draid3-0-0", "../../null");
+        link("dev/disk/by-partlabel/data..backup", "../../sda");
+        link("dev/mapper/vg..vol", "../sdb");
+        link("dev/disk/by-id/null-link", "../../null");
+        link("dev/disk/by-id/zvol-link", "../../zd0");
+        link("dev/disk/by-id/file-link", "../../file");
+        link("dev/disk/by-id/dangling", "../../does-not-exist");
+        link("dev/disk/by-id/loop", "loop");
+        link("dev/disk/by-id/outside-link", "../../../outside");
+
+        let scheme_only = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(scheme_only.path().join("dev/disk/by-partlabel")).unwrap();
+        std::fs::write(scheme_only.path().join("dev/sdc"), b"").unwrap();
+        std::os::unix::fs::symlink(
+            "../../sdc",
+            scheme_only.path().join("dev/disk/by-partlabel/sda"),
+        )
+        .unwrap();
+
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(empty.path().join("dev")).unwrap();
+        let long_kernel = format!("sd{}", "a".repeat(300));
+
+        let table: Vec<(Root, &str, Expected)> = vec![
+            (
+                Root::Main,
+                "nvme-eui.0025388b2190b0c8",
+                Expected::Device("/dev/nvme0n1"),
+            ),
+            (
+                Root::Main,
+                "/dev/disk/by-id/nvme-eui.0025388b2190b0c8",
+                Expected::Device("/dev/nvme0n1"),
+            ),
+            (Root::Main, "sda", Expected::Ambiguous),
+            (Root::Main, "x", Expected::Ambiguous),
+            (Root::Main, "logs", Expected::Device("/dev/sda")),
+            (Root::Main, "cache", Expected::Device("/dev/sdb")),
+            (Root::Main, "partonly", Expected::Device("/dev/sda1")),
+            (Root::Main, "y", Expected::Device("/dev/sda")),
+            (Root::Main, "y-part1", Expected::Device("/dev/sda1")),
+            (Root::Main, "x-part1", Expected::Device("/dev/sda1")),
+            (Root::Main, "1234", Expected::Device("/dev/sda")),
+            (Root::Main, "zd0", Expected::Device("/dev/sda")),
+            (Root::Main, "5678", Expected::Device("/dev/sdb")),
+            (Root::Main, "zd1", Expected::Device("/dev/sdb")),
+            (Root::Main, "draid1-0-0", Expected::Device("/dev/sdb")),
+            (Root::Main, "spare-1", Expected::Device("/dev/sdb")),
+            (Root::Main, "data..backup", Expected::Device("/dev/sda")),
+            (Root::Main, "vg..vol", Expected::Device("/dev/sdb")),
+            (Root::Main, "Ω", Expected::Device("/dev/sda")),
+            (Root::Main, "fxowned", Expected::Device("/dev/sda")),
+            (Root::Main, "dm-0", Expected::Device("/dev/dm-0")),
+            (Root::Main, "dm-alias", Expected::Device("/dev/dm-0")),
+            (Root::Main, "xvda1", Expected::Device("/dev/xvda1")),
+            (Root::Main, "mmcblk0p1", Expected::Device("/dev/mmcblk0p1")),
+            (Root::Main, "hda1", Expected::Device("/dev/hda1")),
+            (Root::Main, "xvda", Expected::Device("/dev/xvda")),
+            (Root::Main, "mmcblk0", Expected::Device("/dev/mmcblk0")),
+            (Root::Main, "hda", Expected::Device("/dev/hda")),
+            (Root::Main, "/dev/zd0", Expected::Skip),
+            (Root::Main, "/dev/zvol/tank/vol", Expected::Skip),
+            (Root::Main, "zd9", Expected::Skip),
+            (Root::Main, "99999999999999999999", Expected::Skip),
+            (Root::Main, "zvol/helper/data", Expected::Skip),
+            (Root::Main, "./foo", Expected::Skip),
+            (Root::Main, "spares", Expected::Skip),
+            (Root::Main, "special", Expected::Skip),
+            (Root::Main, "dedup", Expected::Skip),
+            (Root::Main, "draid2-0-0", Expected::Skip),
+            (Root::Main, "draid3-0-0", Expected::Skip),
+            (Root::Main, "indirect-9", Expected::Skip),
+            (Root::Main, "removing-2", Expected::Skip),
+            (Root::Main, "spare-9", Expected::Skip),
+            (Root::Main, "wwn-0xdead", Expected::FailClosed),
+            (Root::Main, "null-link", Expected::FailClosed),
+            (Root::Main, "zvol-link", Expected::FailClosed),
+            (Root::Main, "file-link", Expected::FailClosed),
+            (Root::Main, "dangling", Expected::FailClosed),
+            (Root::Main, "loop", Expected::FailClosed),
+            (Root::Main, "outside-link", Expected::FailClosed),
+            (Root::Main, "nvmeXpY", Expected::FailClosed),
+            (Root::Main, "../sda", Expected::FailClosed),
+            (Root::Main, "../../sda", Expected::FailClosed),
+            (Root::Main, "a..b", Expected::FailClosed),
+            (Root::Main, "/dev/1234", Expected::FailClosed),
+            (Root::Main, "/etc/passwd", Expected::FailClosed),
+            (Root::Main, "//sda", Expected::FailClosed),
+            (Root::Main, "/", Expected::FailClosed),
+            (Root::Main, "/var/lib/disk", Expected::FailClosed),
+            (Root::Main, "", Expected::FailClosed),
+            (Root::Main, "   ", Expected::FailClosed),
+            (Root::Main, ".", Expected::FailClosed),
+            (Root::Main, "..", Expected::FailClosed),
+            (Root::Main, "/dev/../etc/passwd", Expected::FailClosed),
+            (Root::Main, "SDA", Expected::FailClosed),
+            (Root::Main, "Logs", Expected::FailClosed),
+            (Root::Main, "DRAID1-0-0", Expected::FailClosed),
+            (Root::Main, "ZD0", Expected::FailClosed),
+            (Root::Main, "Ω2", Expected::FailClosed),
+            (Root::Main, "sda ONLINE 0 0 0", Expected::FailClosed),
+            (Root::Main, "logs ONLINE", Expected::FailClosed),
+            (Root::Main, " logs ", Expected::Device("/dev/sda")),
+            (Root::Main, " sda ", Expected::Ambiguous),
+            (Root::SchemeOnly, "sda", Expected::Device("/dev/sdc")),
+            (Root::Empty, "sda", Expected::Fallback),
+            (Root::Empty, "hda1", Expected::Fallback),
+            (Root::Empty, "/dev/nvme0n1", Expected::Fallback),
+            (Root::Empty, long_kernel.as_str(), Expected::Fallback),
+            (Root::Empty, "draid1-0-0", Expected::Skip),
+            (Root::Empty, "wwn-0xdead", Expected::FailClosed),
+            (Root::Empty, "nvmeXpY", Expected::FailClosed),
+        ];
+
+        for (case_root, input, expected) in table {
+            let host = match case_root {
+                Root::Main => root,
+                Root::SchemeOnly => scheme_only.path(),
+                Root::Empty => empty.path(),
+            };
+            match expected {
+                Expected::Device(want) => {
+                    assert_eq!(
+                        resolve_member_device(host, input).unwrap().as_deref(),
+                        Some(want),
+                        "input {input:?}"
+                    );
+                }
+                Expected::Fallback => {
+                    let bare = input.trim().strip_prefix("/dev/").unwrap_or(input.trim());
+                    assert_eq!(
+                        resolve_member_device(host, input).unwrap(),
+                        Some(format!("/dev/{bare}")),
+                        "input {input:?}"
+                    );
+                }
+                Expected::Skip => {
+                    assert_eq!(
+                        resolve_member_device(host, input).unwrap(),
+                        None,
+                        "input {input:?}"
+                    );
+                }
+                Expected::Ambiguous => {
+                    let err = resolve_member_device(host, input).unwrap_err();
+                    assert!(
+                        err.to_string().contains("ambiguous pool member alias"),
+                        "input {input:?}: {err}"
+                    );
+                }
+                Expected::FailClosed => {
+                    let err = resolve_member_device(host, input).unwrap_err();
+                    assert!(
+                        err.to_string().contains("cannot resolve pool member"),
+                        "input {input:?}: {err}"
+                    );
+                }
+            }
+        }
+
+        // Group-named and numeric/zvol-named aliases are collected as whole
+        // disks; a non-root leaf named like the pool is resolved; partition
+        // aliases stay literal.
+        let collect = |pool: &str, leaves: &[&str]| {
+            let config = vec![test_dev(
+                pool,
+                Some(leaves.iter().map(|name| test_dev(name, None)).collect()),
+            )];
+            let mut disks = Vec::new();
+            collect_pool_member_disks(root, &config, pool, &mut disks).expect("collect aliases");
+            disks.sort();
+            disks
+        };
+        assert_eq!(
+            collect("tank", &["logs", "cache"]),
+            vec!["/dev/sda", "/dev/sdb"]
+        );
+        assert_eq!(
+            collect("tank", &["1234", "cache"]),
+            vec!["/dev/sda", "/dev/sdb"]
+        );
+        assert_eq!(collect("tank", &["zd0", "logs"]), vec!["/dev/sda"]);
+        assert_eq!(collect("fxowned", &["fxowned"]), vec!["/dev/sda"]);
+        assert_eq!(
+            collect("tank", &["y", "y-part1"]),
+            vec!["/dev/sda", "/dev/sda1"]
+        );
+    }
+
+    #[test]
+    fn member_disks_use_tree_shape_and_resolve_aliases_or_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for scheme in ["by-id", "by-path", "by-vdev", "by-label"] {
+            std::fs::create_dir_all(root.join("dev/disk").join(scheme)).unwrap();
+        }
+        for name in ["sda", "sdc", "sdd", "sde", "dm-0"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-id/wwn-0x5000")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../sdc",
+            root.join("dev/disk/by-path/pci-0000:00:1f.2-ata-1"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../sdd", root.join("dev/disk/by-vdev/slot-0")).unwrap();
+        std::os::unix::fs::symlink("../../sde", root.join("dev/disk/by-label/scratch")).unwrap();
+
+        let config = vec![
+            test_dev(
+                "tank",
+                Some(vec![test_dev(
+                    "mirror-0",
+                    Some(vec![
+                        test_dev("wwn-0x5000", None),
+                        test_dev("dm-0", None),
+                        test_dev("/dev/disk/by-path/pci-0000:00:1f.2-ata-1", None),
+                        test_dev("slot-0", None),
+                        test_dev("scratch", None),
+                        test_dev("12345678901234567890", None),
+                        test_dev("zvol/helper/data", None),
+                    ]),
+                )]),
+            ),
+            test_dev("logs", Some(vec![test_dev("zvol/helper/log", None)])),
+        ];
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &config, "tank", &mut disks).expect("member disks");
+        disks.sort();
+        assert_eq!(
+            disks,
+            vec!["/dev/dm-0", "/dev/sda", "/dev/sdc", "/dev/sdd", "/dev/sde"]
+        );
+
+        let unresolved = test_health(vec![test_dev(
+            "tank",
+            Some(vec![test_dev("wwn-0xdead", None)]),
+        )]);
+        let err = collect_pool_member_disks(root, &unresolved.config, "tank", &mut Vec::new())
+            .expect_err("an unresolved alias must fail closed");
+        assert!(
+            err.to_string().contains("cannot resolve pool member"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn member_disks_resolve_real_aliases_that_look_synthetic() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dev/disk/by-label")).unwrap();
+        std::fs::create_dir_all(root.join("dev/disk/by-vdev")).unwrap();
+        for name in ["sda", "sdb"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-label/spare-1")).unwrap();
+        std::os::unix::fs::symlink("../../sdb", root.join("dev/disk/by-vdev/draid1-0-0")).unwrap();
+        let config = vec![test_dev(
+            "tank",
+            Some(vec![test_dev(
+                "mirror-0",
+                Some(vec![
+                    test_dev("spare-1", None),
+                    test_dev("draid1-0-0", None),
+                ]),
+            )]),
+        )];
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &config, "tank", &mut disks).expect("aliases resolve");
+        disks.sort();
+        assert_eq!(disks, vec!["/dev/sda", "/dev/sdb"]);
+    }
+
+    #[test]
+    fn member_disks_fail_closed_on_ambiguous_bare_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dev/disk/by-label")).unwrap();
+        std::fs::create_dir_all(root.join("dev/disk/by-vdev")).unwrap();
+        for name in ["sda", "sdc"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-label/slot-0")).unwrap();
+        std::os::unix::fs::symlink("../../sdc", root.join("dev/disk/by-vdev/slot-0")).unwrap();
+        // The same basename under two schemes pointing at the same disk agrees.
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-label/agree-0")).unwrap();
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-vdev/agree-0")).unwrap();
+
+        let ambiguous = test_health(vec![test_dev("tank", Some(vec![test_dev("slot-0", None)]))]);
+        let err = collect_pool_member_disks(root, &ambiguous.config, "tank", &mut Vec::new())
+            .expect_err("an ambiguous bare alias must fail closed");
+        assert!(
+            err.to_string().contains("ambiguous pool member alias")
+                && err.to_string().contains("/dev/sda")
+                && err.to_string().contains("/dev/sdc"),
+            "{err}"
+        );
+
+        let agreeing = test_health(vec![test_dev(
+            "tank",
+            Some(vec![test_dev("agree-0", None)]),
+        )]);
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &agreeing.config, "tank", &mut disks)
+            .expect("agreeing schemes resolve");
+        assert_eq!(disks, vec!["/dev/sda"]);
+    }
+
+    #[test]
+    fn member_disks_skip_synthetic_vdev_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        for name in ["sda", "sdb", "sdc", "sdd"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        let config = vec![
+            test_dev(
+                "fxraid",
+                Some(vec![test_dev(
+                    "draid1-0",
+                    Some(vec![
+                        test_dev("sda", None),
+                        test_dev("sdb", None),
+                        test_dev("spare-0", Some(vec![test_dev("draid1-0-0", None)])),
+                    ]),
+                )]),
+            ),
+            test_dev("spares", Some(vec![test_dev("draid1-0-0", None)])),
+            test_dev("indirect-3", None),
+            test_dev("removing-2", None),
+            test_dev("replacing-0", Some(vec![test_dev("sdc", None)])),
+        ];
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &config, "fxraid", &mut disks)
+            .expect("synthetic labels must not fail the listing");
+        disks.sort();
+        assert_eq!(disks, vec!["/dev/sda", "/dev/sdb", "/dev/sdc"]);
+    }
+
+    #[test]
+    fn member_disks_keep_whole_disk_aux_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        for name in ["sda", "sdb", "sdd", "sde", "sdf"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        let config = vec![
+            test_dev(
+                "fxaux",
+                Some(vec![test_dev(
+                    "mirror-0",
+                    Some(vec![test_dev("sda", None), test_dev("sdb", None)]),
+                )]),
+            ),
+            test_dev("logs", Some(vec![test_dev("sdd", None)])),
+            test_dev("cache", Some(vec![test_dev("sde", None)])),
+            test_dev("spares", Some(vec![test_dev("sdf", None)])),
+        ];
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &config, "fxaux", &mut disks).expect("aux members");
+        disks.sort();
+        assert_eq!(
+            disks,
+            vec!["/dev/sda", "/dev/sdb", "/dev/sdd", "/dev/sde", "/dev/sdf"]
+        );
     }
 
     #[test]

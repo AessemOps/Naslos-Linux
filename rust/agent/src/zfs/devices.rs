@@ -128,23 +128,104 @@ fn normalize_disk_path(host_root: &std::path::Path, disk: &str) -> ZfsResult<Str
     Ok(canonical)
 }
 
-/// `isWholeDisk`: sda/vdb/nvme0n1 are disks; partitions and loop/sr/zram are not.
-pub fn is_whole_disk(name: &str) -> bool {
-    if name.starts_with("nvme") {
-        // nvme0n1 is a disk; nvme0n1p1 is a partition.
-        return !name.contains('p');
-    }
-    if name.starts_with("mmcblk") {
-        // eMMC boot/RPMB areas are block devices but not wipeable disks.
-        if name.contains("boot") || name.contains("rpmb") {
-            return false;
+fn nonempty_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `sd[a-z]+[0-9]*`, `vd[a-z]+[0-9]*`, `hd[a-z]+[0-9]*`, `xvd[a-z]+[0-9]*`.
+/// Returns (prefix, letters, trailing digits) when the whole name matches.
+fn parse_sd_family(name: &str) -> Option<(&'static str, &str, &str)> {
+    for prefix in ["sd", "vd", "hd", "xvd"] {
+        let Some(rest) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        let split = rest
+            .find(|c: char| !c.is_ascii_lowercase())
+            .unwrap_or(rest.len());
+        if split == 0 {
+            return None;
         }
-        return !name.contains('p');
+        let letters = &rest[..split];
+        let digits = &rest[split..];
+        if digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((prefix, letters, digits));
+        }
+        return None;
     }
-    if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") {
-        // sda/vdb are disks; sda1/vdb12 are partitions.
-        let rest = &name[1..];
-        return !rest.chars().any(|c| c.is_ascii_digit());
+    None
+}
+
+/// `nvme[0-9]+n[0-9]+(p[0-9]+)?`. Returns (whole-disk name, partition part).
+fn parse_nvme(name: &str) -> Option<(&str, Option<&str>)> {
+    let rest = name.strip_prefix("nvme")?;
+    let n_pos = rest.find('n')?;
+    let controller = &rest[..n_pos];
+    let after = &rest[n_pos + 1..];
+    if !nonempty_digits(controller) {
+        return None;
+    }
+    let (namespace, partition) = match after.split_once('p') {
+        Some((ns, part)) => {
+            if !nonempty_digits(part) {
+                return None;
+            }
+            (ns, Some(part))
+        }
+        None => (after, None),
+    };
+    if !nonempty_digits(namespace) {
+        return None;
+    }
+    let base_end = "nvme".len() + controller.len() + 1 + namespace.len();
+    Some((&name[..base_end], partition))
+}
+
+/// `mmcblk[0-9]+(p[0-9]+)?`. eMMC boot/RPMB areas do not match the grammar.
+/// Returns (whole-disk name, partition part).
+fn parse_mmcblk(name: &str) -> Option<(&str, Option<&str>)> {
+    let rest = name.strip_prefix("mmcblk")?;
+    let (device, partition) = match rest.split_once('p') {
+        Some((device, part)) => {
+            if !nonempty_digits(part) {
+                return None;
+            }
+            (device, Some(part))
+        }
+        None => (rest, None),
+    };
+    if !nonempty_digits(device) {
+        return None;
+    }
+    let base_end = "mmcblk".len() + device.len();
+    Some((&name[..base_end], partition))
+}
+
+/// `dm-[0-9]+` (device-mapper whole devices are kernel disk nodes, but not
+/// selectable whole disks for pool creation).
+fn is_dm_kernel_node(name: &str) -> bool {
+    name.strip_prefix("dm-").is_some_and(nonempty_digits)
+}
+
+/// Strict kernel node grammar: whole disk, partition of one, or `dm-[0-9]+`.
+pub(crate) fn is_kernel_device_node(name: &str) -> bool {
+    is_whole_disk(name)
+        || is_dm_kernel_node(name)
+        || whole_disk_path(&format!("/dev/{name}")).is_some()
+}
+
+/// `isWholeDisk`: exact kernel grammars, not loose prefixes. `sda`, `vdb`,
+/// `xvda`, `nvme0n1`, `mmcblk0` and (via [`is_kernel_device_node`]) `dm-0`
+/// are kernel disk nodes; partitions, loop/sr/zram, eMMC boot/RPMB and
+/// NVMe by-id names such as `nvme-eui...` are not whole disks.
+pub fn is_whole_disk(name: &str) -> bool {
+    if let Some((_, _, digits)) = parse_sd_family(name) {
+        return digits.is_empty();
+    }
+    if let Some((_, partition)) = parse_nvme(name) {
+        return partition.is_none();
+    }
+    if let Some((_, partition)) = parse_mmcblk(name) {
+        return partition.is_none();
     }
     false
 }
@@ -154,22 +235,19 @@ pub fn is_whole_disk(name: &str) -> bool {
 /// Pool membership is recorded for the partition that carries the ZFS label,
 /// but the disk wizard selects whole disks. Without this mapping a pool whose
 /// vdev is `/dev/sdc2` would not reserve `/dev/sdc`, and a create could wipe
-/// the pool's label.
+/// the pool's label. Uses the same exact kernel grammar as [`is_whole_disk`];
+/// non-partition devices (including `dm-0`, aliases, malformed names) return
+/// `None`.
 pub(crate) fn whole_disk_path(dev: &str) -> Option<String> {
     let name = dev.strip_prefix("/dev/")?;
-    if name.starts_with("nvme") || name.starts_with("mmcblk") {
-        let pos = name.rfind('p')?;
-        let base = &name[..pos];
-        if base.chars().last().is_some_and(|c| c.is_ascii_digit()) {
-            return Some(format!("/dev/{base}"));
-        }
-        return None;
+    if let Some((prefix, letters, digits)) = parse_sd_family(name) {
+        return (!digits.is_empty()).then(|| format!("/dev/{prefix}{letters}"));
     }
-    if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") {
-        let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
-        if base.len() < name.len() && base.len() > 2 {
-            return Some(format!("/dev/{base}"));
-        }
+    if let Some((base, partition)) = parse_nvme(name) {
+        return partition.map(|_| format!("/dev/{base}"));
+    }
+    if let Some((base, partition)) = parse_mmcblk(name) {
+        return partition.map(|_| format!("/dev/{base}"));
     }
     None
 }
@@ -324,7 +402,7 @@ impl ZfsClient {
     /// (`zpool status` reporting `by-id`, the request using `/dev/sdb`) still
     /// matches.
     pub async fn pool_members(&self) -> ZfsResult<std::collections::HashMap<String, String>> {
-        self.collect_members(self.pools().await?).await
+        self.collect_members(self.pools().await?, false).await
     }
 
     /// Like `pool_members`, but fails if any pool's `zpool status` could not be
@@ -335,23 +413,32 @@ impl ZfsClient {
         &self,
     ) -> ZfsResult<std::collections::HashMap<String, String>> {
         let pools = self.pools_strict().await?;
-        self.collect_members(pools).await
+        self.collect_members(pools, true).await
     }
 
     async fn collect_members(
         &self,
         pools: Vec<super::types::Pool>,
+        strict: bool,
     ) -> ZfsResult<std::collections::HashMap<String, String>> {
         let mut members = std::collections::HashMap::new();
         for pool in pools {
-            if let Some(disks) = pool.disks {
-                for disk in disks {
-                    let key = canonical_dev(&self.host_root, &disk).unwrap_or(disk);
-                    if let Some(whole) = whole_disk_path(&key) {
-                        members.entry(whole).or_insert_with(|| pool.name.clone());
-                    }
-                    members.insert(key, pool.name.clone());
+            let disks = match pool.disks {
+                Some(disks) if !disks.is_empty() => disks,
+                _ if strict => {
+                    return Err(ZfsError::Other(format!(
+                        "pool {:?} has no readable member disks",
+                        pool.name
+                    )))
                 }
+                _ => continue,
+            };
+            for disk in disks {
+                let key = canonical_dev(&self.host_root, &disk).unwrap_or(disk);
+                if let Some(whole) = whole_disk_path(&key) {
+                    members.entry(whole).or_insert_with(|| pool.name.clone());
+                }
+                members.insert(key, pool.name.clone());
             }
         }
         Ok(members)
@@ -555,6 +642,45 @@ mod tests {
         assert!(!is_whole_disk("mmcblk0rpmb"));
         assert!(is_whole_disk("mmcblk0"));
         assert!(!is_whole_disk("mmcblk0p1"));
+    }
+
+    #[test]
+    fn kernel_disk_grammar_is_exact() {
+        for good in [
+            "sda", "sdab", "vdb", "hdc", "xvda", "xvdb", "nvme0n1", "nvme12n3", "mmcblk0",
+            "mmcblk12",
+        ] {
+            assert!(is_whole_disk(good), "{good} should be a whole disk");
+        }
+        for bad in [
+            "sda1",
+            "sdab2",
+            "vdb12",
+            "xvda1",
+            "nvme0n1p1",
+            "nvme-eui.0025388b2190b0c8",
+            "nvmeXpY",
+            "nvme0n1p",
+            "nvme0n1x",
+            "mmcblk0p1",
+            "mmcblk0boot0",
+            "mmcblk0rpmb",
+            "dm-0",
+            "sd",
+            "sda-1",
+            "sdA",
+        ] {
+            assert!(!is_whole_disk(bad), "{bad} should not be a whole disk");
+        }
+        assert!(is_dm_kernel_node("dm-0"));
+        assert!(is_dm_kernel_node("dm-123"));
+        assert!(!is_dm_kernel_node("dm-"));
+        assert!(!is_dm_kernel_node("dm-x"));
+        assert!(is_kernel_device_node("sda"));
+        assert!(is_kernel_device_node("nvme0n1p1"));
+        assert!(is_kernel_device_node("dm-0"));
+        assert!(!is_kernel_device_node("nvme-eui.0025388b2190b0c8"));
+        assert!(!is_kernel_device_node("nvmeXpY"));
     }
     #[test]
     fn whole_disk_paths_match_shared_fixture() {

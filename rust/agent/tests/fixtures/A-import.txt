@@ -1,0 +1,19 @@
+  pool: fxsingle
+    id: 8682804580990663130
+ state: ONLINE
+action: The pool can be imported using its name or numeric identifier.
+config:
+
+	fxsingle    ONLINE
+	  sdb       ONLINE
+
+  pool: fxmirror
+    id: 10602036812548571160
+ state: ONLINE
+action: The pool can be imported using its name or numeric identifier.
+config:
+
+	fxmirror                                   ONLINE
+	  mirror-0                                 ONLINE
+	    scsi-0QEMU_QEMU_HARDDISK_SCRATCH-HDD1  ONLINE
+	    scsi-0QEMU_QEMU_HARDDISK_SCRATCH-HDD2  ONLINE
