@@ -1386,11 +1386,21 @@ async fn apply_shares_waits_for_the_share_apply_lock() {
         outcome: Outcome::Created(None),
     }];
     let state_for_writes = state.clone();
-    let handle = tokio::task::spawn_blocking(move || {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        // Signal immediately before entering apply_shares, so the negative
+        // assertion below cannot pass merely because the task has not started.
+        let _ = ready_tx.send(());
         apply_shares(&state_for_writes, &mut plans);
         plans
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    ready_rx.await.expect("writer reached apply_shares");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut handle)
+            .await
+            .is_err(),
+        "apply_shares must still be waiting for APPLY_LOCK"
+    );
     assert!(
         state.shares.lock().unwrap().get("imp").is_err(),
         "config import share writes must wait for APPLY_LOCK"

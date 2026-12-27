@@ -53,6 +53,7 @@ struct FakeAgent {
     pause_share_apply: Arc<AtomicBool>,
     share_apply_paused: Arc<Notify>,
     share_apply_release: Arc<Notify>,
+    fail_list_after_share_apply: Arc<AtomicBool>,
     fail_list_from: Arc<Mutex<Option<usize>>>,
 }
 
@@ -139,6 +140,7 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
     let pause_share_apply = Arc::new(AtomicBool::new(false));
     let share_apply_paused = Arc::new(Notify::new());
     let share_apply_release = Arc::new(Notify::new());
+    let fail_list_after_share_apply = Arc::new(AtomicBool::new(false));
     let list_calls = Arc::new(AtomicUsize::new(0));
     let fail_list_from = Arc::new(Mutex::new(None));
 
@@ -386,12 +388,18 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
                 let pause = pause_share_apply.clone();
                 let paused = share_apply_paused.clone();
                 let release = share_apply_release.clone();
+                let list_calls = list_calls.clone();
+                let fail_list_from = fail_list_from.clone();
+                let fail_list_after_share_apply = fail_list_after_share_apply.clone();
                 move |Json(_body): Json<Value>| {
                     let calls = calls.clone();
                     let fail = fail.clone();
                     let pause_flag = pause.clone();
                     let paused = paused.clone();
                     let release = release.clone();
+                    let list_calls = list_calls.clone();
+                    let fail_list_from = fail_list_from.clone();
+                    let fail_list_after_share_apply = fail_list_after_share_apply.clone();
                     async move {
                         calls
                             .lock()
@@ -407,6 +415,10 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
                         if pause_flag.swap(false, Ordering::SeqCst) {
                             paused.notify_one();
                             release.notified().await;
+                        }
+                        if fail_list_after_share_apply.swap(false, Ordering::SeqCst) {
+                            let next = list_calls.load(Ordering::SeqCst) + 1;
+                            *fail_list_from.lock().unwrap() = Some(next);
                         }
                         Json(json!({
                             "applied": true,
@@ -540,6 +552,7 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
         pause_share_apply,
         share_apply_paused,
         share_apply_release,
+        fail_list_after_share_apply,
         fail_list_from,
     }
 }
@@ -2222,4 +2235,56 @@ async fn delete_reports_a_schedule_remove_save_failure() {
             .any(|r| r["action"]["name"] == "folders.rollback.failed"),
         "a reported schedule leftover must be audited: {records:?}"
     );
+}
+
+#[tokio::test]
+async fn delete_destroy_failure_with_unverifiable_generation_reports_why() {
+    let (fake, state) = setup_existing().await;
+    let (status, body) = create_documents(state.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let schedule_id = body["schedule"]["id"].as_str().unwrap().to_string();
+    fake.fail_list_after_share_apply
+        .store(true, Ordering::SeqCst);
+    let (status, body) = call(
+        state.clone(),
+        "DELETE",
+        "/api/folders/Documents?confirm=Documents",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["failedStep"], "destroy");
+    let not_restored = body["notRestored"].as_array().unwrap();
+    assert_eq!(not_restored.len(), 2, "{body}");
+    for entry in not_restored {
+        assert!(
+            entry["error"]
+                .as_str()
+                .unwrap()
+                .contains("could not verify the dataset generation"),
+            "{body}"
+        );
+    }
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("could not verify the dataset generation"));
+    assert!(not_restored
+        .iter()
+        .any(|e| e["kind"] == "schedule" && e["name"] == schedule_id));
+    assert!(state.shares.lock().unwrap().get("Documents").is_err());
+    assert!(state.storage_schedules.get(&schedule_id).is_none());
+    assert!(has_dataset(&fake, "tank/Documents"));
+    let records = audit_records(&state);
+    let rollback = records
+        .iter()
+        .find(|r| r["action"]["name"] == "folders.rollback.failed")
+        .unwrap_or_else(|| panic!("incomplete restore must be audited: {records:?}"));
+    let audited = rollback["action"]["params"]["notRestored"]
+        .as_array()
+        .unwrap();
+    assert!(audited.iter().all(|e| e["error"]
+        .as_str()
+        .unwrap()
+        .contains("could not verify the dataset generation")));
 }

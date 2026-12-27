@@ -4046,9 +4046,9 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   app-attached registry records, other overlapping shares, running
   replication/cloud jobs, zvol/pool-root refusals) and refuse with a plain
   preflight error (no `failedStep`/`rolledBack`, no mutations). It captures
-  the dataset GUID, then removes only the folder's enabled exact-target
-  snapshot schedule(s) — every exact-target Snapshot schedule regardless of
-  `enabled`, so no disabled schedule is left dangling — treating a not-found
+  the dataset GUID, then removes only the folder's exact-target snapshot
+  schedule(s) — every exact-target Snapshot schedule regardless of `enabled`,
+  so no disabled schedule is left dangling — treating a not-found
   removal as already removed and reporting the schedule whose `remove` failed
   (the store's `remove` MUST be transactional: save before committing memory),
   restores only the schedules whose `remove` succeeded using `put_checked`

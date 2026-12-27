@@ -667,13 +667,15 @@ folder's exact-target snapshot schedules are removed regardless of `enabled`
 removal is reported and the store's remove is transactional), the share is
 deleted with the compare-and-delete helper, and the dataset is destroyed
 recursively bound to the captured GUID (its Keep-versions snapshots and child
-datasets). If a later step fails, the datasets are re-listed and the share and
-tracked schedules are restored (schedules with `put_checked`; a refused restore
-is reported in `leftBehind`) ONLY when the dataset still has the captured GUID
-and mountpoint; otherwise they are NOT restored and the response lists them in
-`notRestored` (also in the `folders.rollback.failed` audit). A failed
-share-handler `restore(previous)` is surfaced in the error. An incomplete
-restore is reported in `leftBehind` and audited `folders.rollback.failed`.
+datasets). If share deletion fails, the tracked schedules removed before it
+are restored with `put_checked` (a refused restore is reported in
+`leftBehind`); the share handler's own failed `restore(previous)` is surfaced
+in the error. If dataset destruction fails, the datasets are re-listed and the
+share and tracked schedules are restored ONLY when the dataset still has the
+captured GUID and mountpoint; otherwise they are NOT restored and the response
+lists them in `notRestored` (also in the `folders.rollback.failed` audit). An
+incomplete restore is reported in `leftBehind` and audited
+`folders.rollback.failed`.
 Concurrent deletes are serialised by the per-folder lock and never resurrect a
 schedule.
 

@@ -1121,18 +1121,30 @@ pub async fn folder_delete(
             // exact generation this folder targeted: restoring them after a
             // replacement or a disappearance would re-export a replacement
             // dataset or reattach schedules to something we did not create.
-            let still_same_generation = match client.list_datasets().await {
-                Ok(current) => current.iter().any(|candidate| {
-                    candidate.name == dataset
-                        && candidate.guid == target.guid
-                        && clean_path(candidate.mountpoint.trim())
-                            == clean_path(target.mountpoint.trim())
-                }),
-                Err(_) => false,
+            let (still_same_generation, generation_problem) = match client.list_datasets().await {
+                Ok(current) => {
+                    let same = current.iter().any(|candidate| {
+                        candidate.name == dataset
+                            && candidate.guid == target.guid
+                            && clean_path(candidate.mountpoint.trim())
+                                == clean_path(target.mountpoint.trim())
+                    });
+                    (
+                        same,
+                        if same {
+                            String::new()
+                        } else {
+                            "the dataset was replaced or is no longer present".to_string()
+                        },
+                    )
+                }
+                Err(e) => (
+                    false,
+                    format!("could not verify the dataset generation: {e}"),
+                ),
             };
             if !still_same_generation {
-                let reason =
-                    "not restored because the dataset was replaced or is no longer present";
+                let reason = format!("not restored because {generation_problem}");
                 let mut not_restored = vec![json!({
                     "kind": "share",
                     "name": name,
@@ -1157,7 +1169,7 @@ pub async fn folder_delete(
                 )
                 .await;
                 let message = format!(
-                    "folder delete failed destroying dataset {dataset}: {cause}; share {name:?} and {} snapshot schedule(s) were removed but not restored because the dataset was replaced or is no longer present",
+                    "folder delete failed destroying dataset {dataset}: {cause}; share {name:?} and {} snapshot schedule(s) were removed but not restored because {generation_problem}",
                     removed.len()
                 );
                 return json(

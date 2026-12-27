@@ -140,15 +140,17 @@ create:
 - child datasets plus Keep-versions snapshots inside the folder are destroyed
   recursively with it.
 
-If share deletion or dataset destruction fails, the share and removed
+If share deletion fails, the schedules removed before it are restored with
+`put_checked` and any refusal is reported in `leftBehind`. If dataset
+destruction fails, the datasets are re-listed and the share and removed
 schedules are restored only when the dataset still has the captured GUID and
-mountpoint; after a replacement or disappearance they are not restored and are
-reported in `notRestored` (and the audit). An incomplete restore is reported in
-`leftBehind` and audited. Share deletion uses a typed compare-and-delete
-outcome (Missing, Replaced, ApplyFailedRecordRestored,
-ApplyFailedRecordMissing, StoreCorrupt, StoreWriteFailed) and a Missing share
-is not reported as left behind; config-import share writes take the same apply
-lock. Concurrent deletes of the same folder are serialized and never
+mountpoint; after a replacement or disappearance (or an unverifiable re-list)
+they are not restored and are reported in `notRestored` (and the audit). An
+incomplete restore is reported in `leftBehind` and audited. Share deletion uses
+a typed compare-and-delete outcome (Missing, Replaced,
+ApplyFailedRecordRestored, ApplyFailedRecordMissing, StoreCorrupt,
+StoreWriteFailed) and a Missing share is not reported as left behind;
+config-import share writes take the same apply lock. Concurrent deletes of the same folder are serialized and never
 resurrect a removed schedule. A successful delete removes the dataset
 (including its Keep-versions snapshots and child datasets), the share, and the
 folder's schedule.
