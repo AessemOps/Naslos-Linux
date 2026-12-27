@@ -75,6 +75,9 @@ export const eventTypes: EventType[] = [
   { id: 'ups_comms_lost', label: 'UPS Comms Lost' },
   { id: 'ups_power_restored', label: 'UPS Power Restored' },
   { id: 'ups_shutdown_failed', label: 'UPS Shutdown Failed' },
+  { id: 'remote_access_lost', label: 'Remote Access Lost' },
+  { id: 'remote_access_restored', label: 'Remote Access Restored' },
+  { id: 'remote_access_cleanup_failed', label: 'Remote Access Cleanup Failed' },
   { id: 'vm_failed', label: 'VM Failed to Start' },
   { id: 'vm_exited_unexpected', label: 'VM Unexpected Exit' }
 ];

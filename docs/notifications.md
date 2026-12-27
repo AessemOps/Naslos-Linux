@@ -56,6 +56,9 @@ offers exactly these, and the API only emits these.
 | `ups_shutdown` | The configured shutdown policy fired and the node is preparing to power off |
 | `ups_power_restored` | A triggered shutdown was cancelled because utility power returned |
 | `ups_shutdown_failed` | The Talos power-off failed; the API retries with backoff |
+| `remote_access_lost` | NetBird remote access went down while enabled (`ext-netbird` stopped or no `wt0` address; FR-NB-08) |
+| `remote_access_restored` | NetBird remote access came back while enabled (`ext-netbird` running with a `wt0` address; FR-NB-08) |
+| `remote_access_cleanup_failed` | NetBird guarded-apply cleanup exhausted its retry budget and entered the terminal `failed` state; DELETE `/api/remote-access/netbird` clears it (FR-NB-04) |
 
 ### New events on upgraded installs
 
@@ -67,12 +70,13 @@ appended once and recorded, then the file is rewritten. Because the id stays
 recorded, an operator who later removes it is never re-subscribed: the opt-out
 sticks. Adding a new default-on event is one entry in `INTRODUCED_EVENTS`; no
 per-channel change is needed. This covers `smart_selftest_failed` (#339), the
-six `ups_*` events and `backup_failure` (the disaster-recovery scheduled
-config-backup failure, FR-CFG-08).
+six `ups_*` events, `backup_failure` (the disaster-recovery scheduled
+config-backup failure, FR-CFG-08) and the three `remote_access_*` events
+(FR-NB-04/08).
 
 The new default `enabledEvents` also includes `capacity`, `quota`,
-`scrub_error`, `job_failure`, `smart_selftest_failed`, the six `ups_*` events
-and `backup_failure`.
+`scrub_error`, `job_failure`, `smart_selftest_failed`, the six `ups_*` events,
+`backup_failure` and the three `remote_access_*` events.
 
 ## Capacity and quota alerts
 

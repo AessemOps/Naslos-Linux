@@ -179,6 +179,13 @@ extensions). Nothing is forked.
   per-app CNAMEs pointing at a DDNS hostname (see
   [docs/app-catalog.md](docs/app-catalog.md) and
   [docs/dynamic-dns.md](docs/dynamic-dns.md)).
+- **Remote access enrolment API.** API-owned NetBird settings with
+  admin-only, audited `GET`/`PUT`/`DELETE /api/remote-access/netbird`
+  endpoints: one-off setup key kept only in a key-custody Secret and a private
+  0600 patch file, guarded `--mode=try` apply with revert, a document
+  replacement that drops the key after `wt0` appears, `ext-netbird`/`wt0`
+  status and lost/restored alerts (the UI page lands in N5; see
+  [docs/netbird.md](docs/netbird.md)).
 - **Virtual machines.** A first-party QEMU/KVM supervisor (`rust/vmd`): VM
   datasets under `<pool>/vms/<name>` with quota equal to the declared disk,
   UEFI/BIOS with optional Secure Boot and an optional TPM 2.0 (`swtpm`; the
@@ -354,7 +361,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |
 | [vm-lan-bridge](docs/vm-lan-bridge.md) | VM LAN bridge design spike (FR-VMT-04) |
-| [netbird](docs/netbird.md) | NetBird remote access spike (N0): Talos extension, schematic ID, policy, drill plan |
+| [netbird](docs/netbird.md) | NetBird remote access: spike findings, N1 Talos extension, N2 enrolment API, policy, drill plan |
 | [buddy-backup](docs/buddy-backup.md) | Owner-to-owner encrypted backup: enrollment, verify, restore |
 | [cloud-backup](docs/cloud-backup.md) | S3-compatible encrypted ZFS backup: providers, setup, DR |
 | [disaster-recovery](docs/disaster-recovery.md) | Fresh install → config import → pool import → cloud restore, and secret recovery |

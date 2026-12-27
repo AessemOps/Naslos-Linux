@@ -433,6 +433,74 @@ The change record is a crash-recovery aid, not a backup: it holds one pending or
 just-finished change. The install-time machine config remains in
 `bootstrap/vm/controlplane.yaml` and the installer recovery ZIP.
 
+## NetBird remote access: disconnect and rescue
+
+Remote access is configured from the API (the UI page lands in N5) and is
+admin-only and audited:
+
+- **Connect:** `PUT /api/remote-access/netbird` with `{setupKey,
+  managementUrl?}` (NetBird Cloud is the default; any self-hosted management
+  URL must be an `https` origin and is SSRF-guarded unless
+  `allowPrivateManagementUrl: true`). The one-off setup key is stored only in
+  the `naslos-netbird-setup` Secret in `naslos-keys` until `wt0` appears, then
+  the API replaces the `ExtensionServiceConfig` document without
+  `NB_SETUP_KEY` and purges the Secret. Use a fresh limited-use key; reusing a
+  consumed or deleted-peer key leaves the client waiting for login.
+- **Disconnect:** `DELETE /api/remote-access/netbird` stops `ext-netbird` by
+  deleting the `ExtensionServiceConfig` document (guarded, restored from a
+  key-free snapshot if the patch fails), purges the Secret and persists the
+  cleared settings before clearing pending state or observing the disabled
+  transition. A purge or settings failure never restores a key-bearing
+  document. If rollback fails, DELETE returns both errors and preserves a
+  retryable recovery record (an existing record keeps its target, stage flags
+  and attempt budget, which the failed rollback consumes); DELETE force-clears
+  only a terminal `failed` record after surfacing the error, leaving retryable
+  `Finalizing`/`Reverting` records for the watchdog, and is the escape hatch
+  once a Failed record exists. It does **not** delete the peer on the NetBird management server —
+  Naslos stores no NetBird API token (D8), so the peer stays listed offline
+  until you remove it in the NetBird dashboard. A later Connect needs a fresh
+  setup key. An FR-NET network change and a remote-access change
+  cannot overlap; both return `409` while the other is pending, because both
+  mutate the full machine config under one shared node-config lock.
+- **Managed DNS:** N2 creates no DNS records. Disconnect calls an explicit
+  no-op hook; N3 owns removing `nas.<domain>` when it published it.
+- **Rescue:** with a managed domain, the API adds `nas.<domain>` to
+  `machine.certSANs` (only when uncovered) so the Talos API mTLS verifies by
+  name; the dashboard uses the managed public DNS name. A node without a
+  managed domain gets only rescue access by the node's NetBird IP
+  (`https://<node-netbird-ip>/`, accepting the certificate warning); there is
+  no public DNS name. LAN access is unaffected in both cases.
+- **If the management server or peer is unreachable:** remote access is not
+  required for LAN administration. From the LAN, use the web UI or the Talos
+  API to disconnect/reconnect; no reboot is needed because the extension
+  service restarts on config apply/delete. Never read, edit or print
+  `/var/lib/netbird/config.json` (it holds the peer private key): to change
+  identity, disconnect and enrol with a fresh setup key.
+- **Alerts:** while enabled, the API polls the status (`REMOTE_ACCESS_POLL_SECONDS`,
+  default 10 s, clamp 2–300 s) and raises `remote_access_lost` when
+  `ext-netbird`/`wt0` goes down and `remote_access_restored` when it returns;
+  the guarded enrol watchdog runs every 2 s and reverts within the 45 s try
+  window. Cleanup stages (replace, Secret purge, settings write) are persisted
+  per stage so completed stages are never re-applied; failures retry with
+  bounded exponential backoff (2 s doubling to 120 s, 8 attempts). On
+  exhaustion the record enters terminal `failed`, emits
+  `remote_access_cleanup_failed`, stops blocking FR-NET, and PUT returns `409`
+  pointing at DELETE, which force-clears the record after surfacing any error.
+  The 10–30 s settle window suppresses false lost/restored alerts across the
+  post-enrolment replacement restart; its completion derives the alert
+  baseline from the live observation atomically with completion, and a failed
+  live read at the deadline keeps the existing baseline and emits no alert. The pending change snapshot
+  lives in `REMOTE_ACCESS_STATE` (`/var/lib/naslos/remote-access.json`, mode
+  `0600`, no key; a pre-existing `NB_SETUP_KEY` is stripped semantically before
+  snapshotting; an unsanitizable snapshot is quarantined while cleanup still
+  purges the Secret and restores settings). The key and key-bearing patch
+  string are volatile-wiped in memory (drop guard + compiler fence), and the
+  temporary patch file is zero-filled before unlink on success and on
+  partial-write/error paths (wipe failures are logged); residual copies in the
+  OS page cache/backing store, crash dumps or the node's
+  `/var/lib/netbird/config.json` are outside the API's control and must not be
+  inspected or copied.
+
 ## CPU metrics
 
 The dashboard's **CPU** card shows the model, 1/5/15-minute load averages,
