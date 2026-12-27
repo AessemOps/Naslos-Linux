@@ -315,10 +315,30 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     and their test fixtures) must be refreshed in the same-version installer
     release (see the PR body). The live boot check (`netbird` listed by
     `talosctl get extensions`) is pending the scratch-VM drill.
-- **Open E/N PRs:** #389 (E2 storage planner + consent-bound apply; parser
-  tests now built from real OpenZFS 2.4.4 output captured on the scratch VM).
-  N2 (NetBird enrolment API, `feature/netbird-api`) is in progress. E3 (setup
-  wizard) starts after #389 merges.
+  - #389 — Storage planner (E2, FR-SETUP-01…07): read-only
+    `POST /api/setup/plan`, consent-token-bound `POST /api/setup/apply` (erase
+    consent by serial, typed `start fresh`, import, optional SMART drive
+    check) with `GET /api/setup/jobs[/{id}]` progress; agent strict pool
+    listing (`GET /api/v1/pools?strict=true`, 502 with a sanitised reason).
+    The agent's zpool member resolver uses one probe-first, fail-closed
+    algorithm (strict kernel grammar, every `/dev/disk/*` scheme, literal
+    ambiguity refusal, skips only after resolution fails). Parser tests use
+    real OpenZFS 2.4.4 output captured on the scratch VM. **Apply has not yet
+    been drilled on the scratch VM** (wizard drill pending E3).
+  - #400 — Dependency refresh superseding Dependabot #381/#382/#384/#395/#396
+    (closed): jsonschema 0.65, object_store 0.14.3, rmcp 3.16.0 (license
+    corrected to Apache-2.0), rustls 0.23.49 with the API's TLS builders moved
+    to `builder_with_provider` through a shared `rustls_crypto_provider()`
+    helper (ring), UI minor/patch bumps, node 24.24.0 base image, a new
+    `dtolnay/rust-toolchain` pin, and a CREDITS refresh (including the
+    Actions rows). It also carries the gitleaks history allowlist for the fake
+    NetBird fixture placeholder `OLDKEY-12345` (the history scan covers all
+    refs).
+- **Open E/N PRs:** #399 (N2 NetBird enrolment API: `GET|PUT|DELETE
+  /api/remote-access/netbird`, guarded `--mode=try` apply with a shared
+  node-config lock with FR-NET, setup key only in `naslos-netbird-setup`) is
+  in merge-gate review. E3 (setup wizard, `feature/setup-wizard`) is in
+  progress.
 - **OpenLDAP `command` override:** the StatefulSet still carries the old
   temporary `ulimit -Sn 8192` command override (the permanent cap is in the
   0.7.65 image). Helm's three-way merge keeps the live-only field; it is
