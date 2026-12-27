@@ -73,6 +73,27 @@
     return e instanceof Error && e.message ? e.message : fallback;
   }
 
+  function isRunningJobConflict(e: unknown): boolean {
+    return (
+      e instanceof ApiError &&
+      e.status === 409 &&
+      e.message.toLowerCase().includes('storage setup job is already running')
+    );
+  }
+
+  function isExpiredConsentError(e: unknown): boolean {
+    if (!(e instanceof ApiError) || e.status !== 400) return false;
+    const message = e.message.toLowerCase();
+    return (
+      message.includes('consent token') &&
+      (message.includes('expired') ||
+        message.includes('invalid') ||
+        message.includes('malformed') ||
+        message.includes('version') ||
+        message.includes('issue time'))
+    );
+  }
+
   function stopPolling() {
     if (pollTimer) {
       clearTimeout(pollTimer);
@@ -228,8 +249,19 @@
       stage = 'job';
       pollJob(response.jobId);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        const message = e.message;
+      const message = errorText(e, 'Could not start storage setup. Check the API connection.');
+      if (isRunningJobConflict(e)) {
+        // Another setup job is still running: keep the reviewed plan and the
+        // operator's ticks so Apply can be retried without re-consenting.
+        applyError = `A storage setup job is already running. Wait for it to finish, then try again. (${message})`;
+      } else if (isExpiredConsentError(e)) {
+        eraseChecked = new Set();
+        keepExistingPools = false;
+        confirmText = '';
+        replanNotice = `Storage plan expired, refreshed: review and confirm again. (${message})`;
+        stage = 'choose';
+        await loadPlan(startFresh, poolName);
+      } else if (e instanceof ApiError && e.status === 409) {
         eraseChecked = new Set();
         keepExistingPools = false;
         confirmText = '';
@@ -237,7 +269,7 @@
         stage = 'choose';
         await loadPlan(startFresh, poolName);
       } else {
-        applyError = errorText(e, 'Could not start storage setup. Check the API connection.');
+        applyError = message;
       }
     } finally {
       applying = false;

@@ -1013,6 +1013,60 @@ test('a 409 from apply re-plans with a clear message and clears the consent tick
   await expect(page.getByRole('button', { name: 'Apply storage plan' })).toBeDisabled();
 });
 
+test('a running-job 409 keeps the reviewed plan and consent ticks', async ({ page }) => {
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [planFixture()],
+    applySequence: [
+      {
+        status: 409,
+        body: {
+          error: 'a storage setup job is already running (job-abc); wait for it to finish'
+        }
+      }
+    ]
+  });
+  await page.goto('/setup');
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  const eraseBox = page.getByRole('checkbox', { name: /WD Red 4TB.*serial SER-A/ });
+  await eraseBox.check();
+  await page.getByRole('button', { name: 'Apply storage plan' }).click();
+
+  await expect(page.getByText(/storage setup job is already running/i)).toBeVisible();
+  await expect(page.getByTestId('setup-storage-replan')).toHaveCount(0);
+  await expect(eraseBox).toBeChecked();
+  await expect(page.getByRole('button', { name: 'Apply storage plan' })).toBeEnabled();
+  expect(mock.planCalls).toHaveLength(1);
+  expect(mock.applyBodies).toHaveLength(1);
+});
+
+test('an expired consent token refreshes the plan automatically and clears the ticks', async ({
+  page
+}) => {
+  const refreshed = planFixture();
+  refreshed.plans.balanced.consentToken = 'tok-balanced-refreshed';
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [planFixture(), refreshed],
+    applySequence: [
+      { status: 400, body: { error: 'the consent token has expired; re-run POST /api/setup/plan' } }
+    ]
+  });
+  await page.goto('/setup');
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await page.getByRole('checkbox', { name: /WD Red 4TB.*serial SER-A/ }).check();
+  await page.getByRole('button', { name: 'Apply storage plan' }).click();
+
+  await expect(page.getByTestId('setup-storage-replan')).toContainText('Storage plan expired, refreshed');
+  await expect.poll(() => mock.planCalls.length).toBe(2);
+  await expect(page.getByRole('button', { name: 'Review plan' })).toBeVisible();
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  const eraseBox = page.getByRole('checkbox', { name: /WD Red 4TB.*serial SER-A/ });
+  await expect(eraseBox).not.toBeChecked();
+  await expect(page.getByRole('button', { name: 'Apply storage plan' })).toBeDisabled();
+  expect(mock.applyBodies).toHaveLength(1);
+});
+
 test('start fresh requires the exact typed confirmation and erase consent for in-pool disks', async ({
   page
 }) => {
