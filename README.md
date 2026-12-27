@@ -202,6 +202,15 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   reports anything left behind, lists non-folder datasets as advanced items,
   and deletes only after typing the folder name through the existing
   share/dataset guards (see [docs/easy-mode.md](docs/easy-mode.md)).
+  Easy **Home** shows plain-language health cards for storage health
+  and capacity, the latest Buddy/cloud/replication backup, remote access (not
+  set up until NetBird remote access lands), software updates and an alerts
+  summary, each with loading/error/empty states and a link to the right page.
+  Easy **Apps** is a curated catalog grid with one-step install, a folder
+  picker built from datasets that have an SMB share, and exposure in plain
+  words — Only at home, Home + my devices (enabled once Remote access is
+  available) and Anyone on the Internet — mapped onto the existing exposure
+  flags (see [docs/easy-mode.md](docs/easy-mode.md)).
 
 ### Operations and automation
 

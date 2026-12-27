@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { mobileDrawer } from '$lib/actions/drawer';
   import { appUpdates, startAppUpdates } from '$lib/stores/appUpdates';
   import {
@@ -11,7 +11,7 @@
     toggleSidebar
   } from '$lib/stores/sidebar';
   import { refreshSystemUpdates, systemUpdates } from '$lib/stores/systemUpdates';
-  import { interfaceMode, isAdmin, loadShell, username } from '$lib/stores/shell';
+  import { identityLoaded, interfaceMode, isAdmin, loadShell, username } from '$lib/stores/shell';
   import Icon from './Icon.svelte';
   import InstallApp from './InstallApp.svelte';
   import ModeToggle from './ModeToggle.svelte';
@@ -123,16 +123,20 @@
     void loadShell();
   });
 
-  onMount(() => {
+  // Update summaries are admin-only endpoints. A baseline user must not request
+  // them on every page load; start the refresh and shared poll once the shell
+  // identity says the caller is an admin. The app-update summary is shared with
+  // the Apps page (Installed tab badge) and polls every 60s while visible.
+  let adminUpdateChecksStarted = false;
+  let stopAppUpdatePoll: (() => void) | null = null;
+  function startAdminUpdateChecks() {
+    if (adminUpdateChecksStarted) return;
+    adminUpdateChecksStarted = true;
     void refreshSystemUpdates();
-  });
-
-  // The update summary is shared with the Apps page (Installed tab badge) and
-  // polls every 60s while the document is visible.
-  onMount(() => {
-    const stop = startAppUpdates();
-    return stop;
-  });
+    stopAppUpdatePoll = startAppUpdates();
+  }
+  $: if ($identityLoaded && $isAdmin) startAdminUpdateChecks();
+  onDestroy(() => stopAppUpdatePoll?.());
 
   // A resize past lg means the off-canvas drawer is no longer the active
   // surface; closing it keeps its dialog semantics and focus trap off desktop.
