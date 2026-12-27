@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher, onMount } from 'svelte';
   import { api, ApiError } from '$lib/api';
-  import { formatInTimezone } from '$lib/easy/timezone';
+  import { formatInTimezone, isValidIanaTimezone } from '$lib/easy/timezone';
   import Button from '../Button.svelte';
   import ErrorState from '../ErrorState.svelte';
   import FormField from '../FormField.svelte';
@@ -73,9 +73,8 @@
     const trimmed = value.trim();
     if (!trimmed) return '';
     if (trimmed.length > 64) return 'Use a timezone name of at most 64 characters.';
-    const pattern = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
-    if (!pattern.test(trimmed)) {
-      return 'Use an IANA timezone such as Europe/Berlin or UTC.';
+    if (!isValidIanaTimezone(trimmed)) {
+      return 'Use a valid IANA timezone such as Europe/Berlin or UTC.';
     }
     return '';
   }
@@ -114,9 +113,11 @@
 
   onMount(load);
 
-  $: tzPreview = timezone.trim()
-    ? formatInTimezone(new Date(), timezone, { dateStyle: 'medium', timeStyle: 'short' })
-    : '';
+  $: tzInvalid = Boolean(timezone.trim()) && !isValidIanaTimezone(timezone);
+  $: tzPreview =
+    timezone.trim() && !tzInvalid
+      ? formatInTimezone(new Date(), timezone, { dateStyle: 'medium', timeStyle: 'short' })
+      : '';
 </script>
 
 <div>
@@ -171,7 +172,11 @@
           {/each}
         </datalist>
       </FormField>
-      {#if tzPreview}
+      {#if tzInvalid}
+        <p class="text-sm text-amber-300" aria-live="polite" data-testid="setup-timezone-invalid">
+          Enter a valid IANA timezone to see the local time preview.
+        </p>
+      {:else if tzPreview}
         <p class="text-sm text-gray-400" aria-live="polite">Current time there: {tzPreview}</p>
       {/if}
 

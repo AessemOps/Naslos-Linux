@@ -1,6 +1,10 @@
 import { test, expect, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { zonedTimeToUtcRunAt, zonedWeeklyRunAt } from '../src/lib/easy/timezone';
+import {
+  isValidIanaTimezone,
+  zonedTimeToUtcRunAt,
+  zonedWeeklyRunAt
+} from '../src/lib/easy/timezone';
 
 // First-run setup wizard (FR-EASY-10…15). Every API response is mocked and
 // every flow starts on the local `vite preview` build; no live node is touched.
@@ -796,6 +800,29 @@ test('weekly schedule defaults move both the weekday and time to UTC', () => {
   expect(
     zonedWeeklyRunAt('Sun', '02:30', 'Europe/Berlin', new Date('2026-01-04T12:00:00Z'))
   ).toBe('Sun 01:30');
+});
+
+test('timezone validation rejects -UTC and invalid IANA names client-side', async ({ page }) => {
+  expect(isValidIanaTimezone('-UTC')).toBe(false);
+  expect(isValidIanaTimezone('+UTC')).toBe(false);
+  expect(isValidIanaTimezone('Foo/Bar')).toBe(false);
+  expect(isValidIanaTimezone('Europe/Berlin')).toBe(true);
+  expect(isValidIanaTimezone('UTC')).toBe(true);
+
+  const mock = await mockWizard(page, { steps: { welcome: 'done' }, settings: { timezone: 'UTC' } });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Server basics', exact: true })).toBeVisible();
+  const timezoneInput = page.getByLabel('Timezone');
+  await timezoneInput.fill('-UTC');
+  await expect(page.getByTestId('setup-timezone-invalid')).toBeVisible();
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByRole('alert')).toContainText('Use a valid IANA timezone');
+  expect(mock.settingsPuts).toHaveLength(0);
+  await expect(page.getByRole('heading', { name: 'Server basics', exact: true })).toBeVisible();
+
+  await timezoneInput.fill('Europe/Berlin');
+  await expect(page.getByText(/Current time there:/)).toBeVisible();
+  await expect(page.getByTestId('setup-timezone-invalid')).toHaveCount(0);
 });
 
 test('welcome shows the health cards and moves to server basics', async ({ page }) => {

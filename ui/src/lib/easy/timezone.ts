@@ -22,6 +22,41 @@ export function normalizeComparableTimezone(timezone: string): string {
   return validTimezone(timezone);
 }
 
+/**
+ * Matches the API's `is_valid_timezone` shape rule: non-empty, at most 64
+ * chars, `Area/City` segments of ASCII letters/digits/`_+-`, and no leading
+ * sign on the first segment (so `-UTC`/`+UTC` are rejected like the API).
+ */
+export function hasValidTimezoneShape(value: string): boolean {
+  const timezone = (value ?? '').trim();
+  if (!timezone || timezone.length > 64) return false;
+  const segments = timezone.split('/');
+  if (
+    !segments.every(
+      (segment) =>
+        segment.length > 0 &&
+        segment !== '.' &&
+        segment !== '..' &&
+        /^[A-Za-z0-9_+-]+$/.test(segment)
+    )
+  ) {
+    return false;
+  }
+  return !/^[+-]/.test(segments[0]);
+}
+
+/** Client-side validation: API shape plus an IANA zone known to Intl. */
+export function isValidIanaTimezone(value: string): boolean {
+  const timezone = (value ?? '').trim();
+  if (!hasValidTimezoneShape(timezone)) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Format an instant in the node's display timezone (falls back to UTC). */
 export function formatInTimezone(
   value: string | number | Date,
