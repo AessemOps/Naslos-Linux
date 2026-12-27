@@ -18,6 +18,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::apps::DnsState;
+use crate::dnsrecords::ManagementDns;
 use crate::network::config::MachineConfig;
 use crate::node_settings::{
     RemoteAccessSettings, DEFAULT_NETBIRD_MANAGEMENT_URL as DEFAULT_MANAGEMENT_URL,
@@ -337,6 +339,9 @@ struct ChangeRecord {
 struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<ChangeRecord>,
+    /// Ownership state for the managed `nas.<domain>` A record (FR-NB-09).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dns: Option<DnsState>,
 }
 
 struct Runtime {
@@ -346,6 +351,12 @@ struct Runtime {
     /// Bumps whenever pending state changes, so a status read that started
     /// before a settle completion cannot observe a stale sample afterwards.
     epoch: u64,
+    /// Managed DNS record ownership state, persisted with the pending record.
+    dns: Option<DnsState>,
+    /// Signature of the dashboard routes last applied successfully.
+    route_key: Option<String>,
+    /// Last dashboard-route reconcile error, surfaced in status.
+    route_error: Option<String>,
 }
 
 /// Owns the pending guarded change and the periodic status/alert state.
@@ -354,6 +365,8 @@ pub struct Manager {
     keys: Arc<dyn KeyStore>,
     path: String,
     runtime: Mutex<Runtime>,
+    /// The managed-DNS provider (OVH/Cloudflare) for `nas.<domain>`.
+    management_dns: Mutex<Option<Arc<dyn ManagementDns>>>,
     /// Shared with the FR-NET manager: serializes every full-machine-config
     /// mutation (remote PUT/DELETE/watchdog and network start/tick/revert).
     config_lock: Arc<tokio::sync::Mutex<()>>,
@@ -379,7 +392,11 @@ impl Manager {
                 last_poll: None,
                 last_connected: None,
                 epoch: 0,
+                dns: None,
+                route_key: None,
+                route_error: None,
             }),
+            management_dns: Mutex::new(None),
             config_lock,
         };
         manager.load();
@@ -456,22 +473,28 @@ impl Manager {
                         }
                     }
                 }
-                self.runtime.lock().unwrap().pending = stored.pending;
+                {
+                    let mut runtime = self.runtime.lock().unwrap();
+                    runtime.pending = stored.pending;
+                    runtime.dns = stored.dns;
+                }
                 if generated {
                     let pending = self.pending_record();
-                    self.persist(&pending);
+                    let dns = self.dns_state();
+                    self.persist(&pending, &dns);
                 }
             }
             Err(e) => tracing::warn!("could not parse the remote access state store: {e}"),
         }
     }
 
-    fn persist(&self, pending: &Option<ChangeRecord>) {
+    fn persist(&self, pending: &Option<ChangeRecord>, dns: &Option<DnsState>) {
         if self.path.is_empty() {
             return;
         }
         let stored = Stored {
             pending: pending.clone(),
+            dns: dns.clone(),
         };
         let data = match serde_json::to_vec_pretty(&stored) {
             Ok(data) => data,
@@ -483,6 +506,50 @@ impl Manager {
         if let Err(e) = crate::chartsrepo::write_atomic(&self.path, &data, 0o600, 0o750) {
             tracing::warn!("could not save the remote access state store: {e}");
         }
+    }
+
+    /// Install the managed-DNS provider used for `nas.<domain>`.
+    pub fn set_management_dns(&self, dns: Arc<dyn ManagementDns>) {
+        *self.management_dns.lock().unwrap() = Some(dns);
+    }
+
+    fn management_dns(&self) -> Option<Arc<dyn ManagementDns>> {
+        self.management_dns.lock().unwrap().clone()
+    }
+
+    /// The persisted management DNS record ownership state.
+    pub fn dns_state(&self) -> Option<DnsState> {
+        self.runtime.lock().unwrap().dns.clone()
+    }
+
+    fn set_dns_state(&self, dns: Option<DnsState>) {
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.dns == dns {
+            return;
+        }
+        runtime.dns = dns;
+        self.persist(&runtime.pending, &runtime.dns);
+    }
+
+    /// Whether a successful route apply with this signature is already active.
+    fn route_key(&self) -> Option<String> {
+        self.runtime.lock().unwrap().route_key.clone()
+    }
+
+    fn route_error(&self) -> Option<String> {
+        self.runtime.lock().unwrap().route_error.clone()
+    }
+
+    fn record_route_success(&self, key: String) {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.route_key = Some(key);
+        runtime.route_error = None;
+    }
+
+    fn record_route_error(&self, error: String) {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.route_key = None;
+        runtime.route_error = Some(truncate_error(&error));
     }
 
     fn pending_record(&self) -> Option<ChangeRecord> {
@@ -505,7 +572,7 @@ impl Manager {
         let mut runtime = self.runtime.lock().unwrap();
         runtime.pending = record;
         runtime.epoch = runtime.epoch.wrapping_add(1);
-        self.persist(&runtime.pending);
+        self.persist(&runtime.pending, &runtime.dns);
     }
 
     /// Change the phase/deadline of the pending record only when its id still
@@ -537,7 +604,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending);
+            self.persist(&runtime.pending, &runtime.dns);
         }
         updated
     }
@@ -580,7 +647,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending);
+            self.persist(&runtime.pending, &runtime.dns);
         }
         updated
     }
@@ -609,7 +676,7 @@ impl Manager {
         };
         if result.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending);
+            self.persist(&runtime.pending, &runtime.dns);
         }
         result
     }
@@ -632,7 +699,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending);
+            self.persist(&runtime.pending, &runtime.dns);
         }
         updated
     }
@@ -654,7 +721,7 @@ impl Manager {
             // existing baseline and emit no alert.
             None => None,
         };
-        self.persist(&runtime.pending);
+        self.persist(&runtime.pending, &runtime.dns);
         transition
     }
 
@@ -745,6 +812,19 @@ pub struct StatusView {
     pub last_apply: Option<DateTime<Utc>>,
     pub last_poll: Option<DateTime<Utc>>,
     pub setup_key_pending: bool,
+    /// The managed DNS domain selected for `nas.<domain>`, when one exists.
+    pub managed_domain: Option<String>,
+    /// `nas.<managed-domain>` when a managed DNS domain exists.
+    pub management_hostname: Option<String>,
+    /// The primary dashboard URL: `https://nas.<domain>` when a managed domain
+    /// exists, otherwise the raw NetBird IP rescue URL.
+    pub dashboard_url: Option<String>,
+    /// `https://<netbird-ip>` for rescue access without a managed domain.
+    pub rescue_dashboard_url: Option<String>,
+    /// Ownership/state of the managed `nas.<domain>` A record.
+    pub management_dns: Option<DnsState>,
+    /// Last error reconciling the dashboard routes, if any.
+    pub management_route_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1254,6 +1334,425 @@ pub fn managed_nas_domain(state: &AppState) -> Option<String> {
     ))
 }
 
+/// The managed DNS-supporting domain chosen for `nas.<domain>` (OVH or
+/// Cloudflare providers only), using the same preference order as
+/// `managed_nas_domain`.
+pub fn managed_dns_domain(state: &AppState) -> Option<crate::certs::Domain> {
+    let domains = state.domains.list();
+    let usable = |d: &&crate::certs::Domain| {
+        crate::dnsrecords::provider_supported(&d.dns_provider) && !d.base_domain.trim().is_empty()
+    };
+    domains
+        .iter()
+        .filter(usable)
+        .find(|d| d.primary && d.sso)
+        .or_else(|| domains.iter().filter(usable).find(|d| d.sso))
+        .or_else(|| domains.iter().filter(usable).find(|d| d.primary))
+        .or_else(|| domains.iter().find(usable))
+        .cloned()
+}
+
+/// The management hostname (`nas.<domain>`) for a managed domain.
+pub fn management_hostname(domain: &crate::certs::Domain) -> (String, String) {
+    let base = domain.base_domain.trim().to_ascii_lowercase();
+    let host = format!("nas.{base}");
+    (base, host)
+}
+
+fn valid_netbird_ipv4(raw: Option<&str>) -> Option<String> {
+    raw.and_then(|value| value.trim().parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.to_string())
+}
+
+/// Reconcile the managed `nas.<domain>` A record with the live remote-access
+/// state. Only published while enabled and connected with a managed DNS
+/// domain; an owned record is removed on disconnect/disable or when no managed
+/// domain remains. Failures are recorded in the persisted DNS state and
+/// surfaced through `GET /api/remote-access/netbird`.
+pub async fn reconcile_managed_dns(
+    state: &AppState,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) -> Option<DnsState> {
+    let manager = &state.remote_access;
+    let previous = manager.dns_state();
+    let desired = enabled && connected;
+    let domain = if desired {
+        managed_dns_domain(state)
+    } else {
+        None
+    };
+    let ip = if desired {
+        valid_netbird_ipv4(netbird_ip)
+    } else {
+        None
+    };
+    if let (Some(domain), Some(ip)) = (domain, ip) {
+        let (base, host) = management_hostname(&domain);
+        if previous.as_ref().is_some_and(|prev| {
+            prev.status == "ok"
+                && prev.fqdn == host
+                && prev.target == ip
+                && prev.provider == domain.dns_provider
+                && prev.base_domain == base
+                && !prev.record_id.is_empty()
+        }) {
+            return previous;
+        }
+        let Some(dns) = manager.management_dns() else {
+            return previous;
+        };
+        let next = dns
+            .reconcile_management_record(&base, &host, &ip, previous.as_ref())
+            .await;
+        if next.status != "ok" {
+            tracing::warn!(
+                "management DNS record for {host} failed: {}",
+                crate::logsafe::field(&next.error)
+            );
+        }
+        if Some(&next) != previous.as_ref() {
+            manager.set_dns_state(Some(next.clone()));
+        }
+        return Some(next);
+    }
+    if let Err(e) = remove_managed_dns_records(state).await {
+        tracing::warn!("removing the management DNS record failed: {e}");
+    }
+    manager.dns_state()
+}
+
+/// Delete an owned `nas.<domain>` A record (adopted records are never
+/// deleted). Persists an error state on failure so the next reconcile retries
+/// and status reports it.
+pub async fn remove_managed_dns_records(state: &AppState) -> Result<(), String> {
+    let manager = &state.remote_access;
+    let Some(previous) = manager.dns_state() else {
+        return Ok(());
+    };
+    if !previous.owned || previous.record_id.is_empty() {
+        manager.set_dns_state(None);
+        return Ok(());
+    }
+    let Some(dns) = manager.management_dns() else {
+        return Err("the managed DNS provider is unavailable".to_string());
+    };
+    match dns.delete_management_record(&previous).await {
+        Ok(()) => {
+            manager.set_dns_state(None);
+            Ok(())
+        }
+        Err(error) => {
+            let mut failed = previous;
+            failed.status = "error".to_string();
+            failed.error = error.clone();
+            failed.updated_at = Some(Utc::now());
+            manager.set_dns_state(Some(failed));
+            Err(error)
+        }
+    }
+}
+
+/// Remove the management record when its domain is deleted (before the
+/// credentials Secret and domain record go away).
+pub async fn remove_managed_dns_for_domain(state: &AppState, base_domain: &str) {
+    let wanted = base_domain.trim().to_ascii_lowercase();
+    let matches = state
+        .remote_access
+        .dns_state()
+        .is_some_and(|record| record.base_domain.eq_ignore_ascii_case(&wanted));
+    if !matches {
+        return;
+    }
+    if let Err(e) = remove_managed_dns_records(state).await {
+        tracing::warn!(
+            "removing the management DNS record for {} failed: {e}",
+            crate::logsafe::field(&wanted)
+        );
+    }
+}
+
+/// Options for the API-rendered remote dashboard routes.
+#[derive(Debug, Clone)]
+struct RemoteRouteConfig {
+    route_namespace: String,
+    platform_namespace: String,
+    ui_service: String,
+    ui_port: i64,
+    api_service: String,
+    api_port: i64,
+    authelia_service: String,
+    authelia_port: i64,
+    authelia_namespace: String,
+    lan_cidrs: Vec<String>,
+    netbird_cidrs: Vec<String>,
+}
+
+fn env_port(name: &str, default: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(default)
+}
+
+fn remote_route_config() -> RemoteRouteConfig {
+    let platform_namespace =
+        std::env::var("NASLOS_NAMESPACE").unwrap_or_else(|_| "naslos".to_string());
+    let lan_raw = std::env::var("REMOTE_ACCESS_LAN_CIDRS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("EXPOSURE_LOCAL_ONLY_CIDR").ok())
+        .unwrap_or_default();
+    let netbird_raw = std::env::var("REMOTE_ACCESS_NETBIRD_CIDRS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "100.64.0.0/10".to_string());
+    RemoteRouteConfig {
+        route_namespace: std::env::var("APPS_NAMESPACE")
+            .unwrap_or_else(|_| "naslos-apps".to_string()),
+        platform_namespace: platform_namespace.clone(),
+        ui_service: std::env::var("REMOTE_ACCESS_UI_SERVICE")
+            .unwrap_or_else(|_| "naslos-ui".to_string()),
+        ui_port: env_port("REMOTE_ACCESS_UI_PORT", 80),
+        api_service: std::env::var("REMOTE_ACCESS_API_SERVICE")
+            .unwrap_or_else(|_| "naslos-api".to_string()),
+        api_port: env_port("REMOTE_ACCESS_API_PORT", 8080),
+        authelia_service: std::env::var("AUTHELIA_SERVICE")
+            .unwrap_or_else(|_| "naslos-authelia".to_string()),
+        authelia_port: env_port("AUTHELIA_PORT", 80),
+        authelia_namespace: std::env::var("AUTHELIA_NAMESPACE").unwrap_or(platform_namespace),
+        lan_cidrs: crate::routing::split_cidrs(&lan_raw),
+        netbird_cidrs: crate::routing::split_cidrs(&netbird_raw),
+    }
+}
+
+fn dashboard_spec(
+    config: &RemoteRouteConfig,
+    prefix: &str,
+    host: &str,
+    base_domain: &str,
+    tls_secret: &str,
+    allow_cidrs: Vec<String>,
+) -> crate::routing::RemoteDashboardSpec {
+    crate::routing::RemoteDashboardSpec {
+        name_prefix: prefix.to_string(),
+        host: host.to_string(),
+        base_domain: base_domain.to_string(),
+        route_namespace: config.route_namespace.clone(),
+        platform_namespace: config.platform_namespace.clone(),
+        tls_secret: tls_secret.to_string(),
+        ui_service: config.ui_service.clone(),
+        ui_port: config.ui_port,
+        api_service: config.api_service.clone(),
+        api_port: config.api_port,
+        authelia_service: config.authelia_service.clone(),
+        authelia_port: config.authelia_port,
+        authelia_namespace: config.authelia_namespace.clone(),
+        allow_cidrs,
+        proxy_identity_middleware: crate::routing::PLATFORM_PROXY_IDENTITY_NAME.to_string(),
+    }
+}
+
+async fn apply_route_objects(
+    kube: &crate::kube::Client,
+    objects: &[serde_json::Value],
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for object in objects {
+        let kind = object
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("object");
+        let name = object
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Err(e) = kube.apply(object).await {
+            errs.push(format!("applying {kind}/{name}: {e}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+async fn delete_route_objects(
+    kube: &crate::kube::Client,
+    namespace: &str,
+    prefix: &str,
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for name in crate::routing::remote_dashboard_route_names(prefix) {
+        if let Err(e) = kube.delete("ingressroute", &name, namespace).await {
+            errs.push(format!("deleting ingressroute/{name}: {e}"));
+        }
+    }
+    for name in crate::routing::remote_dashboard_middleware_names(prefix) {
+        if let Err(e) = kube.delete("middleware", &name, namespace).await {
+            errs.push(format!("deleting middleware/{name}: {e}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+/// Reconcile the `nas.<domain>` (managed) and raw-IP rescue dashboard routes.
+async fn sync_remote_dashboard_routes(
+    state: &AppState,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) -> Result<(), String> {
+    let manager = &state.remote_access;
+    let config = remote_route_config();
+    let domain = if enabled {
+        managed_dns_domain(state)
+    } else {
+        None
+    };
+    let ip = if enabled && connected {
+        valid_netbird_ipv4(netbird_ip)
+    } else {
+        None
+    };
+
+    let managed_spec = domain.as_ref().map(|domain| {
+        let (base, host) = management_hostname(domain);
+        let mut allow = config.lan_cidrs.clone();
+        for cidr in &config.netbird_cidrs {
+            if !allow.iter().any(|seen| seen == cidr) {
+                allow.push(cidr.clone());
+            }
+        }
+        dashboard_spec(
+            &config,
+            crate::routing::REMOTE_DASHBOARD_NAME_PREFIX,
+            &host,
+            &base,
+            &domain.secret_name(),
+            allow,
+        )
+    });
+    let raw_spec = ip.as_ref().map(|ip| {
+        dashboard_spec(
+            &config,
+            crate::routing::REMOTE_DASHBOARD_IP_NAME_PREFIX,
+            ip,
+            ip,
+            "",
+            config.netbird_cidrs.clone(),
+        )
+    });
+    let key = serde_json::json!({
+        "managed": managed_spec.as_ref().map(|spec| serde_json::json!({
+            "host": spec.host, "base": spec.base_domain, "tls": spec.tls_secret,
+            "allow": spec.allow_cidrs,
+        })),
+        "raw": raw_spec.as_ref().map(|spec| serde_json::json!({
+            "host": spec.host, "allow": spec.allow_cidrs,
+        })),
+        "layout": {
+            "routeNamespace": config.route_namespace,
+            "platformNamespace": config.platform_namespace,
+            "ui": [config.ui_service, config.ui_port],
+            "api": [config.api_service, config.api_port],
+            "authelia": [config.authelia_service, config.authelia_port, config.authelia_namespace],
+        }
+    })
+    .to_string();
+    if manager.route_key().as_deref() == Some(key.as_str()) && manager.route_error().is_none() {
+        return Ok(());
+    }
+    let Some(kube) = state.kube.as_ref() else {
+        return Ok(());
+    };
+    let mut errs = Vec::new();
+    match &managed_spec {
+        Some(spec) => match crate::routing::render_remote_dashboard(spec) {
+            Ok(objects) => {
+                if let Err(e) = apply_route_objects(kube.as_ref(), &objects).await {
+                    errs.push(e);
+                }
+            }
+            Err(e) => errs.push(format!("rendering the managed dashboard route: {e}")),
+        },
+        None => {
+            if let Err(e) = delete_route_objects(
+                kube.as_ref(),
+                &config.route_namespace,
+                crate::routing::REMOTE_DASHBOARD_NAME_PREFIX,
+            )
+            .await
+            {
+                errs.push(e);
+            }
+        }
+    }
+    match &raw_spec {
+        Some(spec) => match crate::routing::render_remote_dashboard(spec) {
+            Ok(objects) => {
+                if let Err(e) = apply_route_objects(kube.as_ref(), &objects).await {
+                    errs.push(e);
+                }
+            }
+            Err(e) => errs.push(format!("rendering the raw-IP dashboard route: {e}")),
+        },
+        None => {
+            if let Err(e) = delete_route_objects(
+                kube.as_ref(),
+                &config.route_namespace,
+                crate::routing::REMOTE_DASHBOARD_IP_NAME_PREFIX,
+            )
+            .await
+            {
+                errs.push(e);
+            }
+        }
+    }
+    if errs.is_empty() {
+        manager.record_route_success(key);
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+async fn reconcile_remote_services(
+    state: &Arc<AppState>,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) {
+    reconcile_managed_dns(state.as_ref(), enabled, connected, netbird_ip).await;
+    if let Err(e) =
+        sync_remote_dashboard_routes(state.as_ref(), enabled, connected, netbird_ip).await
+    {
+        tracing::warn!("remote access route reconcile failed: {e}");
+        state.remote_access.record_route_error(e);
+    }
+}
+
+/// Reconcile DNS/routes after a domain change (called by the domain handlers).
+pub async fn reconcile_now(state: &Arc<AppState>) {
+    let manager = &state.remote_access;
+    if !manager.node.configured() {
+        return;
+    }
+    let Ok(live) = read_live(manager.node.as_ref()).await else {
+        return;
+    };
+    let enabled = state.node_settings.remote_access().enabled;
+    reconcile_remote_services(state, enabled, live.connected, live.netbird_ip.as_deref()).await;
+}
+
 /// The certSAN union pre-patch for `nas_domain`, unless the name is already in
 /// `machine.certSANs` or is the node's own hostname/FQDN.
 pub fn cert_san_patch(
@@ -1384,7 +1883,28 @@ pub async fn status(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
             spawn_alert(state, transition);
         }
     }
+    if settings.enabled {
+        reconcile_remote_services(state, true, live.connected, live.netbird_ip.as_deref()).await;
+    }
     let setup_key_pending = manager.keys.pending().await;
+    let managed = managed_dns_domain(state);
+    let managed_domain = managed
+        .as_ref()
+        .map(|d| d.base_domain.trim().to_ascii_lowercase());
+    let management_hostname = managed.as_ref().map(|d| management_hostname(d).1);
+    let rescue_dashboard_url = if settings.enabled && live.connected {
+        live.netbird_ip.as_ref().map(|ip| format!("https://{ip}"))
+    } else {
+        None
+    };
+    let dashboard_url = if settings.enabled && live.connected {
+        management_hostname
+            .as_ref()
+            .map(|host| format!("https://{host}"))
+            .or_else(|| rescue_dashboard_url.clone())
+    } else {
+        None
+    };
     Ok(StatusView {
         enabled: settings.enabled,
         management_url: settings.management_url,
@@ -1394,6 +1914,12 @@ pub async fn status(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         last_apply: settings.last_apply,
         last_poll: manager.last_poll(),
         setup_key_pending,
+        managed_domain,
+        management_hostname,
+        dashboard_url,
+        rescue_dashboard_url,
+        management_dns: manager.dns_state(),
+        management_route_error: manager.route_error(),
     })
 }
 
@@ -1831,19 +2357,15 @@ pub async fn delete(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         .await);
     }
     manager.set_pending(None);
-    if let Err(e) = remove_managed_dns_records(state).await {
+    manager.observe(false, false);
+    if let Err(e) = remove_managed_dns_records(state.as_ref()).await {
         tracing::warn!("removing NetBird DNS records failed: {e}");
     }
-    manager.observe(false, false);
+    if let Err(e) = sync_remote_dashboard_routes(state.as_ref(), false, false, None).await {
+        tracing::warn!("removing NetBird dashboard routes failed: {e}");
+        manager.record_route_error(e);
+    }
     status(state).await
-}
-
-/// DNS cleanup hook kept for the N3 API contract. N2 creates no DNS records,
-/// so this is intentionally a no-op until N3 owns `nas.<domain>` records.
-pub async fn remove_managed_dns_records(_state: &AppState) -> Result<(), String> {
-    // TODO(N3): remove the managed `nas.<domain>` A record if this module
-    // created it, following the FR-DNS-09 ownership rules.
-    Ok(())
 }
 
 /// Retry or complete a pending guarded apply. Called by the watchdog loop and
@@ -1978,6 +2500,13 @@ async fn poll_once(state: &Arc<AppState>) {
                 spawn_alert(state, transition);
             }
         }
+        reconcile_remote_services(
+            state,
+            settings.enabled,
+            live.connected,
+            live.netbird_ip.as_deref(),
+        )
+        .await;
     }
 }
 
@@ -1998,11 +2527,13 @@ pub async fn run(state: Arc<AppState>) {
     loop {
         advance_pending(&state).await;
         let due = last_poll.is_none_or(|at| at.elapsed() >= poll_every);
-        if due && state.node_settings.remote_access().enabled {
-            poll_once(&state).await;
-            last_poll = Some(tokio::time::Instant::now());
-        } else if !state.node_settings.remote_access().enabled && !state.remote_access.pending() {
-            state.remote_access.observe(false, false);
+        if due {
+            if state.node_settings.remote_access().enabled {
+                poll_once(&state).await;
+            } else if !state.remote_access.pending() {
+                state.remote_access.observe(false, false);
+                reconcile_remote_services(&state, false, false, None).await;
+            }
             last_poll = Some(tokio::time::Instant::now());
         }
         tokio::time::sleep(WATCHDOG_TICK).await;

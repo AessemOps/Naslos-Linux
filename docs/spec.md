@@ -4353,9 +4353,9 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   is a security read that produces an audit record); the audit log MUST NOT
   contain the setup key. `DELETE` MUST persist the cleared settings before
   clearing the pending record or observing the disabled state, MUST remove
-  the `ExtensionServiceConfig`, purge the setup-key Secret, leave the
-  managed-DNS removal as an explicit no-op hook until N3, and MUST NOT
-  restore a key-bearing document on any rollback; no route claims server-side
+  the `ExtensionServiceConfig`, purge the setup-key Secret, remove the owned
+  `nas.<domain>` management DNS record and dashboard routes (FR-NB-09/10),
+  and MUST NOT restore a key-bearing document on any rollback; no route claims server-side
   NetBird peer deletion (D8 stores no API token). The `remoteAccess` section
   of `GET /api/system/settings` MUST carry the secret-free settings fields
   (`enabled`, `managementUrl`, `lastApply`) and NEVER the key.
@@ -4490,11 +4490,19 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `managementUrl`, the `ext-netbird` service state (`running`, `stopped` or
   `absent` from `TalosClient::services()`), the `wt0` NetBird IP (from
   `addresses()`/`addresses_by_link()`), `connected` (service running AND a
-  `wt0` address), `lastApply` (the post-patch timestamp), `lastPoll` and at
-  most `setupKeyPending`; it MUST NEVER return the key. *(tests:
+  `wt0` address), `lastApply` (the post-patch timestamp), `lastPoll`,
+  `setupKeyPending`, the selected `managedDomain` and `managementHostname`
+  (`nas.<domain>` when a managed DNS domain exists), the primary
+  `dashboardUrl` (managed hostname when present, else the raw NetBird IP),
+  `rescueDashboardUrl` (`https://<netbird-ip>` when connected),
+  `managementDns` (the persisted record ownership/status/error document) and
+  `managementRouteError` (last route reconcile failure, or null); it MUST
+  NEVER return the key. *(tests:
   `status_mapping_covers_running_stopped_absent_and_wt0`,
   `put_applies_guardedly_and_replacement_drops_the_key`,
-  `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
+  `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`,
+  `management_dns_creates_on_connect_updates_on_ip_change_and_deletes_on_disconnect`,
+  `management_dns_is_never_created_without_a_managed_domain_and_offers_ip_rescue`)*
 - **FR-NB-07** — `nas.<managed-domain>` MUST be added to `machine.certSANs`
   through the guarded certSAN path only when a managed domain exists and the
   name is not already covered by `machine.certSANs` or the node
@@ -4530,6 +4538,86 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `cleanup_backoff_is_exponential_and_capped`,
   `a_v5_document_migrates_to_v6_with_remote_access_default_and_backup`,
   `alert_spec` event/severity assertions; integration test route flow)*
+- **FR-NB-09** — With a managed DNS domain (a Domains record whose provider is
+  `ovh` or `cloudflare`) and remote access enabled and connected with an
+  IPv4 `wt0` address, the API MUST publish `nas.<domain>` as an **A** record
+  pointing at the NetBird IP through the existing managed DNS provider and
+  its cert-manager credentials (OVH ZoneDNS with TTL 0 and zone refresh;
+  Cloudflare `proxied:false` with TTL auto). Ownership and adoption MUST
+  follow FR-DNS-09: only a platform-created record is updated/deleted; an
+  existing matching A record is adopted (`owned:false`) and never deleted;
+  any other record at the name (different unowned A, CNAME, …) MUST be left
+  untouched and reported as a DNS error. The record MUST reconcile when the
+  NetBird IP changes (re-enrolment or account range change), when the
+  managed domain changes, and MUST be deleted on disconnect, remote-access
+  disable/DELETE, or domain removal (before the domain credentials go away).
+  It MUST NEVER be published while disconnected/disabled or when no managed
+  DNS domain exists, DNS failures MUST NOT fail connect/disconnect, and the
+  persisted error MUST be surfaced in `GET /api/remote-access/netbird`
+  `managementDns.error` and retried on the poll cadence. The reconciler MUST
+  only ever manage this single `nas.<domain>` A record and MUST NOT publish a
+  public A/CNAME record for a Private app host (Private exposure is N4).
+  *(tests: `management_dns_creates_on_connect_updates_on_ip_change_and_deletes_on_disconnect`,
+  `management_dns_is_never_created_without_a_managed_domain_and_offers_ip_rescue`,
+  `management_dns_publishes_only_the_nas_a_record`,
+  `management_dns_adopts_without_deleting_and_surfaces_conflicts_and_errors`,
+  `delete_removes_the_owned_management_dns_record_and_retries_on_failure`,
+  `management_a_record_is_created_adopted_updated_and_conflict_checked`,
+  `a_record_planning_follows_ownership_and_adoption_rules`,
+  `ovh_records_create_update_and_delete`, `cloudflare_records_are_unproxied_and_updated`)*
+- **FR-NB-10** — The API MUST render IngressRoutes for `nas.<domain>` to the
+  UI, the API and the Authelia portal (plus an HTTP→HTTPS redirect) in the
+  platform apps namespace, targeting the release-namespace Services
+  cross-namespace, using the managed domain's wildcard TLS Secret (which
+  covers `nas.<domain>`). Every route MUST carry a Traefik `ipAllowList`
+  whose `sourceRange` contains ONLY the LAN CIDR(s) (`networkPolicy.ingressPluginsCIDR`)
+  plus the NetBird CIDR(s) (`networkPolicy.netbirdCIDR`, default
+  `100.64.0.0/10`: RFC 6598 CGNAT, not public, covers account-range changes),
+  and the protected routes MUST keep `strip-client-identity` before
+  forwardAuth and the cross-namespace `proxy-identity` middleware before the
+  API, with forwardAuth pinned to `https://<domain>/authelia/`. The Authelia
+  session cookie for `<domain>` (primary or a promoted SSO domain) MUST cover
+  `nas.<domain>` and a wildcard rule MUST guard it. Metrics, the Traefik
+  dashboard (`/traefik`) and MCP (`/mcp`) MUST stay LAN-only on the primary
+  host; no `nas.<domain>` route may match them. The chart's
+  `networkPolicy.ingressPluginsCIDR`, `publicIngressCIDR`, `nfsClientCIDR`,
+  `apps.localOnlyCIDR` and `netbirdCIDR` MUST accept a scalar or a list
+  (backwards compatible), render all entries into NetworkPolicy
+  `ipBlock`/`sourceRange` arrays, and admit the NetBird CIDR to Traefik's
+  NetworkPolicy (and optional host firewall 443/50000) so a LAN-only
+  profile reaches the dashboard. *(tests:
+  `remote_dashboard_route_renders_ui_api_portal_and_allowlist`,
+  `raw_ip_rescue_route_uses_default_tls_and_netbird_allowlist`,
+  `local_only_accepts_a_cidr_list_for_source_range`,
+  `cookie_and_rule_cover_nas_subdomain_for_primary_and_promoted_domains`,
+  `cidr_overrides_keep_scalar_and_list_values`, `check_network_policies`;
+  chart helm template/lint)*
+- **FR-NB-11** — Without a managed domain, or when remote access is
+  disconnected, no DNS record is published; the status MUST expose
+  `managedDomain: null` and the raw NetBird IP `dashboardUrl` /
+  `rescueDashboardUrl`. When connected with a NetBird IP the API MUST render a
+  raw-IP dashboard route (`Host(<netbird-ip>)`) for UI/API/Authelia/redirect
+  in the platform apps namespace, allowed ONLY from the NetBird CIDR(s), with
+  Traefik's default certificate (the browser's certificate/cookie warning is
+  accepted because Authelia's session cookie is scoped to a DNS domain), and
+  remove it on disconnect/disable. The Easy Home remote-access card MUST
+  explain that no DNS name can be published without a managed domain and
+  offer the raw-IP dashboard URL and the raw-IP Talos API endpoint
+  `<netbird-ip>:50000` as rescue access. *(tests:
+  `management_dns_is_never_created_without_a_managed_domain_and_offers_ip_rescue`,
+  `raw_ip_rescue_route_uses_default_tls_and_netbird_allowlist`,
+  `ui/tests/easy-home.spec.ts` rescue case)*
+- **FR-NB-12** — The Talos machine-config patch for the VM and the installer
+  template MUST pin `cluster.etcd.advertisedSubnets` and `listenSubnets` to
+  the node's LAN subnet (in addition to kubelet `nodeIP.validSubnets`) so
+  once `wt0` exists the control plane never advertises its etcd peer URL on
+  the NetBird overlay and a later disconnect does not force an address
+  re-pick. The bootstrap audit MUST assert both fields are present in
+  `bootstrap/vm/naslos-vm.yaml` and the installer template, and the
+  installer render script MUST keep `{{NODE_SUBNET}}` intact. *(tests:
+  `scripts/audit.sh` `check_talos_patch`,
+  `scripts/render-installer-template.sh --check`; `talosctl gen config`
+  patch rendering during implementation)*
 
 ---
 
@@ -4640,9 +4728,9 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
 | `/api/network/changes` | POST | Start a guarded network change (`202`; `409` while pending or during an upgrade) |
 | `/api/network/changes/{id}` | GET | Change phase, target address, deadline and error |
 | `/api/network/changes/{id}/revert` | POST | Apply the saved previous config now (`202`) |
-| `/api/remote-access/netbird` | GET | NetBird status: enabled, management URL, `ext-netbird` service state, `wt0` NetBird IP, connected, last apply/poll, `setupKeyPending`; never the key (FR-NB-06) |
+| `/api/remote-access/netbird` | GET | NetBird status: enabled, management URL, `ext-netbird` service state, `wt0` NetBird IP, connected, last apply/poll, `setupKeyPending`, `managedDomain`, `managementHostname`, `dashboardUrl`, `rescueDashboardUrl`, `managementDns`, `managementRouteError`; never the key (FR-NB-06/09/11) |
 | `/api/remote-access/netbird` | PUT | Enrol NetBird with a one-off `{setupKey, managementUrl?, allowPrivateManagementUrl?}` (admin, audited, key never echoed); validates URL/SSRF and applies the guarded `ExtensionServiceConfig` (FR-NB-02…05) |
-| `/api/remote-access/netbird` | DELETE | Remove the `ExtensionServiceConfig` document, purge the setup-key Secret and clear settings; no server-side peer deletion claim (FR-NB-01/04) |
+| `/api/remote-access/netbird` | DELETE | Remove the `ExtensionServiceConfig` document, purge the setup-key Secret, clear settings, remove the owned `nas.<domain>` A record and dashboard routes; no server-side peer deletion claim (FR-NB-01/04/09/10) |
 | `/api/buddy/v1/status` `/backups` | GET | Receiver report to a peer: free space, stored bytes, quota, sources, last backup (§3.8) |
 | `/api/buddy/v1/chains/{source}` | GET | Every stored chain of a source, newest first (a restore replays them in order) |
 | `/api/buddy/v1/chunks/{source}` | GET, PUT | List / fetch / upload one sealed chunk (`?chain=&index=`) |
@@ -4773,7 +4861,11 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `shares.spec.ts` — group restriction + AFP absent | FR-SHR-07, FR-SHR-02 (no AFP offered) |
 | `logo.spec.ts` | NFR-5, asset served as real PNG (SPA-fallback guard) |
 | `network.spec.ts` — inventory and client validation | FR-NET-01/02 (hostname, resolver and link shape; invalid CIDR/gateway blocked in the browser with no POST) |
-| `remote_access::tests` — NetBird unit suite | FR-NB-02/03/04/05/06/07/08 (key never echoed, 0600 private patch file deleted, SSRF cases, guarded revert, replacement document shape, status mapping, certSAN gating, alert transitions) |
+| `remote_access::tests` — NetBird unit suite | FR-NB-02/03/04/05/06/07/08/09/11 (key never echoed, 0600 private patch file deleted, SSRF cases, guarded revert, replacement document shape, status mapping, certSAN gating, alert transitions, management A record lifecycle/adoption/conflict/error, no-domain rescue) |
+| `dnsrecords::tests` — managed DNS A record suite | FR-DNS-09, FR-NB-09 (A record planning, OVH/Cloudflare create/update, adoption/conflict, error state) |
+| `routing::tests` — remote dashboard route suite | FR-NB-10/11 (nas.<domain> UI/API/Authelia/allowlist/TLS, raw-IP rescue route, CIDR list sourceRange) |
+| `authelia::tests` — SSO fragments suite | FR-APP-15, FR-NB-10 (cookie domain and wildcard rule cover nas.<domain> for primary and promoted domains) |
+| `upgrade::overrides::tests` — override rebuild suite | FR-NB-10 (scalar and list CIDR overrides preserved) |
 | `netbird.rs` — NetBird route integration test | FR-NB-01/02/04/06 (non-admin 403, key absent from argv/audit/responses, Secret in `naslos-keys`, `try` then replacement patch, DELETE) |
 | `network.spec.ts` — hub navigation | The Settings → Network card reaches `/settings/network` |
 | `mcp.spec.ts` — MCP settings | FR-MCP-01/02/03/07 (disabled-by-default view, token create/reveal-once/revoke flow, scope choice, recent-calls table; leaves the endpoint disabled and no tokens behind) |

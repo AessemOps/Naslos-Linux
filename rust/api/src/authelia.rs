@@ -463,6 +463,30 @@ mod tests {
     }
 
     #[test]
+    fn cookie_and_rule_cover_nas_subdomain_for_primary_and_promoted_domains() {
+        let (cookies, rules) =
+            fragments(&["example.test".into(), "promoted.example.net".into()]).unwrap();
+        let parsed: Vec<serde_yaml::Value> = serde_yaml::from_str(&cookies).unwrap();
+        for domain in ["example.test", "promoted.example.net"] {
+            let cookie = parsed
+                .iter()
+                .find(|entry| entry["domain"] == domain)
+                .unwrap_or_else(|| panic!("missing cookie domain {domain}"));
+            // A cookie Domain attribute covers every subdomain per RFC 6265,
+            // so this cookie is sent to nas.<domain> as well.
+            assert_eq!(
+                cookie["authelia_url"],
+                format!("https://{domain}/authelia/")
+            );
+            let nas = format!("nas.{domain}");
+            assert!(nas.ends_with(&format!(".{domain}")));
+            assert!(rules.contains(&format!("domain: '*.{domain}'")));
+        }
+        // Both the promoted apex and wildcard rules cover nas.<domain>.
+        assert!(rules.contains("domain: promoted.example.net\n  policy: one_factor"));
+    }
+
+    #[test]
     fn primary_only() {
         let (cookies, rules) = fragments(&["naslos.local".into()]).unwrap();
         assert!(cookies.contains("domain: naslos.local"));

@@ -41,6 +41,8 @@ pub trait RecordApi: Send + Sync {
     async fn find(&self, zone: &str, fqdn: &str) -> Result<Vec<ZoneRecord>, String>;
     async fn create_cname(&self, zone: &str, fqdn: &str, target: &str) -> Result<String, String>;
     async fn update_cname(&self, zone: &str, id: &str, target: &str) -> Result<(), String>;
+    async fn create_a(&self, zone: &str, fqdn: &str, ip: &str) -> Result<String, String>;
+    async fn update_a(&self, zone: &str, id: &str, ip: &str) -> Result<(), String>;
     async fn delete(&self, zone: &str, id: &str) -> Result<(), String>;
     /// Ask the provider to publish the zone (OVH); a no-op elsewhere.
     async fn refresh(&self, zone: &str) -> Result<(), String>;
@@ -200,6 +202,35 @@ impl RecordApi for OvhRecords {
 
     async fn update_cname(&self, zone: &str, id: &str, target: &str) -> Result<(), String> {
         let body = serde_json::json!({ "target": absolute(target), "ttl": 0 }).to_string();
+        let url = format!("{}/record/{}", self.zone_url(zone), urlencode(id));
+        let (status, text) = self.call("PUT", &url, &body).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!("OVH returned HTTP {status}: {}", text.trim()));
+        }
+        Ok(())
+    }
+
+    async fn create_a(&self, zone: &str, fqdn: &str, ip: &str) -> Result<String, String> {
+        let label = ddns::zone_label(zone, fqdn);
+        let body = serde_json::json!({
+            "fieldType": "A",
+            "subDomain": label,
+            "target": ip.trim(),
+            "ttl": 0,
+        })
+        .to_string();
+        let url = format!("{}/record", self.zone_url(zone));
+        let (status, text) = self.call("POST", &url, &body).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!("OVH returned HTTP {status}: {}", text.trim()));
+        }
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("parsing the OVH create response: {e}"))?;
+        record_id(&value).ok_or_else(|| "OVH did not return a record id".to_string())
+    }
+
+    async fn update_a(&self, zone: &str, id: &str, ip: &str) -> Result<(), String> {
+        let body = serde_json::json!({ "target": ip.trim(), "ttl": 0 }).to_string();
         let url = format!("{}/record/{}", self.zone_url(zone), urlencode(id));
         let (status, text) = self.call("PUT", &url, &body).await?;
         if !(200..300).contains(&status) {
@@ -400,6 +431,60 @@ impl RecordApi for CloudflareRecords {
         self.decode(resp).await.map(|_| ())
     }
 
+    async fn create_a(&self, zone: &str, fqdn: &str, ip: &str) -> Result<String, String> {
+        let zone_id = self.zone_id_or_err(zone).await?;
+        let url = format!("{}/zones/{}/dns_records", self.base, urlencode(&zone_id));
+        let body = serde_json::json!({
+            "type": "A",
+            "name": fqdn,
+            "content": ip.trim(),
+            "ttl": 1,
+            "proxied": false,
+        })
+        .to_string();
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.token)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = self.decode(resp).await?;
+        result
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| "Cloudflare did not return a record id".to_string())
+    }
+
+    async fn update_a(&self, zone: &str, id: &str, ip: &str) -> Result<(), String> {
+        let zone_id = self.zone_id_or_err(zone).await?;
+        let url = format!(
+            "{}/zones/{}/dns_records/{}",
+            self.base,
+            urlencode(&zone_id),
+            urlencode(id)
+        );
+        let body = serde_json::json!({
+            "content": ip.trim(),
+            "ttl": 1,
+            "proxied": false,
+        })
+        .to_string();
+        let resp = self
+            .client
+            .patch(&url)
+            .bearer_auth(&self.token)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        self.decode(resp).await.map(|_| ())
+    }
+
     async fn delete(&self, zone: &str, id: &str) -> Result<(), String> {
         let zone_id = self.zone_id_or_err(zone).await?;
         let url = format!(
@@ -486,7 +571,47 @@ fn plan_action(
     }
 }
 
-/// The CNAME reconciler shared with the app manager.
+/// What to do with the records already present at the management hostname.
+fn plan_a_action(
+    existing: &[ZoneRecord],
+    owned_id: Option<&str>,
+    owned_same_name: bool,
+    ip: &str,
+    fqdn: &str,
+) -> Action {
+    if existing
+        .iter()
+        .any(|record| !record.record_type.eq_ignore_ascii_case("A"))
+    {
+        return Action::Conflict(format!("another DNS record already exists at {fqdn}"));
+    }
+    if let Some(record) = existing.iter().find(|record| {
+        record.record_type.eq_ignore_ascii_case("A")
+            && normalize_target(&record.target) == normalize_target(ip)
+    }) {
+        return Action::Keep {
+            id: record.id.clone(),
+            adopted: owned_id != Some(record.id.as_str()),
+        };
+    }
+    if let Some(owned_id) = owned_id {
+        if let Some(record) = existing.iter().find(|record| record.id == owned_id) {
+            return Action::Update(record.id.clone());
+        }
+    }
+    if let Some(record) = existing
+        .iter()
+        .find(|record| record.record_type.eq_ignore_ascii_case("A"))
+    {
+        if owned_same_name {
+            return Action::Update(record.id.clone());
+        }
+        return Action::Conflict(format!("a different A record already exists at {fqdn}"));
+    }
+    Action::Create
+}
+
+/// The CNAME/A reconciler shared with the app manager and remote access.
 pub struct DnsService {
     client: reqwest::Client,
     kube: Option<Arc<kube::Client>>,
@@ -920,6 +1045,147 @@ impl AppDns for DnsService {
     }
 }
 
+/// The management DNS provider operations used by NetBird remote access.
+#[async_trait::async_trait]
+pub trait ManagementDns: Send + Sync {
+    /// Create, adopt, update or report an error for the `nas.<domain>` A record.
+    async fn reconcile_management_record(
+        &self,
+        base_domain: &str,
+        fqdn: &str,
+        ip: &str,
+        previous: Option<&DnsState>,
+    ) -> DnsState;
+    /// Delete an owned management record (no-op for an adopted/missing one).
+    async fn delete_management_record(&self, state: &DnsState) -> Result<(), String>;
+}
+
+impl DnsService {
+    async fn reconcile_host_with_api(
+        &self,
+        api: &dyn RecordApi,
+        domain: &Domain,
+        fqdn: &str,
+        ip: &str,
+        previous: Option<&DnsState>,
+    ) -> DnsState {
+        let base = domain.base_domain.clone();
+        let provider = domain.dns_provider.clone();
+        let fail = |error: String| Self::error_state(previous, fqdn, ip, &provider, &base, error);
+        if fqdn.trim().is_empty() {
+            return fail("the management hostname is empty".to_string());
+        }
+        if ip.trim().parse::<std::net::Ipv4Addr>().is_err() {
+            return fail(format!("{ip:?} is not an IPv4 address for an A record"));
+        }
+        let ip = ip.trim().to_string();
+        let zone = match self.zone_for(api, &base).await {
+            Ok(zone) => zone,
+            Err(e) => return fail(e),
+        };
+        let existing = match api.find(&zone, fqdn).await {
+            Ok(records) => records,
+            Err(e) => return fail(e),
+        };
+        let owned = previous.filter(|state| state.owned);
+        let owned_id = owned
+            .map(|state| state.record_id.clone())
+            .filter(|id| !id.is_empty());
+        let owned_same_name = owned.map(|state| state.fqdn == fqdn).unwrap_or(false);
+        let (record_id, changed, owned) =
+            match plan_a_action(&existing, owned_id.as_deref(), owned_same_name, &ip, fqdn) {
+                Action::Keep { id, adopted } => (id, false, !adopted),
+                Action::Update(id) => {
+                    if let Err(e) = api.update_a(&zone, &id, &ip).await {
+                        return fail(e);
+                    }
+                    (id, true, true)
+                }
+                Action::Conflict(error) => return fail(error),
+                Action::Create => match api.create_a(&zone, fqdn, &ip).await {
+                    Ok(id) => (id, true, true),
+                    Err(e) => return fail(e),
+                },
+            };
+        if changed {
+            if let Err(e) = api.refresh(&zone).await {
+                return fail(e);
+            }
+        }
+        DnsState {
+            fqdn: fqdn.to_string(),
+            target: ip,
+            provider: domain.dns_provider.clone(),
+            zone,
+            record_id,
+            owned,
+            status: "ok".to_string(),
+            error: String::new(),
+            updated_at: Some(chrono::Utc::now()),
+            base_domain: base,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ManagementDns for DnsService {
+    async fn reconcile_management_record(
+        &self,
+        base_domain: &str,
+        fqdn: &str,
+        ip: &str,
+        previous: Option<&DnsState>,
+    ) -> DnsState {
+        let provider = previous.map(|p| p.provider.clone()).unwrap_or_default();
+        let domain = match self.domains.get(base_domain) {
+            Ok(domain) => domain,
+            Err(e) => return Self::error_state(previous, fqdn, ip, &provider, base_domain, e),
+        };
+        if !provider_supported(&domain.dns_provider) {
+            return Self::error_state(
+                previous,
+                fqdn,
+                ip,
+                &domain.dns_provider,
+                base_domain,
+                format!(
+                    "provider {:?} cannot create management DNS records; use ovh or cloudflare",
+                    domain.dns_provider
+                ),
+            );
+        }
+        let api = match self.api_for(&domain).await {
+            Ok(api) => api,
+            Err(e) => {
+                return Self::error_state(previous, fqdn, ip, &domain.dns_provider, base_domain, e)
+            }
+        };
+        let state = self
+            .reconcile_host_with_api(api.as_ref(), &domain, fqdn, ip, previous)
+            .await;
+        if state.status == "ok" {
+            if let Some(prev) = previous {
+                if prev.owned && !prev.record_id.is_empty() && prev.record_id != state.record_id {
+                    if let Err(e) = self.delete_state(prev).await {
+                        tracing::warn!(
+                            "could not remove the previous management DNS record {}: {e}",
+                            prev.fqdn
+                        );
+                    }
+                }
+            }
+        }
+        state
+    }
+
+    async fn delete_management_record(&self, state: &DnsState) -> Result<(), String> {
+        if !state.owned || state.record_id.is_empty() {
+            return Ok(());
+        }
+        self.delete_state(state).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,6 +1286,256 @@ mod tests {
             plan_action(&[], None, false, "naslos.example.net", "app.example.com"),
             Action::Create
         );
+    }
+
+    #[test]
+    fn a_record_planning_follows_ownership_and_adoption_rules() {
+        let a = |id: &str, target: &str| ZoneRecord {
+            id: id.into(),
+            record_type: "A".into(),
+            target: target.into(),
+        };
+        // Matching pre-existing A: adopt, never own.
+        assert_eq!(
+            plan_a_action(
+                &[a("9", "100.64.7.9")],
+                None,
+                false,
+                "100.64.7.9",
+                "nas.example.test"
+            ),
+            Action::Keep {
+                id: "9".into(),
+                adopted: true
+            }
+        );
+        // Matching record we created: keep owned.
+        assert_eq!(
+            plan_a_action(
+                &[a("9", "100.64.7.9")],
+                Some("9"),
+                true,
+                "100.64.7.9",
+                "nas.example.test"
+            ),
+            Action::Keep {
+                id: "9".into(),
+                adopted: false
+            }
+        );
+        // Different target at an unowned name: conflict, leave untouched.
+        assert!(matches!(
+            plan_a_action(
+                &[a("9", "100.64.7.8")],
+                None,
+                false,
+                "100.64.7.9",
+                "nas.example.test"
+            ),
+            Action::Conflict(_)
+        ));
+        // Our owned record with an old IP: update.
+        assert_eq!(
+            plan_a_action(
+                &[a("9", "100.64.7.8")],
+                Some("9"),
+                true,
+                "100.64.7.9",
+                "nas.example.test"
+            ),
+            Action::Update("9".into())
+        );
+        // Any CNAME at the name conflicts.
+        let cname = ZoneRecord {
+            id: "3".into(),
+            record_type: "CNAME".into(),
+            target: "other.example.test".into(),
+        };
+        assert!(matches!(
+            plan_a_action(&[cname], None, false, "100.64.7.9", "nas.example.test"),
+            Action::Conflict(_)
+        ));
+        // Empty name: create.
+        assert_eq!(
+            plan_a_action(&[], None, false, "100.64.7.9", "nas.example.test"),
+            Action::Create
+        );
+    }
+
+    /// In-memory provider used to exercise the A-record reconciler without
+    /// HTTP or Kubernetes.
+    #[derive(Default)]
+    struct FakeRecordApi {
+        records: Mutex<Vec<ZoneRecord>>,
+        next_id: Mutex<u32>,
+        refreshed: Mutex<u32>,
+        writes: Mutex<u32>,
+    }
+
+    #[async_trait::async_trait]
+    impl RecordApi for FakeRecordApi {
+        async fn zone_exists(&self, zone: &str) -> Result<bool, String> {
+            Ok(zone == "example.test")
+        }
+        async fn find(&self, _zone: &str, fqdn: &str) -> Result<Vec<ZoneRecord>, String> {
+            let _ = fqdn;
+            Ok(self.records.lock().unwrap().clone())
+        }
+        async fn create_cname(
+            &self,
+            _zone: &str,
+            _fqdn: &str,
+            _target: &str,
+        ) -> Result<String, String> {
+            Err("not used".into())
+        }
+        async fn update_cname(&self, _zone: &str, _id: &str, _target: &str) -> Result<(), String> {
+            Err("not used".into())
+        }
+        async fn create_a(&self, _zone: &str, _fqdn: &str, ip: &str) -> Result<String, String> {
+            let mut id = self.next_id.lock().unwrap();
+            *id += 1;
+            let id = id.to_string();
+            self.records.lock().unwrap().push(ZoneRecord {
+                id: id.clone(),
+                record_type: "A".into(),
+                target: ip.to_string(),
+            });
+            *self.writes.lock().unwrap() += 1;
+            Ok(id)
+        }
+        async fn update_a(&self, _zone: &str, id: &str, ip: &str) -> Result<(), String> {
+            if let Some(record) = self.records.lock().unwrap().iter_mut().find(|r| r.id == id) {
+                record.target = ip.to_string();
+                *self.writes.lock().unwrap() += 1;
+                return Ok(());
+            }
+            Err("record not found".into())
+        }
+        async fn delete(&self, _zone: &str, id: &str) -> Result<(), String> {
+            self.records.lock().unwrap().retain(|r| r.id != id);
+            *self.writes.lock().unwrap() += 1;
+            Ok(())
+        }
+        async fn refresh(&self, _zone: &str) -> Result<(), String> {
+            *self.refreshed.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    fn test_domain(provider: &str) -> crate::certs::Domain {
+        crate::certs::Domain {
+            base_domain: "example.test".into(),
+            dns_provider: provider.into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn management_a_record_is_created_adopted_updated_and_conflict_checked() {
+        let service = DnsService::new(
+            None,
+            "naslos-apps",
+            Arc::new(crate::certs::Store::new("")),
+            None,
+        );
+        let api = FakeRecordApi::default();
+        let domain = test_domain("ovh");
+        let first = service
+            .reconcile_host_with_api(&api, &domain, "nas.example.test", "100.64.7.9", None)
+            .await;
+        assert_eq!(first.status, "ok");
+        assert!(first.owned);
+        assert_eq!(first.target, "100.64.7.9");
+        assert_eq!(first.zone, "example.test");
+        assert_eq!(*api.writes.lock().unwrap(), 1);
+        assert_eq!(*api.refreshed.lock().unwrap(), 1);
+
+        let same = service
+            .reconcile_host_with_api(
+                &api,
+                &domain,
+                "nas.example.test",
+                "100.64.7.9",
+                Some(&first),
+            )
+            .await;
+        assert_eq!(same.status, "ok");
+        assert_eq!(same.record_id, first.record_id);
+        assert_eq!(*api.writes.lock().unwrap(), 1, "unchanged IP is a no-op");
+
+        let moved = service
+            .reconcile_host_with_api(
+                &api,
+                &domain,
+                "nas.example.test",
+                "100.64.7.10",
+                Some(&same),
+            )
+            .await;
+        assert_eq!(moved.status, "ok");
+        assert_eq!(moved.record_id, same.record_id);
+        assert_eq!(moved.target, "100.64.7.10");
+        assert!(moved.owned);
+        assert_eq!(*api.writes.lock().unwrap(), 2);
+
+        // A different, unowned A record at the name is a conflict, not ours.
+        let conflict_api = FakeRecordApi::default();
+        conflict_api.records.lock().unwrap().push(ZoneRecord {
+            id: "7".into(),
+            record_type: "A".into(),
+            target: "100.64.7.99".into(),
+        });
+        let conflict = service
+            .reconcile_host_with_api(
+                &conflict_api,
+                &domain,
+                "nas.example.test",
+                "100.64.7.9",
+                None,
+            )
+            .await;
+        assert_eq!(conflict.status, "error");
+        assert!(conflict.error.contains("different A record"));
+        assert_eq!(
+            conflict_api.records.lock().unwrap()[0].target,
+            "100.64.7.99"
+        );
+
+        // A pre-existing matching A is adopted and stays not-owned.
+        let adopt_api = FakeRecordApi::default();
+        adopt_api.records.lock().unwrap().push(ZoneRecord {
+            id: "8".into(),
+            record_type: "A".into(),
+            target: "100.64.7.9".into(),
+        });
+        let adopted = service
+            .reconcile_host_with_api(&adopt_api, &domain, "nas.example.test", "100.64.7.9", None)
+            .await;
+        assert_eq!(adopted.status, "ok");
+        assert!(!adopted.owned);
+        assert_eq!(adopted.record_id, "8");
+        assert_eq!(*adopt_api.writes.lock().unwrap(), 0);
+
+        // Any other record type conflicts.
+        let cname_api = FakeRecordApi::default();
+        cname_api.records.lock().unwrap().push(ZoneRecord {
+            id: "3".into(),
+            record_type: "CNAME".into(),
+            target: "other.example.test".into(),
+        });
+        let other = service
+            .reconcile_host_with_api(&cname_api, &domain, "nas.example.test", "100.64.7.9", None)
+            .await;
+        assert_eq!(other.status, "error");
+        assert!(other.error.contains("another DNS record"));
+        assert_eq!(cname_api.records.lock().unwrap().len(), 1);
+
+        // Non-IPv4 target is rejected as an error.
+        let bad = service
+            .reconcile_host_with_api(&api, &domain, "nas.example.test", "not-an-ip", None)
+            .await;
+        assert_eq!(bad.status, "error");
     }
 
     type Captured = Arc<Mutex<Vec<(String, String)>>>;
@@ -1155,6 +1671,14 @@ mod tests {
         api.update_cname("example.com", "11", "naslos.example.net")
             .await
             .unwrap();
+        let id = api
+            .create_a("example.com", "nas.example.com", "100.64.7.9")
+            .await
+            .unwrap();
+        assert_eq!(id, "12");
+        api.update_a("example.com", "11", "100.64.7.10")
+            .await
+            .unwrap();
         api.delete("example.com", "11").await.unwrap();
         api.refresh("example.com").await.unwrap();
 
@@ -1165,6 +1689,15 @@ mod tests {
         assert!(bodies
             .iter()
             .any(|body| body.contains(r#""target":"naslos.example.net.""#)));
+        assert!(bodies
+            .iter()
+            .any(|body| body.contains(r#""fieldType":"A""#)));
+        assert!(bodies
+            .iter()
+            .any(|body| body.contains(r#""target":"100.64.7.9""#)));
+        assert!(bodies
+            .iter()
+            .any(|body| body.contains(r#""target":"100.64.7.10""#)));
     }
 
     fn cloudflare_mock(captured: Captured) -> axum::Router {
@@ -1250,6 +1783,14 @@ mod tests {
         api.update_cname("example.com", "r1", "naslos.example.net")
             .await
             .unwrap();
+        let id = api
+            .create_a("example.com", "nas.example.com", "100.64.7.9")
+            .await
+            .unwrap();
+        assert_eq!(id, "r2");
+        api.update_a("example.com", "r1", "100.64.7.10")
+            .await
+            .unwrap();
         api.delete("example.com", "r1").await.unwrap();
 
         let bodies = bodies(&captured);
@@ -1259,6 +1800,13 @@ mod tests {
         assert!(bodies
             .iter()
             .any(|body| body.contains(r#""proxied":false"#)));
+        assert!(bodies.iter().any(|body| body.contains(r#""type":"A""#)));
+        assert!(bodies
+            .iter()
+            .any(|body| body.contains(r#""content":"100.64.7.9""#)));
+        assert!(bodies
+            .iter()
+            .any(|body| body.contains(r#""content":"100.64.7.10""#)));
         assert!(bodies.iter().any(|body| body == "radarr.example.com"));
     }
 

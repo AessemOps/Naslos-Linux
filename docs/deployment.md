@@ -95,8 +95,11 @@
   (the upgrader's `talosctl`); the agent `:9090` and vmd `:9091` listeners are
   granted to the API pod alone by `naslos-api-host-egress`. The optional host
   firewall (`networkPolicy.cilium.hostFirewall`) follows the same split and
-  additionally admits public 80/443 from `networkPolicy.publicIngressCIDR`;
-  keep it off unless you have console access (see the template header).
+  additionally admits public 80/443 from `networkPolicy.publicIngressCIDR`
+  and NetBird peers from `networkPolicy.netbirdCIDR` (default
+  `100.64.0.0/10`) on 443 and 50000 for the dashboard/Talos API rescue
+  (FR-NB-10/11); keep it off unless you have console access (see the template
+  header).
 - **Datasets for apps.** `apps.datasets` publishes the host datasets root
   (default `/var/mnt`) as a static RWX `naslos-datasets` PV/PVC that baseline
   apps mount, because PSA `baseline` forbids `hostPath` in `naslos-apps`.
@@ -738,6 +741,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 | `networkPolicy.cloudEgress` | `true` | dedicated API egress: public HTTPS:443 (`cloudEgressCIDRs`, default `0.0.0.0/0`) plus each `cloudPrivateEndpoints` `{cidr, port}` |
 | `networkPolicy.cloudPrivateEndpoints` | `[]` | RFC1918 S3/MinIO endpoints; also feeds `CLOUD_PRIVATE_CIDRS`. Plaintext needs the destination's `allowInsecureHttp` acknowledgement |
 | `networkPolicy.podCIDR` | `10.244.0.0/16` | always blocked as a cloud endpoint (with `serviceCIDR` and the node IP) |
+| `networkPolicy.netbirdCIDR` | `100.64.0.0/10` | NetBird overlay CIDR(s) admitted to Traefik and the `nas.<domain>`/raw-IP dashboard allowlist (RFC 6598 CGNAT, not public). `ingressPluginsCIDR`, `publicIngressCIDR`, `nfsClientCIDR`, `apps.localOnlyCIDR` and `netbirdCIDR` accept a scalar or a list (FR-NB-10) |
 | `namespace` | (removed) | every template uses `.Release.Namespace`, so `helm -n <ns>` decides it (AUDIT-L9) |
 
 ## ZFS ARC
@@ -827,7 +831,12 @@ the three LAN `networkPolicy` CIDRs (`nodeCIDR`, `ingressPluginsCIDR`,
 `nfsClientCIDR`) at install time; it must **not** override a digest-pinned image
 reference. `networkPolicy.publicIngressCIDR` comes from the packed
 `values-installer.yaml` (`0.0.0.0/0`) to allow public app domains through
-Traefik.
+Traefik. The CIDR override keys accept a single CIDR string (installer
+default) or a list of CIDRs; the chart's `networkPolicy.netbirdCIDR`
+(default `100.64.0.0/10`) is pack-owned and is not an installer override.
+The bootstrap patches also pin etcd `advertisedSubnets`/`listenSubnets`
+(FR-NB-12) so the NetBird `wt0` address is never advertised by the control
+plane.
 
 ## Uninstall
 

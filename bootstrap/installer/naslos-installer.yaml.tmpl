@@ -56,6 +56,15 @@ machine:
     # extraKernelArgs works on this platform (the siderolabs/zfs extension loads
     # the module itself; SDBoot rejects extraKernelArgs). See docs/deployment.md
     # → "ZFS ARC" for the evidence and the planned agent-initContainer fix.
+cluster:
+  # Pin etcd peer advertisement/listen to the node's LAN subnet (FR-NB-12) so
+  # the NetBird wt0 overlay address is never advertised by etcd; the kubelet
+  # nodeIP.validSubnets below is pinned to the same subnet.
+  etcd:
+    advertisedSubnets:
+      - "{{NODE_SUBNET}}"
+    listenSubnets:
+      - "{{NODE_SUBNET}}"
 
 ---
 # Kubelet nodeIP: with plain DHCP (no VIP), let Talos pick a valid node address

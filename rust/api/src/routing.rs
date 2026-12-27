@@ -120,7 +120,8 @@ pub fn render(spec: &Spec) -> Result<Vec<serde_json::Value>, String> {
             spec.name
         ));
     }
-    if spec.local_only && spec.local_only_cidr.is_empty() {
+    let local_only_cidrs = split_cidrs(&spec.local_only_cidr);
+    if spec.local_only && local_only_cidrs.is_empty() {
         return Err(format!(
             "app {:?} is local-only but no LAN CIDR is configured",
             spec.name
@@ -157,7 +158,7 @@ pub fn render(spec: &Spec) -> Result<Vec<serde_json::Value>, String> {
         objects.push(forward_auth_middleware(spec));
     }
     if spec.local_only {
-        objects.push(ip_allowlist_middleware(spec));
+        objects.push(ip_allowlist_middleware(spec, &local_only_cidrs));
     }
     objects.push(strip_cookie_middleware(spec));
 
@@ -358,13 +359,274 @@ fn strip_cookie_middleware(spec: &Spec) -> serde_json::Value {
     })
 }
 
-fn ip_allowlist_middleware(spec: &Spec) -> serde_json::Value {
+fn ip_allowlist_middleware(spec: &Spec, cidrs: &[String]) -> serde_json::Value {
     serde_json::json!({
         "apiVersion": "traefik.io/v1alpha1",
         "kind": "Middleware",
         "metadata": { "name": format!("{}-ipallowlist", spec.name), "namespace": spec.route_namespace() },
-        "spec": { "ipAllowList": { "sourceRange": [spec.local_only_cidr] } },
+        "spec": { "ipAllowList": { "sourceRange": cidrs } },
     })
+}
+
+/// Split a comma/whitespace-separated CIDR list (the chart's scalar-or-list
+/// values are passed to the API as one CSV env var) into unique entries.
+pub fn split_cidrs(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.split([',', ' ', '\t', '\n']) {
+        let item = item.trim();
+        if !item.is_empty() && !out.iter().any(|seen| seen == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+/// Label marking the API-owned remote-access dashboard route objects.
+pub const REMOTE_DASHBOARD_LABEL_KEY: &str = "naslos.local/remote-dashboard";
+pub const REMOTE_DASHBOARD_NAME_PREFIX: &str = "naslos-remote-dashboard";
+pub const REMOTE_DASHBOARD_IP_NAME_PREFIX: &str = "naslos-remote-dashboard-ip";
+pub const PLATFORM_PROXY_IDENTITY_NAME: &str = "proxy-identity";
+
+/// Everything needed to render the NetBird remote-access dashboard routes
+/// (`nas.<domain>` or the raw NetBird IP rescue host).
+#[derive(Debug, Clone, Default)]
+pub struct RemoteDashboardSpec {
+    pub name_prefix: String,
+    pub host: String,
+    /// The Authelia portal base domain; for the raw-IP rescue host this is the
+    /// IP host itself.
+    pub base_domain: String,
+    pub route_namespace: String,
+    pub platform_namespace: String,
+    /// Empty requests TLS with Traefik's default certificate (raw-IP rescue).
+    pub tls_secret: String,
+    pub ui_service: String,
+    pub ui_port: i64,
+    pub api_service: String,
+    pub api_port: i64,
+    pub authelia_service: String,
+    pub authelia_port: i64,
+    pub authelia_namespace: String,
+    pub allow_cidrs: Vec<String>,
+    pub proxy_identity_middleware: String,
+}
+
+/// Render the UI/API/Authelia routes, the allowlist/forwardAuth/security
+/// middlewares and the HTTP redirect for a remote-access dashboard host.
+/// Metrics, the Traefik dashboard and MCP are deliberately not rendered.
+pub fn render_remote_dashboard(
+    spec: &RemoteDashboardSpec,
+) -> Result<Vec<serde_json::Value>, String> {
+    let host = spec.host.trim();
+    if host.is_empty() {
+        return Err("remote dashboard host is empty".to_string());
+    }
+    let base = spec.base_domain.trim();
+    if base.is_empty() {
+        return Err("remote dashboard base domain is empty".to_string());
+    }
+    if spec.ui_service.is_empty() || spec.ui_port <= 0 {
+        return Err("remote dashboard has no UI service target".to_string());
+    }
+    if spec.api_service.is_empty() || spec.api_port <= 0 {
+        return Err("remote dashboard has no API service target".to_string());
+    }
+    if spec.authelia_service.is_empty() || spec.authelia_port <= 0 {
+        return Err("remote dashboard has no Authelia service target".to_string());
+    }
+    if spec.route_namespace.is_empty() || spec.platform_namespace.is_empty() {
+        return Err("remote dashboard route/platform namespace is empty".to_string());
+    }
+    let mut allow: Vec<String> = Vec::new();
+    for cidr in &spec.allow_cidrs {
+        let cidr = cidr.trim();
+        if !cidr.is_empty() && !allow.iter().any(|seen| seen == cidr) {
+            allow.push(cidr.to_string());
+        }
+    }
+    if allow.is_empty() {
+        return Err("remote dashboard allowlist has no CIDRs".to_string());
+    }
+    let prefix = if spec.name_prefix.trim().is_empty() {
+        REMOTE_DASHBOARD_NAME_PREFIX.to_string()
+    } else {
+        spec.name_prefix.trim().to_string()
+    };
+    let route_ns = spec.route_namespace.clone();
+    let platform_ns = spec.platform_namespace.clone();
+    let proxy_name = if spec.proxy_identity_middleware.trim().is_empty() {
+        PLATFORM_PROXY_IDENTITY_NAME.to_string()
+    } else {
+        spec.proxy_identity_middleware.trim().to_string()
+    };
+    let authelia_ns = if spec.authelia_namespace.trim().is_empty() {
+        platform_ns.clone()
+    } else {
+        spec.authelia_namespace.trim().to_string()
+    };
+    let allowlist_name = format!("{prefix}-ipallowlist");
+    let forward_name = format!("{prefix}-forwardauth");
+    let security_name = format!("{prefix}-security-headers");
+    let strip_name = format!("{prefix}-strip-identity");
+    let redirect_name = format!("{prefix}-redirect");
+    let labels = serde_json::json!({
+        MANAGED_BY_LABEL: MANAGED_BY_VALUE,
+        REMOTE_DASHBOARD_LABEL_KEY: "true",
+    });
+    let meta = |name: &str, namespace: &str| serde_json::json!({ "name": name, "namespace": namespace, "labels": labels });
+
+    let allowlist = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "Middleware",
+        "metadata": meta(&allowlist_name, &route_ns),
+        "spec": { "ipAllowList": { "sourceRange": allow } },
+    });
+    let address = format!(
+        "http://{}.{}.svc.cluster.local:{}/api/authz/forward-auth?authelia_url=https://{}/authelia/",
+        spec.authelia_service, authelia_ns, spec.authelia_port, base
+    );
+    let forward = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "Middleware",
+        "metadata": meta(&forward_name, &route_ns),
+        "spec": { "forwardAuth": {
+            "address": address,
+            "maxResponseBodySize": 8192,
+            "authResponseHeaders": ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"],
+        }},
+    });
+    let security = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "Middleware",
+        "metadata": meta(&security_name, &route_ns),
+        "spec": { "headers": {
+            "browserXssFilter": true,
+            "contentTypeNosniff": true,
+            "frameDeny": true,
+            "customFrameOptionsValue": "DENY",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+            "stsSeconds": 31536000,
+        }},
+    });
+    let strip = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "Middleware",
+        "metadata": meta(&strip_name, &route_ns),
+        "spec": { "headers": { "customRequestHeaders": {
+            "Remote-User": "",
+            "Remote-Groups": "",
+            "Remote-Email": "",
+            "Remote-Name": "",
+            "X-Naslos-Proxy-Secret": "",
+        }}},
+    });
+    let redirect = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "Middleware",
+        "metadata": meta(&redirect_name, &route_ns),
+        "spec": { "redirectScheme": { "scheme": "https", "permanent": true } },
+    });
+
+    let own = |name: &str| serde_json::json!({ "name": name });
+    let proxy = if platform_ns == route_ns {
+        serde_json::json!({ "name": proxy_name })
+    } else {
+        serde_json::json!({ "name": proxy_name, "namespace": platform_ns })
+    };
+    let service = |name: &str, port: i64| {
+        let mut value = serde_json::json!({ "name": name, "port": port });
+        if platform_ns != route_ns {
+            value["namespace"] = serde_json::json!(platform_ns);
+        }
+        value
+    };
+    let protected = vec![
+        own(&allowlist_name),
+        own(&strip_name),
+        own(&forward_name),
+        proxy.clone(),
+        own(&security_name),
+    ];
+    let portal_middlewares = vec![own(&allowlist_name), own(&security_name)];
+    let ui_service = service(&spec.ui_service, spec.ui_port);
+    let api_service = service(&spec.api_service, spec.api_port);
+    let authelia_service = service(&spec.authelia_service, spec.authelia_port);
+
+    let mut tls = serde_json::json!({});
+    if !spec.tls_secret.trim().is_empty() {
+        tls["secretName"] = serde_json::json!(spec.tls_secret.trim());
+    }
+    let ingress = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "IngressRoute",
+        "metadata": meta(&prefix, &route_ns),
+        "spec": {
+            "entryPoints": ["websecure"],
+            "routes": [
+                {
+                    "match": format!("Host(`{host}`) && PathPrefix(`/api`)"),
+                    "kind": "Rule",
+                    "priority": 20,
+                    "middlewares": protected.clone(),
+                    "services": [api_service],
+                },
+                {
+                    "match": format!("Host(`{host}`) && PathPrefix(`/authelia`)"),
+                    "kind": "Rule",
+                    "priority": 19,
+                    "middlewares": portal_middlewares,
+                    "services": [authelia_service],
+                },
+                {
+                    "match": format!("Host(`{host}`) && !PathPrefix(`/api`) && !PathPrefix(`/authelia`) && !PathPrefix(`/traefik`) && !PathPrefix(`/mcp`)"),
+                    "kind": "Rule",
+                    "priority": 10,
+                    "middlewares": protected,
+                    "services": [ui_service.clone()],
+                },
+            ],
+            "tls": tls,
+        },
+    });
+    let redirect_route = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "IngressRoute",
+        "metadata": meta(&format!("{prefix}-redirect"), &route_ns),
+        "spec": {
+            "entryPoints": ["web"],
+            "routes": [{
+                "match": format!("Host(`{host}`)"),
+                "kind": "Rule",
+                "middlewares": [own(&allowlist_name), own(&redirect_name)],
+                "services": [ui_service],
+            }],
+        },
+    });
+    Ok(vec![
+        allowlist,
+        forward,
+        security,
+        strip,
+        redirect,
+        ingress,
+        redirect_route,
+    ])
+}
+
+/// Middleware names created by `render_remote_dashboard` for a name prefix.
+pub fn remote_dashboard_middleware_names(prefix: &str) -> Vec<String> {
+    vec![
+        format!("{prefix}-ipallowlist"),
+        format!("{prefix}-forwardauth"),
+        format!("{prefix}-security-headers"),
+        format!("{prefix}-strip-identity"),
+        format!("{prefix}-redirect"),
+    ]
+}
+
+/// IngressRoute names created by `render_remote_dashboard` for a name prefix.
+pub fn remote_dashboard_route_names(prefix: &str) -> Vec<String> {
+    vec![prefix.to_string(), format!("{prefix}-redirect")]
 }
 
 /// Resolves the TLS Secret name for a base domain.
@@ -1061,6 +1323,195 @@ mod tests {
         let mut s = spec();
         s.subdomain = String::new();
         assert!(render(&s).unwrap().is_empty());
+    }
+
+    fn remote_spec() -> RemoteDashboardSpec {
+        RemoteDashboardSpec {
+            name_prefix: REMOTE_DASHBOARD_NAME_PREFIX.into(),
+            host: "nas.example.test".into(),
+            base_domain: "example.test".into(),
+            route_namespace: "naslos-apps".into(),
+            platform_namespace: "naslos".into(),
+            tls_secret: "naslos-example-test-tls".into(),
+            ui_service: "naslos-ui".into(),
+            ui_port: 80,
+            api_service: "naslos-api".into(),
+            api_port: 8080,
+            authelia_service: "naslos-authelia".into(),
+            authelia_port: 80,
+            authelia_namespace: "naslos".into(),
+            allow_cidrs: vec!["192.168.1.0/24".into(), "100.64.0.0/10".into()],
+            proxy_identity_middleware: "proxy-identity".into(),
+        }
+    }
+
+    #[test]
+    fn remote_dashboard_route_renders_ui_api_portal_and_allowlist() {
+        let objects = render_remote_dashboard(&remote_spec()).unwrap();
+        let route = objects
+            .iter()
+            .find(|o| {
+                o["kind"] == "IngressRoute" && o["metadata"]["name"] == REMOTE_DASHBOARD_NAME_PREFIX
+            })
+            .expect("dashboard IngressRoute");
+        assert_eq!(route["metadata"]["namespace"], "naslos-apps");
+        assert_eq!(
+            route["metadata"]["labels"][REMOTE_DASHBOARD_LABEL_KEY],
+            "true"
+        );
+        assert_eq!(
+            route["spec"]["tls"]["secretName"],
+            "naslos-example-test-tls"
+        );
+        let routes = route["spec"]["routes"].as_array().unwrap();
+        let matches: Vec<&str> = routes
+            .iter()
+            .map(|r| r["match"].as_str().unwrap())
+            .collect();
+        assert!(matches.contains(&"Host(`nas.example.test`) && PathPrefix(`/api`)"));
+        assert!(matches.contains(&"Host(`nas.example.test`) && PathPrefix(`/authelia`)"));
+        assert!(matches
+            .iter()
+            .any(|m| m.contains("Host(`nas.example.test`)")
+                && m.contains("!PathPrefix(`/api`)")
+                && m.contains("!PathPrefix(`/authelia`)")
+                && m.contains("!PathPrefix(`/traefik`)")
+                && m.contains("!PathPrefix(`/mcp`)")));
+        // UI and API target services in the release namespace from the apps
+        // namespace; the portal reaches Authelia too.
+        let ui = routes
+            .iter()
+            .find(|r| r["match"].as_str().unwrap().contains("!PathPrefix"))
+            .unwrap();
+        assert_eq!(ui["services"][0]["name"], "naslos-ui");
+        assert_eq!(ui["services"][0]["namespace"], "naslos");
+        assert_eq!(ui["services"][0]["port"], 80);
+        let api = routes
+            .iter()
+            .find(|r| r["match"].as_str().unwrap().ends_with("PathPrefix(`/api`)"))
+            .unwrap();
+        assert_eq!(api["services"][0]["name"], "naslos-api");
+        assert_eq!(api["services"][0]["namespace"], "naslos");
+        assert_eq!(api["services"][0]["port"], 8080);
+        // Allowlist contains ONLY LAN + NetBird CIDRs and is first on protected
+        // routes (portal included); proxy-identity comes cross-namespace.
+        let allow = objects
+            .iter()
+            .find(|o| o["metadata"]["name"] == "naslos-remote-dashboard-ipallowlist")
+            .unwrap();
+        assert_eq!(
+            allow["spec"]["ipAllowList"]["sourceRange"],
+            serde_json::json!(["192.168.1.0/24", "100.64.0.0/10"])
+        );
+        assert_eq!(
+            api["middlewares"][0]["name"],
+            "naslos-remote-dashboard-ipallowlist"
+        );
+        assert!(api["middlewares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "proxy-identity" && m["namespace"] == "naslos"));
+        let portal = routes
+            .iter()
+            .find(|r| {
+                r["match"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("PathPrefix(`/authelia`)")
+            })
+            .unwrap();
+        assert_eq!(
+            portal["middlewares"][0]["name"],
+            "naslos-remote-dashboard-ipallowlist"
+        );
+        // ForwardAuth returns to the managed base-domain portal (cookie domain
+        // covers nas.<domain>); it does not point at the raw host.
+        let forward = objects
+            .iter()
+            .find(|o| o["metadata"]["name"] == "naslos-remote-dashboard-forwardauth")
+            .unwrap();
+        let address = forward["spec"]["forwardAuth"]["address"].as_str().unwrap();
+        assert!(address.contains("authelia_url=https://example.test/authelia/"));
+        // No Traefik dashboard/MCP/metrics route is added.
+        let rendered = serde_json::to_string(&objects).unwrap();
+        assert!(!rendered.contains("api@internal"));
+        assert!(!rendered.contains("PathPrefix(`/metrics`)"));
+        // Names used for cleanup match the rendered objects.
+        let mws = remote_dashboard_middleware_names(REMOTE_DASHBOARD_NAME_PREFIX);
+        for name in &mws {
+            assert!(
+                objects
+                    .iter()
+                    .any(|o| o["kind"] == "Middleware" && o["metadata"]["name"] == *name),
+                "missing middleware {name}"
+            );
+        }
+        let routes = remote_dashboard_route_names(REMOTE_DASHBOARD_NAME_PREFIX);
+        for name in &routes {
+            assert!(objects
+                .iter()
+                .any(|o| o["kind"] == "IngressRoute" && o["metadata"]["name"] == *name));
+        }
+    }
+
+    #[test]
+    fn raw_ip_rescue_route_uses_default_tls_and_netbird_allowlist() {
+        let mut s = remote_spec();
+        s.name_prefix = REMOTE_DASHBOARD_IP_NAME_PREFIX.into();
+        s.host = "100.64.7.9".into();
+        s.base_domain = "100.64.7.9".into();
+        s.tls_secret = String::new();
+        s.allow_cidrs = vec!["100.64.0.0/10".into()];
+        let objects = render_remote_dashboard(&s).unwrap();
+        let route = objects
+            .iter()
+            .find(|o| {
+                o["kind"] == "IngressRoute"
+                    && o["metadata"]["name"] == REMOTE_DASHBOARD_IP_NAME_PREFIX
+            })
+            .unwrap();
+        assert!(route["spec"]["routes"][0]["match"]
+            .as_str()
+            .unwrap()
+            .contains("Host(`100.64.7.9`)"));
+        assert_eq!(route["spec"]["tls"], serde_json::json!({}));
+        let forward = objects
+            .iter()
+            .find(|o| o["metadata"]["name"] == "naslos-remote-dashboard-ip-forwardauth")
+            .unwrap();
+        assert!(forward["spec"]["forwardAuth"]["address"]
+            .as_str()
+            .unwrap()
+            .contains("authelia_url=https://100.64.7.9/authelia/"));
+        let allow = objects
+            .iter()
+            .find(|o| o["metadata"]["name"] == "naslos-remote-dashboard-ip-ipallowlist")
+            .unwrap();
+        assert_eq!(
+            allow["spec"]["ipAllowList"]["sourceRange"],
+            serde_json::json!(["100.64.0.0/10"])
+        );
+    }
+
+    #[test]
+    fn local_only_accepts_a_cidr_list_for_source_range() {
+        let mut s = spec();
+        s.local_only = true;
+        s.local_only_cidr = "192.168.1.0/24, 100.64.0.0/10".into();
+        let objects = render(&s).unwrap();
+        let allow = objects
+            .iter()
+            .find(|o| o["metadata"]["name"] == "nginx-ipallowlist")
+            .unwrap();
+        assert_eq!(
+            allow["spec"]["ipAllowList"]["sourceRange"],
+            serde_json::json!(["192.168.1.0/24", "100.64.0.0/10"])
+        );
+        assert_eq!(
+            split_cidrs(" a , b\nc,,a "),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
     }
 
     #[test]

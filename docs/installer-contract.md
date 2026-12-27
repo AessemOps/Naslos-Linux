@@ -121,6 +121,9 @@ plus overrides:
 the packed `values-installer.yaml` (`0.0.0.0/0`) and adds the public
 Traefik-ingress allow for internet-facing nodes. The engine MUST leave it as
 the pack sets it; the LAN `ingressPluginsCIDR` still limits non-public entry.
+The LAN CIDR override values may be a scalar string or a list of CIDR strings;
+the chart renders both forms (FR-NB-10). `networkPolicy.netbirdCIDR`
+(default `100.64.0.0/10`) is pack-owned and not an installer override.
 
 The chart generates `naslos-openldap`/`naslos-openldap-tls` itself (no
 out-of-band step). The internal LDAP suffix (`openldap.baseDN`) is fixed at
@@ -409,7 +412,9 @@ networkPolicy.nfsClientCIDR
 ```
 
 `rust/api/src/upgrade/overrides.rs` is unit-tested against a merged-values
-fixture; keep this list and `helm.Overrides` identical.
+fixture; keep this list and `helm.Overrides` identical. The three
+`networkPolicy` CIDR overrides preserve whichever form the release stores
+(scalar string or CIDR list).
 
 **Keys outside this list are API-owned, not installer-owned.** A web upgrade
 renders `values.yaml` + `values-installer.yaml` from the new pack, so any

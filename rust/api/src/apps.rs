@@ -185,7 +185,7 @@ fn is_zero(n: &i64) -> bool {
 }
 
 /// The CNAME this platform maintains for an exposed app (FR-DNS-09).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DnsState {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fqdn: String,

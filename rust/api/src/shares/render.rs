@@ -229,23 +229,28 @@ fn parse_switch(value: &str) -> Option<bool> {
     }
 }
 
-fn client_cidr() -> String {
-    std::env::var("NASLOS_LAN_CIDR")
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+fn client_cidrs() -> Vec<String> {
+    let raw = std::env::var("NASLOS_LAN_CIDR").unwrap_or_default();
+    let mut out = Vec::new();
+    for entry in raw.split([',', ' ', '\t', '\n']) {
+        let entry = entry.trim();
+        if !entry.is_empty() && !out.iter().any(|seen| seen == entry) {
+            out.push(entry.to_string());
+        }
+    }
+    out
 }
 
-/// The client list to render: the share's own hosts, else the LAN CIDR, else
-/// localhost (fail closed).
+/// The client list to render: the share's own hosts, else the LAN CIDR(s),
+/// else localhost (fail closed).
 pub fn effective_clients(share: &Share) -> Vec<String> {
     let hosts = super::normalize_list(&share.allowed_hosts);
     if !hosts.is_empty() {
         return hosts;
     }
-    let cidr = client_cidr();
-    if !cidr.is_empty() {
-        return vec![cidr];
+    let cidrs = client_cidrs();
+    if !cidrs.is_empty() {
+        return cidrs;
     }
     vec!["127.0.0.1/32".to_string()]
 }

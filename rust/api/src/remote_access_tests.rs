@@ -379,6 +379,20 @@ fn add_managed_domain(state: &AppState, base: &str) {
         .unwrap();
 }
 
+fn add_dns_domain(state: &AppState, base: &str) {
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: base.to_string(),
+            dns_provider: "ovh".to_string(),
+            credentials_secret: "creds".to_string(),
+            sso: true,
+            primary: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
 fn runnable_services() -> Vec<Value> {
     vec![json!({
         "metadata": { "id": SERVICE_ID },
@@ -943,7 +957,7 @@ fn stored_record(id: &str, phase: Phase, management_url: &str) -> ChangeRecord {
 }
 
 fn write_stored(path: &str, pending: Option<ChangeRecord>) {
-    let stored = Stored { pending };
+    let stored = Stored { pending, dns: None };
     std::fs::write(path, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
 }
 
@@ -2176,4 +2190,422 @@ fn strip_setup_key_rewrites_only_the_netbird_document() {
             "{name}: {rewritten}"
         );
     }
+}
+
+#[derive(Default, Clone)]
+struct FakeDnsRecord {
+    id: String,
+    fqdn: String,
+    target: String,
+    owned: bool,
+}
+
+#[derive(Default)]
+struct FakeManagementDnsInner {
+    record: Option<FakeDnsRecord>,
+    next_id: u32,
+    creates: u32,
+    updates: u32,
+    deletes: u32,
+    reconciles: u32,
+    requested: Vec<String>,
+}
+
+#[derive(Default)]
+struct FakeManagementDns {
+    inner: StdMutex<FakeManagementDnsInner>,
+    fail_reconcile: AtomicBool,
+    fail_delete: AtomicBool,
+}
+
+impl FakeManagementDns {
+    fn with_existing(fqdn: &str, target: &str, owned: bool) -> Arc<Self> {
+        let fake = Arc::new(Self::default());
+        fake.inner.lock().unwrap().record = Some(FakeDnsRecord {
+            id: "99".into(),
+            fqdn: fqdn.into(),
+            target: target.into(),
+            owned,
+        });
+        fake
+    }
+    fn counts(&self) -> (u32, u32, u32, u32) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.creates,
+            inner.updates,
+            inner.deletes,
+            inner.reconciles,
+        )
+    }
+    fn target(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .record
+            .as_ref()
+            .map(|record| record.target.clone())
+    }
+    fn requested_fqdns(&self) -> Vec<String> {
+        self.inner.lock().unwrap().requested.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::dnsrecords::ManagementDns for FakeManagementDns {
+    async fn reconcile_management_record(
+        &self,
+        base_domain: &str,
+        fqdn: &str,
+        ip: &str,
+        previous: Option<&DnsState>,
+    ) -> DnsState {
+        if self.fail_reconcile.load(Ordering::SeqCst) {
+            let mut state = previous.cloned().unwrap_or_default();
+            state.fqdn = fqdn.to_string();
+            state.target = ip.to_string();
+            state.base_domain = base_domain.to_string();
+            state.provider = "ovh".into();
+            state.status = "error".into();
+            state.error = "provider rejected the A record".into();
+            state.updated_at = Some(Utc::now());
+            return state;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.reconciles += 1;
+        inner.requested.push(fqdn.to_string());
+        let make = |id: String, owned: bool| DnsState {
+            fqdn: fqdn.to_string(),
+            target: ip.to_string(),
+            provider: "ovh".into(),
+            zone: base_domain.to_string(),
+            record_id: id,
+            owned,
+            status: "ok".into(),
+            error: String::new(),
+            updated_at: Some(Utc::now()),
+            base_domain: base_domain.to_string(),
+        };
+        match inner.record.clone() {
+            Some(mut record) if record.fqdn == fqdn => {
+                if record.target == ip {
+                    return make(record.id.clone(), record.owned);
+                }
+                let ours =
+                    record.owned || previous.is_some_and(|p| p.owned && p.record_id == record.id);
+                if ours {
+                    record.target = ip.to_string();
+                    record.owned = true;
+                    let id = record.id.clone();
+                    inner.record = Some(record);
+                    inner.updates += 1;
+                    return make(id, true);
+                }
+                let mut state = previous.cloned().unwrap_or_default();
+                state.fqdn = fqdn.to_string();
+                state.target = ip.to_string();
+                state.provider = "ovh".into();
+                state.zone = base_domain.to_string();
+                state.base_domain = base_domain.to_string();
+                state.status = "error".into();
+                state.error = format!("a different A record already exists at {fqdn}");
+                state.updated_at = Some(Utc::now());
+                return state;
+            }
+            Some(record) => {
+                let mut state = previous.cloned().unwrap_or_default();
+                state.status = "error".into();
+                state.error = format!("a different DNS record already exists at {}", record.fqdn);
+                state.updated_at = Some(Utc::now());
+                return state;
+            }
+            None => {
+                inner.next_id += 1;
+                let id = inner.next_id.max(1).to_string();
+                inner.record = Some(FakeDnsRecord {
+                    id: id.clone(),
+                    fqdn: fqdn.to_string(),
+                    target: ip.to_string(),
+                    owned: true,
+                });
+                inner.creates += 1;
+                make(id, true)
+            }
+        }
+    }
+
+    async fn delete_management_record(&self, state: &DnsState) -> Result<(), String> {
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err("provider delete failed".into());
+        }
+        if !state.owned || state.record_id.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .record
+            .as_ref()
+            .is_some_and(|record| record.id == state.record_id && record.owned)
+        {
+            inner.record = None;
+            inner.deletes += 1;
+        }
+        Ok(())
+    }
+}
+
+fn set_fake_dns(state: &Arc<AppState>, fake: Arc<FakeManagementDns>) {
+    state
+        .remote_access
+        .set_management_dns(fake as Arc<dyn crate::dnsrecords::ManagementDns>);
+}
+
+async fn connect_and_tick(state: &Arc<AppState>, node: &Arc<FakeNode>) {
+    put(state, put_request(KEY, None, false)).await.unwrap();
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(state).await;
+}
+
+#[tokio::test]
+async fn management_dns_creates_on_connect_updates_on_ip_change_and_deletes_on_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote-access.json").display().to_string();
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with_path(node.clone(), keys.clone(), &path);
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    add_dns_domain(&state, "example.test");
+
+    // No record before connecting.
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    tick(&state).await;
+    let (creates, updates, deletes, reconciles) = fake.counts();
+    assert_eq!((creates, updates, deletes, reconciles), (0, 0, 0, 0));
+    assert!(state.remote_access.dns_state().is_none());
+
+    // Connect: authority nas.example.test A 100.64.7.9.
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(&state).await;
+    let created = state.remote_access.dns_state().expect("A record state");
+    assert_eq!(created.fqdn, "nas.example.test");
+    assert_eq!(created.target, "100.64.7.9");
+    assert_eq!(created.record_id, "1");
+    assert!(created.owned);
+    assert_eq!(created.status, "ok");
+    let (creates, updates, _, _) = fake.counts();
+    assert_eq!((creates, updates), (1, 0));
+
+    // Persisted ownership state survives a restart.
+    let reloaded = Manager::new(node.clone(), keys.clone(), &path);
+    assert_eq!(
+        reloaded.dns_state().map(|s| s.record_id.clone()),
+        Some("1".to_string())
+    );
+
+    // IP change (re-enrolment / different account range) updates the record.
+    node.set_live(
+        runnable_services(),
+        vec![json!({
+            "metadata": { "id": "wt0" },
+            "spec": { "linkName": "wt0", "address": "100.64.9.10/16" }
+        })],
+    );
+    tick(&state).await;
+    let moved = state.remote_access.dns_state().expect("A record state");
+    assert_eq!(moved.target, "100.64.9.10");
+    assert_eq!(moved.record_id, "1");
+    assert_eq!(fake.target().as_deref(), Some("100.64.9.10"));
+    let (_, updates, _, _) = fake.counts();
+    assert_eq!(updates, 1);
+
+    // Disconnect while remote access is still enabled removes the owned
+    // record and reports no address.
+    node.set_live(Vec::new(), Vec::new());
+    tick(&state).await;
+    assert!(state.remote_access.dns_state().is_none());
+    let (_, _, deletes, _) = fake.counts();
+    assert_eq!(deletes, 1);
+    assert_eq!(fake.target(), None);
+    let view = super::status(&state).await.unwrap();
+    assert!(view.enabled);
+    assert!(!view.connected);
+    assert_eq!(view.managed_domain.as_deref(), Some("example.test"));
+    assert_eq!(
+        view.management_hostname.as_deref(),
+        Some("nas.example.test")
+    );
+    assert_eq!(view.dashboard_url, None);
+    assert_eq!(view.management_dns, None);
+
+    // Reconnect recreates it.
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(&state).await;
+    assert_eq!(
+        state.remote_access.dns_state().unwrap().target,
+        "100.64.7.9"
+    );
+    let (creates, _, _, _) = fake.counts();
+    assert_eq!(creates, 2);
+}
+
+#[tokio::test]
+async fn management_dns_is_never_created_without_a_managed_domain_and_offers_ip_rescue() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+
+    connect_and_tick(&state, &node).await;
+    let (creates, updates, deletes, reconciles) = fake.counts();
+    assert_eq!((creates, updates, deletes, reconciles), (0, 0, 0, 0));
+    assert!(state.remote_access.dns_state().is_none());
+
+    let view = super::status(&state).await.unwrap();
+    assert_eq!(view.managed_domain, None);
+    assert_eq!(view.management_hostname, None);
+    assert_eq!(view.management_dns, None);
+    assert_eq!(view.dashboard_url.as_deref(), Some("https://100.64.7.9"));
+    assert_eq!(
+        view.rescue_dashboard_url.as_deref(),
+        Some("https://100.64.7.9")
+    );
+
+    // A provider the platform cannot manage DNS with is also "no managed
+    // domain" for N3: it must never publish a record.
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "unmanaged.example.test".into(),
+            dns_provider: "rfc2136".into(),
+            sso: true,
+            primary: true,
+            ..Default::default()
+        })
+        .unwrap();
+    tick(&state).await;
+    assert!(state.remote_access.dns_state().is_none());
+    assert_eq!(fake.counts().3, 0);
+    let view = super::status(&state).await.unwrap();
+    assert_eq!(view.managed_domain, None);
+    assert_eq!(view.dashboard_url.as_deref(), Some("https://100.64.7.9"));
+}
+
+#[tokio::test]
+async fn management_dns_adopts_without_deleting_and_surfaces_conflicts_and_errors() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+
+    // Pre-existing matching A record is adopted (owned=false) and never
+    // deleted on disconnect.
+    let fake = FakeManagementDns::with_existing("nas.example.test", "100.64.7.9", false);
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    let adopted = state.remote_access.dns_state().expect("adopted state");
+    assert!(!adopted.owned);
+    assert_eq!(adopted.record_id, "99");
+    let view = super::status(&state).await.unwrap();
+    assert_eq!(
+        view.dashboard_url.as_deref(),
+        Some("https://nas.example.test")
+    );
+    node.set_live(Vec::new(), Vec::new());
+    tick(&state).await;
+    assert!(state.remote_access.dns_state().is_none());
+    let (_, _, deletes, _) = fake.counts();
+    assert_eq!(deletes, 0, "an adopted record must never be deleted");
+
+    // A conflicting unowned record is reported as a DNS error and left alone.
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    let fake = FakeManagementDns::with_existing("nas.example.test", "100.64.7.99", false);
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    let failed = state.remote_access.dns_state().expect("error state");
+    assert_eq!(failed.status, "error");
+    assert!(failed.error.contains("different A record"));
+    assert_eq!(fake.target().as_deref(), Some("100.64.7.99"));
+    let view = super::status(&state).await.unwrap();
+    assert_eq!(
+        view.management_dns.as_ref().map(|d| d.status.as_str()),
+        Some("error")
+    );
+
+    // Provider failures surface in status and retry on the poll cadence.
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    let failing = Arc::new(FakeManagementDns::default());
+    failing.fail_reconcile.store(true, Ordering::SeqCst);
+    set_fake_dns(&state, failing.clone());
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(&state).await;
+    let view = super::status(&state).await.unwrap();
+    let dns = view.management_dns.expect("failed DNS state");
+    assert_eq!(dns.status, "error");
+    assert!(dns.error.contains("provider rejected"));
+    failing.fail_reconcile.store(false, Ordering::SeqCst);
+    tick(&state).await;
+    let view = super::status(&state).await.unwrap();
+    assert_eq!(
+        view.management_dns.as_ref().map(|d| d.status.as_str()),
+        Some("ok")
+    );
+}
+
+#[tokio::test]
+async fn delete_removes_the_owned_management_dns_record_and_retries_on_failure() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    assert!(state.remote_access.dns_state().is_some());
+
+    // A failed delete leaves the owned state (with the error surfaced) so the
+    // disabled poll/delete retry can remove it later.
+    fake.fail_delete.store(true, Ordering::SeqCst);
+    let view = delete(&state).await.unwrap();
+    assert!(!view.enabled);
+    let failed = view.management_dns.expect("error state retained");
+    assert_eq!(failed.status, "error");
+    assert!(failed.error.contains("provider delete failed"));
+    assert!(failed.owned);
+
+    fake.fail_delete.store(false, Ordering::SeqCst);
+    node.set_live(Vec::new(), Vec::new());
+    tick(&state).await;
+    assert!(state.remote_access.dns_state().is_none());
+    let (_, _, deletes, _) = fake.counts();
+    assert_eq!(deletes, 1);
+}
+
+#[tokio::test]
+async fn management_dns_publishes_only_the_nas_a_record() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    let state_view = state.remote_access.dns_state().expect("record state");
+    assert_eq!(state_view.fqdn, "nas.example.test");
+    assert_eq!(state_view.provider, "ovh");
+    // The remote-access reconciler never writes an app/Private hostname; only
+    // the single management A record at nas.<domain>.
+    assert_eq!(fake.requested_fqdns(), vec!["nas.example.test".to_string()]);
+    node.set_live(Vec::new(), Vec::new());
+    tick(&state).await;
+    assert!(state.remote_access.dns_state().is_none());
+    assert_eq!(fake.requested_fqdns(), vec!["nas.example.test".to_string()]);
 }

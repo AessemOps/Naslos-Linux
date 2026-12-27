@@ -341,6 +341,7 @@ pub async fn domain_detail_delete(
     if let Some(manager) = &state.app_manager {
         manager.remove_dns_for_domain(&name).await;
     }
+    crate::remote_access::remove_managed_dns_for_domain(&state, &name).await;
     if let Some(certs) = &state.certs {
         if let Err(e) = certs.delete(&domain).await {
             return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
@@ -357,6 +358,7 @@ pub async fn domain_detail_delete(
             );
         }
     }
+    crate::remote_access::reconcile_now(&state).await;
     json(
         StatusCode::OK,
         serde_json::json!({ "status": "domain removed", "name": name }),
@@ -623,6 +625,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
     if let Some(manager) = &state.app_manager {
         manager.reconcile_dns_for_domain(&domain.base_domain).await;
     }
+    crate::remote_access::reconcile_now(state).await;
     let mut value = domain_view(&domain);
     value["appRecordsSupported"] =
         serde_json::json!(crate::dnsrecords::provider_supported(&domain.dns_provider));

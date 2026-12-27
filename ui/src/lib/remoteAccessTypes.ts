@@ -1,5 +1,19 @@
-/** NetBird remote-access status from `GET|PUT|DELETE /api/remote-access/netbird` (FR-NB, package N2). */
+/** NetBird remote-access status from `GET|PUT|DELETE /api/remote-access/netbird` (FR-NB, packages N2/N3). */
 export type NetbirdServiceState = 'running' | 'stopped' | 'absent';
+
+/** Persisted ownership state for the managed `nas.<domain>` A record. */
+export interface ManagementDnsState {
+  fqdn?: string;
+  target?: string;
+  provider?: string;
+  zone?: string;
+  recordId?: string;
+  owned?: boolean;
+  status?: string;
+  error?: string;
+  updatedAt?: string | null;
+  baseDomain?: string;
+}
 
 export interface RemoteAccessStatus {
   enabled: boolean;
@@ -10,6 +24,12 @@ export interface RemoteAccessStatus {
   lastApply: string | null;
   lastPoll: string | null;
   setupKeyPending: boolean;
+  managedDomain: string | null;
+  managementHostname: string | null;
+  dashboardUrl: string | null;
+  rescueDashboardUrl: string | null;
+  managementDns: ManagementDnsState | null;
+  managementRouteError: string | null;
 }
 
 /** Body of `PUT /api/remote-access/netbird`; the key is write-only and never returned. */

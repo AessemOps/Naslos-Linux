@@ -462,14 +462,44 @@ admin-only and audited:
   setup key. An FR-NET network change and a remote-access change
   cannot overlap; both return `409` while the other is pending, because both
   mutate the full machine config under one shared node-config lock.
-- **Managed DNS:** N2 creates no DNS records. Disconnect calls an explicit
-  no-op hook; N3 owns removing `nas.<domain>` when it published it.
+- **Managed DNS (FR-NB-09):** with a managed DNS domain (`ovh` or `cloudflare`
+  in the Domains store) and `wt0` connected, the API publishes
+  `nas.<domain>` as an A record pointing at the node's NetBird IPv4 through
+  the existing managed DNS provider, following FR-DNS-09 ownership/adoption
+  (an existing matching A record is adopted and never deleted; any other
+  record at the name is left alone and reported as an error). The record is
+  updated when the NetBird IP changes and removed on disconnect, on
+  `DELETE`, or when the domain is removed. No record is created while
+  disconnected or without a managed domain; the latest state/error is in
+  `GET /api/remote-access/netbird` `managementDns` (poll retries failures).
+  Only `nas.<domain>` is managed this way — no public record is published for
+  Private apps (that is N4).
+- **Dashboard routes (FR-NB-10):** the API renders `nas.<domain>` routes for
+  the UI, API, Authelia portal and HTTP→HTTPS redirect, allowed by
+  `ipAllowList.sourceRange` ONLY from the LAN CIDR(s)
+  (`networkPolicy.ingressPluginsCIDR`) plus the NetBird CIDR(s)
+  (`networkPolicy.netbirdCIDR`, default `100.64.0.0/10` — RFC 6598 CGNAT, not
+  public, so it is safe and survives account range changes). The routes use
+  the domain wildcard TLS Secret and the existing Authelia cookie/rule
+  (`<domain>` / `*.<domain>`) which cover `nas.<domain>`. Traefik's
+  NetworkPolicy (and optional host firewall) admits the NetBird range on 443
+  (and 50000 for Talos API). Metrics, the Traefik dashboard (`/traefik`) and
+  MCP (`/mcp`) stay LAN-only on the primary host.
 - **Rescue:** with a managed domain, the API adds `nas.<domain>` to
   `machine.certSANs` (only when uncovered) so the Talos API mTLS verifies by
-  name; the dashboard uses the managed public DNS name. A node without a
-  managed domain gets only rescue access by the node's NetBird IP
-  (`https://<node-netbird-ip>/`, accepting the certificate warning); there is
-  no public DNS name. LAN access is unaffected in both cases.
+  name; the dashboard uses `https://nas.<domain>`. A node without a managed
+  domain gets no public DNS name; the API still renders a raw-IP dashboard
+  route (`Host(<node-netbird-ip>)`, NetBird CIDR allowlist only, default
+  certificate) and the status reports `dashboardUrl`/`rescueDashboardUrl` as
+  `https://<node-netbird-ip>`. Accept the certificate/cookie warning: the
+  Authelia session cookie is scoped to a DNS domain, so the Talos API at
+  `<node-netbird-ip>:50000` is the reliable rescue path and the dashboard link
+  is best-effort. LAN access is unaffected in both cases.
+- **Control-plane address pinning (FR-NB-12):** the Talos patch pins
+  `cluster.etcd.advertisedSubnets`/`listenSubnets` and kubelet
+  `nodeIP.validSubnets` to the LAN subnet, so the `wt0` overlay address is
+  never advertised as an etcd peer URL; disconnecting NetBird does not force
+  an etcd address re-pick.
 - **If the management server or peer is unreachable:** remote access is not
   required for LAN administration. From the LAN, use the web UI or the Talos
   API to disconnect/reconnect; no reboot is needed because the extension
