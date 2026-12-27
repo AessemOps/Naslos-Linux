@@ -615,24 +615,30 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
   refuses). Groups are classified structurally: a non-leaf row with children
   is an auxiliary group (`logs`/`special`/`cache`/`spares`/`dedup`), while a
   leaf named `logs` is a single-disk data vdev. Member resolution is one
-  ordered algorithm: numeric GUID rows and zvol/dataset paths are skipped;
-  every other leaf — including kernel-shaped names such as `nvme-eui…` — is
-  probed against every `/dev/disk/<scheme>/<name>` directory, `/dev/mapper`
-  and `/dev`, canonicalised under the host `/dev`, and kept only when it
-  lands on a strict kernel node (`sd`/`vd`/`hd`/`xvd` plus digits,
+  ordered algorithm: probe first — an absolute `/dev/...` name is canonicalised
+  directly, and every other non-empty slash-free name (including all-digit,
+  `zd0`-shaped, kernel-shaped names such as `nvme-eui…`, and
+  group/synthetic-looking names) is probed against every
+  `/dev/disk/<scheme>/<name>` directory, `/dev/mapper` and `/dev` (names
+  containing `/` or `..` are never joined onto scheme directories). Each
+  candidate is canonicalised under the host `/dev` and kept only when it lands
+  on a strict kernel node (`sd`/`vd`/`hd`/`xvd` plus digits,
   `nvmeNnN[pN]`, `mmcblkN[pN]`, `dm-N`). Distinct canonical devices are
-  compared literally: exactly one is used, while more than one fails closed as
-  an ambiguous alias (a partition alias and a whole-disk alias for the same
-  disk are deliberately ambiguous, not normalized). A strict kernel name with
-  no `/dev` tree falls back to `/dev/<name>`. Skips apply only after resolution
-  fails: vdev-group names and synthetic vdev labels (dRAID distributed spares
-  and `indirect-`/`removing-`/`replacing-`/`spare-N`) are ignored because they
-  are normally non-leaf rows; any other unresolved alias fails closed. A pool
-  with an empty/missing member list or unknown topology is refused — setup
-  never binds a pool with zero disks or destroys it without its member
-  serials/sizes; the agent's strict listing itself rejects a pool with an
-  empty/missing member list, and setup separately refuses an active pool whose
-  topology is unknown.
+  compared literally: more than one fails closed as an ambiguous alias (a
+  partition alias and a whole-disk alias for the same disk are deliberately
+  ambiguous, not normalized), and exactly one is returned. If nothing
+  resolved, a slash-free strict kernel name (or `/dev/<kernel>`) falls back to
+  `/dev/<name>`. Only after all of that, an unresolved leaf is skipped when it
+  is a numeric GUID, a zvol (`zdN`, `/dev/zdN`, `/dev/zvol/...`), a relative
+  dataset row (contains `/`, is not absolute, has no `..` component), a
+  vdev-group name, or a synthetic vdev label (dRAID distributed spares and
+  `indirect-`/`removing-`/`replacing-`/`spare-N`). Everything else — including
+  empty names, `..` traversal names and absolute non-`/dev` paths — fails
+  closed. A pool with an empty/missing member list or unknown topology is
+  refused — setup never binds a pool with zero disks or destroys it without
+  its member serials/sizes; the agent's strict listing itself rejects a pool
+  with an empty/missing member list, and setup separately refuses an active
+  pool whose topology is unknown.
 - Importable pools are parsed from the real `zpool import` config tree (no
   header row; one-token cache/spare members; numeric GUIDs for missing devices
   dropped) with the same depth/topology rules, alias resolution and
