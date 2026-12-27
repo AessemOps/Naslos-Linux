@@ -170,8 +170,8 @@ name in six files besides the schematic that produces it:
 
 Proposed schematic shape (documented here only; not applied). The block below
 shows the **Intel integrated variant** — it is what §2 should produce only after
-`talosctl get pcidevices` confirms an Intel GPU. Only `zfs` is unconditional
-today.
+`talosctl get pcidevices` confirms an Intel GPU. `zfs` and `netbird` are
+unconditional today (netbird is inert until configured).
 
 Two independent choices, and keeping them separate matters: **microcode follows
 the CPU vendor, the GPU block follows the GPU vendor.** They can differ — an
@@ -182,6 +182,7 @@ customization:
   systemExtensions:
     officialExtensions:
       - siderolabs/zfs
+      - siderolabs/netbird   # non-GPU; inert until an ExtensionServiceConfig exists
       # 1. Microcode: from the CPU vendor in `talosctl get processors`.
       # - siderolabs/intel-ucode       # Intel CPU
       # - siderolabs/amd-ucode         # AMD CPU
