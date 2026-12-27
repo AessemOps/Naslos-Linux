@@ -448,6 +448,7 @@ interface WizardMockOptions {
   userFailure?: { status: number; error: string; creates?: boolean };
   settingsPutGate?: Promise<void>;
   applyGate?: Promise<void>;
+  foldersGetGate?: Promise<void>;
 }
 
 async function mockWizard(page: Page, options: WizardMockOptions = {}) {
@@ -669,7 +670,10 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
     }
     if (path === '/api/virt/vms') return json([]);
     if (path === '/api/volumes/zfs') return json(pools.map((name) => ({ name })));
-    if (path === '/api/folders' && method === 'GET') return json({ folders, advanced: [] });
+    if (path === '/api/folders' && method === 'GET') {
+      if (options.foldersGetGate) await options.foldersGetGate;
+      return json({ folders, advanced: [] });
+    }
     if (path === '/api/folders' && method === 'POST') {
       const body = request.postDataJSON() as any;
       folderCreates.push(body);
@@ -1421,12 +1425,16 @@ test('a re-plan drops import selections that are no longer importable', async ({
   expect(mock.applyBodies).toHaveLength(1);
 });
 
-test('folders surfaces a folder-list load failure and retries it separately', async ({ page }) => {
+test('folders surfaces a folder-list load failure and keeps Create disabled while retrying', async ({
+  page
+}) => {
+  const gate = deferred();
   await mockWizard(page, {
     steps: { welcome: 'done', server: 'done', storage: 'done' },
     existingFolders: [{ name: 'Documents' }],
     pools: ['tank'],
-    failOnce: ['/api/folders']
+    failOnce: ['/api/folders'],
+    foldersGetGate: gate.promise
   });
   await page.goto('/setup');
   await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
@@ -1434,9 +1442,14 @@ test('folders surfaces a folder-list load failure and retries it separately', as
   await expect(page.getByRole('button', { name: 'Create selected folders' })).toBeDisabled();
 
   await page.getByRole('button', { name: 'Retry folder list' }).click();
+  await expect(page.getByRole('button', { name: 'Retry folder list' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Create selected folders' })).toBeDisabled();
+  await expect(page.getByTestId('setup-folders-error')).toBeVisible();
+  gate.resolve(undefined);
   await expect(page.getByTestId('setup-folders-error')).toHaveCount(0);
   await expect(page.getByText('Already exists')).toBeVisible();
   await expect(page.getByRole('checkbox', { name: /Documents/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Create selected folders' })).toBeEnabled();
 });
 
 test('folders creates the selected presets through POST /api/folders', async ({ page }) => {

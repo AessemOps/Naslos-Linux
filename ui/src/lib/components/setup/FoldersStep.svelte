@@ -83,6 +83,7 @@
   let loading = true;
   let loadError = '';
   let foldersError = '';
+  let foldersLoading = false;
   let pools: string[] = [];
   let pool = '';
   let existing = new Set<string>();
@@ -100,21 +101,28 @@
     );
     const nextResults: typeof results = {};
     for (const preset of PRESETS) {
-      if (existing.has(preset.name)) nextResults[preset.id] = { status: 'exists' };
+      if (results[preset.id]?.status === 'created') {
+        nextResults[preset.id] = results[preset.id];
+      } else if (existing.has(preset.name)) {
+        nextResults[preset.id] = { status: 'exists' };
+      }
     }
     results = nextResults;
   }
 
   async function loadFolders() {
-    foldersError = '';
+    foldersLoading = true;
     try {
       const folderData = await api<FoldersResponse>('/api/folders');
       applyFolders(folderData);
+      foldersError = '';
     } catch (e) {
       foldersError =
         e instanceof ApiError
           ? `Could not load existing folders: ${e.message}`
           : 'Could not load existing folders. Check the API connection.';
+    } finally {
+      foldersLoading = false;
     }
   }
 
@@ -122,6 +130,7 @@
     loading = true;
     loadError = '';
     foldersError = '';
+    foldersLoading = true;
     const [poolResult, folderResult] = await Promise.allSettled([
       api<Array<{ name?: string }>>('/api/volumes/zfs'),
       api<FoldersResponse>('/api/folders')
@@ -142,6 +151,7 @@
     }
     if (folderResult.status === 'fulfilled') {
       applyFolders(folderResult.value);
+      foldersError = '';
     } else {
       existing = new Set();
       const e = folderResult.reason;
@@ -150,6 +160,7 @@
           ? `Could not load existing folders: ${e.message}`
           : 'Could not load existing folders. Check the API connection.';
     }
+    foldersLoading = false;
     loading = false;
     try {
       const settings = await api<{ server?: { timezone?: string } }>('/api/system/settings');
@@ -245,7 +256,13 @@
         data-testid="setup-folders-error"
       >
         <span>{foldersError}</span>
-        <Button variant="secondary" size="sm" on:click={loadFolders}>Retry folder list</Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          loading={foldersLoading}
+          disabled={foldersLoading}
+          on:click={loadFolders}>Retry folder list</Button
+        >
       </div>
     {/if}
     {#if loadError}
@@ -315,7 +332,7 @@
         <Button
           variant="secondary"
           loading={creating}
-          disabled={creating || Boolean(foldersError)}
+          disabled={creating || foldersLoading || Boolean(foldersError)}
           on:click={createSelected}
         >
           Create selected folders
