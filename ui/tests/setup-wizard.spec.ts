@@ -468,6 +468,7 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
   const smtpPuts: any[] = [];
   const smtpTests: number[] = [];
   const jobReads: string[] = [];
+  let jobIndex = 0;
   let completeCalls = 0;
   let smtpSettings: Record<string, any> = {
     enabled: false,
@@ -561,8 +562,13 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
     if (path.startsWith('/api/setup/jobs/') && method === 'GET') {
       const id = decodeURIComponent(path.slice('/api/setup/jobs/'.length));
       jobReads.push(id);
-      if (jobs.length > 1) jobs.shift();
-      return json(jobs[0] ?? jobFixture({ state: 'failed', error: 'no job fixture' }));
+      const entry: any =
+        jobs[Math.min(jobIndex++, jobs.length - 1)] ??
+        jobFixture({ state: 'failed', error: 'no job fixture' });
+      if (entry && typeof entry.httpStatus === 'number') {
+        return json(entry.body, entry.httpStatus);
+      }
+      return json(entry);
     }
 
     if (path === '/api/system/version') {
@@ -1166,6 +1172,40 @@ test('import lists contents while a pool exists and keeps existing pools untouch
     }
   ]);
   expect(mock.applyBodies[0]).not.toHaveProperty('eraseConsent');
+});
+
+test('a transient job poll error is cleared when a later poll succeeds', async ({ page }) => {
+  const succeeded = jobFixture({ state: 'succeeded', progress: { completed: 3, total: 3 } });
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [noDataPlan()],
+    jobs: [{ httpStatus: 500, body: { error: 'temporary outage' } }, succeeded]
+  });
+  await page.goto('/setup');
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await page.getByRole('button', { name: 'Apply storage plan' }).click();
+
+  await expect(page.getByText(/Could not read job progress/)).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(/Could not read job progress/)).toHaveCount(0);
+  expect(mock.jobReads.length).toBeGreaterThanOrEqual(2);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
+});
+
+test('a 404 job poll stops retrying and shows a terminal error', async ({ page }) => {
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [noDataPlan()],
+    jobs: [{ httpStatus: 404, body: { error: 'job not found' } }]
+  });
+  await page.goto('/setup');
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await page.getByRole('button', { name: 'Apply storage plan' }).click();
+
+  await expect(page.getByText('job not found')).toBeVisible();
+  await page.waitForTimeout(1200);
+  expect(mock.jobReads).toHaveLength(1);
 });
 
 test('folders creates the selected presets through POST /api/folders', async ({ page }) => {

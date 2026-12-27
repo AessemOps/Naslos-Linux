@@ -65,9 +65,12 @@
   let replanNotice = '';
   let job: SetupJob | null = null;
   let jobError = '';
+  let pollError = '';
   let jobSucceeded = false;
   let succeededNotified = false;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollToken = 0;
+  let destroyed = false;
 
   function errorText(e: unknown, fallback: string): string {
     return e instanceof Error && e.message ? e.message : fallback;
@@ -99,6 +102,7 @@
       clearTimeout(pollTimer);
       pollTimer = null;
     }
+    pollToken += 1;
   }
 
   function availablePlanIds(source: SetupPlanResponse | null): SetupPlanId[] {
@@ -138,7 +142,10 @@
     void loadPlan();
   });
 
-  onDestroy(stopPolling);
+  onDestroy(() => {
+    destroyed = true;
+    stopPolling();
+  });
 
   $: selectedPlan = plan?.plans?.[selectedPlanId] ?? null;
   $: selectedImportPools = (plan?.importablePools ?? []).filter((pool) =>
@@ -244,6 +251,7 @@
       const response = await applySetupPlan(body);
       job = response.job;
       jobError = '';
+      pollError = '';
       jobSucceeded = false;
       succeededNotified = false;
       stage = 'job';
@@ -278,12 +286,21 @@
 
   function pollJob(jobId: string) {
     stopPolling();
+    const token = pollToken;
+    const schedule = (fn: () => void, delay: number) => {
+      if (destroyed || token !== pollToken) return;
+      pollTimer = setTimeout(fn, delay);
+    };
     const tick = async () => {
+      if (destroyed || token !== pollToken) return;
       try {
         const next = await getSetupJob(jobId);
+        if (destroyed || token !== pollToken) return;
+        pollError = '';
         job = next;
+        jobError = '';
         if (next.state === 'running') {
-          pollTimer = setTimeout(tick, 300);
+          schedule(tick, 300);
           return;
         }
         if (next.state === 'succeeded') {
@@ -296,8 +313,13 @@
         }
         jobError = next.error || 'The storage setup job failed.';
       } catch (e) {
-        jobError = errorText(e, 'Could not read the storage setup job.');
-        pollTimer = setTimeout(tick, 1000);
+        if (destroyed || token !== pollToken) return;
+        if (e instanceof ApiError && (e.status === 404 || e.status === 410)) {
+          jobError = errorText(e, 'The storage setup job is no longer available.');
+          return;
+        }
+        pollError = errorText(e, 'Could not read the storage setup job.');
+        schedule(tick, 1000);
       }
     };
     pollTimer = setTimeout(tick, 150);
@@ -307,6 +329,7 @@
     stopPolling();
     job = null;
     jobError = '';
+    pollError = '';
     jobSucceeded = false;
     stage = 'choose';
   }
@@ -417,6 +440,12 @@
             </li>
           {/each}
         </ol>
+
+        {#if pollError && !jobSucceeded && !jobError && job.state === 'running'}
+          <p role="alert" class="callout callout-warn mt-4">
+            Could not read job progress: {pollError} Retrying…
+          </p>
+        {/if}
 
         {#if jobError || job.state === 'failed'}
           <p role="alert" class="callout callout-bad mt-4">{jobError || job.error || 'The storage setup job failed.'}</p>
