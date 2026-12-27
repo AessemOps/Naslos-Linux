@@ -343,11 +343,17 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     Actions rows). It also carries the gitleaks history allowlist for the fake
     NetBird fixture placeholder `OLDKEY-12345` (the history scan covers all
     refs).
-- **Open E/N PRs:** #399 (N2 NetBird enrolment API: `GET|PUT|DELETE
-  /api/remote-access/netbird`, guarded `--mode=try` apply with a shared
-  node-config lock with FR-NET, setup key only in `naslos-netbird-setup`) is
-  in merge-gate review. E3 (setup wizard, `feature/setup-wizard`) is in
-  progress.
+  - #399 — NetBird enrolment API (N2, FR-NB-01…08): admin audited
+    `GET|PUT|DELETE /api/remote-access/netbird`; guarded `--mode=try` apply
+    under one shared node-config lock with FR-NET, setup key only in the
+    `naslos-netbird-setup` Secret (never in responses, logs, audit or argv;
+    volatile wipe and zero-filled temp files), document replacement drops the
+    key after enrolment, bounded backoff with a terminal Failed state and a
+    `remote_access_cleanup_failed` alert, and `remote_access_lost`/`restored`
+    events. The Talos side was drilled on the scratch VM on 2026-12-27; the
+    API itself has not been drilled end to end yet.
+- **Open E/N PRs:** #402 (E3 setup wizard) and #404 (N3 admin dashboard over
+  NetBird) are in merge-gate review.
 - **OpenLDAP `command` override:** the StatefulSet still carries the old
   temporary `ulimit -Sn 8192` command override (the permanent cap is in the
   0.7.65 image). Helm's three-way merge keeps the live-only field; it is
