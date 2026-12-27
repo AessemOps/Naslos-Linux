@@ -1,0 +1,1185 @@
+import { test, expect, type Page } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+
+// First-run setup wizard (FR-EASY-10…15). Every API response is mocked and
+// every flow starts on the local `vite preview` build; no live node is touched.
+// Run: npm run test:mocked
+
+test.use({ storageState: { cookies: [], origins: [] } });
+
+test.beforeAll(async ({ baseURL, request }) => {
+  if (!baseURL || !/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(baseURL)) {
+    test.skip(true, 'setup wizard mocks require the local vite preview');
+  }
+  try {
+    const res = await request.get('/');
+    if (!res.ok()) test.skip(true, 'the local vite preview is not serving the app');
+  } catch {
+    test.skip(true, 'the local vite preview is not running');
+  }
+});
+
+const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+const GB = 1024 ** 3;
+
+function diskView(overrides: Record<string, any> = {}) {
+  return {
+    device: '/dev/sdb',
+    serial: 'SER-A',
+    model: 'WD Red 4TB',
+    size: 4 * GB,
+    kind: 'HDD',
+    signatures: ['ext4'],
+    hasData: true,
+    assigned: true,
+    group: 'HDD-4294967296',
+    ...overrides
+  };
+}
+
+function planPool(overrides: Record<string, any> = {}) {
+  return {
+    name: 'tank',
+    kind: 'HDD',
+    topology: 'mirror',
+    disks: [
+      { device: '/dev/sdb', serial: 'SER-A', size: 4 * GB },
+      { device: '/dev/sdc', serial: 'SER-B', size: 4 * GB }
+    ],
+    usableBytes: 4 * GB,
+    toleratedFailures: 1,
+    warnings: [],
+    ...overrides
+  };
+}
+
+function planFixture(overrides: Record<string, any> = {}) {
+  const pools = overrides.pools ?? [planPool()];
+  const plans = overrides.plans ?? {
+    'most-space': {
+      id: 'most-space',
+      description: 'Maximum usable capacity with no redundancy.',
+      pools: [planPool({ topology: 'single', usableBytes: 8 * GB, toleratedFailures: 0 })],
+      usableBytes: 8 * GB,
+      warnings: [],
+      consentToken: 'tok-space'
+    },
+    balanced: {
+      id: 'balanced',
+      description: 'Good space with protection against a disk failure.',
+      pools,
+      usableBytes: 4 * GB,
+      warnings: [],
+      consentToken: 'tok-balanced'
+    },
+    'most-protection': {
+      id: 'most-protection',
+      description: 'Maximum redundancy.',
+      pools: [planPool({ topology: 'mirror', usableBytes: 4 * GB, toleratedFailures: 1 })],
+      usableBytes: 4 * GB,
+      warnings: [],
+      consentToken: 'tok-protection'
+    }
+  };
+  return {
+    poolName: 'tank',
+    startFresh: false,
+    generatedAt: new Date().toISOString(),
+    disks: [
+      diskView({
+        device: '/dev/sdb',
+        serial: 'SER-A',
+        model: 'WD Red 4TB',
+        signatures: ['ext4'],
+        hasData: true,
+        assigned: true
+      }),
+      diskView({
+        device: '/dev/sdc',
+        serial: 'SER-B',
+        model: 'Seagate IronWolf 4TB',
+        signatures: [],
+        hasData: false,
+        assigned: true
+      }),
+      diskView({
+        device: '/dev/sda',
+        serial: 'SYS-1',
+        model: 'System SSD',
+        kind: 'SSD',
+        signatures: [],
+        hasData: false,
+        assigned: false,
+        reason: 'system disk'
+      })
+    ],
+    groups: [
+      {
+        id: 'HDD-4294967296',
+        kind: 'HDD',
+        minSizeBytes: 4 * GB,
+        maxSizeBytes: 4 * GB,
+        disks: [
+          { device: '/dev/sdb', serial: 'SER-A', size: 4 * GB },
+          { device: '/dev/sdc', serial: 'SER-B', size: 4 * GB }
+        ]
+      }
+    ],
+    plans,
+    unassigned: [
+      {
+        device: '/dev/sda',
+        serial: 'SYS-1',
+        size: 256 * GB,
+        hasData: false,
+        reason: 'system disk'
+      }
+    ],
+    warnings: [],
+    importablePools: [],
+    existingPools: [],
+    existingPoolsPresent: false,
+    canCreate: true,
+    ...overrides
+  };
+}
+
+function noDataPlan() {
+  const diskList = [
+    diskView({
+      device: '/dev/sdb',
+      serial: 'SER-A',
+      model: 'WD Red 4TB',
+      signatures: [],
+      hasData: false
+    }),
+    diskView({
+      device: '/dev/sdc',
+      serial: 'SER-B',
+      model: 'Seagate IronWolf 4TB',
+      signatures: [],
+      hasData: false
+    })
+  ];
+  return planFixture({
+    disks: diskList,
+    plans: {
+      'most-space': {
+        id: 'most-space',
+        description: 'Maximum usable capacity.',
+        pools: [planPool({ topology: 'single', usableBytes: 8 * GB, toleratedFailures: 0 })],
+        usableBytes: 8 * GB,
+        warnings: [],
+        consentToken: 'tok-space'
+      },
+      balanced: {
+        id: 'balanced',
+        description: 'Good space with protection.',
+        pools: [planPool()],
+        usableBytes: 4 * GB,
+        warnings: [],
+        consentToken: 'tok-no-data'
+      },
+      'most-protection': {
+        id: 'most-protection',
+        description: 'Maximum redundancy.',
+        pools: [planPool()],
+        usableBytes: 4 * GB,
+        warnings: [],
+        consentToken: 'tok-protection'
+      }
+    }
+  });
+}
+
+function startFreshPlan() {
+  const diskList = [
+    diskView({
+      device: '/dev/sdb',
+      serial: 'OLD1',
+      model: 'Old Drive 4TB',
+      signatures: [],
+      hasData: false,
+      inPool: 'old',
+      assigned: true
+    }),
+    diskView({
+      device: '/dev/sdc',
+      serial: 'OLD2',
+      model: 'Old Drive 4TB',
+      signatures: ['zfs_member'],
+      hasData: true,
+      inPool: 'old',
+      assigned: true
+    })
+  ];
+  const pool = planPool({
+    name: 'tank',
+    topology: 'mirror',
+    disks: [
+      { device: '/dev/sdb', serial: 'OLD1', size: 4 * GB },
+      { device: '/dev/sdc', serial: 'OLD2', size: 4 * GB }
+    ]
+  });
+  return planFixture({
+    startFresh: true,
+    disks: diskList,
+    existingPoolsPresent: true,
+    existingPools: [
+      {
+        name: 'old',
+        health: 'ONLINE',
+        topology: 'mirror',
+        disks: ['/dev/sdb', '/dev/sdc'],
+        contents: { datasets: ['old/media'], shares: ['media'], apps: [], vms: [] }
+      }
+    ],
+    plans: {
+      'most-space': {
+        id: 'most-space',
+        description: 'Maximum usable capacity.',
+        pools: [planPool({ topology: 'single', usableBytes: 8 * GB, toleratedFailures: 0 })],
+        usableBytes: 8 * GB,
+        warnings: [],
+        consentToken: 'tok-fresh-space'
+      },
+      balanced: {
+        id: 'balanced',
+        description: 'Good space with protection.',
+        pools: [pool],
+        usableBytes: 4 * GB,
+        warnings: [],
+        consentToken: 'tok-fresh-balanced'
+      },
+      'most-protection': {
+        id: 'most-protection',
+        description: 'Maximum redundancy.',
+        pools: [pool],
+        usableBytes: 4 * GB,
+        warnings: [],
+        consentToken: 'tok-fresh-protection'
+      }
+    }
+  });
+}
+
+function importPlan() {
+  return planFixture({
+    existingPoolsPresent: true,
+    existingPools: [
+      {
+        name: 'tank',
+        health: 'ONLINE',
+        topology: 'mirror',
+        disks: ['/dev/sdb', '/dev/sdc'],
+        contents: { datasets: ['tank/media'], shares: ['media'], apps: [], vms: [] }
+      }
+    ],
+    canCreate: false,
+    importablePools: [
+      {
+        name: 'oldpool',
+        state: 'ONLINE',
+        topology: 'mirror',
+        disks: ['/dev/sdd', '/dev/sde'],
+        diskDetails: [
+          { device: '/dev/sdd', serial: 'IMP1', size: 2 * GB },
+          { device: '/dev/sde', serial: 'IMP2', size: 2 * GB }
+        ],
+        contents: {
+          datasets: ['oldpool/media', 'oldpool/photos'],
+          shares: ['Media'],
+          apps: ['jellyfin'],
+          vms: []
+        },
+        consentToken: 'tok-import-oldpool'
+      }
+    ]
+  });
+}
+
+function jobFixture(overrides: Record<string, any> = {}) {
+  return {
+    id: 'job-1',
+    action: 'create',
+    poolNames: ['tank'],
+    state: 'running',
+    startedAt: new Date().toISOString(),
+    steps: [
+      { id: 'preflight', label: 'Verify disks and plan', state: 'running' },
+      { id: 'create-pool', label: 'Create tank', state: 'pending' },
+      { id: 'verify', label: 'Verify pool', state: 'pending' }
+    ],
+    progress: { completed: 0, total: 3 },
+    ...overrides
+  };
+}
+
+function catalogEntries() {
+  const entry = (name: string, displayName: string, extra: Record<string, any> = {}) => ({
+    name,
+    displayName,
+    description: `${displayName} for your household.`,
+    category: 'media',
+    source: 'official',
+    channel: 'Prod',
+    channels: ['Prod'],
+    version: '1.0.0',
+    icon: displayName.charAt(0).toUpperCase(),
+    iconUrl: '',
+    chart: name,
+    chartPath: `apps/${name}`,
+    tags: [],
+    ...extra
+  });
+  return [
+    entry('jellyfin', 'Jellyfin'),
+    entry('immich', 'Immich'),
+    entry('vaultwarden', 'Vaultwarden')
+  ];
+}
+
+function catalogDetail(name: string, displayName: string) {
+  return {
+    name,
+    displayName,
+    description: `${displayName} for your household.`,
+    category: 'media',
+    source: 'official',
+    channel: 'Prod',
+    channels: ['Prod'],
+    version: '1.0.0',
+    icon: displayName.charAt(0).toUpperCase(),
+    iconUrl: '',
+    chart: name,
+    chartPath: `apps/${name}`,
+    tags: [],
+    schema: {
+      type: 'object',
+      properties: {
+        timezone: { type: 'string', default: 'UTC' },
+        puid: { type: 'integer', default: 1000 },
+        pgid: { type: 'integer', default: 1000 }
+      },
+      required: []
+    },
+    defaultValues: { timezone: 'UTC', puid: 1000, pgid: 1000 },
+    services: [{ name: 'main', port: 8096, scheme: 'http' }],
+    exposure: {
+      subdomain: name,
+      tls: true,
+      auth: true,
+      localOnly: false,
+      internet: true
+    },
+    privileged: false
+  };
+}
+
+interface WizardMockOptions {
+  completed?: boolean;
+  steps?: Record<string, string>;
+  plans?: any[];
+  applySequence?: Array<{ status: number; body: any }>;
+  jobs?: any[];
+  catalog?: any[];
+  installedApps?: any[];
+  existingFolders?: Array<{ name: string }>;
+  users?: Array<{ uid: string; displayName?: string }>;
+  pools?: string[];
+  settings?: { displayName?: string; timezone?: string };
+}
+
+async function mockWizard(page: Page, options: WizardMockOptions = {}) {
+  let completed = options.completed ?? false;
+  let completedAt = completed ? '2026-12-18T10:00:00Z' : null;
+  let steps: Record<string, string> = { ...(options.steps ?? {}) };
+  let serverSettings = {
+    displayName: options.settings?.displayName ?? '',
+    timezone: options.settings?.timezone ?? 'UTC'
+  };
+  const plans = [...(options.plans ?? [planFixture()])];
+  const applySequence = [...(options.applySequence ?? [])];
+  const jobs = [...(options.jobs ?? [])];
+  const catalog = options.catalog ?? catalogEntries();
+  let installedApps = [...(options.installedApps ?? [])];
+  let folders = [...(options.existingFolders ?? [])];
+  let users = [...(options.users ?? [])];
+  const pools = options.pools ?? ['tank'];
+
+  const planCalls: any[] = [];
+  const applyBodies: any[] = [];
+  const stepPuts: Array<{ step: string; status: string }> = [];
+  const settingsPuts: any[] = [];
+  const folderCreates: any[] = [];
+  const userCreates: any[] = [];
+  const appInstalls: any[] = [];
+  const smtpPuts: any[] = [];
+  const smtpTests: number[] = [];
+  const jobReads: string[] = [];
+  let completeCalls = 0;
+  let smtpSettings: Record<string, any> = {
+    enabled: false,
+    host: '',
+    port: 587,
+    tls: 'starttls',
+    username: '',
+    hasPassword: false,
+    from: '',
+    to: [],
+    enabledEvents: ['zfs_health', 'disk_failure'],
+    minSeverity: 'warning'
+  };
+
+  const state = () => ({ completed, completedAt, steps, defaultMode: 'easy' });
+
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    const method = request.method();
+    const json = (body: unknown, status = 200) => route.fulfill({ status, json: body });
+
+    if (path === '/api/auth/me') {
+      return json({
+        username: 'admin',
+        groups: 'naslos_admins',
+        email: '',
+        displayName: 'Admin'
+      });
+    }
+    if (path === '/api/account/preferences') {
+      return json({ mode: 'easy', defaultMode: 'easy', explicit: true });
+    }
+    if (path === '/api/setup/state') return json(state());
+    if (path === '/api/setup/complete' && method === 'POST') {
+      completeCalls += 1;
+      completed = true;
+      completedAt = '2026-12-18T10:05:00Z';
+      return json(state());
+    }
+    if (path.startsWith('/api/setup/steps/') && method === 'PUT') {
+      const step = decodeURIComponent(path.slice('/api/setup/steps/'.length));
+      const body = request.postDataJSON() as { status: string };
+      steps = { ...steps, [step]: body.status };
+      stepPuts.push({ step, status: body.status });
+      return json(state());
+    }
+    if (path === '/api/system/settings') {
+      if (method === 'PUT') {
+        const body = request.postDataJSON() as any;
+        settingsPuts.push(body);
+        if (body?.server) {
+          serverSettings = {
+            displayName: body.server.displayName ?? serverSettings.displayName,
+            timezone: body.server.timezone ?? serverSettings.timezone
+          };
+        }
+      }
+      return json({
+        schemaVersion: 6,
+        server: { ...serverSettings },
+        setup: state()
+      });
+    }
+    if (path === '/api/setup/plan' && method === 'POST') {
+      const body = request.postDataJSON() as any;
+      planCalls.push(body);
+      const fixture = structuredClone(plans[Math.min(planCalls.length - 1, plans.length - 1)]);
+      fixture.startFresh = Boolean(body?.startFresh);
+      fixture.poolName = body?.poolName || fixture.poolName || 'tank';
+      return json(fixture);
+    }
+    if (path === '/api/setup/apply' && method === 'POST') {
+      const body = request.postDataJSON() as any;
+      applyBodies.push(body);
+      if (applySequence.length > 0) {
+        const next = applySequence.shift()!;
+        return json(next.body, next.status);
+      }
+      const initial = jobFixture({
+        action: body.action === 'import' ? 'import' : 'create',
+        poolNames:
+          body.action === 'import'
+            ? (body.importPools ?? []).map((entry: any) => entry.name)
+            : ['tank']
+      });
+      if (jobs.length === 0) jobs.push(initial);
+      return json({ jobId: initial.id, job: initial }, 202);
+    }
+    if (path.startsWith('/api/setup/jobs/') && method === 'GET') {
+      const id = decodeURIComponent(path.slice('/api/setup/jobs/'.length));
+      jobReads.push(id);
+      if (jobs.length > 1) jobs.shift();
+      return json(jobs[0] ?? jobFixture({ state: 'failed', error: 'no job fixture' }));
+    }
+
+    if (path === '/api/system/version') {
+      return json({
+        naslosVersion: '1.0.0',
+        chartVersion: '1.0.0',
+        talosVersion: 'v1.14.8',
+        kubernetesVersion: 'v1.37.0',
+        releaseTalosVersion: 'v1.14.8',
+        releaseKubernetesVersion: 'v1.37.0',
+        schematicId: 'test',
+        profile: 'vm',
+        upgradable: true,
+        updatesEnabled: true
+      });
+    }
+    if (path === '/api/dashboard') {
+      return json({
+        cpu: { usage: 5, cores: 4 },
+        memory: { usage: 20, total: 16 * GB, used: 3 * GB, available: 13 * GB },
+        system: { hostname: 'test-node', uptime: 1200 },
+        zfs: { poolCount: pools.length, pools: pools.map((name) => ({ name, health: 'ONLINE' })) },
+        updatedAt: new Date().toISOString()
+      });
+    }
+    if (path === '/api/disks') {
+      return json([
+        {
+          device: '/dev/sdb',
+          size: 4 * GB,
+          isSystemDisk: false,
+          model: 'WD Red 4TB',
+          serial: 'SER-A',
+          type: 'HDD',
+          signatures: []
+        },
+        {
+          device: '/dev/sdc',
+          size: 4 * GB,
+          isSystemDisk: false,
+          model: 'Seagate IronWolf 4TB',
+          serial: 'SER-B',
+          type: 'HDD',
+          signatures: []
+        }
+      ]);
+    }
+    if (path === '/api/apps' && method === 'GET') return json(installedApps);
+    if (path === '/api/apps' && method === 'POST') {
+      const body = request.postDataJSON() as any;
+      appInstalls.push(body);
+      return json({ jobId: 'app-job-1' }, 202);
+    }
+    if (path === '/api/apps/updates') return json({ count: 0, apps: [] });
+    if (path === '/api/system/updates') {
+      return json({ enabled: false, available: null, stepping: { allowed: false } });
+    }
+    if (path === '/api/virt/capabilities') {
+      return json({ kvm: true, cpuModel: 'Test CPU', nested: false, nics: [], secureBoot: true, tpm: true });
+    }
+    if (path === '/api/virt/vms') return json([]);
+    if (path === '/api/volumes/zfs') return json(pools.map((name) => ({ name })));
+    if (path === '/api/folders' && method === 'GET') return json({ folders, advanced: [] });
+    if (path === '/api/folders' && method === 'POST') {
+      const body = request.postDataJSON() as any;
+      folderCreates.push(body);
+      const created = {
+        name: body.name,
+        dataset: `${body.pool}/${body.name}`,
+        pool: body.pool,
+        path: `/var/mnt/${body.pool}/${body.name}`,
+        share: { name: body.name, path: `/var/mnt/${body.pool}/${body.name}`, protocol: 'smb', enabled: true },
+        timeMachine: body.timeMachine,
+        keepVersions: body.keepVersions,
+        schedule: null
+      };
+      folders = [...folders, created];
+      return json({ status: 'folder created', name: body.name, folder: created }, 201);
+    }
+    if (path === '/api/users' && method === 'GET') return json(users);
+    if (path === '/api/users' && method === 'POST') {
+      const body = request.postDataJSON() as any;
+      userCreates.push(body);
+      const user = { uid: body.uid, displayName: body.displayName, email: body.email, enabled: true, groups: body.groups ?? [] };
+      users = [...users, user];
+      return json(user, 201);
+    }
+    if (path === '/api/notifications/smtp' && method === 'GET') {
+      return json(smtpSettings);
+    }
+    if (path === '/api/notifications/smtp' && method === 'PUT') {
+      const body = request.postDataJSON() as any;
+      smtpPuts.push(body);
+      smtpSettings = {
+        ...smtpSettings,
+        enabled: Boolean(body.enabled),
+        host: body.host ?? smtpSettings.host,
+        port: Number(body.port) || smtpSettings.port,
+        tls: body.tls ?? smtpSettings.tls,
+        username: body.username ?? '',
+        from: body.from ?? '',
+        to: Array.isArray(body.to) ? body.to : [],
+        enabledEvents: body.enabledEvents ?? smtpSettings.enabledEvents,
+        minSeverity: body.minSeverity ?? smtpSettings.minSeverity
+      };
+      return json({ status: 'saved' });
+    }
+    if (path === '/api/notifications/smtp/test' && method === 'POST') {
+      smtpTests.push(Date.now());
+      return json({ status: 'sent' });
+    }
+    if (path === '/api/notifications' && method === 'GET') {
+      return json({
+        enabled: false,
+        hasServerUrl: false,
+        hasTopic: false,
+        hasAuthToken: false,
+        hasUrlToken: false,
+        hasEmail: false,
+        allowInsecureHttp: false,
+        enabledEvents: ['zfs_health', 'disk_failure'],
+        minSeverity: 'warning'
+      });
+    }
+    if (path === '/api/notifications' && method === 'PUT') return json({ enabled: true });
+    if (path === '/api/notifications/test' && method === 'POST') return json({ status: 'sent' });
+    if (path === '/api/catalog' && method === 'GET') return json(catalog);
+    if (path.startsWith('/api/catalog/') && method === 'GET') {
+      const name = decodeURIComponent(path.slice('/api/catalog/'.length));
+      const found = catalog.find((entry: any) => entry.name === name);
+      if (!found) return json({ error: 'not found' }, 404);
+      return json(catalogDetail(name, found.displayName));
+    }
+    if (path === '/api/datasets') return json([]);
+    if (path === '/api/shares') return json([]);
+    if (path === '/api/datasets/registry') return json([]);
+    if (path === '/api/domains') return json({ baseDomain: 'home.test', ssoDomains: ['home.test'] });
+    if (path === '/api/buddy/jobs') return json({ jobs: [] });
+    if (path === '/api/cloud/jobs') return json({ jobs: [] });
+    if (path === '/api/replication/jobs') return json({ jobs: [] });
+    if (path === '/api/system/ups/status') {
+      return json({ enabled: false, configured: false, connected: false, uptime: 0, phase: 'disabled', onBattery: false, lowBattery: false, shuttingDown: false, lastError: '' });
+    }
+    if (path === '/api/setup/jobs' && method === 'GET') return json({ jobs });
+    return json({});
+  });
+
+  return {
+    planCalls,
+    applyBodies,
+    stepPuts,
+    settingsPuts,
+    folderCreates,
+    userCreates,
+    appInstalls,
+    smtpPuts,
+    smtpTests,
+    jobReads,
+    get completeCalls() {
+      return completeCalls;
+    }
+  };
+}
+
+async function expectAxeClean(page: Page, label: string) {
+  const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+  const summary = results.violations
+    .map(
+      (v) =>
+        `${v.id} (${v.nodes.length}): ${v.nodes
+          .slice(0, 3)
+          .map((n) => n.target.join(' '))
+          .join(' | ')}`
+    )
+    .join('\n');
+  expect(summary, `axe violations in ${label}`).toBe('');
+}
+
+function preferTheme(page: Page, theme: 'dark' | 'light') {
+  return page.addInitScript((value) => {
+    try {
+      localStorage.setItem('naslos:theme', value);
+    } catch {
+      // Storage unavailable: the pre-paint default applies.
+    }
+  }, theme);
+}
+
+test('welcome shows the health cards and moves to server basics', async ({ page }) => {
+  const mock = await mockWizard(page, { steps: {} });
+  await page.goto('/setup');
+
+  await expect(page.getByRole('heading', { name: 'First-time setup', exact: true })).toBeVisible();
+  await expect(page.getByTestId('setup-health-system')).toContainText('test-node');
+  await expect(page.getByTestId('setup-health-storage')).toContainText('2 free disks ready for storage');
+  await expect(page.getByTestId('setup-health-storage')).toContainText('HDD');
+  await expect(page.getByTestId('setup-health-apps')).toContainText('No apps installed yet');
+  await expect(page.getByTestId('setup-health-vms')).toContainText('KVM is available');
+  await expect(page.getByTestId('setup-health-vms')).toContainText('4 cores');
+
+  await page.getByRole('button', { name: 'Get started' }).click();
+  await expect(page.getByRole('heading', { name: 'Server basics', exact: true })).toBeVisible();
+  expect(mock.stepPuts).toEqual([{ step: 'welcome', status: 'done' }]);
+});
+
+test('server basics saves the display name and timezone in node settings', async ({ page }) => {
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done' },
+    settings: { displayName: '', timezone: 'UTC' }
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Server basics', exact: true })).toBeVisible();
+
+  await page.getByLabel('Server display name').fill('Family NAS');
+  await page.getByLabel('Timezone').fill('Europe/Berlin');
+  await expect(page.getByText(/Current time there:/)).toBeVisible();
+  await page.getByRole('button', { name: 'Continue' }).click();
+
+  await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
+  expect(mock.settingsPuts).toEqual([
+    { server: { displayName: 'Family NAS', timezone: 'Europe/Berlin' } }
+  ]);
+  expect(mock.stepPuts).toEqual([{ step: 'server', status: 'done' }]);
+});
+
+test('resumes at the first incomplete step when setup state is partially done', async ({ page }) => {
+  await mockWizard(page, {
+    steps: {
+      welcome: 'done',
+      server: 'done',
+      storage: 'done',
+      folders: 'skipped',
+      people: 'skipped'
+    }
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /1\. Welcome \(done\)/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /4\. Folders \(skipped\)/ })).toBeVisible();
+});
+
+test('skip persists the skipped status and advances; remote access is a skippable placeholder', async ({
+  page
+}) => {
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done', storage: 'done', folders: 'done', people: 'done' }
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Skip this step' }).click();
+  await expect(page.getByRole('heading', { name: 'Remote access', exact: true })).toBeVisible();
+  await expect(page.getByText('Set up later in Remote access')).toBeVisible();
+  expect(mock.stepPuts).toEqual([{ step: 'alerts', status: 'skipped' }]);
+
+  await page.getByRole('button', { name: 'Skip this step' }).click();
+  await expect(page.getByRole('heading', { name: 'Backup', exact: true })).toBeVisible();
+  expect(mock.stepPuts).toEqual([
+    { step: 'alerts', status: 'skipped' },
+    { step: 'remote', status: 'skipped' }
+  ]);
+  await expect(page.getByRole('link', { name: 'Open Buddy backup' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open cloud backup' })).toBeVisible();
+});
+
+test('storage consent names disks by model and serial, never sends unticked serials, and polls job progress', async ({
+  page
+}) => {
+  const running = jobFixture({
+    steps: [
+      { id: 'preflight', label: 'Verify disks and plan', state: 'succeeded' },
+      { id: 'create-pool', label: 'Create tank', state: 'running' },
+      { id: 'verify', label: 'Verify pool', state: 'pending' }
+    ],
+    progress: { completed: 1, total: 3 }
+  });
+  const succeeded = jobFixture({
+    state: 'succeeded',
+    steps: [
+      { id: 'preflight', label: 'Verify disks and plan', state: 'succeeded' },
+      { id: 'create-pool', label: 'Create tank', state: 'succeeded' },
+      { id: 'verify', label: 'Verify pool', state: 'succeeded' }
+    ],
+    progress: { completed: 3, total: 3 }
+  });
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    jobs: [running, running, succeeded, succeeded]
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
+  await expect(page.getByText('What matters most?')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await expect(page.getByRole('heading', { name: 'Almost done' })).toBeVisible();
+  await expect(page.getByText('4.0 GiB', { exact: true })).toBeVisible();
+  await expect(page.getByText('Tolerates 1 disk failure')).toBeVisible();
+
+  // Only the data-bearing disk has an erase consent box, named by model and serial.
+  const eraseBox = page.getByRole('checkbox', { name: /WD Red 4TB.*serial SER-A/ });
+  await expect(eraseBox).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /Seagate IronWolf.*serial SER-B/ })).toHaveCount(0);
+  await expect(page.getByText('Tick every disk you agree to erase.')).toBeVisible();
+  const applyButton = page.getByRole('button', { name: 'Apply storage plan' });
+  await expect(applyButton).toBeDisabled();
+
+  // Ticking the box sends exactly that serial.
+  await eraseBox.check();
+  await expect(applyButton).toBeEnabled();
+  await page.getByRole('checkbox', { name: /Check drives first/ }).check();
+  await applyButton.click();
+
+  await expect(page.getByTestId('setup-storage-job')).toBeVisible();
+  await expect(page.getByText('1 of 3 steps complete')).toBeVisible();
+  await expect(page.getByText('3 of 3 steps complete')).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible();
+  expect(mock.applyBodies).toEqual([
+    {
+      action: 'create',
+      plan: 'balanced',
+      poolName: 'tank',
+      consentToken: 'tok-balanced',
+      startFresh: false,
+      checkDrives: true,
+      eraseConsent: ['SER-A']
+    }
+  ]);
+  expect(mock.jobReads.every((id) => id === 'job-1')).toBe(true);
+  expect(mock.stepPuts).toContainEqual({ step: 'storage', status: 'done' });
+
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
+});
+
+test('a plan with no data disks sends no eraseConsent at all', async ({ page }) => {
+  const succeeded = jobFixture({ state: 'succeeded', progress: { completed: 3, total: 3 } });
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [noDataPlan()],
+    jobs: [succeeded]
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await expect(page.getByRole('heading', { name: 'Almost done' })).toBeVisible();
+  await expect(page.getByText(/Disks that will be erased/)).toHaveCount(0);
+  await page.getByRole('button', { name: 'Apply storage plan' }).click();
+  await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible();
+  expect(mock.applyBodies).toHaveLength(1);
+  expect(mock.applyBodies[0]).not.toHaveProperty('eraseConsent');
+  expect(mock.applyBodies[0]).not.toHaveProperty('confirm');
+});
+
+test('a 409 from apply re-plans with a clear message and clears the consent ticks', async ({ page }) => {
+  const refreshed = planFixture();
+  refreshed.plans.balanced.consentToken = 'tok-balanced-refreshed';
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [planFixture(), refreshed],
+    applySequence: [
+      {
+        status: 409,
+        body: { error: 'disk /dev/sdb contains data (signatures: ext4) and the erase consent does not name its serial SER-A; add it to eraseConsent' }
+      }
+    ]
+  });
+  await page.goto('/setup');
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await page.getByRole('checkbox', { name: /WD Red 4TB.*serial SER-A/ }).check();
+  await page.getByRole('button', { name: 'Apply storage plan' }).click();
+
+  await expect(page.getByTestId('setup-storage-replan')).toContainText(
+    'A disk or pool changed since planning'
+  );
+  await expect(page.getByTestId('setup-storage-replan')).toContainText('eraseConsent');
+  expect(mock.planCalls).toHaveLength(2);
+  expect(mock.applyBodies).toHaveLength(1);
+  await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
+  // The refreshed plan is back at the choice step, so nothing stale can apply.
+  await expect(page.getByRole('button', { name: 'Review plan' })).toBeVisible();
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  const eraseBox = page.getByRole('checkbox', { name: /WD Red 4TB.*serial SER-A/ });
+  await expect(eraseBox).not.toBeChecked();
+  await expect(page.getByRole('button', { name: 'Apply storage plan' })).toBeDisabled();
+});
+
+test('start fresh requires the exact typed confirmation and erase consent for in-pool disks', async ({
+  page
+}) => {
+  const succeeded = jobFixture({ state: 'succeeded', progress: { completed: 3, total: 3 } });
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [startFreshPlan(), startFreshPlan()],
+    jobs: [succeeded]
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Storage is already set up' })).toBeVisible();
+  await expect(page.getByTestId('setup-storage-existing')).toContainText('old');
+
+  await page.getByRole('button', { name: 'Start fresh instead' }).click();
+  await expect(page.getByText('Start fresh is selected')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Review plan' })).toBeVisible();
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await expect(page.getByRole('heading', { name: 'Almost done' })).toBeVisible();
+  await expect(page.getByText(/Start fresh will permanently destroy/)).toBeVisible();
+
+  // A start-fresh plan needs consent for an in-pool disk even without signatures.
+  const box1 = page.getByRole('checkbox', { name: /Old Drive 4TB.*serial OLD1/ });
+  const box2 = page.getByRole('checkbox', { name: /Old Drive 4TB.*serial OLD2/ });
+  await expect(box1).toBeVisible();
+  await expect(box2).toBeVisible();
+  await expect(box1).not.toBeChecked();
+  await expect(box2).not.toBeChecked();
+  const applyButton = page.getByRole('button', { name: 'Start fresh and apply' });
+  await expect(applyButton).toBeDisabled();
+
+  await box1.check();
+  await box2.check();
+  const confirm = page.getByLabel('Type "start fresh" to confirm');
+  await confirm.fill('START FRESH');
+  await expect(applyButton).toBeDisabled();
+  await confirm.fill('start fresh ');
+  await expect(applyButton).toBeDisabled();
+  await confirm.fill('start fresh');
+  await expect(applyButton).toBeEnabled();
+
+  await applyButton.click();
+  await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible();
+  expect(mock.planCalls).toHaveLength(2);
+  expect(mock.planCalls[1].startFresh).toBe(true);
+  expect(mock.applyBodies).toEqual([
+    {
+      action: 'create',
+      plan: 'balanced',
+      poolName: 'tank',
+      consentToken: 'tok-fresh-balanced',
+      startFresh: true,
+      checkDrives: false,
+      eraseConsent: ['OLD1', 'OLD2'],
+      confirm: 'start fresh'
+    }
+  ]);
+});
+
+test('import lists contents while a pool exists and keeps existing pools untouched', async ({ page }) => {
+  const succeeded = jobFixture({ state: 'succeeded', action: 'import', poolNames: ['oldpool'], progress: { completed: 3, total: 3 } });
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [importPlan()],
+    jobs: [succeeded]
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Storage is already set up' })).toBeVisible();
+  await expect(page.getByText('oldpool', { exact: true })).toBeVisible();
+  await expect(page.getByText(/2 datasets · 1 share · 1 app/)).toBeVisible();
+  await expect(page.getByText('Datasets: oldpool/media, oldpool/photos')).toBeVisible();
+  await expect(page.getByText('Shares: Media', { exact: true })).toBeVisible();
+  await expect(page.getByText('Apps: jellyfin', { exact: true })).toBeVisible();
+
+  const poolBox = page.getByRole('checkbox', { name: /oldpool/ });
+  await poolBox.check();
+  await page.getByRole('button', { name: 'Review import' }).click();
+  await expect(page.getByRole('heading', { name: 'Almost done' })).toBeVisible();
+  await expect(
+    page.getByTestId('setup-storage-summary').getByText('oldpool', { exact: true })
+  ).toBeVisible();
+
+  const keepBox = page.getByRole('checkbox', { name: /Keep existing pools untouched/ });
+  const importButton = page.getByRole('button', { name: 'Import pool' });
+  await expect(keepBox).not.toBeChecked();
+  await expect(importButton).toBeDisabled();
+  await keepBox.check();
+  await expect(importButton).toBeEnabled();
+  await page.getByRole('checkbox', { name: /Check drives first/ }).check();
+  await importButton.click();
+
+  await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible();
+  expect(mock.applyBodies).toEqual([
+    {
+      action: 'import',
+      importPools: [{ name: 'oldpool', consentToken: 'tok-import-oldpool' }],
+      checkDrives: true
+    }
+  ]);
+  expect(mock.applyBodies[0]).not.toHaveProperty('eraseConsent');
+});
+
+test('folders creates the selected presets through POST /api/folders', async ({ page }) => {
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done', storage: 'done' },
+    existingFolders: [{ name: 'Documents' }],
+    pools: ['tank']
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
+  await expect(page.getByText('Already exists')).toBeVisible();
+  await expect(page.getByText(/Keep versions saves a daily snapshot at 02:00 UTC/)).toBeVisible();
+
+  await page.getByRole('button', { name: 'Create selected folders' }).click();
+  await expect(page.getByText('Created', { exact: true })).toHaveCount(2);
+  expect(mock.folderCreates).toEqual([
+    {
+      name: 'Photos',
+      pool: 'tank',
+      preset: 'group-write',
+      timeMachine: false,
+      keepVersions: true
+    },
+    {
+      name: 'Media',
+      pool: 'tank',
+      preset: 'group-read',
+      timeMachine: false,
+      keepVersions: false
+    }
+  ]);
+
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByRole('heading', { name: 'People', exact: true })).toBeVisible();
+  expect(mock.stepPuts).toEqual([{ step: 'folders', status: 'done' }]);
+});
+
+test('people adds a household user with the standard group', async ({ page }) => {
+  const mock = await mockWizard(page, { steps: { welcome: 'done', server: 'done', storage: 'done', folders: 'skipped' } });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'People', exact: true })).toBeVisible();
+
+  await page.getByLabel('Username').fill('anna');
+  await page.getByLabel('First name').fill('Anna');
+  await page.getByLabel('Last name').fill('Example');
+  await page.getByLabel('Password').fill('CorrectHorse1!');
+  await page.getByRole('button', { name: 'Add person' }).click();
+
+  await expect(page.getByText('anna can now sign in')).toBeVisible();
+  expect(mock.userCreates).toEqual([
+    {
+      uid: 'anna',
+      displayName: 'Anna Example',
+      firstName: 'Anna',
+      lastName: 'Example',
+      email: '',
+      password: 'CorrectHorse1!',
+      groups: ['naslos_users']
+    }
+  ]);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible();
+});
+
+test('alerts reuses the existing SMTP settings and test-send endpoint', async ({ page }) => {
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done', storage: 'done', folders: 'skipped', people: 'skipped' }
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible();
+  await expect(page.getByRole('radio', { name: /Email/ })).toBeChecked();
+
+  await page.getByRole('checkbox', { name: /Enable SMTP/ }).check();
+  await page.getByLabel('SMTP Host').fill('smtp.lan');
+  await page.getByLabel('From').fill('nas@home.test');
+  await page.getByRole('textbox', { name: 'To', exact: true }).fill('ops@home.test');
+  await page.getByRole('button', { name: 'Save SMTP' }).click();
+  await expect(page.getByText('SMTP settings saved successfully!')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Send Test' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Send Test' }).click();
+  await expect(page.getByText('Test email sent!')).toBeVisible();
+  expect(mock.smtpPuts).toHaveLength(1);
+  expect(mock.smtpPuts[0]).toMatchObject({
+    enabled: true,
+    host: 'smtp.lan',
+    from: 'nas@home.test',
+    to: ['ops@home.test']
+  });
+  expect(mock.smtpTests).toHaveLength(1);
+
+  await page.getByRole('radio', { name: /ntfy push/ }).check();
+  await expect(page.getByRole('button', { name: 'Save Settings' })).toBeVisible();
+});
+
+test('starter packs only offer live catalog charts and install through the Easy dialog', async ({ page }) => {
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done', storage: 'done', folders: 'done', people: 'done', alerts: 'skipped', remote: 'skipped', backup: 'skipped' },
+    catalog: catalogEntries()
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Apps', exact: true })).toBeVisible();
+
+  // Media pack has only Jellyfin from the live catalog; absent charts are hidden.
+  const mediaPack = page.getByTestId('setup-pack-media');
+  await expect(mediaPack).toBeVisible();
+  await expect(mediaPack).toContainText('Jellyfin');
+  await expect(mediaPack).not.toContainText('Radarr');
+  await expect(mediaPack).not.toContainText('Sonarr');
+  await expect(page.getByTestId('setup-pack-home')).toHaveCount(0);
+  await expect(page.getByTestId('setup-pack-photos-docs')).toContainText('Immich');
+  await expect(page.getByTestId('setup-pack-passwords')).toContainText('Vaultwarden');
+
+  await page.getByRole('button', { name: 'Install Jellyfin' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'Install Jellyfin' })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Install Jellyfin' }).click();
+  await expect(dialog).toHaveCount(0);
+
+  expect(mock.appInstalls).toHaveLength(1);
+  expect(mock.appInstalls[0]).toMatchObject({
+    name: 'jellyfin',
+    confirmed: true,
+    values: { timezone: 'UTC', puid: 1000, pgid: 1000 },
+    baseDomain: 'home.test'
+  });
+  await expect(page.getByText(/Installing Jellyfin/)).toBeVisible();
+  await expect(page.getByText('Installed').first()).toBeVisible();
+});
+
+test('finish shows progress, calls POST /api/setup/complete and returns to the dashboard', async ({
+  page
+}) => {
+  const mock = await mockWizard(page, {
+    steps: {
+      welcome: 'done',
+      server: 'done',
+      storage: 'done',
+      folders: 'done',
+      people: 'skipped',
+      alerts: 'skipped',
+      remote: 'skipped',
+      backup: 'skipped',
+      apps: 'skipped'
+    }
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Finish', exact: true })).toBeVisible();
+  await expect(page.getByRole('progressbar', { name: 'Setup progress' })).toHaveAttribute(
+    'aria-valuenow',
+    '9'
+  );
+  await page.getByRole('button', { name: 'Finish setup' }).click();
+  await page.waitForURL((url) => url.pathname === '/');
+  expect(mock.completeCalls).toBe(1);
+  await expect(page.getByRole('heading', { name: 'Home', exact: true })).toBeVisible();
+});
+
+for (const theme of ['dark', 'light'] as const) {
+  test(`setup wizard welcome and storage summary are axe-clean in the ${theme} theme`, async ({
+    page
+  }) => {
+    await preferTheme(page, theme);
+    await mockWizard(page, { steps: {} });
+    await page.goto('/setup');
+    await expect(page.getByRole('heading', { name: 'First-time setup', exact: true })).toBeVisible();
+    await expect(page.getByTestId('setup-health-system')).toContainText('test-node');
+    await expectAxeClean(page, `setup welcome (${theme} theme)`);
+
+    await page.unrouteAll();
+    await mockWizard(page, { steps: { welcome: 'done', server: 'done' } });
+    await page.goto('/setup');
+    await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Review plan' }).click();
+    await expect(page.getByRole('heading', { name: 'Almost done' })).toBeVisible();
+    await expectAxeClean(page, `setup storage summary (${theme} theme)`);
+  });
+}

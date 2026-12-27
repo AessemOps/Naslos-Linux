@@ -7,10 +7,10 @@ only hides and composes UI; the API and RBAC are unchanged. The per-user
 Easy/Advanced toggle lives in the sidebar footer and is stored server-side
 (see [spec.md](spec.md#319-easy-mode-and-first-run-setup-fr-easy)).
 
-Package E1 provides the shell, setup state and toggle; package E4 owns
-Folders; package E5 owns **Easy Home and Easy Apps** (FR-EASY-20…22); packages
-N2/N5 add Remote access (NetBird). Each package documents its own sections
-below.
+Package E1 provides the shell, setup state and toggle; package E3 owns the
+**`/setup` first-run wizard** (FR-EASY-10…15); package E4 owns Folders; package
+E5 owns **Easy Home and Easy Apps** (FR-EASY-20…22); packages N2/N5 add Remote
+access (NetBird). Each package documents its own sections below.
 
 ## Folders
 
@@ -284,6 +284,58 @@ unchanged. Easy mode replaces the page with a curated catalog grid:
   the local-only payload cannot disagree. Authelia rules are unchanged at
   every level.
 
+## Setup wizard (`/setup`)
+
+The first-run wizard replaces the E1 placeholder and lives at
+`ui/src/routes/setup/+page.svelte` with one component per step in
+`ui/src/lib/components/setup/`. It is admin-only in practice because the shell
+redirects an admin there while setup is incomplete and shows non-admins the
+setup-in-progress notice instead (FR-EASY-04). The wizard is resumable: every
+step after **Storage** can be skipped, and both `done` and `skipped` are
+persisted through `PUT /api/setup/steps/{step}`. A reload opens the first step
+that is neither done nor skipped (or **Finish** when all are done/skipped). The
+stepper is keyboard-operable with `aria-current="step"`, moving to a step moves
+focus to its heading, and step and job progress are announced through
+`aria-live` regions. Settings keeps the E1 **Run setup again** entry.
+
+| Step | What it does |
+| --- | --- |
+| Welcome | Health cards from the existing system, disk, app and VM endpoints: System (host name and Naslos/Talos/Kubernetes versions from `/api/system/version` + `/api/dashboard`), Storage (free disks and kinds from `/api/disks` plus pools), Apps (`/api/apps`) and Virtual machines (KVM from `/api/virt/capabilities`, RAM/cores from `/api/dashboard`). Each card has loading/error states and the checks can be retried. |
+| Server basics | Saves the display name and display timezone through `PUT /api/system/settings` (`server` section of node settings, schema v6). The timezone is used for display and for new-schedule defaults; Talos and stored schedule times stay on UTC. |
+| Storage | Import existing pools, **Let Naslos decide** (Most space / Balanced / Most protection mapped to the planner's plans) or **Custom** (pick a plan or disk group). See below for consent. |
+| Folders | Presets **Documents**, **Photos**, **Media**, **Backups** and **Time Machine** created through `POST /api/folders` in the chosen pool. Existing folders are shown as already created. |
+| People | Adds household accounts through the existing users API with the standard `naslos_users` group. |
+| Alerts | Reuses the existing SMTP and ntfy settings components (including their test-send buttons) and links to Notifications for more channels. |
+| Remote access | A skippable placeholder that says **Set up later in Remote access**. It sits behind `$lib/easy/remoteAccess.ts`, calls no NetBird API, and N5 will fill it in. |
+| Backup | Links to the existing Buddy and cloud backup pages; skippable. |
+| Apps | Starter packs filtered against the live `GET /api/catalog` snapshot. Each pack lists only charts that exist right now; an app absent from the catalog is omitted and a pack with none is hidden. Install opens the existing Easy install dialog with its catalog defaults. |
+| Finish | Shows per-step progress and calls `POST /api/setup/complete`, then opens the dashboard. |
+
+### Storage consent
+
+The storage step reads `POST /api/setup/plan` and, while a pool already exists,
+shows the step as already set up with an explanation and a Continue action;
+only import (and an explicit **Start fresh instead** choice) is offered there
+(D11). The create flow ends at an **Almost done** summary naming the exact
+pools, usable bytes and tolerated failures. Consent boxes are separate:
+
+- one erase checkbox per data-bearing disk, labelled with the disk's **model
+  and serial** (and device); ticking it adds that disk's serial to
+  `eraseConsent`. A disk without data has no box, and an unticked disk is never
+  sent — the request body is built by `buildCreateApplyRequest` in
+  `$lib/easy/setup.ts` from the ticked serials only;
+- a **Keep existing pools untouched** box when existing pools remain (import);
+- **Start fresh** requires typing `start fresh` exactly (case and whitespace
+  are not normalised) and consent for every data disk, including existing-pool
+  members that have no signatures.
+
+**Check drives first** maps to `checkDrives`. Applying posts to
+`POST /api/setup/apply` and shows the returned job's step progress by polling
+`GET /api/setup/jobs/{id}` with a progress bar and `aria-live` status. A `409`
+(a changed disk/pool or a missing consent serial) shows a clear message,
+re-plans automatically, clears stale ticks and returns to the step so a stale
+token can never be retried.
+
 ## Verification
 
 Folders (package E4):
@@ -301,6 +353,21 @@ Folders (package E4):
   dark and light themes, preview-reachability skip guard). Run it with
   `npm run test:mocked` or `./node_modules/.bin/playwright test
   tests/folders.spec.ts --project=mocked` against `vite preview`.
+
+Setup wizard (package E3):
+
+- Mocked Playwright: `ui/tests/setup-wizard.spec.ts` (welcome health cards,
+  server basics save, resume at the first incomplete step, skip, per-serial
+  erase consent with no unticked serial sent, zero-data plan without
+  `eraseConsent`, 409 re-plan, exact start-fresh confirmation, import with the
+  keep box, job progress polling, folder presets, household user creation,
+  SMTP save and test-send, starter-pack filtering and Easy install defaults,
+  finish/complete/dashboard, and axe-clean welcome + storage summary in both
+  themes; every API mocked with a preview skip guard).
+- Rust: `node_settings::tests::a_v5_document_gains_server_settings_losslessly`,
+  `node_settings::tests::server_settings_are_validated_and_exported`,
+  `server::tests::server_settings_round_trip_and_are_validated`,
+  `server::config_import::tests::node_settings_skip_report_tracks_guard_changes_and_is_labelled`.
 
 Easy Home and Easy Apps (package E5):
 

@@ -37,11 +37,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// v2 added the SMART self-test section (FR-DHK-07), v3 added the UPS NUT client
 /// section (FR-UPS), v4 added the disaster-recovery config-backup section
-/// (FR-CFG-08) and v5 added first-run setup state (FR-EASY-01); the sections
-/// are defaulted, so an older document loads and is backed up before the
-/// rewrite. A document with no setup record is seeded from whether a pool
-/// already exists ([`SetupSettings::seeded`]).
-pub const SCHEMA_VERSION: u32 = 5;
+/// (FR-CFG-08), v5 added first-run setup state (FR-EASY-01) and v6 added the
+/// server display name/timezone section (FR-EASY-11); the sections are
+/// defaulted, so an older document loads and is backed up before the rewrite.
+/// A document with no setup record is seeded from whether a pool already
+/// exists ([`SetupSettings::seeded`]).
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// The fixed Secret the API writes UPS NUT credentials into. The Secret is the
 /// only place a username or password is stored; node settings and the config
@@ -77,6 +78,84 @@ pub struct NodeSettings {
     /// pool presence on its first start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<SetupSettings>,
+    /// Basic server identity and display timezone (FR-EASY-11), additive in v6.
+    /// The host clock and every schedule stay in UTC; this only names the node
+    /// and tells the UI how to display times and seed new schedule defaults.
+    #[serde(default)]
+    pub server: ServerSettings,
+}
+
+/// The longest accepted server display name (Unicode scalar values).
+pub const MAX_SERVER_DISPLAY_NAME: usize = 64;
+/// The longest accepted IANA timezone identifier.
+pub const MAX_TIMEZONE_LEN: usize = 64;
+
+/// Basic server identity and display timezone (FR-EASY-11).
+///
+/// Both fields are display/declaration settings only: Talos stays on UTC and
+/// schedules are still stored and evaluated in UTC. An empty timezone means
+/// the default (UTC).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSettings {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub timezone: String,
+}
+
+impl ServerSettings {
+    /// Trim and validate. The timezone must look like an IANA identifier
+    /// (`UTC`, `Europe/Berlin`, `Etc/GMT+2`, ...); the shape is validated
+    /// without adding a timezone database dependency.
+    pub fn normalize(&self) -> Result<Self, String> {
+        let display_name = self.display_name.trim().to_string();
+        if display_name.chars().count() > MAX_SERVER_DISPLAY_NAME {
+            return Err(format!(
+                "displayName must be at most {MAX_SERVER_DISPLAY_NAME} characters"
+            ));
+        }
+        if display_name.chars().any(char::is_control) {
+            return Err("displayName must not contain control characters".to_string());
+        }
+        let timezone = self.timezone.trim().to_string();
+        if !timezone.is_empty() {
+            if timezone.len() > MAX_TIMEZONE_LEN {
+                return Err(format!(
+                    "timezone must be at most {MAX_TIMEZONE_LEN} characters"
+                ));
+            }
+            if !is_valid_timezone(&timezone) {
+                return Err(
+                    "timezone must be an IANA name such as Europe/Berlin or UTC".to_string()
+                );
+            }
+        }
+        Ok(Self {
+            display_name,
+            timezone,
+        })
+    }
+}
+
+fn is_valid_timezone(value: &str) -> bool {
+    let mut segments = 0usize;
+    for part in value.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return false;
+        }
+        if !part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+')
+        {
+            return false;
+        }
+        if segments == 0 && (part.starts_with('+') || part.starts_with('-')) {
+            return false;
+        }
+        segments += 1;
+    }
+    segments > 0
 }
 
 /// The interface mode chosen for the guided (Easy) or full (Advanced) UI.
@@ -566,6 +645,8 @@ pub struct Export {
     /// First-run setup state, including the per-step done/skipped map
     /// (FR-EASY-01). It carries no secrets.
     pub setup: SetupSettings,
+    /// Server display name and timezone (FR-EASY-11). No secrets.
+    pub server: ServerSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -640,6 +721,7 @@ impl NodeSettings {
                 buddy_receivers: self.dr.buddy_receivers.clone(),
             },
             setup: self.setup_state(),
+            server: self.server.clone(),
         }
     }
 }
@@ -697,6 +779,7 @@ impl Seed {
             // Deliberately absent so the first load seeds it from pool
             // presence, including after a web upgrade seeded from Helm values.
             setup: None,
+            server: ServerSettings::default(),
         }
     }
 }
@@ -1074,6 +1157,25 @@ impl Store {
         self.save_locked(&candidate)?;
         *current = candidate;
         Ok(setup)
+    }
+
+    pub fn server(&self) -> ServerSettings {
+        self.inner.lock().unwrap().server.clone()
+    }
+
+    /// Replace the server display name/timezone section. Validation runs
+    /// before any write, and the write deliberately does not bump either Buddy
+    /// or UPS generation.
+    pub fn update_server(&self, settings: ServerSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let settings = settings.normalize()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.server = settings;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
     }
 
     pub fn smart_selftests(&self) -> SmartSelfTestSettings {
@@ -2615,6 +2717,158 @@ mod tests {
                 .is_err(),
             "a non-slug step name is refused"
         );
+    }
+
+    #[test]
+    fn a_v5_document_gains_server_settings_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = serde_json::json!({
+            "version": 5,
+            "buddy": {
+                "receiveEnabled": true,
+                "receiveDataset": "tank/buddy",
+                "receiveHostPath": "/var/mnt/tank/buddy",
+                "receivePath": "/pools/tank/buddy"
+            },
+            "ups": {
+                "enabled": true,
+                "host": "ups.lan",
+                "port": 3493,
+                "upsName": "nas",
+                "batteryPercent": 25,
+                "onBatterySeconds": 120,
+                "gracefulVmTimeoutSeconds": 60
+            },
+            "smartSelfTests": {
+                "enabled": false,
+                "shortRunAt": "Mon 04:00",
+                "longRunAt": "2 05:00",
+                "skipStandby": false,
+                "skipDuringScrub": true
+            },
+            "dr": {
+                "enabled": true,
+                "cloudDestinations": ["dest-1"],
+                "buddyReceivers": ["https://peer.example"],
+                "cadence": "daily",
+                "runAt": "04:15",
+                "keep": 4
+            },
+            "setup": {
+                "completed": true,
+                "completedAt": "2026-12-18T10:00:00Z",
+                "steps": {"welcome": "done", "storage": "skipped"},
+                "defaultMode": "advanced"
+            }
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let (store, _) = open_store_with_pool(&dir, true);
+        assert!(store.loaded());
+        assert_eq!(store.get().version, SCHEMA_VERSION);
+        // The new v6 section starts empty and every older section survives.
+        assert_eq!(store.server(), ServerSettings::default());
+        assert!(store.buddy().receive_enabled);
+        assert_eq!(store.buddy().receive_dataset, "tank/buddy");
+        assert!(store.ups().enabled);
+        assert_eq!(store.ups().ups_name, "nas");
+        assert!(!store.smart_selftests().enabled);
+        assert_eq!(store.smart_selftests().short_run_at, "Mon 04:00");
+        assert!(store.dr().enabled);
+        assert_eq!(store.dr().keep, 4);
+        assert_eq!(store.dr().run_at, "04:15");
+        assert!(store.setup().completed);
+        assert_eq!(
+            store.setup().steps.get("storage"),
+            Some(&StepStatus::Skipped)
+        );
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], 6);
+        assert_eq!(rewritten["server"]["displayName"], "");
+        assert_eq!(rewritten["server"]["timezone"], "");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 1, "a migrated v5 document must be copied aside");
+        let backup = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|p| p.to_string_lossy().contains("pre-migrate"))
+            .unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), bytes);
+
+        store
+            .update_server(ServerSettings {
+                display_name: "  Family NAS  ".into(),
+                timezone: " Europe/Berlin ".into(),
+            })
+            .unwrap();
+        let reloaded = open_store_with_pool(&dir, true).0;
+        assert_eq!(reloaded.server().display_name, "Family NAS");
+        assert_eq!(reloaded.server().timezone, "Europe/Berlin");
+        // No rewrite on a current document, so no second backup appears.
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn server_settings_are_validated_and_exported() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let before = store.server();
+        for bad in [
+            ServerSettings {
+                display_name: "x".repeat(MAX_SERVER_DISPLAY_NAME + 1),
+                timezone: String::new(),
+            },
+            ServerSettings {
+                display_name: "bad\nname".into(),
+                timezone: String::new(),
+            },
+            ServerSettings {
+                display_name: String::new(),
+                timezone: "Europe/Berlin; rm -rf /".into(),
+            },
+            ServerSettings {
+                display_name: String::new(),
+                timezone: "/absolute".into(),
+            },
+            ServerSettings {
+                display_name: String::new(),
+                timezone: "Europe//Berlin".into(),
+            },
+        ] {
+            assert!(store.update_server(bad).is_err());
+            assert_eq!(store.server(), before, "a refused save changes nothing");
+        }
+        store
+            .update_server(ServerSettings {
+                display_name: "Home".into(),
+                timezone: "Etc/GMT+2".into(),
+            })
+            .unwrap();
+        assert_eq!(store.server().display_name, "Home");
+        assert_eq!(store.server().timezone, "Etc/GMT+2");
+        let export = serde_json::to_value(store.get().export()).unwrap();
+        assert_eq!(export["server"]["displayName"], "Home");
+        assert_eq!(export["server"]["timezone"], "Etc/GMT+2");
+        // An empty timezone is allowed (UTC default).
+        store
+            .update_server(ServerSettings {
+                display_name: String::new(),
+                timezone: String::new(),
+            })
+            .unwrap();
+        assert_eq!(store.server(), ServerSettings::default());
     }
 
     #[test]

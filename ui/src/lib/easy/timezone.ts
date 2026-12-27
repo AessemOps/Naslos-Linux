@@ -1,0 +1,162 @@
+// Node display-timezone helpers (FR-EASY-11).
+//
+// The node's server settings store a display name and an IANA timezone. Talos
+// and every schedule remain in UTC; this module only formats stored timestamps
+// for display and computes the UTC run-at time for a new schedule's local
+// default.
+
+const FALLBACK_TIMEZONE = 'UTC';
+
+function validTimezone(timezone: string): string {
+  const trimmed = (timezone ?? '').trim();
+  if (!trimmed) return FALLBACK_TIMEZONE;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).format(new Date());
+    return trimmed;
+  } catch {
+    return FALLBACK_TIMEZONE;
+  }
+}
+
+export function normalizeComparableTimezone(timezone: string): string {
+  return validTimezone(timezone);
+}
+
+/** Format an instant in the node's display timezone (falls back to UTC). */
+export function formatInTimezone(
+  value: string | number | Date,
+  timezone: string,
+  options: Intl.DateTimeFormatOptions = {
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  }
+): string {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      ...options,
+      timeZone: validTimezone(timezone)
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
+interface ZonedParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function zonedParts(date: Date, timezone: string): ZonedParts | null {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: validTimezone(timezone),
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+    const parts = formatter.formatToParts(date);
+    const get = (type: Intl.DateTimeFormatPartTypes) =>
+      Number(parts.find((part) => part.type === type)?.value ?? NaN);
+    const parsed = {
+      year: get('year'),
+      month: get('month'),
+      day: get('day'),
+      hour: get('hour'),
+      minute: get('minute'),
+      second: get('second')
+    };
+    return Object.values(parsed).some((n) => !Number.isFinite(n)) ? null : parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** Minutes the timezone is ahead of UTC at `date` (Europe/Berlin summer: 120). */
+export function timezoneOffsetMinutes(date: Date, timezone: string): number {
+  const parts = zonedParts(date, timezone);
+  if (!parts) return 0;
+  const asUtc = Date.UTC(
+    parts.year,
+    parts.month - 1,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second
+  );
+  return Math.round((asUtc - date.getTime()) / 60000);
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/**
+ * Convert a wall-clock `HH:MM` in the node timezone to the `HH:MM` UTC value a
+ * new schedule stores. Two passes settle daylight-saving boundaries for the
+ * common zones; an unparseable input defaults to `02:00`.
+ */
+export function zonedTimeToUtcRunAt(
+  localTime: string,
+  timezone: string,
+  reference: Date = new Date()
+): string {
+  const match = /^(\d{1,2}):(\d{2})$/.exec((localTime ?? '').trim());
+  if (!match) return '02:00';
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) return '02:00';
+  const baseUtc = Date.UTC(
+    reference.getUTCFullYear(),
+    reference.getUTCMonth(),
+    reference.getUTCDate(),
+    hour,
+    minute
+  );
+  const firstOffset = timezoneOffsetMinutes(reference, timezone);
+  let candidate = baseUtc - firstOffset * 60000;
+  const secondOffset = timezoneOffsetMinutes(new Date(candidate), timezone);
+  candidate = baseUtc - secondOffset * 60000;
+  const out = new Date(candidate);
+  return `${pad2(out.getUTCHours())}:${pad2(out.getUTCMinutes())}`;
+}
+
+/** The UTC `HH:MM` for a new schedule whose local default is `02:00`. */
+export function defaultNewScheduleRunAt(
+  timezone: string,
+  localTime = '02:00',
+  reference: Date = new Date()
+): string {
+  return zonedTimeToUtcRunAt(localTime, timezone, reference);
+}
+
+/** Show a stored UTC `HH:MM` in the node's timezone, e.g. "04:00". */
+export function formatUtcRunAtInTimezone(
+  utcTime: string,
+  timezone: string,
+  reference: Date = new Date()
+): string {
+  const match = /^(\d{1,2}):(\d{2})$/.exec((utcTime ?? '').trim());
+  if (!match) return utcTime;
+  const date = new Date(
+    Date.UTC(
+      reference.getUTCFullYear(),
+      reference.getUTCMonth(),
+      reference.getUTCDate(),
+      Number(match[1]),
+      Number(match[2])
+    )
+  );
+  const parts = zonedParts(date, timezone);
+  if (!parts) return utcTime;
+  return `${pad2(parts.hour)}:${pad2(parts.minute)}`;
+}

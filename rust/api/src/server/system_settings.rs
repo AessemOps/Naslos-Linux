@@ -31,6 +31,7 @@ fn settings_document(state: &AppState) -> serde_json::Value {
     let smart = state.node_settings.smart_selftests();
     let dr = state.node_settings.dr();
     let setup = state.node_settings.setup();
+    let server = state.node_settings.server();
     let escrow: Vec<serde_json::Value> = crate::dr::ESCROW_ITEMS
         .iter()
         .map(|(id, label)| {
@@ -80,6 +81,10 @@ fn settings_document(state: &AppState) -> serde_json::Value {
             "disks": disks,
         },
         "setup": setup,
+        "server": {
+            "displayName": server.display_name,
+            "timezone": server.timezone,
+        },
         "dr": {
             "enabled": dr.enabled,
             "cloudDestinations": dr.cloud_destinations,
@@ -124,6 +129,17 @@ struct UpdateRequest {
     smart_selftests: Option<SmartSelfTestUpdate>,
     #[serde(default)]
     dr: Option<DrUpdate>,
+    #[serde(default)]
+    server: Option<ServerUpdate>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ServerUpdate {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,12 +264,29 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
         && request.ups.is_none()
         && request.smart_selftests.is_none()
         && request.dr.is_none()
+        && request.server.is_none()
     {
         return json(
             StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": "expected a buddy, ups, smartSelfTests or dr section" }),
+            serde_json::json!({ "error": "expected a buddy, ups, smartSelfTests, dr or server section" }),
         );
     }
+    // Validate/normalize the server display name/timezone before any section
+    // is applied, so a bad value never lets a combined body change Buddy.
+    let prepared_server = match request.server {
+        Some(update) => {
+            let current = state.node_settings.server();
+            let candidate = crate::node_settings::ServerSettings {
+                display_name: update.display_name.unwrap_or(current.display_name),
+                timezone: update.timezone.unwrap_or(current.timezone),
+            };
+            match candidate.normalize() {
+                Ok(server) => Some(server),
+                Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+            }
+        }
+        None => None,
+    };
     // Validate the DR section before persisting any section, so a 400 (or a
     // 409 from a rejected target) changes nothing. The route never reads a
     // cloud Secret; `validate_settings` only checks the shape and target ids.
@@ -344,6 +377,14 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
     }
     if let Some(dr) = prepared_dr {
         if let Err(e) = state.node_settings.update_dr(dr) {
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            );
+        }
+    }
+    if let Some(server) = prepared_server {
+        if let Err(e) = state.node_settings.update_server(server) {
             return json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "error": e }),
