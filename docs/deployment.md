@@ -240,7 +240,7 @@ not installed (e.g. `smbclient`, `avahi-utils`, `nfs-common`, `procps`).
 ## Install flow
 
 ```bash
-# 1. Image Factory schematic (ZFS extension)
+# 1. Image Factory schematic (ZFS + NetBird extensions)
 make bootstrap
 
 # 2. (Local dev) spin a cluster
@@ -287,7 +287,7 @@ This writes:
 
 ### 2. Install Talos on the VM
 
-Boot the VM from the Talos ISO (the Naslos ZFS schematic), then run:
+Boot the VM from the Talos ISO (the Naslos ZFS + NetBird schematic), then run:
 
 ```bash
 # Apply the machine config to the still-insecure installer
@@ -489,7 +489,7 @@ REGISTRY=docker.io/myuser REGISTRY_HTTP_SECRET=mypassword IMAGE_TAG=latest \
 
 | Fix | Where | Why |
 | --- | --- | --- |
-| ZFS installer `factory.talos.dev/installer/4dd8e3a8…f63c:v1.14.7` in `machine.install` | `bootstrap/vm/naslos-vm.yaml` | This is the Image Factory image for `bootstrap/schematic/naslos.yaml` (the official `siderolabs/zfs` extension). Pinned to v1.14.7 (the current release target; the node is upgraded from the web UI in the same release). Storage for Kubernetes PVCs is local-path; ZFS pools are agent-managed. |
+| ZFS + NetBird installer `factory.talos.dev/installer/e9b08940…0c21:v1.14.8` in `machine.install` | `bootstrap/vm/naslos-vm.yaml` | This is the Image Factory image for `bootstrap/schematic/naslos.yaml` (the official `siderolabs/zfs` and `siderolabs/netbird` extensions; NetBird stays inert until configured). Pinned to v1.14.8 (the current release target; the node is upgraded from the web UI in the same release). Storage for Kubernetes PVCs is local-path; ZFS pools are agent-managed. |
 | `taints: $patch: delete` in `KubeNodeConfig` | `bootstrap/vm/naslos-vm.yaml` | Talos v1.14 default-applies `control-plane:NoSchedule` on a single-node cluster; with the taint, every workload without a toleration stays Pending. |
 | No VIP on `eth0` (plain DHCP + reservation) | `bootstrap/vm/naslos-vm.yaml` | VIP == DHCP address fights kubelet node-IP selection (`no suitable node IP found`). |
 | `UnattendedInstallConfig` strip after `gen config` | `Makefile` (`bootstrap-vm`) | v1.14 `gen config` emits a stock UIC doc that is mutually exclusive with `machine.install` — apply fails with "UnattendedInstallConfig config is incompatible with v1alpha1 config". |
@@ -786,7 +786,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 
 - **Helm**: `make install` re-runs `helm upgrade --install`, applying new chart
   values and templates.
-- **Talos**: `talosctl upgrade`; the ZFS extension comes from the schematic
+- **Talos**: `talosctl upgrade`; the ZFS and NetBird extensions come from the schematic
   (see [bootstrap.md](bootstrap.md#upgrades)).
 - **Images**: bump `*.image.tag` in `values.yaml` and re-run `make install`.
 

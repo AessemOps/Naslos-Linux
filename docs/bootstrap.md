@@ -1,7 +1,8 @@
 # Bootstrap & the Talos Image
 
 Naslos does **not** fork Talos. A single Image Factory schematic extends stock
-Talos with the official ZFS extension; everything else is Kubernetes.
+Talos with the official ZFS and NetBird extensions; everything else is
+Kubernetes.
 
 ## The schematic
 
@@ -12,6 +13,7 @@ customization:
   systemExtensions:
     officialExtensions:
       - siderolabs/zfs
+      - siderolabs/netbird
 ```
 
 The `siderolabs/zfs` extension provides:
@@ -19,6 +21,11 @@ The `siderolabs/zfs` extension provides:
 - a signed ZFS kernel module for the Talos kernel, and
 - the `zfs-service` systemd unit, which runs `zpool import -fal` at boot and
   `zfs unmount -au` + `zpool export -a` at shutdown.
+
+The `siderolabs/netbird` extension bundles the NetBird client and the
+`ext-netbird` service. It stays inert until configured with an
+`ExtensionServiceConfig` (`depends: configuration: true`); booting this
+schematic starts no NetBird process and creates no overlay interface.
 
 ## Building a Naslos image
 
@@ -41,22 +48,26 @@ make dev-cluster
 
 ### The pinned ISO (installer)
 
-The validated schematic is
-`4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c`, with
-`siderolabs/zfs` at Talos **v1.14.7** (amd64 only). The boot ISO the desktop
-installer points at is
+The pinned (factory-verified) schematic is
+`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`, with
+`siderolabs/zfs` and `siderolabs/netbird` at Talos **v1.14.8** (amd64 only).
+The boot ISO the desktop installer points at is
 
 ```
-https://factory.talos.dev/image/4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c/v1.14.7/metal-amd64.iso
+https://factory.talos.dev/image/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21/v1.14.8/metal-amd64.iso
 ```
 
 (likewise the installer image
-`factory.talos.dev/installer/<schematic>:v1.14.7`). Both are in the install
+`factory.talos.dev/installer/<schematic>:v1.14.8`). Both are in the install
 pack's `metadata.json`; see [installer-contract.md](installer-contract.md).
+The Talos patch bump (v1.14.7 → v1.14.8) is paired with the schematic change
+because the web upgrader only installs a new schematic when the target Talos
+version is newer ([netbird.md](netbird.md#3-web-upgrader-cannot-move-to-a-new-schematic-at-the-same-talos-version--refuted)).
 
 ## First boot sequence
 
-1. Stock Talos boots with the ZFS extension.
+1. Stock Talos boots with the ZFS and NetBird extensions (NetBird idle until
+   configured).
 2. `zfs-service` imports any pools found on disks (`zpool import -fal`).
 3. `naslos-agent` (DaemonSet) verifies ZFS availability and listens on `:9090`.
 4. `naslos-api` connects to Talos (machine API), Kubernetes, and LDAP.

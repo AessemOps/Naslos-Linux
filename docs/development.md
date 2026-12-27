@@ -11,7 +11,7 @@ Naslos-Linux/
 │   └── agent/           Rust privileged DaemonSet for ZFS (chroot /host)
 ├── ui/                  SvelteKit + Tailwind + @xterm
 ├── charts/naslos/        umbrella Helm chart (api, ui, agent, deps…)
-├── bootstrap/schematic/ Image Factory schematic (ZFS extension)
+├── bootstrap/schematic/ Image Factory schematic (ZFS + NetBird extensions)
 ├── bootstrap/cilium/    pinned Cilium manifest spliced into the machine config
 ├── openldap/            OpenLDAP image + manifests (StatefulSet, jobs)
 ├── samba/               Samba image + config

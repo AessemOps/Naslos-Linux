@@ -25,7 +25,7 @@ order for the full picture, or jump to the topic you need.
 | [spec.md](spec.md) | **Normative system specification**: requirements (FR/SEC/NFR IDs), API and data contracts, acceptance criteria, conformance | Authoritative |
 | [architecture.md](architecture.md) | Design principles, system-context / deployment / component diagrams, data flows, trust map | Rebuilt |
 | [api.md](api.md) | HTTP API surface of `naslos-api` and `naslos-agent`, env vars, error format | New |
-| [bootstrap.md](bootstrap.md) | Image Factory schematic, ZFS extension, boot-time pool import, upgrades | New |
+| [bootstrap.md](bootstrap.md) | Image Factory schematic, ZFS + NetBird extensions, boot-time pool import, upgrades | New |
 | [storage-zfs.md](storage-zfs.md) | ZFS pools, datasets, zvols, snapshots, topology advisor, Talos gotchas | New |
 | [dataset-encryption.md](dataset-encryption.md) | ZFS native encryption: Secret-backed raw-key custody, dataset create, keystatus, explicit unlock/lock, encrypted send, Buddy threat-model comparison, migration (FR-ENC) | Raw-key path implemented; passphrase/send/migration `[OPEN]` |
 | [iscsi.md](iscsi.md) | iSCSI target spike: Talos kernel constraint, userspace `tgt` vs a system extension, go/no-go gates, privilege and NetworkPolicy review | Spike (`[OPEN]`) |
@@ -46,7 +46,7 @@ order for the full picture, or jump to the topic you need.
 | [virtual-machines.md](virtual-machines.md) | QEMU/KVM supervisor: VM datasets, firmware, NAT port forwards, noVNC console, cloud-init, ISO library, snapshots | New |
 | [vm-lan-bridge.md](vm-lan-bridge.md) | VM LAN bridge design spike (`FR-VMT-04`): Talos `BridgeConfig`, tap attach, lockout-safe rollout, installer/UI surface, isolation | Spike (`[OPEN]`) |
 | [gpu.md](gpu.md) | GPU support spike: Talos extensions and the schematic id, device plugins vs `hostPath`, PSA, API/UI design, security, phased rollout, `[OPEN]` `FR-GPU` proposals | Spike (`[OPEN]`) |
-| [netbird.md](netbird.md) | NetBird remote access spike (N0, D6–D8): `siderolabs/netbird` Talos extension and schematic id, `ExtensionServiceConfig` restart/replacement semantics, hostPort/overlay CIDR analysis, N1–N5 implications, scratch-VM drill plan | Spike (`[OPEN]`) |
+| [netbird.md](netbird.md) | NetBird remote access spike (N0, D6–D8): `siderolabs/netbird` Talos extension and schematic id (N1 landed: v1.14.8 + new schematic), `ExtensionServiceConfig` restart/replacement semantics, hostPort/overlay CIDR analysis, N1–N5 implications, scratch-VM drill plan | Spike (`[OPEN]`) |
 | [dynamic-dns.md](dynamic-dns.md) | Dynamic DNS and declarative DNS providers: provider YAML, entries, credential Secrets, drivers, egress | New |
 | [mcp.md](mcp.md) | MCP server: Streamable HTTP endpoint, scoped tokens, destructive-tool guard, audit | New |
 | [monitoring.md](monitoring.md) | Live metrics API and dashboard; node/workload measurement without Prometheus | New |

@@ -20,7 +20,8 @@ Naslos turns one machine into a storage box you can run from a browser. The
 operating system is stock [Talos Linux](https://www.talos.dev/): immutable,
 API-managed, and still upgradable with `talosctl upgrade`. Everything Naslos
 adds (ZFS, sharing, identity, apps, backups, monitoring) is shipped as a Helm
-chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
+chart, a Kubernetes workload, or an Image Factory schematic (ZFS + NetBird
+extensions). Nothing is forked.
 
 ## Why Naslos
 
@@ -265,7 +266,7 @@ nfs/         NFS-Ganesha image + config
 terminal/    web-terminal image
 vmd/         naslos-vmd image (QEMU supervisor runtime)
 openldap/    OpenLDAP SSO image (identity store; the workloads live in charts/naslos)
-bootstrap/   schematic + ISO generator, Cilium manifest, VM + installer machine-config patches
+bootstrap/   schematic (ZFS + NetBird) + ISO generator, Cilium manifest, VM + installer machine-config patches
 scripts/     deploy-vm.sh, render-cilium.sh, build-install-pack.sh, audit.sh
 .github/     CI + release workflows (gate sweep, image push, digest-pinned pack)
 docs/        architecture, spec, API, storage, identity, catalog, installer contract, ops docs
@@ -329,7 +330,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [architecture](docs/architecture.md) | Design principles, system/deployment/component diagrams, data flows |
 | [spec](docs/spec.md) | Normative requirements (FR/SEC/NFR IDs) and contracts |
 | [api](docs/api.md) | HTTP API reference for `naslos-api` and `naslos-agent` |
-| [bootstrap](docs/bootstrap.md) | Image Factory schematic and the ZFS extension |
+| [bootstrap](docs/bootstrap.md) | Image Factory schematic and the ZFS + NetBird extensions |
 | [storage-zfs](docs/storage-zfs.md) | Pools, datasets, zvols, snapshots, storage classes |
 | [dataset-encryption](docs/dataset-encryption.md) | Key custody, boot unlock, encrypted send, migration (FR-ENC) |
 | [iscsi](docs/iscsi.md) / [nvmeof](docs/nvmeof.md) | iSCSI and NVMe-oF design spikes (go/no-go) |

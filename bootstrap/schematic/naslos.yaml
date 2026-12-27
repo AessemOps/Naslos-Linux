@@ -1,7 +1,11 @@
 # Naslos Image Factory Schematic
-# This schematic extends stock Talos Linux with the ZFS extension.
+# This schematic extends stock Talos Linux with the ZFS and NetBird extensions.
 # It is applied to any Talos version via the Image Factory to produce
 # a Naslos boot image. No base Talos modification is needed.
+#
+# The NetBird extension is inert until configured with an
+# ExtensionServiceConfig (its service declares depends: configuration: true);
+# it adds no running service by itself.
 #
 # Usage:
 #   talosctl image factory schematic render --schematic bootstrap/schematic/naslos.yaml
@@ -13,3 +17,6 @@ customization:
       # ZFS extension provides the signed kernel module + zfs-service
       # which auto-imports pools at boot via zpool import -fal
       - siderolabs/zfs
+      # NetBird extension bundles the NetBird client (WireGuard overlay) and
+      # the ext-netbird service; idle until an ExtensionServiceConfig exists
+      - siderolabs/netbird
