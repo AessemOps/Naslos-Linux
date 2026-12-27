@@ -437,6 +437,7 @@ interface WizardMockOptions {
   plans?: any[];
   applySequence?: Array<{ status: number; body: any }>;
   jobs?: any[];
+  jobGate?: { running: any; succeeded: any; promise: Promise<void> };
   catalog?: any[];
   installedApps?: any[];
   existingFolders?: Array<{ name: string }>;
@@ -464,6 +465,12 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
   let users = [...(options.users ?? [])];
   const pools = options.pools ?? ['tank'];
   const failOnce = new Set(options.failOnce ?? []);
+  let jobGateReleased = false;
+  if (options.jobGate) {
+    void options.jobGate.promise.then(() => {
+      jobGateReleased = true;
+    });
+  }
 
   const planCalls: any[] = [];
   const applyBodies: any[] = [];
@@ -574,6 +581,9 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
     if (path.startsWith('/api/setup/jobs/') && method === 'GET') {
       const id = decodeURIComponent(path.slice('/api/setup/jobs/'.length));
       jobReads.push(id);
+      if (options.jobGate) {
+        return json(jobGateReleased ? options.jobGate.succeeded : options.jobGate.running);
+      }
       const entry: any =
         jobs[Math.min(jobIndex++, jobs.length - 1)] ??
         jobFixture({ state: 'failed', error: 'no job fixture' });
@@ -633,6 +643,18 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
       const body = request.postDataJSON() as any;
       appInstalls.push(body);
       return json({ jobId: 'app-job-1' }, 202);
+    }
+    if (path.startsWith('/api/apps/jobs/') && method === 'GET') {
+      const id = decodeURIComponent(path.slice('/api/apps/jobs/'.length));
+      return json({
+        id,
+        kind: 'install',
+        app: 'jellyfin',
+        state: 'running',
+        stage: 'install',
+        message: 'Installing Jellyfin',
+        startedAt: new Date().toISOString()
+      });
     }
     if (path === '/api/apps/updates') return json({ count: 0, apps: [] });
     if (path === '/api/system/updates') {
@@ -953,9 +975,10 @@ test('storage consent names disks by model and serial, never sends unticked seri
     ],
     progress: { completed: 3, total: 3 }
   });
+  const gate = deferred();
   const mock = await mockWizard(page, {
     steps: { welcome: 'done', server: 'done' },
-    jobs: [running, running, succeeded, succeeded]
+    jobGate: { running, succeeded, promise: gate.promise }
   });
   await page.goto('/setup');
   await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
@@ -982,6 +1005,11 @@ test('storage consent names disks by model and serial, never sends unticked seri
 
   await expect(page.getByTestId('setup-storage-job')).toBeVisible();
   await expect(page.getByText('1 of 3 steps complete')).toBeVisible();
+  // The running fixture is held until the test explicitly releases it.
+  await page.waitForTimeout(500);
+  await expect(page.getByText('1 of 3 steps complete')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Storage is ready' })).toHaveCount(0);
+  gate.resolve(undefined);
   await expect(page.getByText('3 of 3 steps complete')).toBeVisible({ timeout: 10_000 });
   await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible();
   expect(mock.applyBodies).toEqual([
@@ -1098,7 +1126,7 @@ test('a 409 from apply re-plans with a clear message and clears the consent tick
     'A disk or pool changed since planning'
   );
   await expect(page.getByTestId('setup-storage-replan')).toContainText('eraseConsent');
-  expect(mock.planCalls).toHaveLength(2);
+  await expect.poll(() => mock.planCalls.length).toBe(2);
   expect(mock.applyBodies).toHaveLength(1);
   await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
   // The refreshed plan is back at the choice step, so nothing stale can apply.
@@ -1485,8 +1513,9 @@ test('starter packs only offer live catalog charts and install through the Easy 
     values: { timezone: 'UTC', puid: 1000, pgid: 1000 },
     baseDomain: 'home.test'
   });
-  await expect(page.getByText(/Installing Jellyfin/)).toBeVisible();
+  await expect(page.getByText(/Installing Jellyfin… It will appear in Apps/)).toBeVisible();
   await expect(page.getByText('Installed').first()).toBeVisible();
+  await expect(page.getByText(/Install of Jellyfin failed/)).toHaveCount(0);
 });
 
 test('apps keeps an installed-list failure visible and retryable before installing', async ({
