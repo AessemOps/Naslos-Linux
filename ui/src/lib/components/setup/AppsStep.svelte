@@ -12,34 +12,58 @@
 
   let loading = true;
   let error = '';
+  let installedError = '';
   let packs: StarterPackView[] = [];
   let installed = new Set<string>();
   let installApp = '';
   let notice = '';
 
+  function applyInstalled(installedList: unknown) {
+    installed = new Set(
+      (Array.isArray(installedList) ? installedList : [])
+        .map((entry) => entry?.name ?? '')
+        .filter(Boolean)
+    );
+  }
+
+  async function loadInstalled() {
+    installedError = '';
+    try {
+      const installedList = await api<Array<{ name?: string }>>('/api/apps');
+      applyInstalled(installedList);
+    } catch (e) {
+      installedError =
+        e instanceof ApiError && e.status === 403
+          ? 'Only an administrator can check installed apps.'
+          : 'Could not check which apps are already installed. Retry before installing.';
+    }
+  }
+
   async function load() {
     loading = true;
     error = '';
-    try {
-      const [catalog, installedList] = await Promise.all([
-        api<unknown>('/api/catalog'),
-        api<Array<{ name?: string }>>('/api/apps').catch(() => [])
-      ]);
-      packs = filterStarterPacks(catalog);
-      installed = new Set(
-        (Array.isArray(installedList) ? installedList : [])
-          .map((entry) => entry?.name ?? '')
-          .filter(Boolean)
-      );
-    } catch (e) {
+    installedError = '';
+    const [catalogResult, installedResult] = await Promise.allSettled([
+      api<unknown>('/api/catalog'),
+      api<Array<{ name?: string }>>('/api/apps')
+    ]);
+    if (catalogResult.status === 'fulfilled') {
+      packs = filterStarterPacks(catalogResult.value);
+    } else {
       packs = [];
+      const e = catalogResult.reason;
       error =
         e instanceof ApiError && e.status === 403
           ? 'Only an administrator can install apps.'
           : 'Could not load the app catalog. Try again.';
-    } finally {
-      loading = false;
     }
+    if (installedResult.status === 'fulfilled') {
+      applyInstalled(installedResult.value);
+    } else {
+      installed = new Set();
+      installedError = 'Could not check which apps are already installed. Retry before installing.';
+    }
+    loading = false;
   }
 
   function openInstall(name: string) {
@@ -68,6 +92,16 @@
 
   {#if notice}
     <p role="status" class="callout callout-info mb-4">{notice}</p>
+  {/if}
+  {#if installedError}
+    <div
+      role="alert"
+      class="callout callout-warn mb-4 flex flex-wrap items-center justify-between gap-2"
+      data-testid="setup-apps-installed-error"
+    >
+      <span>{installedError}</span>
+      <Button variant="secondary" size="sm" on:click={loadInstalled}>Retry installed apps</Button>
+    </div>
   {/if}
 
   <AsyncState
@@ -104,6 +138,7 @@
                   <Button
                     variant="secondary"
                     size="sm"
+                    disabled={Boolean(installedError)}
                     aria-label={`Install ${app.displayName}`}
                     on:click={() => openInstall(app.name)}>Install</Button
                   >

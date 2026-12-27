@@ -1442,6 +1442,34 @@ test('starter packs only offer live catalog charts and install through the Easy 
   await expect(page.getByText('Installed').first()).toBeVisible();
 });
 
+test('apps keeps an installed-list failure visible and retryable before installing', async ({
+  page
+}) => {
+  await mockWizard(page, {
+    steps: {
+      welcome: 'done',
+      server: 'done',
+      storage: 'done',
+      folders: 'done',
+      people: 'done',
+      alerts: 'done',
+      remote: 'skipped',
+      backup: 'skipped'
+    },
+    failOnce: ['/api/apps']
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Apps', exact: true })).toBeVisible();
+  await expect(page.getByTestId('setup-apps-installed-error')).toContainText(
+    'Could not check which apps are already installed'
+  );
+  await expect(page.getByRole('button', { name: 'Install Jellyfin' })).toBeDisabled();
+
+  await page.getByRole('button', { name: 'Retry installed apps' }).click();
+  await expect(page.getByTestId('setup-apps-installed-error')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Install Jellyfin' })).toBeEnabled();
+});
+
 test('finish shows progress, calls POST /api/setup/complete and returns to the dashboard', async ({
   page
 }) => {
