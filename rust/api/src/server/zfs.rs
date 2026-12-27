@@ -1101,10 +1101,10 @@ pub(crate) async fn create_pool_with_guards(
     )
     .await
     {
-        return Err((StatusCode::BAD_REQUEST, e));
+        return Err(e);
     }
     if !req.cache.is_empty() {
-        if let Err(e) = validate_add_disks(
+        if let Err((status, message)) = validate_add_disks(
             state,
             "single",
             std::slice::from_ref(&req.cache),
@@ -1112,7 +1112,7 @@ pub(crate) async fn create_pool_with_guards(
         )
         .await
         {
-            return Err((StatusCode::BAD_REQUEST, format!("cache device: {e}")));
+            return Err((status, format!("cache device: {message}")));
         }
         if req.disks.iter().any(|d| d.trim() == req.cache.trim()) {
             return Err((
@@ -1446,7 +1446,7 @@ pub async fn pool_devices_post(
     }
     if let Err(e) = validate_add_disks(&state, &req.topology, &req.disks, &req.wipe_confirmed).await
     {
-        return bad_request(&e);
+        return guard_error(e);
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -2168,7 +2168,7 @@ pub async fn pool_replace_post(
         )
         .await
         {
-            return bad_request(&e);
+            return guard_error(e);
         }
     }
     if let Err(resp) = ensure_no_expansion(&state, &pool).await {
@@ -2349,7 +2349,7 @@ pub async fn pool_attach_post(
     )
     .await
     {
-        return bad_request(&e);
+        return guard_error(e);
     }
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
         return resp;
@@ -2441,7 +2441,7 @@ pub(crate) async fn validate_add_disks(
     topology: &str,
     disks: &[String],
     wipe_confirmed: &[String],
-) -> Result<(), String> {
+) -> Result<(), (StatusCode, String)> {
     validate_add_disks_with_labels(state, topology, disks, wipe_confirmed, &[], &[]).await
 }
 
@@ -2452,31 +2452,31 @@ pub(crate) async fn validate_add_disks_with_labels(
     wipe_confirmed: &[String],
     allow_zfs_labels: &[String],
     expected_disks: &[crate::setup::ConsentDisk],
-) -> Result<(), String> {
+) -> Result<(), (StatusCode, String)> {
+    let bad = |message: String| (StatusCode::BAD_REQUEST, message);
     let norm = topology.trim().to_ascii_lowercase();
     let Some(minimum) = vdev_minimum_disks(&norm) else {
-        return Err(format!(
+        return Err(bad(format!(
             "unsupported topology {topology:?} (supported: single, mirror, raidz1, raidz2, raidz3)"
-        ));
+        )));
     };
     if disks.is_empty() {
-        return Err("select at least one disk".into());
+        return Err(bad("select at least one disk".into()));
     }
     if disks.len() < minimum {
-        return Err(format!(
+        return Err(bad(format!(
             "topology {norm:?} needs at least {minimum} disks, got {}",
             disks.len()
-        ));
+        )));
     }
 
-    let talos = state
-        .talos
-        .clone()
-        .ok_or_else(|| "cannot list the node's disks: Talos client not configured".to_string())?;
+    let talos = state.talos.clone().ok_or_else(|| {
+        bad("cannot list the node's disks: Talos client not configured".to_string())
+    })?;
     let discovered = talos
         .get_discovered_volumes()
         .await
-        .map_err(|e| format!("cannot list the node's disks: {e}"))?;
+        .map_err(|e| bad(format!("cannot list the node's disks: {e}")))?;
     let usable: std::collections::HashSet<String> = discovered
         .iter()
         .filter(|d| !d.system_disk)
@@ -2488,15 +2488,24 @@ pub(crate) async fn validate_add_disks_with_labels(
     let signatures = talos
         .get_discovered_signatures()
         .await
-        .map_err(|e| format!("cannot verify disk contents: {e}"))?;
+        .map_err(|e| bad(format!("cannot verify disk contents: {e}")))?;
 
     let mut in_pool = HashMap::new();
     if let Some(client) = state.agent.clone() {
-        let pools = client
-            .list_pools_strict()
-            .await
-            .map_err(|e| format!("cannot verify disk ownership: {e}"))?;
+        let pools = client.list_pools_strict().await.map_err(|e| {
+            let (status, message) = agent_failure(&e);
+            (status, format!("cannot verify disk ownership: {message}"))
+        })?;
         for p in pools {
+            if p.disks.is_empty() {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "cannot verify disk ownership: existing pool {:?} has no readable member disks",
+                        p.name
+                    ),
+                ));
+            }
             for d in p.disks {
                 if let Some(whole) = whole_disk_path(&d) {
                     in_pool.entry(whole).or_insert_with(|| p.name.clone());
@@ -2513,7 +2522,8 @@ pub(crate) async fn validate_add_disks_with_labels(
         &signatures,
         wipe_confirmed,
         allow_zfs_labels,
-    )?;
+    )
+    .map_err(bad)?;
     // Revalidate the guided-setup consent binding against this same fresh
     // discovery, right before the agent create call.
     for expected in expected_disks {
@@ -2522,28 +2532,28 @@ pub(crate) async fn validate_add_disks_with_labels(
             d.device_name == expected.device
                 || super::setup::canonical_disk_key(&d.device_name) == key
         }) else {
-            return Err(format!(
+            return Err(bad(format!(
                 "disk {} is no longer present; re-run POST /api/setup/plan",
                 expected.device
-            ));
+            )));
         };
         if found.system_disk || found.cdrom {
-            return Err(format!(
+            return Err(bad(format!(
                 "disk {} is no longer available for a pool; re-run POST /api/setup/plan",
                 expected.device
-            ));
+            )));
         }
         if found.serial != expected.serial {
-            return Err(format!(
+            return Err(bad(format!(
                 "disk {} serial changed since planning (planned {:?}, found {:?}); re-run POST /api/setup/plan",
                 expected.device, expected.serial, found.serial
-            ));
+            )));
         }
         if found.size != expected.size {
-            return Err(format!(
+            return Err(bad(format!(
                 "disk {} size changed since planning (planned {} bytes, found {} bytes); re-run POST /api/setup/plan",
                 expected.device, expected.size, found.size
-            ));
+            )));
         }
     }
     Ok(())
@@ -4636,6 +4646,13 @@ pub async fn zvols_delete(
 
 fn bad_request(msg: &str) -> Response {
     json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": msg }))
+}
+
+/// Render a guarded disk-check failure, preserving the agent-derived status
+/// (for example 503 degraded or 502 transport) instead of flattening to 400.
+#[allow(clippy::result_large_err)]
+fn guard_error((status, message): (StatusCode, String)) -> Response {
+    json(status, serde_json::json!({ "error": message }))
 }
 
 #[cfg(test)]
