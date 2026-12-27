@@ -1370,43 +1370,43 @@ fn is_synthetic_vdev_label(name: &str) -> bool {
 ///
 /// The rules are deliberately one ordered algorithm:
 ///
-/// 1. Numeric GUID rows (missing devices) and zvol/dataset-relative rows are
-///    not disks and return `Ok(None)`.
-/// 2. Every other name is probed first. An absolute `/dev/...` name is
-///    canonicalised directly; every non-absolute name — **including
-///    kernel-shaped names like `sda`, `nvme0n1` or `nvme-eui.x`** — is probed
-///    against every one-level `/dev/disk/<scheme>/<name>` under host_root,
-///    `/dev/mapper/<name>` and `/dev/<name>`. Each candidate goes through
+/// 1. Probe first. An absolute `/dev/...` name is canonicalised directly.
+///    Every other non-empty slash-free name — **including all-digit names,
+///    `zd0`-shaped names, kernel-shaped names like `sda` or `nvme-eui.x`, and
+///    vdev-group/synthetic-looking names** — is probed against every
+///    one-level `/dev/disk/<scheme>/<name>` under host_root,
+///    `/dev/mapper/<name>` and `/dev/<name>`. Names containing `/` or `..`
+///    are never joined onto scheme directories. Each candidate goes through
 ///    `canonical_dev` (it must stay under host `/dev`) and is kept only when
 ///    it lands on a strict kernel device node (`is_kernel_device_node`).
-/// 3. All distinct canonical devices are compared literally: exactly one is
-///    returned; more than one fails closed with `ambiguous pool member alias`.
-///    A partition alias and a whole-disk alias for the same disk are therefore
-///    deliberately ambiguous (safe, never a silent pick).
-/// 4. If nothing resolved, a strict-grammar kernel name (or `/dev/<kernel>`)
-///    falls back to `/dev/<kernel>` so hermetic hosts without a `/dev` tree
-///    still work. Only after resolution fails, unresolved vdev-group names
-///    (`logs`/`cache`/`spares`/`spare`/`special`/`dedup`) and synthetic labels
-///    return `Ok(None)`, because those rows are normally non-leaf groups.
-///    Anything else fails closed with `cannot resolve pool member`.
+/// 2. All distinct canonical devices are compared literally: more than one
+///    fails closed with `ambiguous pool member alias`. A partition alias and
+///    a whole-disk alias for the same disk are therefore deliberately
+///    ambiguous (safe, never a silent pick).
+/// 3. Exactly one distinct device is returned.
+/// 4. If nothing resolved, a slash-free strict-grammar kernel name (or
+///    `/dev/<kernel>`) falls back to `/dev/<kernel>` so hermetic hosts
+///    without a `/dev` tree still work.
+/// 5. Only after all of the above, an unresolved leaf returns `Ok(None)` when
+///    it is a numeric GUID, a zvol (`zdN`, `/dev/zdN`, `/dev/zvol/...`), a
+///    relative dataset row (contains `/`, does not start with `/`, has no
+///    `..` component), a vdev-group name (`logs`/`cache`/`spares`/`spare`/
+///    `special`/`dedup`) or a synthetic vdev label (dRAID distributed spare
+///    `draid<P>-<V>-<S>` and `indirect-`/`removing-`/`replacing-`/`spare-N`).
+/// 6. Everything else — including empty names, `..` traversal names and
+///    absolute non-`/dev` paths such as `/etc/passwd` — fails closed with
+///    `cannot resolve pool member`.
 fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String>> {
     let name = raw.trim();
-    if name.is_empty() || name.chars().all(|c| c.is_ascii_digit()) {
-        return Ok(None);
-    }
-    let bare_input = name.strip_prefix("/dev/").unwrap_or(name);
-    if is_zvol_device(bare_input) || name.starts_with("/dev/zvol/") {
-        return Ok(None);
-    }
-    if name.contains('/') && !name.starts_with("/dev/") {
-        // A relative dataset path (`zvol/helper/cache`), not a /dev node.
-        return Ok(None);
-    }
-
-    let candidates: Vec<String> = if name.starts_with("/dev/") {
-        vec![name.to_string()]
-    } else {
-        let mut candidates = Vec::new();
+    let mut candidates: Vec<String> = Vec::new();
+    if name.starts_with("/dev/") {
+        candidates.push(name.to_string());
+    } else if !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains('/')
+        && !name.contains("..")
+        && name != "."
+    {
         if let Ok(entries) = std::fs::read_dir(host_root.join("dev/disk")) {
             let mut schemes: Vec<String> = entries
                 .flatten()
@@ -1420,8 +1420,7 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
         }
         candidates.push(format!("/dev/mapper/{name}"));
         candidates.push(format!("/dev/{name}"));
-        candidates
-    };
+    }
     let mut resolved: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for candidate in &candidates {
         if let Ok(canonical) = canonical_dev(host_root, candidate) {
@@ -1445,6 +1444,18 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
     let bare_name = name.strip_prefix("/dev/").unwrap_or(name);
     if !bare_name.contains('/') && is_kernel_device_node(bare_name) {
         return Ok(Some(format!("/dev/{bare_name}")));
+    }
+    if !bare_name.is_empty() && bare_name.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(None);
+    }
+    if is_zvol_device(bare_name) || name.starts_with("/dev/zvol/") {
+        return Ok(None);
+    }
+    let is_relative_dataset_row = name.contains('/')
+        && !name.starts_with('/')
+        && !name.split('/').any(|component| component == "..");
+    if is_relative_dataset_row {
+        return Ok(None);
     }
     if is_vdev_group(name) || is_synthetic_vdev_label(name) {
         return Ok(None);
@@ -1739,121 +1750,250 @@ mod tests {
 
     #[test]
     fn resolver_obeys_the_documented_rules_table() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for scheme in ["by-id", "by-label", "by-partlabel", "by-vdev"] {
+        #[derive(Clone, Copy)]
+        enum Root {
+            Main,
+            SchemeOnly,
+            Empty,
+        }
+        enum Expected {
+            Device(&'static str),
+            Fallback,
+            Skip,
+            Ambiguous,
+            FailClosed,
+        }
+
+        let main = tempfile::tempdir().unwrap();
+        let root = main.path();
+        for scheme in ["by-id", "by-label", "by-partlabel", "by-vdev", "by-path"] {
             std::fs::create_dir_all(root.join("dev/disk").join(scheme)).unwrap();
         }
         std::fs::create_dir_all(root.join("dev/mapper")).unwrap();
-        for name in ["sda", "sda1", "sdb", "sdc", "nvme0n1"] {
+        for name in [
+            "sda",
+            "sda1",
+            "sdb",
+            "sdc",
+            "nvme0n1",
+            "hda",
+            "hda1",
+            "mmcblk0",
+            "mmcblk0p1",
+            "xvda",
+            "xvda1",
+            "dm-0",
+            "null",
+            "zd0",
+            "file",
+        ] {
             std::fs::write(root.join("dev").join(name), b"").unwrap();
         }
+        std::fs::write(root.join("outside"), b"").unwrap();
+        let link = |path: &str, target: &str| {
+            std::os::unix::fs::symlink(target, root.join(path)).unwrap();
+        };
+        link("dev/disk/by-id/nvme-eui.0025388b2190b0c8", "../../nvme0n1");
+        link("dev/disk/by-partlabel/sda", "../../sdc");
+        link("dev/disk/by-partlabel/logs", "../../sda");
+        link("dev/disk/by-label/1234", "../../sda");
+        link("dev/disk/by-partlabel/zd0", "../../sda");
+        link("dev/disk/by-vdev/5678", "../../sdb");
+        link("dev/disk/by-vdev/zd1", "../../sdb");
+        link("dev/mapper/cache", "../sdb");
+        link("dev/mapper/dm-alias", "../dm-0");
+        link("dev/disk/by-label/x", "../../sda1");
+        link("dev/disk/by-id/x", "../../sda");
+        link("dev/disk/by-id/x-part1", "../../sda1");
+        link("dev/disk/by-id/y", "../../sda");
+        link("dev/disk/by-id/y-part1", "../../sda1");
+        link("dev/disk/by-label/partonly", "../../sda1");
+        link("dev/disk/by-vdev/draid1-0-0", "../../sdb");
+        link("dev/disk/by-vdev/spare-1", "../../sdb");
+        link("dev/disk/by-label/Ω", "../../sda");
+        link("dev/disk/by-label/fxowned", "../../sda");
+        link("dev/disk/by-vdev/draid3-0-0", "../../null");
+        link("dev/disk/by-id/null-link", "../../null");
+        link("dev/disk/by-id/zvol-link", "../../zd0");
+        link("dev/disk/by-id/file-link", "../../file");
+        link("dev/disk/by-id/dangling", "../../does-not-exist");
+        link("dev/disk/by-id/loop", "loop");
+        link("dev/disk/by-id/outside-link", "../../../outside");
+
+        let scheme_only = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(scheme_only.path().join("dev/disk/by-partlabel")).unwrap();
+        std::fs::write(scheme_only.path().join("dev/sdc"), b"").unwrap();
         std::os::unix::fs::symlink(
-            "../../nvme0n1",
-            root.join("dev/disk/by-id/nvme-eui.0025388b2190b0c8"),
+            "../../sdc",
+            scheme_only.path().join("dev/disk/by-partlabel/sda"),
         )
         .unwrap();
-        std::os::unix::fs::symlink("../../sdc", root.join("dev/disk/by-partlabel/sda")).unwrap();
-        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-partlabel/logs")).unwrap();
-        std::os::unix::fs::symlink("../sdb", root.join("dev/mapper/cache")).unwrap();
-        std::os::unix::fs::symlink("../../sda1", root.join("dev/disk/by-label/x")).unwrap();
-        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-id/x")).unwrap();
-        std::os::unix::fs::symlink("../../sdb", root.join("dev/disk/by-vdev/draid1-0-0")).unwrap();
 
-        // Kernel-looking alias resolves through its scheme symlink.
-        assert_eq!(
-            resolve_member_device(root, "nvme-eui.0025388b2190b0c8")
-                .unwrap()
-                .as_deref(),
-            Some("/dev/nvme0n1")
-        );
-        // A scheme alias colliding with an existing kernel node is ambiguous.
-        let err = resolve_member_device(root, "sda").unwrap_err();
-        assert!(
-            err.to_string().contains("ambiguous pool member alias")
-                && err.to_string().contains("/dev/sda")
-                && err.to_string().contains("/dev/sdc"),
-            "{err}"
-        );
-        // Group-named real aliases resolve instead of being skipped.
-        assert_eq!(
-            resolve_member_device(root, "logs").unwrap().as_deref(),
-            Some("/dev/sda")
-        );
-        assert_eq!(
-            resolve_member_device(root, "cache").unwrap().as_deref(),
-            Some("/dev/sdb")
-        );
-        // A partition alias and whole-disk alias for the same disk are
-        // deliberately compared literally and fail closed as ambiguous.
-        let err = resolve_member_device(root, "x").unwrap_err();
-        assert!(
-            err.to_string().contains("ambiguous pool member alias")
-                && err.to_string().contains("/dev/sda")
-                && err.to_string().contains("/dev/sda1"),
-            "{err}"
-        );
-        // A real alias matching the dRAID spare shape still resolves.
-        assert_eq!(
-            resolve_member_device(root, "draid1-0-0")
-                .unwrap()
-                .as_deref(),
-            Some("/dev/sdb")
-        );
-        // Unresolved device-looking alias fails closed.
-        let err = resolve_member_device(root, "wwn-0xdead").unwrap_err();
-        assert!(
-            err.to_string().contains("cannot resolve pool member"),
-            "{err}"
-        );
-        // Numeric GUID, zvol and dataset-relative rows are skipped.
-        assert_eq!(
-            resolve_member_device(root, "12345678901234567890").unwrap(),
-            None
-        );
-        assert_eq!(resolve_member_device(root, "zd0").unwrap(), None);
-        assert_eq!(resolve_member_device(root, "/dev/zd0").unwrap(), None);
-        assert_eq!(
-            resolve_member_device(root, "zvol/helper/data").unwrap(),
-            None
-        );
-        // Malformed kernel-like names fail the grammar and fail closed.
-        let err = resolve_member_device(root, "nvmeXpY").unwrap_err();
-        assert!(
-            err.to_string().contains("cannot resolve pool member"),
-            "{err}"
-        );
-
-        // Synthetic dRAID spare with no symlink is skipped.
         let empty = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(empty.path().join("dev")).unwrap();
-        assert_eq!(
-            resolve_member_device(empty.path(), "draid1-0-0").unwrap(),
-            None
-        );
-        // Strict kernel name with no /dev tree uses the naming fallback.
-        assert_eq!(
-            resolve_member_device(empty.path(), "sda")
-                .unwrap()
-                .as_deref(),
-            Some("/dev/sda")
-        );
-        assert_eq!(
-            resolve_member_device(empty.path(), "/dev/nvme0n1")
-                .unwrap()
-                .as_deref(),
-            Some("/dev/nvme0n1")
-        );
+        let long_kernel = format!("sd{}", "a".repeat(300));
 
-        // Group-named aliases are collected as whole disks.
-        let config = vec![test_dev(
-            "tank",
-            Some(vec![test_dev("logs", None), test_dev("cache", None)]),
-        )];
-        let mut disks = Vec::new();
-        collect_pool_member_disks(root, &config, "tank", &mut disks).expect("collect aliases");
-        disks.sort();
-        assert_eq!(disks, vec!["/dev/sda", "/dev/sdb"]);
+        let table: Vec<(Root, &str, Expected)> = vec![
+            (
+                Root::Main,
+                "nvme-eui.0025388b2190b0c8",
+                Expected::Device("/dev/nvme0n1"),
+            ),
+            (
+                Root::Main,
+                "/dev/disk/by-id/nvme-eui.0025388b2190b0c8",
+                Expected::Device("/dev/nvme0n1"),
+            ),
+            (Root::Main, "sda", Expected::Ambiguous),
+            (Root::Main, "x", Expected::Ambiguous),
+            (Root::Main, "logs", Expected::Device("/dev/sda")),
+            (Root::Main, "cache", Expected::Device("/dev/sdb")),
+            (Root::Main, "partonly", Expected::Device("/dev/sda1")),
+            (Root::Main, "y", Expected::Device("/dev/sda")),
+            (Root::Main, "y-part1", Expected::Device("/dev/sda1")),
+            (Root::Main, "x-part1", Expected::Device("/dev/sda1")),
+            (Root::Main, "1234", Expected::Device("/dev/sda")),
+            (Root::Main, "zd0", Expected::Device("/dev/sda")),
+            (Root::Main, "5678", Expected::Device("/dev/sdb")),
+            (Root::Main, "zd1", Expected::Device("/dev/sdb")),
+            (Root::Main, "draid1-0-0", Expected::Device("/dev/sdb")),
+            (Root::Main, "spare-1", Expected::Device("/dev/sdb")),
+            (Root::Main, "Ω", Expected::Device("/dev/sda")),
+            (Root::Main, "fxowned", Expected::Device("/dev/sda")),
+            (Root::Main, "dm-0", Expected::Device("/dev/dm-0")),
+            (Root::Main, "dm-alias", Expected::Device("/dev/dm-0")),
+            (Root::Main, "xvda1", Expected::Device("/dev/xvda1")),
+            (Root::Main, "mmcblk0p1", Expected::Device("/dev/mmcblk0p1")),
+            (Root::Main, "hda1", Expected::Device("/dev/hda1")),
+            (Root::Main, "xvda", Expected::Device("/dev/xvda")),
+            (Root::Main, "mmcblk0", Expected::Device("/dev/mmcblk0")),
+            (Root::Main, "hda", Expected::Device("/dev/hda")),
+            (Root::Main, "/dev/zd0", Expected::Skip),
+            (Root::Main, "/dev/zvol/tank/vol", Expected::Skip),
+            (Root::Main, "zd9", Expected::Skip),
+            (Root::Main, "99999999999999999999", Expected::Skip),
+            (Root::Main, "zvol/helper/data", Expected::Skip),
+            (Root::Main, "./foo", Expected::Skip),
+            (Root::Main, "spares", Expected::Skip),
+            (Root::Main, "special", Expected::Skip),
+            (Root::Main, "dedup", Expected::Skip),
+            (Root::Main, "draid2-0-0", Expected::Skip),
+            (Root::Main, "draid3-0-0", Expected::Skip),
+            (Root::Main, "indirect-9", Expected::Skip),
+            (Root::Main, "removing-2", Expected::Skip),
+            (Root::Main, "spare-9", Expected::Skip),
+            (Root::Main, "wwn-0xdead", Expected::FailClosed),
+            (Root::Main, "null-link", Expected::FailClosed),
+            (Root::Main, "zvol-link", Expected::FailClosed),
+            (Root::Main, "file-link", Expected::FailClosed),
+            (Root::Main, "dangling", Expected::FailClosed),
+            (Root::Main, "loop", Expected::FailClosed),
+            (Root::Main, "outside-link", Expected::FailClosed),
+            (Root::Main, "nvmeXpY", Expected::FailClosed),
+            (Root::Main, "../sda", Expected::FailClosed),
+            (Root::Main, "../../sda", Expected::FailClosed),
+            (Root::Main, "a..b", Expected::FailClosed),
+            (Root::Main, "/etc/passwd", Expected::FailClosed),
+            (Root::Main, "//sda", Expected::FailClosed),
+            (Root::Main, "/", Expected::FailClosed),
+            (Root::Main, "/var/lib/disk", Expected::FailClosed),
+            (Root::Main, "", Expected::FailClosed),
+            (Root::Main, "   ", Expected::FailClosed),
+            (Root::Main, ".", Expected::FailClosed),
+            (Root::Main, "..", Expected::FailClosed),
+            (Root::Main, "/dev/../etc/passwd", Expected::FailClosed),
+            (Root::Main, "SDA", Expected::FailClosed),
+            (Root::Main, "Logs", Expected::FailClosed),
+            (Root::Main, "DRAID1-0-0", Expected::FailClosed),
+            (Root::Main, "ZD0", Expected::FailClosed),
+            (Root::Main, "Ω2", Expected::FailClosed),
+            (Root::Main, "sda ONLINE 0 0 0", Expected::FailClosed),
+            (Root::Main, "logs ONLINE", Expected::FailClosed),
+            (Root::Main, " logs ", Expected::Device("/dev/sda")),
+            (Root::Main, " sda ", Expected::Ambiguous),
+            (Root::SchemeOnly, "sda", Expected::Device("/dev/sdc")),
+            (Root::Empty, "sda", Expected::Fallback),
+            (Root::Empty, "hda1", Expected::Fallback),
+            (Root::Empty, "/dev/nvme0n1", Expected::Fallback),
+            (Root::Empty, long_kernel.as_str(), Expected::Fallback),
+            (Root::Empty, "draid1-0-0", Expected::Skip),
+            (Root::Empty, "wwn-0xdead", Expected::FailClosed),
+            (Root::Empty, "nvmeXpY", Expected::FailClosed),
+        ];
+
+        for (case_root, input, expected) in table {
+            let host = match case_root {
+                Root::Main => root,
+                Root::SchemeOnly => scheme_only.path(),
+                Root::Empty => empty.path(),
+            };
+            match expected {
+                Expected::Device(want) => {
+                    assert_eq!(
+                        resolve_member_device(host, input).unwrap().as_deref(),
+                        Some(want),
+                        "input {input:?}"
+                    );
+                }
+                Expected::Fallback => {
+                    let bare = input.trim().strip_prefix("/dev/").unwrap_or(input.trim());
+                    assert_eq!(
+                        resolve_member_device(host, input).unwrap(),
+                        Some(format!("/dev/{bare}")),
+                        "input {input:?}"
+                    );
+                }
+                Expected::Skip => {
+                    assert_eq!(
+                        resolve_member_device(host, input).unwrap(),
+                        None,
+                        "input {input:?}"
+                    );
+                }
+                Expected::Ambiguous => {
+                    let err = resolve_member_device(host, input).unwrap_err();
+                    assert!(
+                        err.to_string().contains("ambiguous pool member alias"),
+                        "input {input:?}: {err}"
+                    );
+                }
+                Expected::FailClosed => {
+                    let err = resolve_member_device(host, input).unwrap_err();
+                    assert!(
+                        err.to_string().contains("cannot resolve pool member"),
+                        "input {input:?}: {err}"
+                    );
+                }
+            }
+        }
+
+        // Group-named and numeric/zvol-named aliases are collected as whole
+        // disks; a non-root leaf named like the pool is resolved; partition
+        // aliases stay literal.
+        let collect = |pool: &str, leaves: &[&str]| {
+            let config = vec![test_dev(
+                pool,
+                Some(leaves.iter().map(|name| test_dev(name, None)).collect()),
+            )];
+            let mut disks = Vec::new();
+            collect_pool_member_disks(root, &config, pool, &mut disks).expect("collect aliases");
+            disks.sort();
+            disks
+        };
+        assert_eq!(
+            collect("tank", &["logs", "cache"]),
+            vec!["/dev/sda", "/dev/sdb"]
+        );
+        assert_eq!(
+            collect("tank", &["1234", "cache"]),
+            vec!["/dev/sda", "/dev/sdb"]
+        );
+        assert_eq!(collect("tank", &["zd0", "logs"]), vec!["/dev/sda"]);
+        assert_eq!(collect("fxowned", &["fxowned"]), vec!["/dev/sda"]);
+        assert_eq!(
+            collect("tank", &["y", "y-part1"]),
+            vec!["/dev/sda", "/dev/sda1"]
+        );
     }
 
     #[test]
