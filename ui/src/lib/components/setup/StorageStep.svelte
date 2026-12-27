@@ -56,7 +56,7 @@
   let mode: Mode = 'decide';
   let selectedPlanId: SetupPlanId = 'balanced';
   let selectedImports: string[] = [];
-  let eraseChecked: Record<string, boolean> = {};
+  let eraseChecked = new Set<string>();
   let keepExistingPools = false;
   let confirmText = '';
   let checkDrives = false;
@@ -155,7 +155,10 @@
   }
 
   function toggleErase(serial: string) {
-    eraseChecked = { ...eraseChecked, [serial]: !eraseChecked[serial] };
+    const next = new Set(eraseChecked);
+    if (next.has(serial)) next.delete(serial);
+    else next.add(serial);
+    eraseChecked = next;
   }
 
   function openReview() {
@@ -174,7 +177,7 @@
 
   async function beginStartFresh() {
     replanNotice = '';
-    eraseChecked = {};
+    eraseChecked = new Set();
     keepExistingPools = false;
     confirmText = '';
     selectedImports = [];
@@ -227,7 +230,7 @@
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         const message = e.message;
-        eraseChecked = {};
+        eraseChecked = new Set();
         keepExistingPools = false;
         confirmText = '';
         replanNotice = `A disk or pool changed since planning. Naslos refreshed the plan — please review and confirm again. (${message})`;
@@ -489,7 +492,7 @@
                       type="checkbox"
                       class="mt-1 h-4 w-4 rounded"
                       disabled={!disk.serial?.trim()}
-                      checked={Boolean(disk.serial && eraseChecked[disk.serial])}
+                      checked={Boolean(disk.serial && eraseChecked.has(disk.serial))}
                       on:change={() => disk.serial && toggleErase(disk.serial)}
                       data-testid={`setup-erase-${index}`}
                     />

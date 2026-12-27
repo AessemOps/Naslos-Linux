@@ -153,6 +153,47 @@ function planFixture(overrides: Record<string, any> = {}) {
   };
 }
 
+function prototypeSerialPlan() {
+  const diskList = [
+    diskView({
+      device: '/dev/sdb',
+      serial: 'constructor',
+      model: 'Prototype One',
+      signatures: ['ext4'],
+      hasData: true
+    }),
+    diskView({
+      device: '/dev/sdc',
+      serial: '__proto__',
+      model: 'Prototype Two',
+      signatures: ['zfs_member'],
+      hasData: true
+    })
+  ];
+  const pool = planPool({
+    disks: [
+      { device: '/dev/sdb', serial: 'constructor', size: 4 * GB },
+      { device: '/dev/sdc', serial: '__proto__', size: 4 * GB }
+    ]
+  });
+  const plan = (id: string, token: string) => ({
+    id,
+    description: 'Prototype-safe plan.',
+    pools: [pool],
+    usableBytes: 4 * GB,
+    warnings: [],
+    consentToken: token
+  });
+  return planFixture({
+    disks: diskList,
+    plans: {
+      'most-space': plan('most-space', 'tok-proto-space'),
+      balanced: plan('balanced', 'tok-proto'),
+      'most-protection': plan('most-protection', 'tok-proto-protection')
+    }
+  });
+}
+
 function noDataPlan() {
   const diskList = [
     diskView({
@@ -853,6 +894,41 @@ test('storage consent names disks by model and serial, never sends unticked seri
 
   await page.getByRole('button', { name: 'Continue' }).click();
   await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
+});
+
+test('prototype-named disk serials are never pre-ticked or consented silently', async ({ page }) => {
+  const succeeded = jobFixture({ state: 'succeeded', progress: { completed: 3, total: 3 } });
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [prototypeSerialPlan()],
+    jobs: [succeeded]
+  });
+  await page.goto('/setup');
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await expect(page.getByRole('heading', { name: 'Almost done' })).toBeVisible();
+
+  const constructorBox = page.getByRole('checkbox', { name: /Prototype One.*serial constructor/ });
+  const protoBox = page.getByRole('checkbox', { name: /Prototype Two.*serial __proto__/ });
+  await expect(constructorBox).not.toBeChecked();
+  await expect(protoBox).not.toBeChecked();
+  await expect(page.getByRole('button', { name: 'Apply storage plan' })).toBeDisabled();
+
+  await constructorBox.check();
+  await expect(page.getByRole('button', { name: 'Apply storage plan' })).toBeDisabled();
+  await protoBox.check();
+  await page.getByRole('button', { name: 'Apply storage plan' }).click();
+  await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible();
+  expect(mock.applyBodies).toEqual([
+    {
+      action: 'create',
+      plan: 'balanced',
+      poolName: 'tank',
+      consentToken: 'tok-proto',
+      startFresh: false,
+      checkDrives: false,
+      eraseConsent: ['constructor', '__proto__']
+    }
+  ]);
 });
 
 test('a plan with no data disks sends no eraseConsent at all', async ({ page }) => {

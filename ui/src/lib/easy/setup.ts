@@ -205,12 +205,9 @@ export function buildCreateApplyRequest(input: {
   confirm: string;
   checkDrives: boolean;
   dataDisks: SetupDiskView[];
-  checkedSerials: Record<string, boolean> | Set<string>;
+  checkedSerials: ReadonlySet<string>;
 }): SetupApplyRequest {
-  const isChecked = (serial: string) =>
-    input.checkedSerials instanceof Set
-      ? input.checkedSerials.has(serial)
-      : Boolean(input.checkedSerials[serial]);
+  const isChecked = (serial: string) => input.checkedSerials.has(serial);
   const eraseConsent = input.dataDisks
     .map((disk) => (disk.serial ?? '').trim())
     .filter((serial) => serial !== '' && isChecked(serial));
@@ -234,7 +231,7 @@ export function createApplyBlockedReason(input: {
   startFresh: boolean;
   confirm: string;
   dataDisks: SetupDiskView[];
-  checkedSerials: Record<string, boolean> | Set<string>;
+  checkedSerials: ReadonlySet<string>;
   existingPoolsPresent: boolean;
   keepExistingPools: boolean;
 }): string {
@@ -247,9 +244,7 @@ export function createApplyBlockedReason(input: {
     if (!serial) {
       return `Disk ${disk.device} contains data but has no serial, so it cannot be erased with explicit consent.`;
     }
-    const checked = input.checkedSerials instanceof Set
-      ? input.checkedSerials.has(serial)
-      : Boolean(input.checkedSerials[serial]);
+    const checked = input.checkedSerials.has(serial);
     if (!checked) return 'Tick every disk you agree to erase.';
   }
   if (input.startFresh && input.confirm !== START_FRESH_CONFIRMATION) {
