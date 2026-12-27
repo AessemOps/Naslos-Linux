@@ -3,7 +3,7 @@
 //! and the spare response never claims auto-activation (no ZED service).
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path};
+use axum::extract::{ConnectInfo, Path, Query};
 use axum::http::{Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -12,6 +12,7 @@ use naslos_api::agent::Client as AgentClient;
 use naslos_api::server::build_router;
 use naslos_api::state::{AppState, Cidr};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
@@ -82,6 +83,22 @@ struct Harness {
 }
 
 async fn spawn(health: Health) -> Harness {
+    spawn_with(
+        health,
+        json!([{
+            "name": "tank", "size": "10T", "alloc": "1T", "free": "9T",
+            "health": "ONLINE", "disks": ["/dev/sdb", "/dev/sdc"]
+        }]),
+        None,
+    )
+    .await
+}
+
+async fn spawn_with(
+    health: Health,
+    pools: Value,
+    strict_failure: Option<(StatusCode, String)>,
+) -> Harness {
     let requests = Arc::new(Mutex::new(Vec::new()));
     async fn record(
         label: &'static str,
@@ -100,14 +117,26 @@ async fn spawn(health: Health) -> Harness {
         (StatusCode::ACCEPTED, Json(json!({ "status": "accepted" })))
     }
 
+    let pools = Arc::new(pools);
+    let strict_failure = Arc::new(strict_failure);
     let app = Router::new()
         .route(
             "/api/v1/pools",
-            get(|| async {
-                Json(json!([{
-                    "name": "tank", "size": "10T", "alloc": "1T", "free": "9T",
-                    "health": "ONLINE", "disks": ["/dev/sdb", "/dev/sdc"]
-                }]))
+            get({
+                let pools = pools.clone();
+                let strict_failure = strict_failure.clone();
+                move |Query(query): Query<HashMap<String, String>>| {
+                    let pools = pools.clone();
+                    let strict_failure = strict_failure.clone();
+                    async move {
+                        if query.get("strict").map(String::as_str) == Some("true") {
+                            if let Some((status, message)) = strict_failure.as_ref() {
+                                return (*status, Json(json!({ "error": message })));
+                            }
+                        }
+                        (StatusCode::OK, Json((*pools).clone()))
+                    }
+                }
             }),
         )
         .route(
@@ -1166,5 +1195,69 @@ async fn attach_applies_the_disk_selection_guard() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disk_guard_rejects_a_strict_pool_with_no_readable_members() {
+    let h = spawn_with(
+        Health::idle(),
+        json!([{
+            "name": "tank", "size": "10T", "alloc": "1T", "free": "9T",
+            "health": "ONLINE", "topology": "mirror", "disks": []
+        }]),
+        None,
+    )
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/attach",
+        Some(json!({ "vdev": "mirror-0", "disk": "/dev/sdd", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("no readable member disks"),
+        "{body}"
+    );
+    assert!(
+        h.requests.lock().unwrap().is_empty(),
+        "a pool with no parsed members must fail closed before any mutation"
+    );
+}
+
+#[tokio::test]
+async fn disk_guard_preserves_an_agent_strict_listing_status() {
+    let h = spawn_with(
+        Health::idle(),
+        json!([{
+            "name": "tank", "size": "10T", "alloc": "1T", "free": "9T",
+            "health": "ONLINE", "topology": "mirror", "disks": ["/dev/sdb", "/dev/sdc"]
+        }]),
+        Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "zfs tools are not available on this node".to_string(),
+        )),
+    )
+    .await;
+    let (status, body) = call(
+        state(&h.base),
+        "POST",
+        "/api/volumes/zfs/tank/attach",
+        Some(json!({ "vdev": "mirror-0", "disk": "/dev/sdd", "confirm": "tank" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("zfs tools are not available"),
+        "{body}"
+    );
     assert!(h.requests.lock().unwrap().is_empty());
 }

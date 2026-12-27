@@ -768,6 +768,16 @@ impl Client {
         Ok(pools)
     }
 
+    /// Strict listing for guards and guided setup: fails if any pool's
+    /// `zpool status`/member read fails, and includes each active pool's
+    /// topology.
+    pub async fn list_pools_strict(&self) -> Result<Vec<Pool>, AgentError> {
+        let pools: Vec<Pool> = self
+            .do_json(self.request(reqwest::Method::GET, "/api/v1/pools?strict=true"))
+            .await?;
+        Ok(pools)
+    }
+
     pub async fn create_pool(
         &self,
         req: &CreatePoolRequest,

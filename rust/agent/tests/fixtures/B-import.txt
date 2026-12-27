@@ -1,0 +1,11 @@
+  pool: fxraidz
+    id: 8918521524244472881
+ state: ONLINE
+action: The pool can be imported using its name or numeric identifier.
+config:
+
+	fxraidz     ONLINE
+	  raidz1-0  ONLINE
+	    sda     ONLINE
+	    sdb     ONLINE
+	    sdc     ONLINE

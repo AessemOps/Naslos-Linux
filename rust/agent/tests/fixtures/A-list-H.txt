@@ -1,0 +1,2 @@
+fxmirror	19.5G	332K	19.5G	ONLINE
+fxsingle	19.5G	332K	19.5G	ONLINE

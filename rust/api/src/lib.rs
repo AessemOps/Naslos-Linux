@@ -47,6 +47,7 @@ pub mod routing;
 pub mod schedule;
 pub mod semver;
 pub mod server;
+pub mod setup;
 pub mod shares;
 pub mod smart_selftest_schedule;
 pub mod smtp;

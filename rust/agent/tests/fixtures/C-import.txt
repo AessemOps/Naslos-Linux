@@ -1,0 +1,20 @@
+  pool: fxaux
+    id: 17941680286642272941
+ state: ONLINE
+action: The pool can be imported using its name or numeric identifier.
+config:
+
+	fxaux                  ONLINE
+	  mirror-0             ONLINE
+	    sda                ONLINE
+	    sdb                ONLINE
+	cache
+	  zvol/fxhelper/cache
+	spares
+	  zvol/fxhelper/spare
+	special	
+	  mirror-2             ONLINE
+	    zvol/fxhelper/s1   ONLINE
+	    zvol/fxhelper/s2   ONLINE
+	logs	
+	  zvol/fxhelper/log    ONLINE

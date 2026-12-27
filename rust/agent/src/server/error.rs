@@ -50,6 +50,29 @@ pub(crate) fn error_reference() -> String {
     format!("{nanos:08x}")
 }
 
+/// A single-line, bounded failure reason safe to return for a `502` strict
+/// listing: control characters are collapsed, the `/host` prefix is removed
+/// and the text is truncated.
+pub fn sanitize_reason(err: &ZfsError) -> String {
+    let cleaned: String = err
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed = collapsed.replace("/host/", "/");
+    const MAX_CHARS: usize = 200;
+    if collapsed.chars().count() > MAX_CHARS {
+        collapsed = collapsed.chars().take(MAX_CHARS).collect::<String>();
+        collapsed.push('…');
+    }
+    if collapsed.is_empty() {
+        "pool status could not be read".to_string()
+    } else {
+        collapsed
+    }
+}
+
 /// Read a JSON body with a cap, mapping any failure to a 400 (the Go decoder
 /// returned 400 for every decode error).
 // The Err variant is an axum `Response` (>128 bytes); boxing it would ripple
@@ -63,4 +86,39 @@ pub async fn read_json<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|e| write_error(StatusCode::BAD_REQUEST, e.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|e| write_error(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_reason_flattens_control_chars_and_whitespace() {
+        let reason = sanitize_reason(&ZfsError::Other("a\nb\tc\r  d".to_string()));
+        assert_eq!(reason, "a b c d");
+    }
+
+    #[test]
+    fn sanitize_reason_strips_the_host_prefix() {
+        let reason = sanitize_reason(&ZfsError::Other(
+            "cannot open /host/dev/sda: /host/proc failed".to_string(),
+        ));
+        assert_eq!(reason, "cannot open /dev/sda: /proc failed");
+    }
+
+    #[test]
+    fn sanitize_reason_truncates_long_reasons_with_an_ellipsis() {
+        let reason = sanitize_reason(&ZfsError::Other("x".repeat(250)));
+        assert_eq!(reason.chars().count(), 201);
+        assert!(reason.ends_with('…'));
+        assert!(reason.starts_with(&"x".repeat(200)));
+    }
+
+    #[test]
+    fn sanitize_reason_has_an_empty_fallback() {
+        assert_eq!(
+            sanitize_reason(&ZfsError::Other(" \n\t ".to_string())),
+            "pool status could not be read"
+        );
+    }
 }
