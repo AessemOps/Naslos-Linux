@@ -4294,6 +4294,7 @@ Home/Apps (E5) compose those APIs without changing them.
   `node_settings::tests::server_settings_are_validated_and_exported`,
   `server::tests::server_settings_round_trip_and_are_validated`,
   `server::config_import::tests::node_settings_skip_report_tracks_guard_changes_and_is_labelled`,
+  `node_settings::tests::a_v6_document_keeps_remote_access_and_gains_server_defaults_on_v7_migration`,
   `ui/tests/setup-wizard.spec.ts` — server basics save, `-UTC` rejection,
   DST-boundary `zonedTimeToUtcRunAt` conversion and weekly Asia/Tokyo /
   America/New_York / Europe/Berlin `zonedWeeklyRunAt` conversion)*

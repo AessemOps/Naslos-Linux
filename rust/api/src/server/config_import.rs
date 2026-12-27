@@ -233,7 +233,7 @@ pub struct NodeSettingsRecord {
     /// export round-trips; changing it is API-owned (`/api/setup/*`).
     #[serde(default)]
     pub setup: Option<NodeSettingsSetupRecord>,
-    /// Server display name and timezone (FR-EASY-11), additive in v6.
+    /// Server display name and timezone (FR-EASY-11), additive in v7.
     /// Accepted so an export round-trips; changing it is API-owned
     /// (`PUT /api/system/settings`).
     #[serde(default)]

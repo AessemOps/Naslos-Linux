@@ -3035,4 +3035,64 @@ mod tests {
         assert_eq!(backups.len(), 1, "the v5 document must be backed up");
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), bytes);
     }
+
+    #[test]
+    fn a_v6_document_keeps_remote_access_and_gains_server_defaults_on_v7_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = serde_json::json!({
+            "version": 6,
+            "buddy": {
+                "receiveEnabled": true,
+                "receiveDataset": "tank/buddy",
+                "receiveHostPath": "/var/mnt/tank/buddy",
+                "receivePath": "/pools/tank/buddy"
+            },
+            "remoteAccess": {
+                "enabled": true,
+                "managementUrl": "https://netbird.example"
+            },
+            "setup": {
+                "completed": true,
+                "completedAt": "2026-12-18T10:00:00Z",
+                "steps": {"welcome": "done", "server": "done"},
+                "defaultMode": "easy"
+            }
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(store.get().version, 7);
+        assert_eq!(store.server(), ServerSettings::default());
+        let remote = store.remote_access();
+        assert!(remote.enabled);
+        assert_eq!(remote.management_url, "https://netbird.example");
+        assert!(remote.last_apply.is_none());
+        assert!(store.buddy().receive_enabled);
+        assert_eq!(store.buddy().receive_dataset, "tank/buddy");
+        let setup = store.setup();
+        assert!(setup.completed);
+        assert_eq!(setup.default_mode, InterfaceMode::Easy);
+        assert_eq!(setup.steps.get("welcome"), Some(&StepStatus::Done));
+        assert_eq!(setup.steps.get("server"), Some(&StepStatus::Done));
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], 7);
+        assert_eq!(rewritten["server"]["displayName"], "");
+        assert_eq!(rewritten["server"]["timezone"], "");
+        assert_eq!(rewritten["remoteAccess"]["enabled"], true);
+        assert_eq!(
+            rewritten["remoteAccess"]["managementUrl"],
+            "https://netbird.example"
+        );
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .collect();
+        assert_eq!(backups.len(), 1, "the v6 document must be backed up");
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), bytes);
+    }
 }
