@@ -144,7 +144,7 @@
       <FormField
         label="Server display name"
         id="setup-display-name"
-        hint="The name shown in the interface. Leave it blank to use the host name."
+        hint="A friendly name for this node (stored in node settings; leave blank to unset)."
       >
         <input
           id="setup-display-name"
