@@ -37,14 +37,14 @@ machine:
   # so we use it instead of the UnattendedInstall
   # document for the Naslos/stock installer image selection.
   install:
-    # Talos installer via Image Factory with the siderolabs/zfs extension
-    # (schematic 4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c,
-    # confirmed bootable with zfs 2.4.4-v1.14.0 on kernel 6.18.48 on
-    # 2026-09-11, and at v1.14.1 on 2026-09-20). The boot ISO
+    # Talos installer via Image Factory with the siderolabs/zfs and
+    # siderolabs/netbird extensions (schematic
+    # e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21; the
+    # ZFS-only schematic 4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c
+    # was confirmed bootable at v1.14.0 and v1.14.1). The boot ISO
     # (metal-amd64.iso for the same schematic) is attached as the VM cdrom for
-    # (re)installs. Pinned to v1.14.1 to match the validated live node (the
-    # Cilium swap in AUDIT-M4 was validated on v1.14.1).
-    image: factory.talos.dev/installer/4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c:v1.14.7
+    # (re)installs. Pinned to the pack's Talos target (v1.14.8).
+    image: factory.talos.dev/installer/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21:v1.14.8
     disk: /dev/vda
     wipe: true
     # ZFS ARC is NOT capped here: neither machine.kernel.modules[].parameters nor
@@ -55,8 +55,8 @@ machine:
 ---
 # Talos v1.14 `gen config` auto-generates a stock UnattendedInstallConfig doc
 # for /dev/sda. It is still stripped (see `bootstrap-vm` target) so our
-# machine.install above — ZFS installer
-# 4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c,
+# machine.install above — ZFS + NetBird installer
+# e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21,
 # /dev/vda, wipe:true — stays authoritative.
 # Talos v1.14: install is driven by machine.install above; the
 # UnattendedInstallConfig document form is intentionally omitted.

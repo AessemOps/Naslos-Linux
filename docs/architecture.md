@@ -359,7 +359,8 @@ Pools built by the wizard use the option set in `zfs.DefaultOptions` plus
 
 Talos upgrades are unaffected because:
 
-- The ZFS extension is in the Image Factory schematic.
+- The ZFS and NetBird extensions are in the Image Factory schematic (NetBird
+  stays inert until configured).
 - Naslos components are Kubernetes workloads (survive node reboots).
 - ZFS pools are not in Talos's volume system.
 - Install-time machine-config patches are applied out-of-band with

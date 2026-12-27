@@ -1015,7 +1015,7 @@ check_system_upgrade_render() {
     --set release.profile=installer \
     --set release.naslosVersion=0.3.0 \
     --set release.chartVersion=0.3.0 \
-    --set release.talosVersion=v1.14.7 \
+    --set release.talosVersion=v1.14.8 \
     --set release.schematicId=abc \
     --set release.kubernetesVersion=v1.37.0 >"$f" 2>/dev/null; then
     rm -f "$f"
@@ -1201,7 +1201,7 @@ PY
     --set release.profile=installer \
     --set release.naslosVersion=0.3.0 \
     --set release.chartVersion=0.3.0 \
-    --set release.talosVersion=v1.14.7 \
+    --set release.talosVersion=v1.14.8 \
     --set release.schematicId=abc \
     --set release.kubernetesVersion=v1.37.0 >"$f2" 2>/dev/null; then
     rm -f "$f2" "$kv"
@@ -1259,7 +1259,7 @@ PY
     --set release.profile=installer \
     --set release.naslosVersion=0.3.0 \
     --set release.chartVersion=0.3.0 \
-    --set release.talosVersion=v1.14.7 \
+    --set release.talosVersion=v1.14.8 \
     --set release.schematicId=abc \
     --set release.kubernetesVersion=v1.37.0 \
     --set system.updates.source="$src" >"$f3" 2>/dev/null; then
