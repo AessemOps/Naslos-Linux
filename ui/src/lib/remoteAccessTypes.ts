@@ -13,6 +13,9 @@ export interface ManagementDnsState {
   error?: string;
   updatedAt?: string | null;
   baseDomain?: string;
+  credentialsSecret?: string;
+  providerConfig?: Record<string, string>;
+  refreshPending?: boolean;
 }
 
 export interface RemoteAccessStatus {

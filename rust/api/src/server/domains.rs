@@ -637,10 +637,27 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         return bad_request(&e);
     }
     let cleanup_managed_dns = existing.is_some() && resolved.changes_secret_or_config;
+    let secret_will_change =
+        !resolved.secret_values.is_empty() || !resolved.removed_secret_keys.is_empty();
     // Hold the reconcile lock across cleanup, credential Secret writes,
     // cert-manager apply and the store upsert so poll/status cannot race a
     // provider/credential switch with the old or new credentials.
     let reconcile_guard = state.remote_access.lock_reconcile().await;
+    let secret_snapshot = if secret_will_change {
+        match snapshot_domain_secret(state, &resolved.secret_name).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "error": format!("snapshotting the credentials before writing: {e}")
+                    }),
+                );
+            }
+        }
+    } else {
+        SecretSnapshot::empty()
+    };
     if cleanup_managed_dns {
         if let Err(e) =
             crate::remote_access::remove_managed_dns_for_domain_locked(state, &domain.base_domain)
@@ -657,6 +674,11 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         }
     }
     if let Err(e) = write_resolved_domain_fields(state, &mut domain, &resolved).await {
+        restore_domain_secret(state, &secret_snapshot).await;
+        drop(reconcile_guard);
+        if cleanup_managed_dns {
+            crate::remote_access::reconcile_now(state).await;
+        }
         return bad_request(&e);
     }
     let now = chrono::Utc::now();
@@ -675,6 +697,14 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         None => domain.last_error = "cert-manager is not installed".to_string(),
     }
     if let Err(e) = state.domains.upsert(domain.clone()) {
+        restore_domain_secret(state, &secret_snapshot).await;
+        if let (Some(certs), Some(previous)) = (&state.certs, &existing) {
+            let _ = certs.apply(previous).await;
+        }
+        drop(reconcile_guard);
+        if cleanup_managed_dns {
+            crate::remote_access::reconcile_now(state).await;
+        }
         return json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": e }),
@@ -835,6 +865,64 @@ fn resolve_domain_fields(
             || config_changed
             || secret_fields_submitted,
     })
+}
+
+#[derive(Default)]
+struct SecretSnapshot {
+    name: String,
+    object: Option<serde_json::Value>,
+    wrote_possible: bool,
+}
+
+impl SecretSnapshot {
+    fn empty() -> Self {
+        Self::default()
+    }
+}
+
+async fn snapshot_domain_secret(
+    state: &Arc<AppState>,
+    name: &str,
+) -> Result<SecretSnapshot, String> {
+    let Some(kube) = &state.kube else {
+        return Err("cannot reach the Kubernetes API to snapshot credentials".to_string());
+    };
+    let object = kube.get_json("secret", name, &state.apps_namespace).await?;
+    Ok(SecretSnapshot {
+        name: name.to_string(),
+        object,
+        wrote_possible: true,
+    })
+}
+
+async fn restore_domain_secret(state: &Arc<AppState>, snapshot: &SecretSnapshot) {
+    if snapshot.name.is_empty() || !snapshot.wrote_possible {
+        return;
+    }
+    let Some(kube) = &state.kube else {
+        return;
+    };
+    match &snapshot.object {
+        Some(object) => {
+            if let Err(e) = kube.apply(object).await {
+                tracing::warn!(
+                    "restoring the previous credentials Secret {} failed: {e}",
+                    crate::logsafe::field(&snapshot.name)
+                );
+            }
+        }
+        None => {
+            if let Err(e) = kube
+                .delete("secret", &snapshot.name, &state.apps_namespace)
+                .await
+            {
+                tracing::warn!(
+                    "removing a newly written credentials Secret {} failed: {e}",
+                    crate::logsafe::field(&snapshot.name)
+                );
+            }
+        }
+    }
 }
 
 /// Write the resolved credential Secret keys AFTER validation and AFTER any

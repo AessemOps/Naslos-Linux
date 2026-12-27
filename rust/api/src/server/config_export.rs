@@ -583,6 +583,21 @@ pub fn build(state: &AppState, now: DateTime<Utc>) -> Export {
 /// may still hold fields that later became secret (the OVH `applicationKey`
 /// fallback). Only keys the provider declares non-secret are exported, and
 /// free-form values that can embed a credential are dropped.
+/// Filter a provider-config map down to non-secret, non-credential-looking
+/// values without needing the provider definition. Used for persisted DNS
+/// identity snapshots and API serialization of legacy records.
+pub(crate) fn safe_provider_config_values(
+    input: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    input
+        .iter()
+        .filter(|(key, value)| {
+            !is_sensitive_key(key) && !is_free_form_value_key(key) && !value_looks_sensitive(value)
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 fn safe_provider_config(
     input: &std::collections::HashMap<String, String>,
     provider: Option<&Provider>,

@@ -1045,7 +1045,10 @@ impl AppDns for DnsService {
             updated_at: Some(chrono::Utc::now()),
             base_domain: base,
             credentials_secret: domain.credentials_secret.clone(),
-            provider_config: domain.provider_config.clone(),
+            provider_config: crate::server::config_export::safe_provider_config_values(
+                &domain.provider_config,
+            ),
+            refresh_pending: false,
         };
 
         // Only after the new record exists and the new state is built, remove
@@ -1143,6 +1146,13 @@ impl DnsService {
                     Err(e) => return fail(e),
                 },
             };
+        let pending_refresh = previous.is_some_and(|prev| {
+            prev.refresh_pending
+                && prev.owned
+                && prev.record_id == record_id
+                && prev.fqdn == fqdn
+                && prev.zone == zone
+        });
         let mut state = DnsState {
             fqdn: fqdn.to_string(),
             target: ip,
@@ -1155,15 +1165,20 @@ impl DnsService {
             updated_at: Some(chrono::Utc::now()),
             base_domain: base,
             credentials_secret: domain.credentials_secret.clone(),
-            provider_config: domain.provider_config.clone(),
+            provider_config: crate::server::config_export::safe_provider_config_values(
+                &domain.provider_config,
+            ),
+            refresh_pending: false,
         };
-        if changed {
+        if changed || pending_refresh {
             if let Err(e) = api.refresh(&state.zone).await {
-                // The create/update already happened: keep the new record's
-                // identity/ownership so a retry does not adopt it as foreign
-                // and cleanup can still delete it (review finding 2).
+                // The create/update already happened (or a previous refresh is
+                // still pending): keep the new record's identity/ownership and
+                // the pending flag so the next reconcile retries refresh
+                // instead of flipping to ok (pass-3 findings 1/2).
                 state.status = "error".to_string();
                 state.error = e;
+                state.refresh_pending = true;
                 state.updated_at = Some(chrono::Utc::now());
                 return state;
             }
@@ -1208,7 +1223,9 @@ impl ManagementDns for DnsService {
         let state = self
             .reconcile_host_with_api(api.as_ref(), &domain, fqdn, ip, previous)
             .await;
-        if state.status == "ok" {
+        // The new record exists/updated even if its zone refresh is pending;
+        // do not lose tracking of the previous owned record on a domain move.
+        if state.owned && !state.record_id.is_empty() {
             if let Some(prev) = previous {
                 if prev.owned && !prev.record_id.is_empty() && prev.record_id != state.record_id {
                     if let Err(e) = self.delete_state(prev).await {
@@ -1602,6 +1619,7 @@ mod tests {
             base_domain: "old.example.test".into(),
             credentials_secret: "old-creds".into(),
             provider_config: std::collections::HashMap::new(),
+            refresh_pending: false,
         };
         let service = DnsService::new(
             None,
@@ -1660,7 +1678,29 @@ mod tests {
         assert_eq!(failed.zone, "example.test");
         assert_eq!(failed.fqdn, "nas.example.test");
         assert_eq!(failed.credentials_secret, "creds");
+        assert!(failed.refresh_pending, "a failed refresh stays pending");
         assert_eq!(api.records.lock().unwrap().len(), 1);
+        let refreshes_after_create = *api.refreshed.lock().unwrap();
+
+        // Retry while the provider still fails must retry refresh (Keep alone
+        // must not flip the state back to ok).
+        let still_failed = service
+            .reconcile_host_with_api(
+                &api,
+                &domain,
+                "nas.example.test",
+                "100.64.7.9",
+                Some(&failed),
+            )
+            .await;
+        assert_eq!(still_failed.status, "error");
+        assert!(still_failed.refresh_pending);
+        assert_eq!(still_failed.record_id, failed.record_id);
+        assert!(
+            *api.refreshed.lock().unwrap() > refreshes_after_create,
+            "pending refresh must be retried"
+        );
+        assert_eq!(*api.writes.lock().unwrap(), 1);
 
         // Retry after the refresh failure keeps the same owned record instead
         // of adopting it as a foreign record.
@@ -1672,13 +1712,90 @@ mod tests {
                 &domain,
                 "nas.example.test",
                 "100.64.7.9",
-                Some(&failed),
+                Some(&still_failed),
             )
             .await;
         assert_eq!(recovered.status, "ok");
         assert!(recovered.owned);
+        assert!(!recovered.refresh_pending);
         assert_eq!(recovered.record_id, failed.record_id);
         assert_eq!(*api.writes.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_on_update_is_retried_until_ok() {
+        let service = DnsService::new(
+            None,
+            "naslos-apps",
+            Arc::new(crate::certs::Store::new("")),
+            None,
+        );
+        let api = FakeRecordApi::default();
+        let domain = test_domain("ovh");
+        let mut domain = domain;
+        domain.credentials_secret = "creds".into();
+        let created = service
+            .reconcile_host_with_api(&api, &domain, "nas.example.test", "100.64.7.9", None)
+            .await;
+        assert_eq!(created.status, "ok");
+        let refreshes = *api.refreshed.lock().unwrap();
+
+        api.fail_refresh
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed_update = service
+            .reconcile_host_with_api(
+                &api,
+                &domain,
+                "nas.example.test",
+                "100.64.7.10",
+                Some(&created),
+            )
+            .await;
+        assert_eq!(failed_update.status, "error");
+        assert!(failed_update.refresh_pending);
+        assert_eq!(failed_update.target, "100.64.7.10");
+        assert_eq!(failed_update.record_id, created.record_id);
+        assert_eq!(*api.writes.lock().unwrap(), 2);
+
+        api.fail_refresh
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let recovered = service
+            .reconcile_host_with_api(
+                &api,
+                &domain,
+                "nas.example.test",
+                "100.64.7.10",
+                Some(&failed_update),
+            )
+            .await;
+        assert_eq!(recovered.status, "ok");
+        assert!(!recovered.refresh_pending);
+        assert_eq!(recovered.record_id, created.record_id);
+        assert_eq!(recovered.target, "100.64.7.10");
+        assert_eq!(*api.writes.lock().unwrap(), 2, "no second update");
+        assert!(*api.refreshed.lock().unwrap() > refreshes);
+    }
+
+    #[test]
+    fn provider_config_serialization_filters_legacy_credentials() {
+        let state = DnsState {
+            fqdn: "nas.example.test".into(),
+            provider: "ovh".into(),
+            provider_config: std::collections::HashMap::from([
+                ("endpoint".to_string(), "ovh-eu".to_string()),
+                ("applicationKey".to_string(), "legacy-key".to_string()),
+                ("applicationSecret".to_string(), "legacy-secret".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains("ovh-eu"), "{json}");
+        assert!(!json.contains("legacy-key"), "{json}");
+        assert!(!json.contains("legacy-secret"), "{json}");
+        let mut sanitized = state;
+        sanitized.sanitize();
+        assert!(!sanitized.provider_config.contains_key("applicationKey"));
+        assert_eq!(sanitized.provider_config["endpoint"], "ovh-eu");
     }
 
     #[test]

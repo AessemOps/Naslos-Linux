@@ -354,6 +354,14 @@ struct Stored {
     /// The `nas.<domain>` certSAN we added to `machine.certSANs` (FR-NB-07/09).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cert_san: Option<String>,
+    /// Raw-IP Authelia sync state, persisted so a pending removal/retry
+    /// survives a restart (pass-3 finding 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_sso_desired: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_sso_applied: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_sso_error: Option<String>,
 }
 
 struct Runtime {
@@ -517,33 +525,35 @@ impl Manager {
                 {
                     let mut runtime = self.runtime.lock().unwrap();
                     runtime.pending = stored.pending;
-                    runtime.dns = stored.dns;
+                    runtime.dns = stored.dns.map(|mut dns| {
+                        dns.sanitize();
+                        dns
+                    });
                     runtime.managed_cert_san = stored.cert_san;
+                    runtime.raw_sso_desired = stored.raw_sso_desired;
+                    runtime.raw_sso_applied = stored.raw_sso_applied;
+                    runtime.raw_sso_error = stored.raw_sso_error;
                 }
                 if generated {
-                    let pending = self.pending_record();
-                    let dns = self.dns_state();
-                    let cert_san = self.managed_cert_san();
-                    self.persist(&pending, &dns, &cert_san);
+                    let runtime = self.runtime.lock().unwrap();
+                    self.persist_runtime(&runtime);
                 }
             }
             Err(e) => tracing::warn!("could not parse the remote access state store: {e}"),
         }
     }
 
-    fn persist(
-        &self,
-        pending: &Option<ChangeRecord>,
-        dns: &Option<DnsState>,
-        cert_san: &Option<String>,
-    ) {
+    fn persist_runtime(&self, runtime: &Runtime) {
         if self.path.is_empty() {
             return;
         }
         let stored = Stored {
-            pending: pending.clone(),
-            dns: dns.clone(),
-            cert_san: cert_san.clone(),
+            pending: runtime.pending.clone(),
+            dns: runtime.dns.clone(),
+            cert_san: runtime.managed_cert_san.clone(),
+            raw_sso_desired: runtime.raw_sso_desired.clone(),
+            raw_sso_applied: runtime.raw_sso_applied.clone(),
+            raw_sso_error: runtime.raw_sso_error.clone(),
         };
         let data = match serde_json::to_vec_pretty(&stored) {
             Ok(data) => data,
@@ -572,12 +582,16 @@ impl Manager {
     }
 
     fn set_dns_state(&self, dns: Option<DnsState>) {
+        let dns = dns.map(|mut dns| {
+            dns.sanitize();
+            dns
+        });
         let mut runtime = self.runtime.lock().unwrap();
         if runtime.dns == dns {
             return;
         }
         runtime.dns = dns;
-        self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+        self.persist_runtime(&runtime);
     }
 
     /// Serialize reconciles, domain changes and DELETE cleanup.
@@ -607,7 +621,7 @@ impl Manager {
             return;
         }
         runtime.managed_cert_san = cert_san;
-        self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+        self.persist_runtime(&runtime);
     }
 
     fn cert_san_error(&self) -> Option<String> {
@@ -625,7 +639,12 @@ impl Manager {
     }
 
     fn set_raw_sso_desired(&self, host: Option<String>) {
-        self.runtime.lock().unwrap().raw_sso_desired = host;
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.raw_sso_desired == host {
+            return;
+        }
+        runtime.raw_sso_desired = host;
+        self.persist_runtime(&runtime);
     }
 
     /// Whether the desired raw host has not been applied successfully yet
@@ -639,10 +658,17 @@ impl Manager {
         let mut runtime = self.runtime.lock().unwrap();
         runtime.raw_sso_applied = runtime.raw_sso_desired.clone();
         runtime.raw_sso_error = None;
+        self.persist_runtime(&runtime);
     }
 
     fn set_raw_sso_error(&self, error: Option<String>) {
-        self.runtime.lock().unwrap().raw_sso_error = error.map(|e| truncate_error(&e));
+        let error = error.map(|e| truncate_error(&e));
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.raw_sso_error == error {
+            return;
+        }
+        runtime.raw_sso_error = error;
+        self.persist_runtime(&runtime);
     }
 
     fn raw_sso_error(&self) -> Option<String> {
@@ -678,7 +704,7 @@ impl Manager {
         runtime.cert_san_seen = desired;
         if runtime.managed_cert_san != managed {
             runtime.managed_cert_san = managed;
-            self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+            self.persist_runtime(&runtime);
         }
     }
 
@@ -732,7 +758,7 @@ impl Manager {
         let mut runtime = self.runtime.lock().unwrap();
         runtime.pending = record;
         runtime.epoch = runtime.epoch.wrapping_add(1);
-        self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+        self.persist_runtime(&runtime);
     }
 
     /// Change the phase/deadline of the pending record only when its id still
@@ -764,7 +790,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+            self.persist_runtime(&runtime);
         }
         updated
     }
@@ -807,7 +833,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+            self.persist_runtime(&runtime);
         }
         updated
     }
@@ -836,7 +862,7 @@ impl Manager {
         };
         if result.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+            self.persist_runtime(&runtime);
         }
         result
     }
@@ -859,7 +885,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+            self.persist_runtime(&runtime);
         }
         updated
     }
@@ -881,7 +907,7 @@ impl Manager {
             // existing baseline and emit no alert.
             None => None,
         };
-        self.persist(&runtime.pending, &runtime.dns, &runtime.managed_cert_san);
+        self.persist_runtime(&runtime);
         transition
     }
 

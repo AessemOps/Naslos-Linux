@@ -358,8 +358,22 @@ impl Store {
     pub fn upsert(&self, d: Domain) -> Result<(), String> {
         self.require_loaded()?;
         let mut guard = self.domains.lock().unwrap();
-        guard.insert(d.base_domain.clone(), d);
-        self.save_locked(&guard)
+        let key = d.base_domain.clone();
+        let previous = guard.insert(key.clone(), d);
+        if let Err(e) = self.save_locked(&guard) {
+            // Keep the in-memory store consistent when persistence fails so a
+            // caller can roll back Secret/domain changes safely.
+            match previous {
+                Some(previous) => {
+                    guard.insert(key, previous);
+                }
+                None => {
+                    guard.remove(&key);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {

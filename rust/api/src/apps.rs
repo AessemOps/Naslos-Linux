@@ -227,9 +227,36 @@ pub struct DnsState {
     #[serde(
         rename = "providerConfig",
         default,
-        skip_serializing_if = "std::collections::HashMap::is_empty"
+        skip_serializing_if = "std::collections::HashMap::is_empty",
+        serialize_with = "serialize_safe_provider_config"
     )]
     pub provider_config: std::collections::HashMap<String, String>,
+    /// A create/update succeeded but the provider zone refresh failed; the
+    /// next reconcile must retry the refresh while keeping the record owned.
+    #[serde(rename = "refreshPending", default, skip_serializing_if = "is_false")]
+    pub refresh_pending: bool,
+}
+
+fn serialize_safe_provider_config<S>(
+    value: &std::collections::HashMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serde::Serialize::serialize(
+        &crate::server::config_export::safe_provider_config_values(value),
+        serializer,
+    )
+}
+
+impl DnsState {
+    /// Drop any legacy/credential-looking providerConfig values before
+    /// persisting or returning the state.
+    pub(crate) fn sanitize(&mut self) {
+        self.provider_config =
+            crate::server::config_export::safe_provider_config_values(&self.provider_config);
+    }
 }
 
 /// A partial exposure update. Omitted fields keep their stored value instead

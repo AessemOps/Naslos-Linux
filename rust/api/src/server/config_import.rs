@@ -2703,6 +2703,12 @@ async fn apply_domains(
             state.domains.upsert(value.clone())
         };
         if let Err(e) = upsert_result {
+            if let Some(previous) = &previous {
+                let _ = state.domains.upsert(previous.clone());
+            } else {
+                let _ = state.domains.delete(&base_domain);
+            }
+            crate::remote_access::reconcile_now(state).await;
             plan.outcome = Outcome::Failed(format!("saving the domain: {e}"));
             continue;
         }
