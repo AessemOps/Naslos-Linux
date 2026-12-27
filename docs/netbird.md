@@ -228,7 +228,7 @@ pins). `scripts/check-release-version.sh` checks release/image/values version
 fields, not the Talos version; the installer `X.Y.Z` lockstep is the AGENTS.md
 release rule.
 
-### 4. NetBird peer → Traefik hostPort 443 through `wt0` and the source IP — UNVERIFIED-needs-scratch-VM
+### 4. NetBird peer → Traefik hostPort 443 through `wt0` and the source IP — PARTIAL (2026-12-27 drill: hostPort 443 on the NetBird IP and Cilium `wt0` selection proven; peer source-IP capture not run)
 
 **What source analysis predicts.** A NetBird peer connecting to the node's
 `<node-netbird-ip>` sends WireGuard-encrypted traffic to the NetBird client
@@ -304,7 +304,7 @@ the LAN CIDR until N4 extends that to a list.
 Until this is run on a scratch VM, the result is
 **UNVERIFIED-needs-scratch-VM**.
 
-### 5. Talos API :50000 and dashboard through NetBird with a policy — UNVERIFIED-needs-scratch-VM
+### 5. Talos API :50000 and dashboard through NetBird with a policy — PARTIAL (2026-12-27 drill: the Talos API mTLS endpoint answers on the NetBird IP; a second peer and the NetBird policy were not exercised)
 
 **Policy can express it.** NetBird policies are allow-only, group-based and
 can restrict protocol/ports and direction; a unidirectional policy source
@@ -371,7 +371,7 @@ the certificate SAN result and a re-test after adding the SAN, (d) a second
 peer/group without the policy is refused, and (e) the API still works with
 Traefik/kube-apiserver stopped on the scratch VM.
 
-### 6. Enrolment state under `/var` and removing `NB_SETUP_KEY` — PROVEN (document replacement required; live drill confirms)
+### 6. Enrolment state under `/var` and removing `NB_SETUP_KEY` — PROVEN (live drill 2026-12-27)
 
 **Persistence locations.** The `siderolabs/netbird` `v1.14.7` manifest
 (`network/netbird/netbird.yaml:15-50`) sets:
@@ -453,7 +453,7 @@ service restarts without node reboot, reboot and confirm reconnection with the
 same NetBird IP; then test deleting the peer in the dashboard and confirm
 headless re-enrol fails without a key.
 
-### 7. API status read path: `ext-netbird` and `wt0` address — PROVEN (source), live output in drill
+### 7. API status read path: `ext-netbird` and `wt0` address — PROVEN (live drill 2026-12-27)
 
 The API already mounts the admin talosconfig and shells out via `talosctl`
 (`charts/naslos/templates/api-deployment.yaml:259-267`,
@@ -1498,3 +1498,50 @@ key-bearing file remains. Leave the scratch VM usable; either delete the
 repeat drills (record which). Never carry a real setup key into the PR;
 summarize each drill in `docs/netbird.md` findings 4–7 with command outputs
 (redacted) and PROVEN/REFUTED verdicts.
+
+
+## Scratch VM live drill results (2026-12-27)
+
+Run on the local scratch VM only (Talos `v1.14.7` with the 0.7.89 ZFS-only
+schematic at the start), using a real one-off setup key that was entered only
+into a `0600` patch file, removed from the machine config after enrolment, and
+never written to the repo. Outputs were kept in `/tmp/nb-drills` without the
+key and the key-bearing files were deleted after the drill.
+
+- **N1 path (upgrade to the shipped image):** `talosctl upgrade --image
+  factory.talos.dev/installer/e9b08940…0c21:v1.14.8` succeeded from `v1.14.7`
+  (the patch bump is required; the same-version path was not tried). After the
+  reboot the node was `Ready` on Kubernetes `v1.37.0`, Talos `v1.14.8`, with
+  `ExtensionStatus` `zfs 2.4.4-v1.14.8`, `netbird 0.82.0` and schematic
+  `e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`.
+  `ext-netbird` was absent until configured (inert until configured confirmed).
+- **Drill 2 (apply, no reboot):** `talosctl patch machineconfig
+  --mode=no-reboot` with an `ExtensionServiceConfig` carrying `NB_SETUP_KEY`
+  enrolled the node; `/proc/uptime` rose from 1289 s to 1296 s (same boot),
+  `ext-netbird` reached `Running`, and `wt0` appeared at `100.89.77.123/16`
+  (plus an IPv6 address). `ExtensionServiceConfigStatuses` had `netbird` with
+  `phase: running`, `specVersion: "1"`.
+- **Drill 6 (key removal and persistence):** replacing the document (delete
+  selector for `name: netbird` plus a fresh `NB_LOG_LEVEL=info` environment)
+  removed the key (`NB_SETUP_KEY` occurrences in the machine config: 0), the
+  service restarted without a reboot, and the node stayed connected. After
+  `talosctl reboot` the node returned in about 95 s, the same `wt0` address
+  returned, the service was `Running`, and no key was present.
+- **Drill 7 (status shapes):** captured `svc ext-netbird` (`spec.running:
+  true`, `healthy: false`), `AddressStatus` `wt0/100.89.77.123/16` and the
+  config status above; these are the shapes N2 parses.
+- **Drill 4 (hostPort 443 over the overlay):** Cilium logs show `Devices
+  changed [enp1s0 wt0]`, `wt0` is `Selected` in `statedb devices`, and a
+  Cilium `HostPort 0.0.0.0:443/TCP` service points at the Traefik pod. From a
+  host-network pod on the node, `https://100.89.77.123/` with
+  `Host: naslos-scratch.local` and SNI answered `302` (the Authelia redirect);
+  the bare-IP request answered `404` (the D8 gap until N3). After
+  `talosctl service ext-netbird restart`, `wt0` returned in 4 s and the `302`
+  still held. **Not verified:** traffic from a separate NetBird peer and the
+  source IP Traefik sees (no second peer could be enrolled on the
+  workstation without root; it was not enrolled with the node's key).
+- **Drill 5 (Talos API on the overlay):** `openssl s_client` to
+  `100.89.77.123:50000` presented the Talos API certificate (`CN=talos-la0-44b`,
+  TLS 1.3) and then `alert certificate required` (mTLS), so the API is
+  reachable on `wt0`. **Not verified:** a peer reaching it under the
+  recommended NetBird policy (same second-peer limitation).

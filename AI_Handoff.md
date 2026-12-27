@@ -314,7 +314,13 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     `Makefile`, `scripts/build-sidecar.sh`, `desktop/ui/src/lib/steps.ts`
     and their test fixtures) must be refreshed in the same-version installer
     release (see the PR body). The live boot check (`netbird` listed by
-    `talosctl get extensions`) is pending the scratch-VM drill.
+    `talosctl get extensions`) was confirmed on the scratch VM on 2026-12-27
+    (upgrade from v1.14.7 to the v1.14.8 schematic, `netbird 0.82.0`; enrolled
+    on `wt0`, key removed by document replacement and persisted across a
+    reboot; Traefik `:443` and the Talos API `:50000` answer on the overlay).
+    See `docs/netbird.md` "Scratch VM live drill results". **Still open:** a
+    second NetBird peer to capture the source IP Traefik sees and the policy
+    check.
   - #389 — Storage planner (E2, FR-SETUP-01…07): read-only
     `POST /api/setup/plan`, consent-token-bound `POST /api/setup/apply` (erase
     consent by serial, typed `start fresh`, import, optional SMART drive
