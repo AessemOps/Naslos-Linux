@@ -25,14 +25,16 @@
   let formError = '';
   let notice = '';
 
-  async function loadUsers() {
+  async function loadUsers(): Promise<boolean> {
     usersError = '';
     try {
       const data = await api<UserView[]>('/api/users');
       users = Array.isArray(data) ? data : [];
+      return true;
     } catch (e) {
       users = [];
       usersError = e instanceof ApiError ? e.message : 'Could not load the household accounts.';
+      return false;
     }
   }
 
@@ -80,14 +82,20 @@
         e instanceof ApiError
           ? e.message
           : 'Could not add this person. Check the API connection.';
-      await loadUsers();
-      formError = `Could not add this person (the account may have been created; the list was refreshed): ${message}`;
+      const base = `Could not add this person: ${message}`;
+      formError = base;
+      const refreshed = await loadUsers();
+      formError = `${base} (the account may have been created; the list ${
+        refreshed ? 'was refreshed' : 'could not be refreshed'
+      }).`;
     } finally {
       saving = false;
     }
   }
 
-  onMount(loadUsers);
+  onMount(() => {
+    void loadUsers();
+  });
 </script>
 
 <div>

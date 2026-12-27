@@ -445,7 +445,7 @@ interface WizardMockOptions {
   pools?: string[];
   settings?: { displayName?: string; timezone?: string };
   failOnce?: string[];
-  userFailure?: { status: number; error: string; creates?: boolean };
+  userFailure?: { status: number; error: string; creates?: boolean; refreshFails?: boolean };
   settingsPutGate?: Promise<void>;
   applyGate?: Promise<void>;
   foldersGetGate?: Promise<void>;
@@ -469,6 +469,7 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
   let users = [...(options.users ?? [])];
   const pools = options.pools ?? ['tank'];
   const failOnce = new Set(options.failOnce ?? []);
+  let userRefreshFailureServed = false;
   let jobGateReleased = false;
   if (options.jobGate) {
     void options.jobGate.promise.then(() => {
@@ -694,7 +695,17 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
       folders = [...folders, created];
       return json({ status: 'folder created', name: body.name, folder: created }, 201);
     }
-    if (path === '/api/users' && method === 'GET') return json(users);
+    if (path === '/api/users' && method === 'GET') {
+      if (
+        options.userFailure?.refreshFails &&
+        userCreates.length > 0 &&
+        !userRefreshFailureServed
+      ) {
+        userRefreshFailureServed = true;
+        return json({ error: 'list unavailable' }, 503);
+      }
+      return json(users);
+    }
     if (path === '/api/users' && method === 'POST') {
       const body = request.postDataJSON() as any;
       userCreates.push(body);
@@ -1538,6 +1549,34 @@ test('a partial user creation failure refreshes the account list and says the ac
   await expect(page.getByRole('alert')).toContainText('password sync failed');
   await expect(page.getByText('Anna Example')).toBeVisible();
   expect(mock.userCreates).toHaveLength(1);
+});
+
+test('a partial user creation failure says when the list could not be refreshed', async ({
+  page
+}) => {
+  await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done', storage: 'done', folders: 'skipped' },
+    userFailure: {
+      status: 500,
+      error: 'password sync failed',
+      creates: true,
+      refreshFails: true
+    }
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'People', exact: true })).toBeVisible();
+  await page.getByLabel('Username').fill('anna');
+  await page.getByLabel('First name').fill('Anna');
+  await page.getByLabel('Last name').fill('Example');
+  await page.getByLabel('Password').fill('CorrectHorse1!');
+  await page.getByRole('button', { name: 'Add person' }).click();
+
+  await expect(
+    page.getByText(
+      'Could not add this person: password sync failed (the account may have been created; the list could not be refreshed).'
+    )
+  ).toBeVisible();
+  await expect(page.getByText(/the list was refreshed/)).toHaveCount(0);
 });
 
 test('alerts reuses the existing SMTP settings and test-send endpoint', async ({ page }) => {
