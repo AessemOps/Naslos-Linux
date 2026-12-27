@@ -513,6 +513,30 @@ test('Updates shows a neutral status before any update check has run', async ({ 
   await expect(updates.getByRole('link', { name: 'Open system' })).toHaveAttribute('href', '/system');
 });
 
+test('Updates shows a blocked reason instead of Up to date', async ({ page }) => {
+  const blocked = 'A newer release needs a staged upgrade first';
+  await mockHome(page, {
+    data: {
+      updates: {
+        enabled: true,
+        current: '0.7.89',
+        checkedAt: '2026-12-18T09:30:00Z',
+        available: null,
+        blocked,
+        stepping: { allowed: false, reason: blocked }
+      }
+    }
+  });
+  await page.goto('/');
+
+  const updates = card(page, 'updates');
+  await expect(updates.getByText('Update blocked')).toBeVisible();
+  await expect(updates.getByText(blocked)).toBeVisible();
+  await expect(updates.getByText('Up to date')).toHaveCount(0);
+  await expect(updates.getByText(/is the latest version/)).toHaveCount(0);
+  await expect(updates.getByRole('link', { name: 'Open system' })).toHaveAttribute('href', '/system');
+});
+
 test('Alerts notes a partial notification-channel failure instead of claiming no channel is set up', async ({
   page
 }) => {

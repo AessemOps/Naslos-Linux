@@ -25,7 +25,7 @@ empty state, so one failing source never blanks the page.
 | **Storage** | `GET /api/dashboard` (`zfs.pools` health/capacity and `zfs.lockedDatasets`) | `/pools` | Loading; error + Retry; "No storage yet"; healthy; degraded/faulted pool; locked dataset; ≥ 90 % / ≥ 95 % capacity warning |
 | **Last backup** | `GET /api/buddy/jobs`, `GET /api/cloud/jobs` (send jobs only), `GET /api/replication/jobs` | `/backups` | Loading; error + Retry when every source fails; "No backups yet" when empty or a source answers `503` (feature not configured); latest job across the three sources (running/succeeded/failed/cancelled) |
 | **Remote access** | None yet — NetBird enrolment and status are packages N2/N5 | `/dns` (the Easy navigation's Remote access target until N5 ships the page) | Always "Not set up" for now, with loading/error plumbing ready for N5 to plug in a status source; no NetBird API is invented here |
-| **Updates** | `GET /api/system/updates` (existing web-upgrader state) | `/system` | Loading; error + Retry; update checks off; neutral "No update check has run yet" when `checkedAt` is empty or `blocked` says no check has run; up to date; update available (ready or blocked with the API's reason) |
+| **Updates** | `GET /api/system/updates` (existing web-upgrader state) | `/system` | Loading; error + Retry; update checks off; neutral "No update check has run yet" when `checkedAt` is empty or `blocked` says no check has run; warn "Update blocked" with the API's reason for any other non-empty `blocked` (other than `no newer release`); up to date only when no newer release exists; update available (ready or blocked with the API's reason) |
 | **Alerts** | `GET /api/dashboard` (unhealthy pools, locked datasets), `GET /api/system/ups/status` (on battery, low battery, shutdown), plus the admin-readable notification channel settings (`/api/notifications`, `…/webhook`, `…/smtp`, `…/syslog`) for the delivery summary | `/notifications` | Loading; error + Retry when the baseline health reads fail; "No active alerts" when nothing needs attention; "N items need attention" listing each issue; admin-only channel summary (or "No alert channel is set up yet", and a partial-check note when only some channel settings fail); baseline users see "Alert settings are admin only." and still get their health issues |
 
 Notes:
@@ -71,8 +71,8 @@ unchanged. Easy mode replaces the page with a curated catalog grid:
   requires the same explicit privileged confirmation as the Advanced wizard.
   Install failures are shown inline in the dialog; a successful enqueue is
   tracked by the existing app-jobs drawer. Loading, error (with Retry) and
-  empty states exist for the catalog, the app detail (an empty/missing detail
-  response shows "This app is no longer available in the catalog" without
+  empty states exist for the catalog, the app detail (an empty detail body or
+  a `404` shows "This app is no longer available in the catalog" without
   Retry), folders and domains (the empty domain state is the "No base domain is
   configured" note).
 - **Folder picker instead of the dataset picker.** The Easy dialog lists
@@ -116,10 +116,12 @@ unchanged. Easy mode replaces the page with a curated catalog grid:
   of promising it applies. Choosing Public for an entry with only one of
   `auth`/`tls` off shows the Advanced wizard's unsafe-exposure warning and
   requires its explicit confirmation checkbox before Install is enabled. When
-  **both `auth` and `tls` are false**, the Public choice is disabled with the
-  hint "TLS and login are both off — this app stays on your home network", so
-  the dialog and the local-only payload cannot disagree. Authelia rules are
-  unchanged at every level.
+  **both `auth` and `tls` are false**, the app is locked to Local: both Public
+  and Private are disabled with the hint "TLS and login are both off — this
+  app stays on your home network", any non-local level is reset, and the
+  fail-safe sends `localOnly: true` with no `level` field, so the dialog and
+  the local-only payload cannot disagree. Authelia rules are unchanged at
+  every level.
 
 ## Verification
 
@@ -130,20 +132,24 @@ run against a local `vite preview` build with no node or session (see
 - `ui/tests/easy-home.spec.ts` — all five cards with links, per-card loading,
   error + Retry, empty states (including all backup sources answering `503`
   with no partial-failure note), degraded/locked/UPS/update variants, the
-  no-update-check neutral state, partial notification-channel failures, backup
+  no-update-check neutral state, the blocked-reason warn state (asserting
+  "Up to date" is absent), partial notification-channel failures, backup
   source composition, non-admin degradation (admin-only endpoints mocked `403`
   and asserted never requested, plus the admin-only alert-settings note),
   Advanced dashboard unchanged, and axe scans in both themes.
 - `ui/tests/easy-apps.spec.ts` — curated grid order, Advanced apps tabs
   unchanged, catalog/folder loading/error/empty states, domain loading,
-  failure + Retry and no-base-domain states, app-detail empty state, the
+  failure + Retry and no-base-domain states, app-detail empty state for both an
+  empty body and a `404`, the
   enabled/browseable exact-mountpoint folder rule (including subfolder-only,
   disabled, non-browseable and NFS exclusion and the mixed-case code-unit
   tie-break), registry-name mapping and disabled unregistered/locked/occupied
   folders, PUID/PGID override only with a folder, Local/Public exposure
-  mapping, unsafe Public exposure with `auth: false`, Public disabled when
-  both auth and TLS are off, the disabled Private level with the **Needs
-  Remote access** hint, both the `exposure.levels` and `exposure.level:
+  mapping, unsafe Public exposure with `auth: false`, Public and Private
+  disabled when both auth and TLS are off (including when N4 reports Private
+  support, with `localOnly: true` and no `level` posted), the disabled Private
+  level with the **Needs Remote access** hint, both the `exposure.levels` and
+  `exposure.level:
   'private'` N4 seams plus a `level: 'public'` fixture that still defaults to
   Local, privileged confirmation, install error handling, and axe scans of the
   grid and open dialog in both themes.

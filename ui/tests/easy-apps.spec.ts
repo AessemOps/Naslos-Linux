@@ -856,6 +856,58 @@ test('the dialog shows an empty state when the catalog no longer has the app', a
   await expect(dialog(page).getByRole('button', { name: /Install Jellyfin/ })).toHaveCount(0);
 });
 
+test('the dialog shows the empty state when the catalog returns 404 for the app', async ({
+  page
+}) => {
+  await mockEasyApps(page, { failures: { '/api/catalog/jellyfin': 404 } });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await expect(
+    dialog(page).getByText('This app is no longer available in the catalog')
+  ).toBeVisible();
+  await expect(dialog(page).getByRole('button', { name: 'Retry' })).toHaveCount(0);
+});
+
+test('when auth and TLS are both off, Private is disabled even if N4 reports support', async ({
+  page
+}) => {
+  const mock = await mockEasyApps(page, {
+    details: {
+      jellyfin: catalogDetail('jellyfin', 'Jellyfin', {
+        exposure: {
+          subdomain: 'jellyfin',
+          tls: false,
+          auth: false,
+          localOnly: false,
+          internet: true,
+          levels: ['local', 'private'],
+          level: 'private'
+        }
+      })
+    }
+  });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await waitForDialogReady(page);
+  const scoped = dialog(page);
+  const bothOffHint = 'TLS and login are both off — this app stays on your home network';
+
+  await expect(scoped.getByRole('radio', { name: 'Only at home' })).toBeChecked();
+  const privateChoice = scoped.getByRole('radio', { name: 'Home + my devices' });
+  const publicChoice = scoped.getByRole('radio', { name: 'Anyone on the Internet' });
+  await expect(privateChoice).toBeDisabled();
+  await expect(publicChoice).toBeDisabled();
+  await expect(scoped.locator('#easy-exposure-private-hint')).toContainText(bothOffHint);
+  await expect(scoped.locator('#easy-exposure-public-hint')).toContainText(bothOffHint);
+  await expect(scoped.locator('input[type="radio"]:enabled')).toHaveCount(1);
+
+  await scoped.getByRole('button', { name: 'Install Jellyfin' }).click();
+  await expect.poll(() => mock.installPosts.length).toBe(1);
+  const exposure = mock.installPosts[0].exposure;
+  expect(exposure).toMatchObject({ localOnly: true, tls: false, auth: false });
+  expect('level' in exposure).toBe(false);
+});
+
 test('Easy Apps shows app and install error states and recovers', async ({ page }) => {
   const failing = await mockEasyApps(page, {
     failures: { '/api/catalog/jellyfin': 500 }

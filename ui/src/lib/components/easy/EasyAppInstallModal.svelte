@@ -67,19 +67,19 @@
   $: exposureAuth = app?.exposure?.auth !== false;
   $: exposureTls = app?.exposure?.tls !== false;
   $: publicBlocked = !exposureAuth && !exposureTls;
-  $: if (level === 'public' && publicBlocked) level = defaultExposureLevel(false);
-  $: choices = exposureChoices(exposureAuth).map((choice) => ({
-    ...choice,
-    disabled:
-      (choice.id === 'private' && !privateSupported) ||
-      (choice.id === 'public' && publicBlocked),
-    hint:
-      choice.id === 'private' && !privateSupported
-        ? PRIVATE_EXPOSURE_HINT
-        : choice.id === 'public' && publicBlocked
-          ? 'TLS and login are both off — this app stays on your home network'
-          : ''
-  }));
+  $: if (publicBlocked && level !== 'local') level = defaultExposureLevel(false);
+  $: choices = exposureChoices(exposureAuth).map((choice) => {
+    const bothOffHint = 'TLS and login are both off — this app stays on your home network';
+    const privateDisabled = choice.id === 'private' && (!privateSupported || publicBlocked);
+    const publicDisabled = choice.id === 'public' && publicBlocked;
+    let hint = '';
+    if (privateDisabled) {
+      hint = publicBlocked ? bothOffHint : PRIVATE_EXPOSURE_HINT;
+    } else if (publicDisabled) {
+      hint = bothOffHint;
+    }
+    return { ...choice, disabled: privateDisabled || publicDisabled, hint };
+  });
   $: unsafePublic = level === 'public' && (!exposureAuth || !exposureTls);
   $: editableFolders = folders.map((folder) => ({
     folder,
@@ -101,8 +101,14 @@
 
   function futureProofDefault(data: CatalogAppDetail): ExposureLevel {
     // Only a reported Private level is seeded as the default; a catalog
-    // 'local' or 'public' level still defaults to Local in Easy mode.
-    if (privateExposureSupported(data.exposure) && data.exposure?.level === 'private') {
+    // 'local' or 'public' level still defaults to Local in Easy mode. With
+    // both auth and TLS off the app is locked to Local (no level).
+    const bothOff = data.exposure?.auth === false && data.exposure?.tls === false;
+    if (
+      !bothOff &&
+      privateExposureSupported(data.exposure) &&
+      data.exposure?.level === 'private'
+    ) {
       return 'private';
     }
     return defaultExposureLevel(false);
@@ -132,10 +138,15 @@
       level = futureProofDefault(app);
     } catch (e) {
       app = null;
-      appError =
-        e instanceof ApiError && e.status === 403
-          ? 'Only an administrator can install apps.'
-          : 'Could not load this app. Try again.';
+      if (e instanceof ApiError && e.status === 404) {
+        appEmpty = true;
+        appError = '';
+      } else {
+        appError =
+          e instanceof ApiError && e.status === 403
+            ? 'Only an administrator can install apps.'
+            : 'Could not load this app. Try again.';
+      }
     } finally {
       loadingApp = false;
     }
@@ -211,9 +222,11 @@
     };
     let exposure = applyExposureLevel(level, base);
     // Mirror the advanced wizard's fail-safe: an app with neither TLS nor
-    // Authelia is never published beyond the LAN.
+    // Authelia is never published beyond the LAN, and never carries a D9
+    // Private level alongside the forced localOnly flag.
     if (!exposure.tls && !exposure.auth) {
-      exposure = { ...exposure, localOnly: true };
+      const { level: _level, ...rest } = exposure;
+      exposure = { ...rest, localOnly: true };
     }
     return exposure;
   }

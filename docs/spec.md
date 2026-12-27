@@ -3959,9 +3959,11 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   (latest by `finishedAt`/`startedAt`; a `503` is "not configured", not an
   error), alerts also from `GET /api/system/ups/status` and the admin-readable
   notification channel settings, and updates from `GET /api/system/updates`
-  (with a neutral "no update check has run yet" state before the first
-  check). A partial notification-channel failure MUST be noted rather than
-  reported as no channel being set up. Until packages N2/N5 land, the Remote
+  (with a neutral "no update check has run yet" state before the first check,
+  and a warn "Update blocked" state showing the reason when a completed check
+  returns a non-empty `blocked` other than `no newer release`, never claiming
+  "Up to date"). A partial notification-channel failure MUST be noted rather
+  than reported as no channel being set up. Until packages N2/N5 land, the Remote
   access card MUST show "Not set up"
   with the Remote access link and MUST NOT invent a NetBird API. Every card
   MUST handle loading, error (with Retry) and empty states independently
@@ -4000,8 +4002,8 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   dataset attached to another app MUST be disabled; and an empty state MUST
   link to `/shares`. The catalog, app detail, folders and domains MUST each
   handle loading, error (with Retry) and empty states; an empty app-detail
-  response MUST show "This app is no longer available in the catalog" without
-  Retry.
+  response or `404` MUST show "This app is no longer available in the catalog"
+  without Retry.
   *(tests: `ui/tests/easy-apps.spec.ts`)*
 - **FR-EASY-22** — Easy Apps MUST present app exposure in plain words per D9:
   "Only at home" (Local), "Home + my devices" (Private) and "Anyone on the
@@ -4015,8 +4017,10 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   false), and choosing Public for a catalog entry with only one of
   `auth`/`tls` off MUST show the unsafe-exposure warning and require an
   explicit confirmation checkbox before Install is enabled; when both `auth`
-  and `tls` are off, Public MUST be disabled with the hint "TLS and login are
-  both off — this app stays on your home network" and the app stays local-only.
+  and `tls` are off, BOTH Public and Private MUST be disabled with the hint
+  "TLS and login are both off — this app stays on your home network", any
+  non-local level MUST be reset, and the fail-safe payload MUST send
+  `localOnly: true` with no `level` field.
   A catalog `exposure.level` MUST NOT be adopted wholesale as the Easy default:
   only `level: "private"` seeds Private, and a reported `local`/`public` level
   still defaults to Local. Private (`exposure.level: "private"`, package N4)
@@ -4267,8 +4271,8 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `account.spec.ts` — self-service account | FR-IDN-21 (identity, password form, the 2FA portal link, and a client-side mismatch that never calls the API; FR-IDN-19/20 need a live LDAP drill) |
 | `setup.spec.ts` — first-run setup and Easy/Advanced shell | FR-EASY-03/04 (admins redirect to `/setup` only while incomplete, non-admins see setup-in-progress, failed identity is not non-admin, focus refresh recovers both sides, Skip setup completes and releases the redirect, Settings re-runs the wizard only for admins, Easy/Advanced nav and the server-side preference toggle; all shell APIs mocked so the spec is deterministic on a `completed=true` node) |
 | `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
-| `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, no-update-check neutral state, backup source composition with all `503` sources treated as not configured and no partial note, partial notification-channel failure note, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
-| `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, domain loading/failure+Retry/no-base-domain states, app-detail empty state, enabled/browseable exact-mountpoint SMB folder rule including subfolder/disabled/non-browseable/NFS exclusion and mixed-case code-unit tie-break, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, Public disabled when auth and TLS are both off, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams plus `level: 'public'` still defaulting to Local, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
+| `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, no-update-check neutral state, blocked-reason warn state with "Up to date" absent, backup source composition with all `503` sources treated as not configured and no partial note, partial notification-channel failure note, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
+| `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, domain loading/failure+Retry/no-base-domain states, app-detail empty state for an empty body and a 404, enabled/browseable exact-mountpoint SMB folder rule including subfolder/disabled/non-browseable/NFS exclusion and mixed-case code-unit tie-break, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, Public and Private disabled when auth and TLS are both off even with N4 support and posted `localOnly: true` with no `level`, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams plus `level: 'public'` still defaulting to Local, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
 
 Share serving, the account mirror and group access involve the node, so they
 are additionally verified against the live VM (not by Playwright):
