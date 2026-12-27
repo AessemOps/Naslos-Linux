@@ -121,21 +121,20 @@ pub(crate) async fn resolve_target(host: &str, port: u16) -> Result<Vec<SocketAd
     Ok(vetted)
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
+fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            )
-        })
-        .clone()
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    let provider = crate::rustls_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("building the alert TLS configuration: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
 }
 
 /// Wrap a connected TCP stream in validated TLS for `host`.
@@ -145,7 +144,7 @@ pub(crate) async fn tls_connect(
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| "invalid alert host name".to_string())?;
-    let connector = tokio_rustls::TlsConnector::from(tls_config());
+    let connector = tokio_rustls::TlsConnector::from(tls_config()?);
     connector.connect(name, tcp).await.map_err(|_| {
         "the TLS handshake failed (the certificate could not be validated)".to_string()
     })
