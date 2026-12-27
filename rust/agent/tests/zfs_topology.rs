@@ -91,6 +91,9 @@ fn seed(host: &FakeHost, names: &[&str]) {
 
 /// A healthy RAIDZ2 pool. `with_spare` adds an idle spare; `with_special`
 /// adds an existing special mirror.
+///
+/// Synthetic on purpose: the captured A/B/C fixtures have no raidz2 pool or
+/// disk-backed spare/special group; parser tests use the captures directly.
 fn status(with_spare: bool, with_special: bool) -> String {
     let mut out = String::from(
         "  pool: tank
@@ -120,6 +123,8 @@ config:
 }
 
 /// A status while an expansion reflows.
+///
+/// Synthetic: the captured fixtures contain no in-progress expansion.
 fn expanding_status() -> String {
     "  pool: tank
  state: ONLINE
@@ -143,6 +148,9 @@ errors: No known data errors
 
 /// A status with a separate log (SLOG) vdev: a plain log disk when `mirrored`
 /// is false, a two-disk log mirror otherwise.
+///
+/// Synthetic: the captures have no mirrored log group, and their only plain
+/// log is a zvol stand-in.
 fn status_with_logs(mirrored: bool) -> String {
     let extra = if mirrored {
         "\tlogs\n\t  mirror-1    ONLINE       0     0     0\n\t    sdg       ONLINE       0     0     0\n\t    sdh       ONLINE       0     0     0\n"
@@ -215,21 +223,25 @@ fn parse_pool_health_carries_the_expansion_progress() {
 
 #[test]
 fn the_spares_and_special_groups_are_exposed_beside_the_data_tree() {
+    // Captured OpenZFS 2.4.4 C-status-L output: special/log/cache/spares
+    // groups (their members are zvol stand-ins) beside the data mirror.
     // The pool detail response: `config` keeps the data tree only, and the
     // `special` vdev / `spares` members are exposed as their own fields.
-    let page = parse_pool_health("tank", &status(true, true));
+    let page = parse_pool_health("fxaux", C_STATUS_L);
     assert!(page.special.is_some(), "special vdev exposed");
-    assert_eq!(spare_members(&page), vec!["sdf"]);
+    assert_eq!(spare_members(&page), vec!["zd64"]);
     let page_groups: Vec<&str> = page.config.iter().map(|d| d.name.as_str()).collect();
     assert!(!page_groups.contains(&"spares"), "{page_groups:?}");
     assert!(!page_groups.contains(&"special"), "{page_groups:?}");
 
     // The raw variant keeps the group rows so disk health can attribute a
     // cache/log member to its group.
-    let raw = parse_pool_health_with_groups("tank", &status(true, true));
+    let raw = parse_pool_health_with_groups("fxaux", C_STATUS_L);
     let raw_groups: Vec<&str> = raw.config.iter().map(|d| d.name.as_str()).collect();
     assert!(raw_groups.contains(&"spares"), "{raw_groups:?}");
     assert!(raw_groups.contains(&"special"), "{raw_groups:?}");
+    assert!(raw_groups.contains(&"logs"), "{raw_groups:?}");
+    assert!(raw_groups.contains(&"cache"), "{raw_groups:?}");
 }
 
 #[tokio::test]
@@ -276,9 +288,9 @@ async fn remove_spare_refuses_an_in_use_spare_by_dev_path() {
 
 #[test]
 fn raidz_vdevs_and_tolerance_come_from_the_status() {
-    let health = parse_pool_health("tank", &status(false, false));
-    assert_eq!(raidz_vdevs(&health), vec!["raidz2-0"]);
-    assert_eq!(data_tolerance(&health.config), 2);
+    let health = parse_pool_health("fxraidz", B_STATUS_L);
+    assert_eq!(raidz_vdevs(&health), vec!["raidz1-0"]);
+    assert_eq!(data_tolerance(&health.config), 1);
     assert_eq!(vdev_tolerance("raidz1-0", 3), 1);
 }
 
@@ -290,6 +302,7 @@ fn attach_blocker_waits_for_an_expansion_then_a_scan() {
     assert!(reason.contains("8.30%"), "{reason}");
 
     let scrub = "  pool: tank\n state: ONLINE\n  scan: scrub in progress since Sun Jan  4 01:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n\nerrors: No known data errors\n";
+    // Synthetic: the captures contain no in-progress scrub.
     let reason = attach_blocker(&parse_pool_health("tank", scrub)).expect("scrub blocks");
     assert!(reason.contains("scrub or resilver"), "{reason}");
 
@@ -533,7 +546,7 @@ async fn add_special_needs_the_pool_name_when_the_data_tolerates_two_failures() 
 #[tokio::test]
 async fn add_special_refuses_when_one_already_exists() {
     let host = FakeHost::new();
-    let runner = make_runner(&status(false, true));
+    let runner = make_runner(C_STATUS_L);
     let calls = runner.calls();
     let c = make_client(&host, runner);
 
@@ -584,24 +597,27 @@ async fn add_special_builds_the_special_mirror_argv() {
 
 #[test]
 fn the_logs_group_is_exposed_beside_the_data_tree() {
-    // A plain log member is its own `logs` field and never a top-level `config`
-    // entry; `has_vdev_group` sees it so a second logs group is refused.
-    let page = parse_pool_health("tank", &status_with_logs(false));
-    assert_eq!(log_vdevs(&page), vec!["sdf"]);
-    assert_eq!(log_leaf_disks(&page), vec!["sdf"]);
+    // Captured C-status-L output has a plain log member (`zd0` is the zvol
+    // stand-in for the log device): it is its own `logs` field and never a
+    // top-level `config` entry; `has_vdev_group` sees it so a second logs
+    // group is refused.
+    let page = parse_pool_health("fxaux", C_STATUS_L);
+    assert_eq!(log_vdevs(&page), vec!["zd0"]);
+    assert_eq!(log_leaf_disks(&page), vec!["zd0"]);
     assert!(has_vdev_group(&page, "logs"));
     let names: Vec<&str> = page.config.iter().map(|d| d.name.as_str()).collect();
     assert!(!names.contains(&"logs"), "{names:?}");
 
     // A log mirror's leaves are the disks, but the top-level member names the
-    // whole `mirror-N` group that `zpool remove` would need.
+    // whole `mirror-N` group that `zpool remove` would need. Synthetic: the
+    // captures have no mirrored log group.
     let mirror = parse_pool_health("tank", &status_with_logs(true));
     assert_eq!(log_vdevs(&mirror), vec!["mirror-1"]);
     assert_eq!(log_leaf_disks(&mirror), vec!["sdg", "sdh"]);
     assert!(has_vdev_group(&mirror, "log"));
 
-    // No logs group at all.
-    let plain = parse_pool_health("tank", &status(false, false));
+    // Captured B-status-L output has no logs group at all.
+    let plain = parse_pool_health("fxraidz", B_STATUS_L);
     assert!(log_vdevs(&plain).is_empty());
     assert!(!has_vdev_group(&plain, "logs"));
 }
@@ -706,22 +722,19 @@ async fn add_log_refuses_a_disk_in_use() {
 async fn add_log_refuses_a_disk_of_an_exported_pool() {
     let host = FakeHost::new();
     let mut owned = replies(&status(false, false));
-    owned.push((
-        "import",
-        "   pool: backup\n     id: 1\n  state: ONLINE\n config:\n\n        NAME        STATE     READ WRITE CKSUM\n        backup      ONLINE       0     0     0\n          /dev/sdf  ONLINE       0     0     0\n\n"
-            .to_string(),
-    ));
+    owned.push(("import", B_IMPORT.to_string()));
     let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let runner = Arc::new(DispatchRunner::new(&borrowed));
     let calls = runner.calls();
     let c = make_client(&host, runner);
 
-    seed(&host, &["sdf"]);
+    seed(&host, &["sda"]);
     let err = c
-        .add_log_vdev("tank", "/dev/sdf", false)
+        .add_log_vdev("tank", "/dev/sda", false)
         .await
         .expect_err("an exported pool's disk must be refused");
     assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
+    assert!(err.to_string().contains("exported pool"), "{err:?}");
     assert!(!calls
         .lock()
         .unwrap()
@@ -1023,6 +1036,208 @@ async fn exported_pool_aliases_block_create_and_add() {
 }
 
 #[tokio::test]
+async fn draid_distributed_spare_label_does_not_fail_strict_or_import_lists() {
+    // Synthetic: the captured fixtures contain no dRAID pool; only the dRAID
+    // state is synthetic, the unrelated fxsingle block comes from A-import.
+    let draid_status = "  pool: fxdraid
+ state: ONLINE
+config:
+
+\tNAME          STATE     READ WRITE CKSUM
+\tfxdraid       ONLINE       0     0     0
+\t  draid1-0    ONLINE       0     0     0
+\t    sda       ONLINE       0     0     0
+\t    sdc       ONLINE       0     0     0
+\t    spare-0   ONLINE       0     0     0
+\t      draid1-0-0 ONLINE   0     0     0
+\tspares
+\t  draid1-0-0  AVAIL
+
+errors: No known data errors
+";
+    let single_block = pool_block(A_STATUS_L, "fxsingle");
+    let host = FakeHost::new();
+    let runner = Arc::new(DispatchRunner::new(&[
+        ("list -Hp -o", ""),
+        (
+            "list -H -o",
+            "fxdraid\t19.5G\t332K\t19.5G\tONLINE\nfxsingle\t19.5G\t332K\t19.5G\tONLINE\n",
+        ),
+        ("status -L fxdraid", draid_status),
+        ("status -L fxsingle", &single_block),
+    ]));
+    let c = make_client(&host, runner);
+    let strict = c
+        .pools_strict()
+        .await
+        .expect("a dRAID spare label must not fail the strict listing");
+    assert_eq!(strict.len(), 2, "{strict:?}");
+    let by_name = |name: &str| strict.iter().find(|p| p.name == name).unwrap();
+    let draid = by_name("fxdraid");
+    assert_eq!(draid.topology, "", "dRAID topology stays fail-closed");
+    assert_eq!(
+        draid.disks.as_deref(),
+        Some(&["/dev/sda".to_string(), "/dev/sdc".to_string()][..])
+    );
+    let unrelated = by_name("fxsingle");
+    assert_eq!(unrelated.topology, "single");
+    assert_eq!(
+        unrelated.disks.as_deref(),
+        Some(&["/dev/sdb".to_string()][..])
+    );
+
+    let draid_import = "  pool: fxdraid
+    id: 9001
+ state: ONLINE
+action: The pool can be imported using its name or numeric identifier.
+config:
+
+\tfxdraid          ONLINE
+\t  draid1-0       ONLINE
+\t    sda          ONLINE
+\t    sdc          ONLINE
+\t    spare-0      ONLINE
+\t      draid1-0-0 ONLINE
+\tspares\t
+\t  draid1-0-0     AVAIL
+";
+    let combined = format!("{draid_import}\n{}", pool_block(A_IMPORT, "fxsingle"));
+    let runner = Arc::new(DispatchRunner::new(&[("import", combined.as_str())]));
+    let c = make_client(&host, runner);
+    let pools = c
+        .list_importable()
+        .await
+        .expect("a dRAID spare label must not fail the import listing");
+    assert_eq!(pools.len(), 2, "{pools:?}");
+    let by_name = |name: &str| pools.iter().find(|p| p.name == name).unwrap();
+    let draid = by_name("fxdraid");
+    assert_eq!(draid.topology, "");
+    assert_eq!(
+        draid.disks.as_deref(),
+        Some(&["/dev/sda".to_string(), "/dev/sdc".to_string()][..])
+    );
+    let unrelated = by_name("fxsingle");
+    assert_eq!(unrelated.topology, "single");
+    assert_eq!(
+        unrelated.disks.as_deref(),
+        Some(&["/dev/sdb".to_string()][..])
+    );
+}
+
+#[tokio::test]
+async fn whole_disk_aux_members_stay_in_importable_ownership() {
+    // Synthetic: the captured C-import fixture's aux members are zvol
+    // stand-ins; no capture has whole-disk log/cache/spare import members.
+    let fixture = "  pool: fxdiskaux
+    id: 9002
+ state: ONLINE
+action: The pool can be imported using its name or numeric identifier.
+config:
+
+\tfxdiskaux          ONLINE
+\t  mirror-0         ONLINE
+\t    sda            ONLINE
+\t    sdb            ONLINE
+\tlogs\t
+\t  sdd              ONLINE
+\tcache
+\t  sde
+\tspares
+\t  sdf
+";
+    let host = FakeHost::new();
+    seed(&host, &["sda", "sdb", "sdd", "sde", "sdf"]);
+    let runner = Arc::new(DispatchRunner::new(&[("import", fixture)]));
+    let c = make_client(&host, runner);
+    let pools = c.list_importable().await.expect("list importable");
+    assert_eq!(pools.len(), 1);
+    assert_eq!(
+        pools[0].disks.as_deref(),
+        Some(
+            &[
+                "/dev/sda".to_string(),
+                "/dev/sdb".to_string(),
+                "/dev/sdd".to_string(),
+                "/dev/sde".to_string(),
+                "/dev/sdf".to_string(),
+            ][..]
+        ),
+        "whole-disk log/cache/spare members belong in the ownership map"
+    );
+
+    let runner = Arc::new(DispatchRunner::new(&[
+        ("list -Hp -o", ""),
+        ("list -H -o", ""),
+        ("list tank", "ERR:no such pool"),
+        ("import", fixture),
+    ]));
+    let c = make_client(&host, runner);
+    let err = c
+        .create_pool(&PoolConfig {
+            name: "tank".into(),
+            disks: vec!["/dev/sdd".into()],
+            ..Default::default()
+        })
+        .await
+        .expect_err("a log disk of an exported pool must be refused by create");
+    assert!(err.to_string().contains("exported pool"), "{err:?}");
+
+    let runner = Arc::new(DispatchRunner::new(&[
+        ("list -Hp -o", ""),
+        ("list -H -o", ""),
+        ("list tank", ""),
+        ("import", fixture),
+    ]));
+    let c = make_client(&host, runner);
+    let err = c
+        .add_vdev("tank", "single", &["/dev/sde".into()], false)
+        .await
+        .expect_err("a cache disk of an exported pool must be refused by add");
+    assert!(err.to_string().contains("exported pool"), "{err:?}");
+}
+
+#[tokio::test]
+async fn pools_strict_rejects_a_pool_with_no_member_disks() {
+    // Synthetic: the captures contain no pool with zero member rows.
+    let empty = "  pool: tank
+ state: ONLINE
+config:
+
+\tNAME STATE READ WRITE CKSUM
+\ttank ONLINE 0 0 0
+
+errors: No known data errors
+";
+    let host = FakeHost::new();
+    let runner = Arc::new(DispatchRunner::new(&[
+        ("list -Hp -o", ""),
+        ("list -H -o", "tank\t10G\t1G\t9G\tONLINE\n"),
+        ("status -L", empty),
+    ]));
+    let c = make_client(&host, runner);
+    let err = c
+        .pools_strict()
+        .await
+        .expect_err("a strict pool with no members must fail closed");
+    assert!(
+        err.to_string().contains("no readable member disks"),
+        "{err:?}"
+    );
+    let best = c.pools().await.expect("best-effort listing still returns");
+    assert_eq!(best.len(), 1);
+    assert!(best[0].disks.is_none());
+
+    let err = c
+        .pool_members_strict()
+        .await
+        .expect_err("the strict ownership map must not skip an empty-member pool");
+    assert!(
+        err.to_string().contains("no readable member disks"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn pools_strict_fails_on_a_status_error_while_pools_is_best_effort() {
     let host = FakeHost::new();
     let runner = Arc::new(DispatchRunner::new(&[
@@ -1044,19 +1259,19 @@ async fn pools_strict_fails_on_a_status_error_while_pools_is_best_effort() {
 #[tokio::test]
 async fn active_pool_listing_reports_topology_for_pools_and_pools_strict() {
     let host = FakeHost::new();
-    let runner = make_runner(&status(false, false));
+    let runner = make_runner(B_STATUS_L);
     let c = make_client(&host, runner);
 
     let pools = c.pools().await.expect("list pools");
     assert_eq!(pools.len(), 1);
-    assert_eq!(pools[0].topology, "raidz2");
+    assert_eq!(pools[0].topology, "raidz1");
 
     let strict = c.pools_strict().await.expect("strict list pools");
     assert_eq!(strict.len(), 1);
-    assert_eq!(strict[0].topology, "raidz2");
+    assert_eq!(strict[0].topology, "raidz1");
     assert_eq!(
         strict[0].disks.as_ref().map(Vec::len),
-        Some(4),
+        Some(3),
         "strict listing keeps the members"
     );
 }
@@ -1064,7 +1279,7 @@ async fn active_pool_listing_reports_topology_for_pools_and_pools_strict() {
 #[tokio::test]
 async fn pools_expose_the_fragmentation_percent() {
     let host = FakeHost::new();
-    let runner = make_runner(&status(false, false));
+    let runner = make_runner(B_STATUS_L);
     let calls = runner.calls();
     let c = make_client(&host, runner);
 
@@ -1086,6 +1301,7 @@ fn a_pool_named_logs_with_a_real_logs_group_surfaces_both() {
     // The collision case: a pool named `logs` AND a real `logs` group prints two
     // rows named `logs` (the pool row first, then the group). The pool row must
     // keep its data vdevs, and the real group must surface in PoolHealth.logs.
+    // Synthetic: the captures have no pool named like a vdev group.
     let out = "  pool: logs
  state: ONLINE
 config:
@@ -1130,6 +1346,7 @@ fn a_pool_named_like_group_is_not_treated_as_that_group() {
     // A pool may itself be named `logs`/`log` (a valid pool name). Its own pool
     // row/name must never be classified as the `logs` group, or its data vdevs
     // would move into `PoolHealth.logs` and `zpool remove` could target them.
+    // Synthetic: the captures have no pool named like a vdev group.
     let out = "  pool: logs
  state: ONLINE
 config:
@@ -1173,6 +1390,7 @@ errors: No known data errors
 #[tokio::test]
 async fn add_log_refuses_while_a_scrub_runs() {
     let host = FakeHost::new();
+    // Synthetic: the captures contain no in-progress scrub.
     let scrub = "  pool: tank\n state: ONLINE\n  scan: scrub in progress since Sun Jan  4 01:00:00 2026\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n\nerrors: No known data errors\n";
     let runner = make_runner(scrub);
     let calls = runner.calls();
@@ -1195,6 +1413,8 @@ async fn add_log_refuses_while_a_scrub_runs() {
 
 /// A two-disk mirror; `failed` makes one leg FAULTED, `offline` makes it
 /// OFFLINE, and neither makes both legs ONLINE.
+///
+/// Synthetic: the captured fixtures have no FAULTED/OFFLINE mirror leg.
 fn mirror_status(failed: bool, offline: bool) -> String {
     let leg = if failed {
         "FAULTED"
@@ -1351,9 +1571,10 @@ async fn offline_refuses_a_spare_and_the_only_stripe_disk() {
     assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
 
     // A single-disk stripe pool would fault if its only disk went offline.
-    let single = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n\t  sdb ONLINE\n\nerrors: No known data errors\n";
+    // Captured A-status-L output has the kernel-named single pool `fxsingle`.
+    let single = pool_block(A_STATUS_L, "fxsingle");
     let host = FakeHost::new();
-    let runner = make_runner(single);
+    let runner = make_runner(&single);
     let calls = runner.calls();
     let c = make_client(&host, runner);
     let err = c

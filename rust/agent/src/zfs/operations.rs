@@ -156,7 +156,13 @@ impl ZfsClient {
         let mut pools = self.pool_rows().await?;
         for pool in &mut pools {
             let (disks, topology) = self.pool_membership(&pool.name).await?;
-            pool.disks = if disks.is_empty() { None } else { Some(disks) };
+            if disks.is_empty() {
+                return Err(ZfsError::Other(format!(
+                    "pool {:?} has no readable member disks",
+                    pool.name
+                )));
+            }
+            pool.disks = Some(disks);
             pool.topology = topology;
         }
         Ok(pools)
@@ -1350,6 +1356,28 @@ fn is_kernel_disk_node(name: &str) -> bool {
     is_whole_disk(name) || is_dm_device(name) || whole_disk_path(&format!("/dev/{name}")).is_some()
 }
 
+/// Whether a config-tree leaf is a synthetic vdev label rather than a device
+/// path (OpenZFS dRAID distributed spare `draid<P>-<V>-<S>`, or the
+/// `indirect-N`/`removing-N`/`replacing-N`/`spare-N` synthetic rows).
+fn is_synthetic_vdev_label(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("draid") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    ["indirect-", "removing-", "replacing-", "spare-"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        })
+}
+
 /// Resolve one config-tree leaf to a kernel device path under the host's
 /// `/dev`.
 ///
@@ -1357,11 +1385,12 @@ fn is_kernel_disk_node(name: &str) -> bool {
 ///   paths are canonicalized; a naming-convention fallback keeps hermetic test
 ///   hosts without device nodes working.
 /// - Bare aliases (`scsi-…`, `wwn-0x…`, `pci-…`) printed by `zpool import`
-///   are looked up under `/dev/disk/by-id`, `/dev/disk/by-path`,
-///   `/dev/disk/by-partuuid`, `/dev/mapper` and `/dev` so they resolve to
-///   their kernel device (for example `/dev/sda`).
-/// - Numeric GUIDs (a missing device), zvol nodes/dataset paths and vdev
-///   group names are not selectable disks and return `Ok(None)`.
+///   are looked up under each one-level `/dev/disk/<scheme>` directory,
+///   `/dev/mapper` and `/dev` so they resolve to their kernel device (for
+///   example `/dev/sda`).
+/// - Numeric GUIDs (a missing device), zvol nodes/dataset paths, vdev group
+///   names and synthetic vdev labels are not selectable disks and return
+///   `Ok(None)`.
 /// - An unresolvable alias is a fail-closed error, never a silently dropped
 ///   member that could let a destructive request wipe the exported pool.
 fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String>> {
@@ -1369,7 +1398,7 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
     if name.is_empty() || name.chars().all(|c| c.is_ascii_digit()) {
         return Ok(None);
     }
-    if is_vdev_group(name) {
+    if is_vdev_group(name) || is_synthetic_vdev_label(name) {
         return Ok(None);
     }
     let bare_input = name.strip_prefix("/dev/").unwrap_or(name);
@@ -1387,13 +1416,21 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
     } else if is_kernel {
         vec![format!("/dev/{name}")]
     } else {
-        vec![
-            format!("/dev/disk/by-id/{name}"),
-            format!("/dev/disk/by-path/{name}"),
-            format!("/dev/disk/by-partuuid/{name}"),
-            format!("/dev/mapper/{name}"),
-            format!("/dev/{name}"),
-        ]
+        let mut candidates = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(host_root.join("dev/disk")) {
+            let mut schemes: Vec<String> = entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            schemes.sort();
+            for scheme in schemes {
+                candidates.push(format!("/dev/disk/{scheme}/{name}"));
+            }
+        }
+        candidates.push(format!("/dev/mapper/{name}"));
+        candidates.push(format!("/dev/{name}"));
+        candidates
     };
     for candidate in &candidates {
         if let Ok(canonical) = canonical_dev(host_root, candidate) {
@@ -1449,7 +1486,10 @@ fn collect_pool_member_disks(
             collect_pool_member_disks(host_root, children, pool, out)?;
             continue;
         }
-        if device.name == pool || is_vdev_group(&device.name) {
+        if device.name == pool
+            || is_vdev_group(&device.name)
+            || is_synthetic_vdev_label(&device.name)
+        {
             continue;
         }
         let Some(path) = resolve_member_device(host_root, &device.name)? else {
@@ -1681,9 +1721,10 @@ mod tests {
     fn member_disks_use_tree_shape_and_resolve_aliases_or_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join("dev/disk/by-id")).unwrap();
-        std::fs::create_dir_all(root.join("dev/disk/by-path")).unwrap();
-        for name in ["sda", "sdc", "dm-0"] {
+        for scheme in ["by-id", "by-path", "by-vdev", "by-label"] {
+            std::fs::create_dir_all(root.join("dev/disk").join(scheme)).unwrap();
+        }
+        for name in ["sda", "sdc", "sdd", "sde", "dm-0"] {
             std::fs::write(root.join("dev").join(name), b"").unwrap();
         }
         std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-id/wwn-0x5000")).unwrap();
@@ -1692,6 +1733,8 @@ mod tests {
             root.join("dev/disk/by-path/pci-0000:00:1f.2-ata-1"),
         )
         .unwrap();
+        std::os::unix::fs::symlink("../../sdd", root.join("dev/disk/by-vdev/slot-0")).unwrap();
+        std::os::unix::fs::symlink("../../sde", root.join("dev/disk/by-label/scratch")).unwrap();
 
         let config = vec![
             test_dev(
@@ -1702,6 +1745,8 @@ mod tests {
                         test_dev("wwn-0x5000", None),
                         test_dev("dm-0", None),
                         test_dev("/dev/disk/by-path/pci-0000:00:1f.2-ata-1", None),
+                        test_dev("slot-0", None),
+                        test_dev("scratch", None),
                         test_dev("12345678901234567890", None),
                         test_dev("zvol/helper/data", None),
                     ]),
@@ -1712,7 +1757,10 @@ mod tests {
         let mut disks = Vec::new();
         collect_pool_member_disks(root, &config, "tank", &mut disks).expect("member disks");
         disks.sort();
-        assert_eq!(disks, vec!["/dev/dm-0", "/dev/sda", "/dev/sdc"]);
+        assert_eq!(
+            disks,
+            vec!["/dev/dm-0", "/dev/sda", "/dev/sdc", "/dev/sdd", "/dev/sde"]
+        );
 
         let unresolved = test_health(vec![test_dev(
             "tank",
@@ -1723,6 +1771,67 @@ mod tests {
         assert!(
             err.to_string().contains("cannot resolve pool member"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn member_disks_skip_synthetic_vdev_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        for name in ["sda", "sdb", "sdc", "sdd"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        let config = vec![
+            test_dev(
+                "fxraid",
+                Some(vec![test_dev(
+                    "draid1-0",
+                    Some(vec![
+                        test_dev("sda", None),
+                        test_dev("sdb", None),
+                        test_dev("spare-0", Some(vec![test_dev("draid1-0-0", None)])),
+                    ]),
+                )]),
+            ),
+            test_dev("spares", Some(vec![test_dev("draid1-0-0", None)])),
+            test_dev("indirect-3", None),
+            test_dev("removing-2", None),
+            test_dev("replacing-0", Some(vec![test_dev("sdc", None)])),
+        ];
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &config, "fxraid", &mut disks)
+            .expect("synthetic labels must not fail the listing");
+        disks.sort();
+        assert_eq!(disks, vec!["/dev/sda", "/dev/sdb", "/dev/sdc"]);
+    }
+
+    #[test]
+    fn member_disks_keep_whole_disk_aux_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        for name in ["sda", "sdb", "sdd", "sde", "sdf"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        let config = vec![
+            test_dev(
+                "fxaux",
+                Some(vec![test_dev(
+                    "mirror-0",
+                    Some(vec![test_dev("sda", None), test_dev("sdb", None)]),
+                )]),
+            ),
+            test_dev("logs", Some(vec![test_dev("sdd", None)])),
+            test_dev("cache", Some(vec![test_dev("sde", None)])),
+            test_dev("spares", Some(vec![test_dev("sdf", None)])),
+        ];
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &config, "fxaux", &mut disks).expect("aux members");
+        disks.sort();
+        assert_eq!(
+            disks,
+            vec!["/dev/sda", "/dev/sdb", "/dev/sdd", "/dev/sde", "/dev/sdf"]
         );
     }
 

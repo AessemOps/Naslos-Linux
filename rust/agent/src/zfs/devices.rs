@@ -324,7 +324,7 @@ impl ZfsClient {
     /// (`zpool status` reporting `by-id`, the request using `/dev/sdb`) still
     /// matches.
     pub async fn pool_members(&self) -> ZfsResult<std::collections::HashMap<String, String>> {
-        self.collect_members(self.pools().await?).await
+        self.collect_members(self.pools().await?, false).await
     }
 
     /// Like `pool_members`, but fails if any pool's `zpool status` could not be
@@ -335,23 +335,32 @@ impl ZfsClient {
         &self,
     ) -> ZfsResult<std::collections::HashMap<String, String>> {
         let pools = self.pools_strict().await?;
-        self.collect_members(pools).await
+        self.collect_members(pools, true).await
     }
 
     async fn collect_members(
         &self,
         pools: Vec<super::types::Pool>,
+        strict: bool,
     ) -> ZfsResult<std::collections::HashMap<String, String>> {
         let mut members = std::collections::HashMap::new();
         for pool in pools {
-            if let Some(disks) = pool.disks {
-                for disk in disks {
-                    let key = canonical_dev(&self.host_root, &disk).unwrap_or(disk);
-                    if let Some(whole) = whole_disk_path(&key) {
-                        members.entry(whole).or_insert_with(|| pool.name.clone());
-                    }
-                    members.insert(key, pool.name.clone());
+            let disks = match pool.disks {
+                Some(disks) if !disks.is_empty() => disks,
+                _ if strict => {
+                    return Err(ZfsError::Other(format!(
+                        "pool {:?} has no readable member disks",
+                        pool.name
+                    )))
                 }
+                _ => continue,
+            };
+            for disk in disks {
+                let key = canonical_dev(&self.host_root, &disk).unwrap_or(disk);
+                if let Some(whole) = whole_disk_path(&key) {
+                    members.entry(whole).or_insert_with(|| pool.name.clone());
+                }
+                members.insert(key, pool.name.clone());
             }
         }
         Ok(members)
