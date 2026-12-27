@@ -4229,16 +4229,27 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   passed on any argv. Any key-bearing machine-config patch MUST be written to
   a mode-0600 file inside a private mode-0700 temporary directory, read by
   `talosctl` through `@file`, deleted immediately after apply, and its bytes
-  overwritten with zeros before unlinking. The in-memory key and key-bearing
-  patch string MUST be wiped with a volatile fill on drop/after apply; a
-  pre-existing `NB_SETUP_KEY` in the machine config MUST be stripped from any
-  persisted or restored snapshot. The API MUST NOT read, write or print
+  zero-filled (and synced, with wipe failures logged) before unlinking on the
+  normal path and on partial-write/flush/error paths alike. The setup key is
+  wrapped before validation and the key-bearing patch string is held in a
+  drop-zeroizing guard, both wiped with a volatile fill plus a SeqCst
+  compiler fence so validation errors, handler cancellation and panic still
+  wipe them. A pre-existing `NB_SETUP_KEY` in the machine config MUST be
+  stripped semantically by parsing the YAML and decoding the netbird
+  `ExtensionServiceConfig` environment entries (so an escaped key name such
+  as `NB_SETUP\u005fKEY=...` is removed while an unrelated
+  `NB_SETUP_KEY_LEGACY=...` is kept) from any persisted or restored snapshot;
+  a persisted snapshot that cannot be sanitized MUST be quarantined without
+  persisting the raw value, and cleanup MUST still purge the Secret and
+  restore settings. The API MUST NOT read, write or print
   `/var/lib/netbird/config.json`.
   *(tests: `setup_key_validation_bounds_and_charset_without_echoing_the_key`,
   `put_applies_guardedly_and_replacement_drops_the_key`,
   `write_temp_is_0600_in_a_private_directory_and_deletes_on_drop`,
+  `write_temp_zero_fills_the_patch_before_unlink`,
   `strip_setup_key_removes_the_key_and_keeps_a_valid_environment`,
   `pre_existing_setup_key_is_stripped_from_the_snapshot_and_never_restored`,
+  `sanitize_failure_on_load_quarantines_snapshot_and_still_purges`,
   `patch_errors_never_echo_the_setup_key`,
   `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
 - **FR-NB-03** — `PUT /api/remote-access/netbird` MUST bound (maximum 256
@@ -4246,12 +4257,12 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   validate the management URL before any Secret or machine-config write:
   https only, origin only (no credentials, query, fragment or path), and an
   SSRF guard rejecting private, loopback, link-local, CGNAT and other
-  non-routable addresses (including hostnames resolving to them) unless the
-  explicit `allowPrivateManagementUrl` opt-in is set. A canonical IPv6
-  management origin MUST keep its brackets in both the stored URL and the
-  environment value. The apply document MUST carry `NB_SETUP_KEY` and, only
-  for a non-default management URL, `NB_MANAGEMENT_URL`; it MUST NEVER set
-  `NB_ADMIN_URL`. *(tests:
+  non-routable addresses (including hostnames resolving to them, through a
+  testable resolver seam) unless the explicit `allowPrivateManagementUrl`
+  opt-in is set. A canonical IPv6 management origin MUST keep its brackets in
+  both the stored URL and the environment value. The apply document MUST carry
+  `NB_SETUP_KEY` and, only for a non-default management URL,
+  `NB_MANAGEMENT_URL`; it MUST NEVER set `NB_ADMIN_URL`. *(tests:
   `management_url_validation_enforces_https_origin_and_ssrf_rules`,
   `dns_name_resolving_to_a_private_address_is_rejected`,
   `ipv6_management_urls_are_rebracketed_in_the_stored_url_and_env`,
@@ -4269,13 +4280,20 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   anything. All full-machine-config mutations across FR-NET (`start`,
   watchdog, revert) and remote access (PUT, DELETE, watchdog) MUST be
   serialised by one shared node-config mutation lock, and the two surfaces
-  MUST refuse each other with `409` while a change is pending. Pending state
-  MUST NOT be cleared until replace, Secret purge and settings write all
-  succeed, and the watchdog MUST retry partial cleanup without re-applying
-  completed stages; an interrupted persisted `Applying`/`Verifying` record
-  MUST recover on restart. `DELETE` MUST remove the document with a guarded
-  patch that restores a key-free snapshot if the patch, purge or settings
-  write fails. *(tests:
+  MUST refuse each other with `409` while a change is pending. Cleanup stages
+  (replace, purge, settings) MUST be persisted per stage and completed stages
+  MUST NOT be re-applied on retry. Pending state MUST NOT clear until every
+  required stage succeeds. Retries MUST use bounded exponential backoff
+  (2 s doubling to 120 s) with an attempt cap (8); on exhaustion the record
+  MUST enter a terminal `failed` state that emits `remote_access_cleanup_failed`,
+  stops blocking FR-NET, keeps the API status readable, and makes PUT return
+  `409` pointing at DELETE; DELETE MUST force-clear a Failed or stuck record
+  after surfacing the error so the operator always has an API path out. An
+  interrupted persisted `Applying`/`Verifying` record MUST recover on restart.
+  `DELETE` MUST remove the document with a guarded patch that restores a
+  key-free snapshot if the patch, purge or settings write fails; a failed
+  rollback MUST surface both errors and preserve a retryable recovery record
+  (or force-clear an already Failed record). *(tests:
   `put_reverts_the_snapshot_and_purges_the_key_on_apply_failure`,
   `guarded_timeout_reverts_and_purges_the_key`,
   `replacement_failure_reverts_and_purges_the_key`,
@@ -4283,8 +4301,13 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `stale_verifying_tick_ignores_delete_and_a_new_put`,
   `remote_and_network_mutations_are_serialised_and_mutually_refused`,
   `revert_purge_failure_keeps_reverting_pending_and_retries`,
+  `revert_settings_failure_skips_completed_replace_and_purge_stages`,
+  `cleanup_backoff_is_exponential_and_capped`,
+  `persistent_purge_failure_reaches_failed_unblocks_network_and_delete_clears`,
   `delete_failure_restores_the_previous_document`,
   `delete_purge_failure_restores_a_key_free_snapshot`,
+  `delete_rollback_failure_surfaces_both_errors_and_preserves_retry`,
+  `delete_force_clears_a_failed_record_even_when_rollback_fails`,
   `api_restart_recovers_a_persisted_applying_record`,
   `api_restart_recovers_a_persisted_verifying_record`,
   `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
@@ -4295,19 +4318,24 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   (`NB_LOG_LEVEL=info`, plus `NB_MANAGEMENT_URL` for a custom server; never
   `NB_SETUP_KEY`), avoiding strategic-merge `environment` concatenation, and
   then purge the Secret. The Secret purge and completion settings write MUST
-  be retried while pending in a finalizing state; pending MUST NOT clear if
-  either fails. A re-apply with an existing document MUST also replace rather
-  than append. *(tests: `document_builders_produce_the_required_shapes`,
+  be retried per-stage while pending in a finalizing state with the same
+  bounded backoff/terminal state; pending MUST NOT clear if either fails. The
+  in-flight pending record MUST store the post-patch apply timestamp used for
+  `lastApply` (including finalize and restart recovery). A re-apply with an
+  existing document MUST also replace rather than append. *(tests:
+  `document_builders_produce_the_required_shapes`,
   `put_applies_guardedly_and_replacement_drops_the_key`,
   `put_custom_management_url_sets_nb_management_url_only_then`,
   `purge_failure_keeps_finalizing_pending_and_retries`,
-  `finalize_settings_failure_keeps_pending_and_retries`)*
+  `finalize_settings_failure_keeps_pending_and_retries`,
+  `api_restart_recovers_a_persisted_verifying_record`)*
 - **FR-NB-06** — `GET /api/remote-access/netbird` MUST report `enabled`,
   `managementUrl`, the `ext-netbird` service state (`running`, `stopped` or
   `absent` from `TalosClient::services()`), the `wt0` NetBird IP (from
   `addresses()`/`addresses_by_link()`), `connected` (service running AND a
-  `wt0` address), `lastApply`, `lastPoll` and at most `setupKeyPending`; it
-  MUST NEVER return the key. *(tests: `status_mapping_covers_running_stopped_absent_and_wt0`,
+  `wt0` address), `lastApply` (the post-patch timestamp), `lastPoll` and at
+  most `setupKeyPending`; it MUST NEVER return the key. *(tests:
+  `status_mapping_covers_running_stopped_absent_and_wt0`,
   `put_applies_guardedly_and_replacement_drops_the_key`,
   `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
 - **FR-NB-07** — `nas.<managed-domain>` MUST be added to `machine.certSANs`
@@ -4323,14 +4351,24 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   and `remote_access_restored` when it comes back, without repeating an alert
   for an unchanged state, during an in-flight guarded apply, or across the
   post-enrolment document-replacement restart (a 10–30 s settle window keeps
-  observations suppressed until connected is observed again after the
-  minimum settle wait or the settle deadline passes). `REMOTE_ACCESS_POLL_SECONDS` MUST be bounded (default
-  10 s, clamp 2–300 s) and the guarded-apply watchdog MUST still advance
-  inside the `try` window independently of that poll. The v5→v6 settings
-  migration MUST preserve all existing sections and back up the v5 document.
-  *(tests: `alert_transitions_only_fire_on_enabled_changes`,
+  observations suppressed until the minimum wait passes and connected is
+  observed, or the settle deadline passes). Settle completion MUST derive the
+  alert baseline from the actual live observation (so re-enrolment after a
+  recorded loss emits `remote_access_restored` and a still-down completion
+  does not duplicate `remote_access_lost`) and MUST be atomic with the pending
+  check/observe so a status read that started before completion cannot emit a
+  stale transition. Terminal cleanup failure MUST raise
+  `remote_access_cleanup_failed`. `REMOTE_ACCESS_POLL_SECONDS` MUST be bounded
+  (default 10 s, clamp 2–300 s) and the guarded-apply watchdog MUST still
+  advance inside the `try` window independently of that poll. The v5→v6
+  settings migration MUST preserve all existing sections and back up the v5
+  document. *(tests: `alert_transitions_only_fire_on_enabled_changes`,
   `bounded_poll_interval_clamps_to_two_through_three_hundred_seconds`,
   `post_enrolment_restart_does_not_emit_false_alerts`,
+  `complete_settle_derives_baseline_from_observation_and_emits_restored`,
+  `reenrolment_after_a_recorded_loss_restores_the_true_baseline`,
+  `settle_completion_discards_a_stale_status_sample`,
+  `cleanup_backoff_is_exponential_and_capped`,
   `a_v5_document_migrates_to_v6_with_remote_access_default_and_backup`,
   `alert_spec` event/severity assertions; integration test route flow)*
 

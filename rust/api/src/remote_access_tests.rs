@@ -37,6 +37,7 @@ struct FakeNode {
     patches: StdMutex<Vec<PatchCall>>,
     replaced: StdMutex<Vec<(String, String)>>,
     fail_any: AtomicBool,
+    fail_replace: AtomicBool,
     fail_mode: StdMutex<Option<String>>,
     fail_text: StdMutex<String>,
     block_mode: StdMutex<Option<String>>,
@@ -58,6 +59,7 @@ impl FakeNode {
             patches: StdMutex::new(Vec::new()),
             replaced: StdMutex::new(Vec::new()),
             fail_any: AtomicBool::new(false),
+            fail_replace: AtomicBool::new(false),
             fail_mode: StdMutex::new(None),
             fail_text: StdMutex::new("simulated patch failure".to_string()),
             block_mode: StdMutex::new(None),
@@ -109,6 +111,10 @@ impl FakeNode {
 
     fn set_fail_text(&self, text: &str) {
         *self.fail_text.lock().unwrap() = text.to_string();
+    }
+
+    fn set_fail_replace(&self, fail: bool) {
+        self.fail_replace.store(fail, Ordering::SeqCst);
     }
 
     fn patches(&self) -> Vec<PatchCall> {
@@ -163,6 +169,9 @@ impl Node for FakeNode {
         Ok(())
     }
     async fn replace(&self, config: &str, mode: &str) -> Result<(), String> {
+        if self.fail_replace.load(Ordering::SeqCst) {
+            return Err("simulated replace failure".into());
+        }
         self.replaced
             .lock()
             .unwrap()
@@ -313,6 +322,15 @@ fn make_settle_ready(state: &AppState) {
     if let Some(record) = runtime.pending.as_mut() {
         if record.phase == Phase::Settling {
             record.settle_ready_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        }
+    }
+}
+
+fn make_retry_due(state: &AppState) {
+    let mut runtime = state.remote_access.runtime.lock().unwrap();
+    if let Some(record) = runtime.pending.as_mut() {
+        if record.retry_at.is_some() {
+            record.retry_at = Some(Utc::now() - chrono::Duration::seconds(1));
         }
     }
 }
@@ -621,6 +639,12 @@ async fn put_applies_guardedly_and_replacement_drops_the_key() {
     assert!(patches[0].patch.contains("NB_SETUP_KEY="));
     assert!(!patches[0].patch.contains("NB_ADMIN_URL"));
     assert_eq!(keys.key().as_deref(), Some(KEY));
+    let applied = state.remote_access.pending_record().unwrap().applied_at;
+    assert_eq!(view.last_apply, Some(applied));
+    assert_eq!(
+        state.node_settings.remote_access().last_apply,
+        Some(applied)
+    );
     let settings_json = serde_json::to_string(&state.node_settings.get()).unwrap();
     assert!(!settings_json.contains(KEY));
     let persisted = std::fs::read_to_string(&path).unwrap_or_default();
@@ -665,6 +689,11 @@ async fn put_applies_guardedly_and_replacement_drops_the_key() {
     assert_eq!(status.netbird_ip.as_deref(), Some("100.64.7.9"));
     assert!(status.connected);
     assert!(!status.setup_key_pending);
+    assert_eq!(
+        state.node_settings.remote_access().last_apply,
+        Some(applied),
+        "finalization keeps the post-patch apply timestamp"
+    );
     let persisted = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(!persisted.contains(KEY));
 }
@@ -872,6 +901,12 @@ fn stored_record(id: &str, phase: Phase, management_url: &str) -> ChangeRecord {
         applied_at: now,
         deadline: now + chrono::Duration::seconds(VERIFY_WINDOW_SECONDS),
         settle_ready_at: None,
+        replace_done: false,
+        purge_done: false,
+        settings_done: false,
+        attempts: 0,
+        retry_at: None,
+        last_error: None,
     }
 }
 
@@ -894,8 +929,7 @@ fn bounded_poll_interval_clamps_to_two_through_three_hundred_seconds() {
 
 #[tokio::test]
 async fn dns_name_resolving_to_a_private_address_is_rejected() {
-    // `localhost` resolves to loopback; the hostname branch must enforce the
-    // same SSRF guard as a literal address.
+    // `localhost` is caught by the name blocklist.
     let err = validate_management_url("https://localhost:443", false)
         .await
         .unwrap_err();
@@ -905,6 +939,34 @@ async fn dns_name_resolving_to_a_private_address_is_rejected() {
             .await
             .unwrap(),
         "https://localhost:443"
+    );
+
+    // A non-blocklisted name whose resolver result is private exercises the
+    // resolver/address check itself.
+    let resolver = |_host: String, _port: u16| async move {
+        Some(vec![std::net::IpAddr::from([10, 0, 0, 5])])
+    };
+    let err =
+        validate_management_url_with_resolver("https://intranet.example:443", false, resolver)
+            .await
+            .unwrap_err();
+    assert!(err.contains("allowPrivateManagementUrl"), "{err}");
+    let resolver = |_host: String, _port: u16| async move {
+        Some(vec![std::net::IpAddr::from([10, 0, 0, 5])])
+    };
+    assert_eq!(
+        validate_management_url_with_resolver("https://intranet.example:443", true, resolver)
+            .await
+            .unwrap(),
+        "https://intranet.example:443"
+    );
+    let public = |_host: String, _port: u16| async move {
+        Some(vec![std::net::IpAddr::from([93, 184, 216, 34])])
+    };
+    assert!(
+        validate_management_url_with_resolver("https://mgmt.example:443", false, public)
+            .await
+            .is_ok()
     );
 }
 
@@ -959,7 +1021,22 @@ fn strip_setup_key_removes_the_key_and_keeps_a_valid_environment() {
     let stripped = strip_setup_key_from_config(&with_others).unwrap();
     assert!(!stripped.contains("NB_SETUP_KEY"));
     assert!(stripped.contains("NB_LOG_LEVEL=debug"));
-    assert!(!stripped.contains("nas.example.test"));
+    assert!(stripped.contains("10.0.0.9"));
+    let escaped_and_legacy = format!(
+        "{MACHINE_CONFIG}---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - \"NB_SETUP\\u005fKEY=escaped-value\"\n  - NB_LOG_LEVEL=debug\n  - NB_SETUP_KEY_LEGACY=keep\n"
+    );
+    let stripped = strip_setup_key_from_config(&escaped_and_legacy).unwrap();
+    assert!(!stripped.contains("escaped-value"));
+    assert!(stripped.contains("NB_LOG_LEVEL=debug"));
+    assert!(stripped.contains("NB_SETUP_KEY_LEGACY=keep"));
+    assert!(stripped.contains("10.0.0.9"));
+    let legacy_only = format!(
+        "{MACHINE_CONFIG}---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - NB_SETUP_KEY_LEGACY=keep\n"
+    );
+    assert_eq!(
+        strip_setup_key_from_config(&legacy_only).unwrap(),
+        legacy_only
+    );
     let only_key = format!(
         "{MACHINE_CONFIG}---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - NB_SETUP_KEY=OLDKEY-123\n"
     );
@@ -1034,11 +1111,11 @@ async fn stale_verifying_tick_ignores_delete_and_a_new_put() {
     let before_calls = node.addresses_calls();
     let advance_state = state.clone();
     let advance_task = tokio::spawn(async move { advance_pending(&advance_state).await });
-    for _ in 0..1000 {
+    for _ in 0..500 {
         if node.addresses_calls() > before_calls {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     assert!(node.addresses_calls() > before_calls);
     let old_patch_count = node.patches().len();
@@ -1063,6 +1140,43 @@ async fn stale_verifying_tick_ignores_delete_and_a_new_put() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_and_network_mutations_are_serialised_and_mutually_refused() {
+    // Holding the shared lock directly proves FR-NET start blocks on it.
+    let shared = Arc::new(tokio::sync::Mutex::new(()));
+    let net_node = FakeNetworkNode::new();
+    let network = crate::network::Manager::new_with_shared_lock(
+        "",
+        net_node.clone(),
+        shared.clone(),
+        Arc::new(|| false),
+    );
+    let mut state = AppState::for_test("test-secret");
+    state.node_settings = Arc::new(SettingsStore::new(""));
+    state.network = network;
+    let state = Arc::new(state);
+    let guard = shared.clone().lock_owned().await;
+    let start_state = state.clone();
+    let start_task = tokio::spawn(async move {
+        start_state
+            .network
+            .start(crate::network::validate::ChangeRequest {
+                link: "eth0".into(),
+                mtu: Some(1400),
+                ..Default::default()
+            })
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        net_node.machine_config_calls(),
+        0,
+        "FR-NET start must contend on the shared node-config lock"
+    );
+    drop(guard);
+    let change = start_task.await.unwrap().unwrap();
+    assert_eq!(change.phase.as_str(), "applying");
+    assert_eq!(net_node.machine_config_calls(), 1);
+
+    // With a remote change pending, FR-NET start returns 409 by the peer check.
     let shared = Arc::new(tokio::sync::Mutex::new(()));
     let node = FakeNode::new(MACHINE_CONFIG);
     let keys = FakeKeys::new();
@@ -1081,34 +1195,16 @@ async fn remote_and_network_mutations_are_serialised_and_mutually_refused() {
     let mut state = AppState::for_test("test-secret");
     state.node_settings = Arc::new(SettingsStore::new(""));
     state.remote_access = remote;
-    state.network = network;
     let state = Arc::new(state);
-
-    node.block_mode("try");
-    let put_state = state.clone();
-    let put_task =
-        tokio::spawn(async move { put(&put_state, put_request(KEY, None, false)).await });
-    node.wait_patch_started().await;
-    let start_state = state.clone();
-    let start_task = tokio::spawn(async move {
-        start_state
-            .network
-            .start(crate::network::validate::ChangeRequest {
-                link: "eth0".into(),
-                mtu: Some(1400),
-                ..Default::default()
-            })
-            .await
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-    assert_eq!(
-        net_node.machine_config_calls(),
-        0,
-        "the FR-NET start must wait on the shared node-config lock"
-    );
-    node.release_patch();
-    put_task.await.unwrap().unwrap();
-    let conflict = start_task.await.unwrap().unwrap_err();
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    let conflict = network
+        .start(crate::network::validate::ChangeRequest {
+            link: "eth0".into(),
+            mtu: Some(1400),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
     assert_eq!(conflict.status, 409, "{}", conflict.message);
     assert_eq!(net_node.machine_config_calls(), 0);
 
@@ -1186,6 +1282,14 @@ async fn purge_failure_keeps_finalizing_pending_and_retries() {
         Phase::Finalizing
     );
     let patches = node.patches().len();
+    let attempts = state.remote_access.pending_record().unwrap().attempts;
+    tick(&state).await;
+    assert_eq!(
+        state.remote_access.pending_record().unwrap().attempts,
+        attempts,
+        "the backoff defers an immediate retry"
+    );
+    make_retry_due(&state);
     tick(&state).await;
     assert_eq!(node.patches().len(), patches, "replacement is not repeated");
     assert_eq!(
@@ -1193,6 +1297,7 @@ async fn purge_failure_keeps_finalizing_pending_and_retries() {
         Phase::Finalizing
     );
     keys.set_fail_purge(false);
+    make_retry_due(&state);
     tick(&state).await;
     assert_eq!(
         state.remote_access.pending_record().unwrap().phase,
@@ -1222,9 +1327,14 @@ async fn revert_purge_failure_keeps_reverting_pending_and_retries() {
     assert_eq!(node.replaced().len(), 1);
     assert!(keys.pending().await);
     keys.set_fail_purge(false);
+    make_retry_due(&state);
     tick(&state).await;
     assert!(!state.remote_access.pending());
-    assert_eq!(node.replaced().len(), 2);
+    assert_eq!(
+        node.replaced().len(),
+        1,
+        "completed replace stage must not be re-applied while purge retries"
+    );
     assert_eq!(keys.key(), None);
     assert!(!state.node_settings.remote_access().enabled);
 }
@@ -1246,6 +1356,7 @@ async fn finalize_settings_failure_keeps_pending_and_retries() {
         Phase::Finalizing
     );
     state.node_settings.set_fail_writes(false);
+    make_retry_due(&state);
     tick(&state).await;
     assert_eq!(
         state.remote_access.pending_record().unwrap().phase,
@@ -1295,6 +1406,11 @@ async fn delete_settings_failure_does_not_clear_pending_or_observe() {
     tick(&state).await;
     make_settle_ready(&state);
     tick(&state).await;
+    // Start a second pending enrolment so the failed DELETE has a live
+    // pending record that must survive.
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    assert!(state.remote_access.pending());
+    let pending_id = state.remote_access.pending_record().unwrap().id;
     let configured = format!("{MACHINE_CONFIG}---\n{NETBIRD_DOC}");
     node.set_config(&configured);
     node.set_live(Vec::new(), Vec::new());
@@ -1308,10 +1424,17 @@ async fn delete_settings_failure_does_not_clear_pending_or_observe() {
         Some(true),
         "a failed DELETE must not observe a disabled transition"
     );
-    assert!(!state.remote_access.pending());
+    let surviving = state
+        .remote_access
+        .pending_record()
+        .expect("the in-flight pending record must survive a failed DELETE");
+    assert_eq!(surviving.id, pending_id);
+    assert_eq!(surviving.phase, Phase::Verifying);
+    assert!(state.remote_access.pending());
     state.node_settings.set_fail_writes(false);
     let view = delete(&state).await.unwrap();
     assert!(!view.enabled);
+    assert!(state.remote_access.pending_record().is_none());
 }
 
 #[tokio::test]
@@ -1392,14 +1515,14 @@ async fn api_restart_recovers_a_persisted_applying_record() {
 async fn api_restart_recovers_a_persisted_verifying_record() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("remote-access.json").display().to_string();
-    write_stored(
-        &path,
-        Some(stored_record(
-            "verify-1",
-            Phase::Verifying,
-            "https://mgmt.example.com:8443",
-        )),
+    let applied_at = Utc::now() - chrono::Duration::seconds(60);
+    let mut record = stored_record(
+        "verify-1",
+        Phase::Verifying,
+        "https://mgmt.example.com:8443",
     );
+    record.applied_at = applied_at;
+    write_stored(&path, Some(record));
     let node = FakeNode::new(MACHINE_CONFIG);
     node.set_live(runnable_services(), wt0_addresses());
     let keys = FakeKeys::new();
@@ -1420,5 +1543,315 @@ async fn api_restart_recovers_a_persisted_verifying_record() {
     let settings = state.node_settings.remote_access();
     assert!(settings.enabled);
     assert_eq!(settings.management_url, "https://mgmt.example.com:8443");
-    assert!(settings.last_apply.is_some());
+    assert_eq!(
+        settings.last_apply,
+        Some(applied_at),
+        "restart recovery must preserve the post-patch apply timestamp"
+    );
+}
+
+#[test]
+fn cleanup_backoff_is_exponential_and_capped() {
+    assert_eq!(cleanup_backoff_seconds(1), 2);
+    assert_eq!(cleanup_backoff_seconds(2), 4);
+    assert_eq!(cleanup_backoff_seconds(3), 8);
+    assert_eq!(cleanup_backoff_seconds(4), 16);
+    assert_eq!(cleanup_backoff_seconds(6), 64);
+    assert_eq!(cleanup_backoff_seconds(7), 120);
+    assert_eq!(cleanup_backoff_seconds(8), 120);
+    assert_eq!(cleanup_backoff_seconds(100), 120);
+    let spec = cleanup_failed_alert_spec("purge failed", 8);
+    assert_eq!(spec.event, EVENT_REMOTE_ACCESS_CLEANUP_FAILED);
+    assert_eq!(spec.severity, SEVERITY_ERROR);
+    assert!(spec.message.contains("8 attempts"));
+}
+
+#[tokio::test]
+async fn revert_settings_failure_skips_completed_replace_and_purge_stages() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys.clone());
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    set_deadline_in_past(&state);
+    state.node_settings.set_fail_writes(true);
+    tick(&state).await;
+    let record = state.remote_access.pending_record().unwrap();
+    assert_eq!(record.phase, Phase::Reverting);
+    assert!(
+        record.replace_done,
+        "replace succeeded on the first attempt"
+    );
+    assert!(record.purge_done, "purge succeeded on the first attempt");
+    assert!(!record.settings_done, "settings write failed");
+    assert_eq!(node.replaced().len(), 1);
+    assert_eq!(keys.key(), None);
+    state.node_settings.set_fail_writes(false);
+    make_retry_due(&state);
+    tick(&state).await;
+    assert!(!state.remote_access.pending());
+    assert_eq!(
+        node.replaced().len(),
+        1,
+        "completed replace stage must not be re-applied while settings retry"
+    );
+    assert_eq!(keys.key(), None);
+    assert!(!state.node_settings.remote_access().enabled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persistent_purge_failure_reaches_failed_unblocks_network_and_delete_clears() {
+    let shared = Arc::new(tokio::sync::Mutex::new(()));
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let remote = Manager::new_with_lock(node.clone(), keys.clone(), "", shared.clone());
+    let remote_check = {
+        let remote = remote.clone();
+        Arc::new(move || remote.pending())
+    };
+    let net_node = FakeNetworkNode::new();
+    let probe_network = crate::network::Manager::new_with_shared_lock(
+        "",
+        net_node.clone(),
+        shared.clone(),
+        remote_check,
+    );
+    let mut state = AppState::for_test("test-secret");
+    state.node_settings = Arc::new(SettingsStore::new(""));
+    state.remote_access = remote;
+    let state = Arc::new(state);
+
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    node.set_live(runnable_services(), wt0_addresses());
+    keys.set_fail_purge(true);
+    tick(&state).await;
+    for _ in 1..CLEANUP_MAX_ATTEMPTS {
+        make_retry_due(&state);
+        tick(&state).await;
+    }
+    let record = state.remote_access.pending_record().unwrap();
+    assert_eq!(record.phase, Phase::Failed);
+    assert_eq!(record.attempts, CLEANUP_MAX_ATTEMPTS);
+    assert!(
+        !state.remote_access.pending(),
+        "a terminal Failed record must stop blocking FR-NET"
+    );
+    assert!(keys.pending().await);
+    let change = probe_network
+        .start(crate::network::validate::ChangeRequest {
+            link: "eth0".into(),
+            mtu: Some(1400),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(change.phase.as_str(), "applying");
+
+    let put_error = put(&state, put_request(KEY, None, false))
+        .await
+        .unwrap_err();
+    assert_eq!(put_error.status, 409);
+    assert!(
+        put_error.message.contains("DELETE"),
+        "{}",
+        put_error.message
+    );
+
+    keys.set_fail_purge(false);
+    let view = delete(&state).await.unwrap();
+    assert!(!view.enabled);
+    assert!(state.remote_access.pending_record().is_none());
+    assert_eq!(keys.key(), None);
+    node.set_live(Vec::new(), Vec::new());
+    let view = put(&state, put_request(KEY, None, false)).await.unwrap();
+    assert!(view.enabled);
+}
+
+#[test]
+fn complete_settle_derives_baseline_from_observation_and_emits_restored() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let manager = Manager::new(node, keys, "");
+    manager.runtime.lock().unwrap().last_connected = Some(false);
+    assert_eq!(
+        manager.complete_settle(true),
+        Some(AlertTransition::Restored),
+        "re-enrolment after a recorded loss must emit Restored"
+    );
+    assert_eq!(manager.runtime.lock().unwrap().last_connected, Some(true));
+    assert_eq!(manager.complete_settle(false), Some(AlertTransition::Lost));
+    manager.runtime.lock().unwrap().last_connected = Some(false);
+    assert_eq!(
+        manager.complete_settle(false),
+        None,
+        "a still-down settle must not duplicate Lost"
+    );
+    assert_eq!(manager.runtime.lock().unwrap().last_connected, Some(false));
+    manager.runtime.lock().unwrap().last_connected = None;
+    assert_eq!(manager.complete_settle(false), None);
+    assert_eq!(manager.runtime.lock().unwrap().last_connected, Some(false));
+}
+
+#[tokio::test]
+async fn reenrolment_after_a_recorded_loss_restores_the_true_baseline() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys.clone());
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(&state).await;
+    make_settle_ready(&state);
+    tick(&state).await;
+    assert_eq!(
+        state.remote_access.runtime.lock().unwrap().last_connected,
+        Some(true)
+    );
+    node.set_live(stopped_services(), Vec::new());
+    tick(&state).await;
+    assert_eq!(
+        state.remote_access.runtime.lock().unwrap().last_connected,
+        Some(false)
+    );
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(&state).await;
+    assert_eq!(
+        state.remote_access.runtime.lock().unwrap().last_connected,
+        Some(false),
+        "baseline stays down while the replacement settles"
+    );
+    make_settle_ready(&state);
+    tick(&state).await;
+    assert!(!state.remote_access.pending());
+    assert_eq!(
+        state.remote_access.runtime.lock().unwrap().last_connected,
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn settle_completion_discards_a_stale_status_sample() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys.clone());
+    put(&state, put_request(KEY, None, false)).await.unwrap();
+    node.set_live(runnable_services(), wt0_addresses());
+    tick(&state).await;
+    assert_eq!(
+        state.remote_access.pending_record().unwrap().phase,
+        Phase::Settling
+    );
+    let stale_token = state.remote_access.observation_token();
+    assert_eq!(state.remote_access.complete_settle(true), None);
+    assert_eq!(
+        state.remote_access.runtime.lock().unwrap().last_connected,
+        Some(true)
+    );
+    assert_eq!(
+        state
+            .remote_access
+            .observe_if_current(stale_token, true, false),
+        None,
+        "a status read that started before settle completion must be discarded"
+    );
+    assert_eq!(
+        state.remote_access.runtime.lock().unwrap().last_connected,
+        Some(true)
+    );
+    let fresh_token = state.remote_access.observation_token();
+    assert_eq!(
+        state
+            .remote_access
+            .observe_if_current(fresh_token, true, false),
+        Some(AlertTransition::Lost)
+    );
+}
+
+#[tokio::test]
+async fn sanitize_failure_on_load_quarantines_snapshot_and_still_purges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote-access.json").display().to_string();
+    let mut record = stored_record("bad-snapshot", Phase::Applying, DEFAULT_MANAGEMENT_URL);
+    record.previous_config = "not: [valid yaml NB_SETUP_KEY=leaked-value".to_string();
+    write_stored(&path, Some(record));
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    keys.set_key(KEY);
+    let state = state_with_path(node.clone(), keys.clone(), &path);
+    let persisted = std::fs::read_to_string(&path).unwrap();
+    assert!(!persisted.contains("leaked-value"));
+    assert!(!persisted.contains("NB_SETUP_KEY"));
+    let record = state.remote_access.pending_record().unwrap();
+    assert_eq!(record.phase, Phase::Reverting);
+    assert!(record.replace_done);
+    assert!(record.previous_config.is_empty());
+    tick(&state).await;
+    assert!(
+        node.replaced().is_empty(),
+        "a refused snapshot must never be applied"
+    );
+    assert_eq!(keys.key(), None);
+    assert!(!state.remote_access.pending());
+    assert_eq!(
+        state.node_settings.remote_access(),
+        RemoteAccessSettings::default()
+    );
+}
+
+#[tokio::test]
+async fn delete_rollback_failure_surfaces_both_errors_and_preserves_retry() {
+    let configured = format!("{MACHINE_CONFIG}---\n{NETBIRD_DOC}");
+    let node = FakeNode::new(&configured);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys.clone());
+    state
+        .node_settings
+        .update_remote_access(RemoteAccessSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    node.fail_any.store(true, Ordering::SeqCst);
+    node.set_fail_replace(true);
+    let error = delete(&state).await.unwrap_err();
+    assert_eq!(error.status, 502);
+    assert!(error.message.contains("removing the NetBird configuration"));
+    assert!(error
+        .message
+        .contains("restoring the previous configuration failed"));
+    let record = state
+        .remote_access
+        .pending_record()
+        .expect("a retryable recovery record is preserved");
+    assert_eq!(record.phase, Phase::Reverting);
+    assert_eq!(record.previous_config, configured);
+    assert!(state.node_settings.remote_access().enabled);
+
+    node.fail_any.store(false, Ordering::SeqCst);
+    node.set_fail_replace(false);
+    tick(&state).await;
+    assert!(state.remote_access.pending_record().is_none());
+    assert_eq!(node.replaced().len(), 1);
+    assert_eq!(node.replaced()[0].0, configured);
+}
+
+#[tokio::test]
+async fn delete_force_clears_a_failed_record_even_when_rollback_fails() {
+    let configured = format!("{MACHINE_CONFIG}---\n{NETBIRD_DOC}");
+    let node = FakeNode::new(&configured);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys.clone());
+    let mut record = stored_record("failed-1", Phase::Failed, DEFAULT_MANAGEMENT_URL);
+    record.previous_config = configured.clone();
+    state.remote_access.set_pending(Some(record));
+    node.fail_any.store(true, Ordering::SeqCst);
+    node.set_fail_replace(true);
+    let error = delete(&state).await.unwrap_err();
+    assert_eq!(error.status, 502);
+    assert!(error
+        .message
+        .contains("restoring the previous configuration failed"));
+    assert!(
+        state.remote_access.pending_record().is_none(),
+        "DELETE must force-clear a Failed record for an operator escape"
+    );
 }

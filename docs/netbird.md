@@ -555,13 +555,19 @@ and [`rust/api/tests/netbird.rs`](../rust/api/tests/netbird.rs), and UI API
 types in [`ui/src/lib/remoteAccessTypes.ts`](../ui/src/lib/remoteAccessTypes.ts).
 The API serialises full-machine-config mutations with FR-NET under one shared
 node-config lock (mutual `409` while either surface is pending), audits the
-status GET, retries Secret purge/settings completion from a finalizing phase
-until both succeed, and uses a settle window so the post-enrolment replacement
-restart does not emit false lost/restored alerts. The setup key and key-bearing
-patch string are volatile-wiped, `PrivateTempFile` zero-fills the patch file
-before unlink, and a pre-existing `NB_SETUP_KEY` is stripped from any
-persisted/restored snapshot. The scratch-VM drill is still the coordinator's
-post-review step (the UI page is N5).
+status GET, persists per-stage cleanup completion (replace/purge/settings) so
+completed stages are never re-applied, retries with bounded exponential
+backoff (2–120 s, cap 8) and enters a terminal `failed` state that raises
+`remote_access_cleanup_failed`, stops blocking FR-NET, and remains clearable
+via DELETE. The settle window derives the alert baseline from the live
+observation atomically with completion and ignores stale status samples. The
+setup key and key-bearing patch string are volatile-wiped with a drop guard
+and compiler fence, `PrivateTempFile` zero-fills the patch file before unlink
+on success and write-error paths (logging wipe failures), and a pre-existing
+`NB_SETUP_KEY` is stripped semantically from snapshots (escaped key names
+removed, unrelated prefixes kept; unsanitizable snapshots quarantined). The
+scratch-VM drill is still the coordinator's post-review step (the UI page is
+N5).
 
 - Apply `ExtensionServiceConfig` through the existing
   `TalosClient::patch_config` path using the guarded `--mode=try`/`no-reboot`

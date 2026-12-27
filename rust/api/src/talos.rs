@@ -671,25 +671,42 @@ impl PrivateTempFile {
 impl Drop for PrivateTempFile {
     fn drop(&mut self) {
         use std::io::Write;
-        let Ok(metadata) = std::fs::metadata(&self.path) else {
-            return;
+        let metadata = match std::fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!("could not read the temporary patch file before wiping it: {e}");
+                return;
+            }
         };
         if metadata.len() == 0 {
             return;
         }
-        let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&self.path) else {
-            return;
+        let mut file = match std::fs::OpenOptions::new().write(true).open(&self.path) {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::warn!(
+                    "could not open the temporary patch file to wipe it before unlink: {e}"
+                );
+                return;
+            }
         };
         let zeros = vec![0u8; 8192];
         let mut remaining = metadata.len();
+        let mut wipe_error = None;
         while remaining > 0 {
             let chunk = remaining.min(zeros.len() as u64) as usize;
-            if file.write_all(&zeros[..chunk]).is_err() {
+            if let Err(e) = file.write_all(&zeros[..chunk]) {
+                wipe_error = Some(e);
                 break;
             }
             remaining -= chunk as u64;
         }
-        let _ = file.sync_all();
+        if let Some(e) = wipe_error {
+            tracing::warn!("could not zero-fill the temporary patch file before unlink: {e}");
+        } else if let Err(e) = file.sync_all() {
+            tracing::warn!("could not sync the wiped temporary patch file before unlink: {e}");
+        }
     }
 }
 
@@ -709,6 +726,12 @@ fn write_temp(prefix: &str, data: &str) -> Result<PrivateTempFile, String> {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("securing the temp {prefix} dir: {e}"))?;
     let path = dir.path().join(prefix);
+    // Install the wipe-on-drop guard before any bytes reach the file so a
+    // partial write or flush error still zero-fills it before TempDir unlinks.
+    let guard = PrivateTempFile {
+        _dir: dir,
+        path: path.clone(),
+    };
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -719,7 +742,8 @@ fn write_temp(prefix: &str, data: &str) -> Result<PrivateTempFile, String> {
         .map_err(|e| format!("writing the temp {prefix} file: {e}"))?;
     file.flush()
         .map_err(|e| format!("flushing the temp {prefix} file: {e}"))?;
-    Ok(PrivateTempFile { _dir: dir, path })
+    drop(file);
+    Ok(guard)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1503,5 +1527,23 @@ mod tests {
         drop(file);
         assert!(!path.exists(), "the patch file must be deleted on drop");
         assert!(!dir.exists(), "the private temp dir must be cleaned up");
+    }
+
+    #[test]
+    fn write_temp_zero_fills_the_patch_before_unlink() {
+        use std::io::{Read, Seek, SeekFrom};
+        let file = write_temp("patch", "key-material-123").unwrap();
+        let path = file.path().to_path_buf();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        drop(file);
+        assert!(!path.exists(), "the patch file must be unlinked");
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), "key-material-123".len());
+        assert!(
+            bytes.iter().all(|byte| *byte == 0),
+            "the patch bytes must be zero-filled before unlink: {bytes:?}"
+        );
     }
 }
