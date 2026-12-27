@@ -1,8 +1,8 @@
 //! HTTP handlers (port of the Go `internal/server` handlers).
 
 use super::error::{
-    json_response, read_json, write_client_error, write_error, MAX_JSON_BODY_BYTES,
-    MAX_STREAM_BODY_BYTES,
+    json_response, read_json, sanitize_reason, write_client_error, write_error,
+    MAX_JSON_BODY_BYTES, MAX_STREAM_BODY_BYTES,
 };
 use super::AppState;
 use crate::shares::Config;
@@ -108,6 +108,11 @@ pub async fn pools_get(
     };
     match result {
         Ok(pools) => json_response(StatusCode::OK, &pools),
+        Err(e) if strict => {
+            let reason = sanitize_reason(&e);
+            tracing::error!(error = %e, "strict pool listing failed");
+            write_error(StatusCode::BAD_GATEWAY, reason)
+        }
         Err(e) => write_client_error(&e),
     }
 }

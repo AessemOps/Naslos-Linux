@@ -247,7 +247,15 @@ impl ZfsClient {
             .await
         {
             Ok(out) => out,
-            Err(e) => return Err(ZfsError::Other(e.message)),
+            Err(e) => {
+                let output = e.output.trim();
+                let reason = if output.is_empty() {
+                    e.message
+                } else {
+                    format!("{output} ({})", e.message)
+                };
+                return Err(ZfsError::Other(format!("zpool status -L {name}: {reason}")));
+            }
         };
 
         let health = parse_pool_health_with_groups(name, &out);

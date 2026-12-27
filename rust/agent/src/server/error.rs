@@ -50,6 +50,29 @@ pub(crate) fn error_reference() -> String {
     format!("{nanos:08x}")
 }
 
+/// A single-line, bounded failure reason safe to return for a `502` strict
+/// listing: control characters are collapsed, the `/host` prefix is removed
+/// and the text is truncated.
+pub fn sanitize_reason(err: &ZfsError) -> String {
+    let cleaned: String = err
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed = collapsed.replace("/host/", "/");
+    const MAX_CHARS: usize = 200;
+    if collapsed.chars().count() > MAX_CHARS {
+        collapsed = collapsed.chars().take(MAX_CHARS).collect::<String>();
+        collapsed.push('…');
+    }
+    if collapsed.is_empty() {
+        "pool status could not be read".to_string()
+    } else {
+        collapsed
+    }
+}
+
 /// Read a JSON body with a cap, mapping any failure to a 400 (the Go decoder
 /// returned 400 for every decode error).
 // The Err variant is an axum `Response` (>128 bytes); boxing it would ripple

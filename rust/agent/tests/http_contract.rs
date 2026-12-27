@@ -242,7 +242,8 @@ async fn pools_get_strict_query_validation_and_status_failure() {
         assert!(error.contains("true") && error.contains("false"), "{error}");
     }
 
-    // strict=true propagates a zpool status -L failure.
+    // strict=true maps a zpool status -L failure to 502 with the sanitized
+    // failure reason (not an opaque 500 internal-error reference).
     let runner = Arc::new(FakeRunner::new(&[
         "tank\t10G\t1G\t9G\tONLINE\n",
         "ERR:status -L failed",
@@ -250,8 +251,11 @@ async fn pools_get_strict_query_validation_and_status_failure() {
     ]));
     let zfs = ZfsClient::new(runner, host.root.clone());
     let server = server_with(Some(zfs), None, TOKEN);
-    let (status, _body) = send(&server, get_auth("/api/v1/pools?strict=true")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (status, body) = send(&server, get_auth("/api/v1/pools?strict=true")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("status -L failed"), "{error}");
+    assert!(!error.contains("internal error"), "{error}");
 
     // strict=false stays best-effort (the failed status leaves disks/topology empty).
     let runner = Arc::new(FakeRunner::new(&[
