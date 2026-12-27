@@ -3962,16 +3962,21 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   me**, **Household can read** and **Household can read and write**, where
   "household" is the standard users group the ACL editor resolves; no new
   preset is invented. Preflight MUST reject a missing pool (`404`), either
-  store (`shares` or `samba_users`) failing to load (`503`), an existing
-  target dataset or share name (`409`), or any share path overlapping the new
-  path in either direction (ancestor, descendant or equal; `paths_overlap`,
-  `409`) BEFORE any mutation. The whole sequence MUST hold one per-folder lock
-  shared with delete. The created dataset's GUID and the created share's full
-  identity MUST be captured immediately; rollback MUST roll back every resource
-  this request created in reverse order (schedule, share, dataset — the ACL
-  has no standalone resource and is removed with the newly created dataset)
-  and MUST NEVER destroy or modify a pre-existing dataset, share, schedule or
-  ACL. The share rollback MUST use an APPLY_LOCK-held delete-if-unchanged
+  store (`shares` or `samba_users`) failing to load (`503`), the VM-reserved
+  folder name `vms` (`<pool>/vms`; `409`), an existing target dataset or share
+  name (`409`), or any share path overlapping the new path in either direction
+  (ancestor, descendant or equal; `paths_overlap`, `409`) BEFORE any mutation.
+  The whole sequence MUST hold one per-folder lock shared with delete, and
+  dataset create → GUID capture → mountpoint verification → ownership
+  provisioning (through the dataset-create core that takes the already-held
+  `lock_dataset(full)` guard) MUST stay under the same dataset lock; the
+  created dataset mountpoint MUST equal the expected share path before owner
+  provisioning, and the lock stays held through share creation. The created
+  dataset's GUID and the created share's full identity MUST be captured
+  immediately; rollback MUST roll back every resource this request created in
+  reverse order (schedule, share, dataset — the ACL has no standalone resource
+  and is removed with the newly created dataset) and MUST NEVER destroy or
+  modify a pre-existing dataset, share, schedule or ACL. The share rollback MUST use an APPLY_LOCK-held delete-if-unchanged
   helper (refusing to touch a replaced or modified share), and if that share
   rollback fails the dataset rollback MUST be aborted. The dataset rollback is
   non-recursive and MUST destroy ONLY when the current dataset's GUID equals
@@ -4001,9 +4006,14 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `create_preflight_rejects_existing_dataset_share_and_bad_preset`,
   `create_preflight_rejects_overlapping_ancestor_and_descendant_shares`,
   `create_preflight_rejects_unloaded_samba_users_store`,
+  `create_rejects_vm_reserved_vms_name_before_any_mutation`,
+  `create_rejects_a_mountpoint_mismatch_before_provisioning`,
+  `dataset_swap_between_create_and_capture_is_blocked_by_dataset_lock`,
   `schedule_steps_validate_keep_bounds`; unit tests
   `unknown_created_schedule_cleanup_removes_only_new_target_schedules`,
-  `restore_schedules_checked_reports_a_refused_restore`)*
+  `restore_schedules_checked_reports_a_refused_restore`,
+  `delete_share_if_unchanged_reports_a_missing_share_as_missing`,
+  `delete_share_if_unchanged_reports_a_replaced_share`)*
 - **FR-EASY-06** — `GET /api/folders` MUST classify a dataset as a folder when
   its cleaned mountpoint is served by at least one **enabled, browseable SMB**
   share (`protocol == Smb && enabled && browseable`) rooted exactly at that
@@ -4037,19 +4047,30 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   replication/cloud jobs, zvol/pool-root refusals) and refuse with a plain
   preflight error (no `failedStep`/`rolledBack`, no mutations). It captures
   the dataset GUID, then removes only the folder's enabled exact-target
-  snapshot schedule(s), treating a not-found removal as already removed,
+  snapshot schedule(s) — every exact-target Snapshot schedule regardless of
+  `enabled`, so no disabled schedule is left dangling — treating a not-found
+  removal as already removed and reporting the schedule whose `remove` failed
+  (the store's `remove` MUST be transactional: save before committing memory),
   restores only the schedules whose `remove` succeeded using `put_checked`
   (reporting any refused restore), deletes the share through the APPLY_LOCK
-  compare-and-delete helper, and destroys the dataset recursively bound to the
-  captured GUID (its Keep-versions snapshots and child datasets belong to the
-  folder; agent-side hold refusals surface as errors). If schedule removal,
-  share deletion or dataset destruction fails, every resource already removed
-  by the request MUST be restored (share and schedules) and the failure
-  reported with `leftBehind`; an incomplete restore writes
-  `folders.rollback.failed`. A failed `restore(previous)` in the share handlers
-  MUST be surfaced in the error, never discarded. Pre-existing datasets, shares
-  and schedules not owned by the folder MUST NOT be touched, and concurrent
-  deletes of the same folder MUST NOT resurrect a removed schedule.
+  compare-and-delete helper (atomic get/check/delete under one store lock, with
+  config-import share writes serialized by the same APPLY_LOCK; typed outcomes
+  Missing / Replaced / ApplyFailedRecordRestored / ApplyFailedRecordMissing /
+  StoreCorrupt / StoreWriteFailed, with an already-missing share not reported
+  as left behind), and destroys the dataset recursively bound to the captured
+  GUID (its Keep-versions snapshots and child datasets belong to the folder;
+  agent-side hold refusals surface as errors). If schedule removal, share
+  deletion or dataset destruction fails, every resource already removed by the
+  request MUST be restored (share and schedules) and the failure reported with
+  `leftBehind`; an incomplete restore writes `folders.rollback.failed`.
+  After a destroy failure the API MUST re-list the datasets and restore the
+  share/schedules ONLY when the dataset still has the captured GUID and
+  mountpoint; otherwise it MUST NOT restore them and MUST report them in
+  `notRestored` (and the same audit detail). A failed `restore(previous)` in
+  the share handlers MUST be surfaced in the error, never discarded.
+  Pre-existing datasets, shares and schedules not owned by the folder MUST NOT
+  be touched, and concurrent deletes of the same folder MUST NOT resurrect a
+  removed schedule.
   *(tests: `delete_requires_typed_confirmation_and_preserves_resources`,
   `delete_reuses_app_attached_dataset_guard`,
   `delete_reuses_other_share_guard`,
@@ -4058,8 +4079,14 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `delete_restores_share_and_schedule_when_destroy_fails`,
   `delete_reuses_share_delete_guard_and_keeps_schedule_on_apply_failure`,
   `delete_is_recursive_and_destroys_child_datasets`,
+  `delete_destroy_failure_after_dataset_replacement_does_not_restore`,
+  `delete_destroy_failure_after_dataset_disappears_does_not_restore`,
+  `delete_removes_disabled_schedules_and_restores_them_on_failure`,
+  `delete_reports_a_schedule_remove_save_failure`,
   `concurrent_double_delete_does_not_resurrect_schedule`,
-  `folder_routes_are_admin_only`)*
+  `folder_routes_are_admin_only`; store/import tests
+  `a_failed_remove_save_leaves_the_schedule_in_memory`,
+  `config_import::tests::apply_shares_waits_for_the_share_apply_lock`)*
 - **FR-EASY-08** — The UI MUST provide an Easy-mode Folders page at `/folders`,
   linked from the Easy navigation entry (Advanced modes keep the existing
   Datasets and Shares pages unchanged), which lists folders and advanced

@@ -61,7 +61,10 @@ loaded), target name/path collisions and any share path overlapping the new
 path in either direction (ancestor, descendant or equal via `paths_overlap`)
 before creating anything. It then runs:
 
-1. create the dataset and capture its GUID;
+1. create the dataset, capture its GUID and verify its mountpoint equals the
+   expected path; the dataset lock is held across create, capture, mountpoint
+   verification, ownership provisioning and share creation, and a folder named
+   `vms` (the VM-reserved `<pool>/vms`) is refused before any mutation;
 2. give the fresh dataset root the share service ownership and mode
    (`10001:10000`, `02770`) through the agent, before any ACL guard reads it;
 3. create and apply the SMB share and capture its full identity;
@@ -103,7 +106,8 @@ error so the operator knows exactly which resources need manual cleanup.
 
 The card renders the protocol from `folder.share.protocol`. The wizard keeps a
 failed pool load retryable with a **Retry** control, shows client-side name
-errors on the name field, and shows API errors only in the top alert.
+errors on the name field (with `aria-describedby` and `aria-invalid` on the
+name and pool controls), and shows API errors only in the top alert.
 
 The Advanced-mode Datasets and Shares pages are unchanged and remain the place
 for custom datasets, NFS shares, subfolder shares, quotas and lifecycle work.
@@ -126,16 +130,25 @@ create:
 - the share is removed with an APPLY_LOCK compare-and-delete helper (a
   replaced/repointed share is refused and reported); a failed
   `restore(previous)` in the share handlers is surfaced, never ignored;
-- the folder's own enabled exact-target snapshot schedules are removed (only
-  successful removals are tracked; not-found is already removed) and restored
-  with `put_checked` if a later step fails, reporting any refused restore;
+- every exact-target snapshot schedule is removed regardless of `enabled` (so
+  a disabled schedule cannot be left dangling), only successful removals are
+  tracked, not-found is already removed, a failed removal is reported (the
+  store's remove saves before committing memory), and removed schedules are
+  restored with `put_checked` if a later step fails, reporting any refused
+  restore;
 - held snapshots and agent-side refusals surface as errors;
 - child datasets plus Keep-versions snapshots inside the folder are destroyed
   recursively with it.
 
 If share deletion or dataset destruction fails, the share and removed
-schedules are restored; an incomplete restore is reported in `leftBehind` and
-audited. Concurrent deletes of the same folder are serialized and never
+schedules are restored only when the dataset still has the captured GUID and
+mountpoint; after a replacement or disappearance they are not restored and are
+reported in `notRestored` (and the audit). An incomplete restore is reported in
+`leftBehind` and audited. Share deletion uses a typed compare-and-delete
+outcome (Missing, Replaced, ApplyFailedRecordRestored,
+ApplyFailedRecordMissing, StoreCorrupt, StoreWriteFailed) and a Missing share
+is not reported as left behind; config-import share writes take the same apply
+lock. Concurrent deletes of the same folder are serialized and never
 resurrect a removed schedule. A successful delete removes the dataset
 (including its Keep-versions snapshots and child datasets), the share, and the
 folder's schedule.

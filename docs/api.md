@@ -586,7 +586,7 @@ compose; Easy mode is UI-only and does not widen RBAC.
 | --- | --- | --- |
 | GET | `/api/folders` | Datasets with an **enabled, browseable SMB** share rooted exactly at their mountpoint → `folders` (matching shares tie-broken by plain name order); every other dataset → `advanced`. Disabled schedules are not Keep versions. Requires the share store to have loaded (`503` otherwise) and the agent (`502` on failure) |
 | POST | `/api/folders` | Transactionally compose `{name, pool, preset, timeMachine?, keepVersions?, keep?}` (dataset → owner/mode `10001:10000` `02770` via agent → SMB share → ACL preset → optional schedule); `201` with `{status, name, dataset, path, preset, timeMachine, keepVersions, schedule, folder}` (folder is never null) |
-| DELETE | `/api/folders/{name}?confirm=<folder name>` | Typed-confirmation delete of a folder: refuses NFS/disabled/non-browseable shares (`409`), preflights the dataset-destroy guards with its own share excluded, removes its exact-target enabled snapshot schedule(s), compare-and-deletes the share, then destroys the dataset recursively bound to its captured GUID |
+| DELETE | `/api/folders/{name}?confirm=<folder name>` | Typed-confirmation delete of a folder: refuses NFS/disabled/non-browseable shares (`409`), preflights the dataset-destroy guards with its own share excluded, removes every exact-target snapshot schedule regardless of `enabled`, compare-and-deletes the share, then destroys the dataset recursively bound to its captured GUID |
 
 Create request fields:
 
@@ -607,13 +607,16 @@ Create request fields:
 - `keepVersions` — when `true`, creates an enabled daily snapshot schedule on
   the dataset at `02:00` UTC (default `keep: 7`); `keep` must be 1–365.
 
-Preflight rejects (before creating anything) a dataset `<pool>/<name>` that
-already exists, a share with that name, a path overlapping any existing share
-in either direction (ancestor/descendant/equal via component-boundary
-`paths_overlap`), or an unloaded `shares`/`samba_users` store (`503`). Both
-create and delete hold one per-folder lock for their whole sequence. Success
-returns `folder` in the same shape as a `GET /api/folders` entry, built from
-the created dataset/share/schedule rather than a re-list:
+Preflight rejects (before creating anything) the VM-reserved folder name `vms`
+(`<pool>/vms`; `409`), a dataset `<pool>/<name>` that already exists, a share
+with that name, a path overlapping any existing share in either direction
+(ancestor/descendant/equal via component-boundary `paths_overlap`), or an
+unloaded `shares`/`samba_users` store (`503`). Both create and delete hold one
+per-folder lock for their whole sequence; create also holds `lock_dataset(full)`
+across dataset create → GUID capture → mountpoint verification → owner
+provisioning (and through share creation). Success returns `folder` in the
+same shape as a `GET /api/folders` entry, built from the created
+dataset/share/schedule rather than a re-list:
 
 ```json
 {
@@ -637,11 +640,15 @@ dataset's GUID and share identity are captured immediately. On any failure the
 handler rolls back only what this request created in reverse order: delete the
 schedule (if created; if its id cannot be determined, the schedule created for
 that target is deleted and reported as rolled back or left behind), delete the
-share with an APPLY_LOCK compare-and-delete helper that leaves a replaced or
-modified share untouched, then destroy the dataset non-recursively only when
-its current GUID equals the captured GUID (the ACL is removed with it). If the
-share rollback fails, dataset rollback is aborted and both are reported. A
-pre-existing dataset, share, ACL or schedule is never modified or destroyed.
+share with an APPLY_LOCK compare-and-delete helper that checks and deletes under
+one store lock and leaves a replaced or modified share untouched (typed
+Missing/Replaced/ApplyFailed* outcomes; Missing is not reported as left behind),
+then destroy the dataset non-recursively only when its current GUID equals the
+captured GUID (the ACL is removed with it). If the share rollback fails,
+dataset rollback is aborted and both are reported. A pre-existing dataset,
+share, ACL or schedule is never modified or destroyed. Config-import share
+writes take the same APPLY_LOCK through a blocking helper, so they cannot
+interleave with the compare-and-delete.
 The response keeps the failing step's status and adds
 `{failedStep, cause, rolledBack, leftBehind}`; when rollback itself fails,
 `leftBehind` lists `{kind, name, error}` entries, the `error` text names them,
@@ -655,12 +662,16 @@ are preflighted with the folder's own share excluded (VM-owned datasets,
 app-attached registry records, other overlapping shares, running
 replication/cloud jobs, zvol/pool-root refusals); a preflight refusal is a
 plain `{"error": ...}` with no `failedStep`/`rolledBack` and no mutations. The
-folder's enabled exact-target snapshot schedules are removed (only successful
-removals are tracked; not-found is already removed), the share is deleted with
-the compare-and-delete helper, and the dataset is destroyed recursively bound
-to the captured GUID (its Keep-versions snapshots and child datasets). If a
-later step fails, the share and tracked schedules are restored (schedules with
-`put_checked`; a refused restore is reported in `leftBehind`) and a failed
+folder's exact-target snapshot schedules are removed regardless of `enabled`
+(only successful removals are tracked; not-found is already removed; a failed
+removal is reported and the store's remove is transactional), the share is
+deleted with the compare-and-delete helper, and the dataset is destroyed
+recursively bound to the captured GUID (its Keep-versions snapshots and child
+datasets). If a later step fails, the datasets are re-listed and the share and
+tracked schedules are restored (schedules with `put_checked`; a refused restore
+is reported in `leftBehind`) ONLY when the dataset still has the captured GUID
+and mountpoint; otherwise they are NOT restored and the response lists them in
+`notRestored` (also in the `folders.rollback.failed` audit). A failed
 share-handler `restore(previous)` is surfaced in the error. An incomplete
 restore is reported in `leftBehind` and audited `folders.rollback.failed`.
 Concurrent deletes are serialised by the per-folder lock and never resurrect a
