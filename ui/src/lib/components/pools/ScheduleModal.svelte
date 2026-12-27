@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { createEventDispatcher } from 'svelte';
+  import { createEventDispatcher, onMount } from 'svelte';
   import { api, ApiError } from '$lib/api';
+  import { zonedTimeToUtcRunAt, zonedWeeklyRunAt } from '$lib/easy/timezone';
   import Button from '$lib/components/Button.svelte';
   import FormField from '$lib/components/FormField.svelte';
   import Modal from '$lib/components/Modal.svelte';
@@ -34,6 +35,26 @@
   let recursive = existing?.recursive ?? false;
   let saving = false;
   let error = '';
+
+  // The node's display timezone seeds the default run-at for a NEW schedule
+  // (FR-EASY-11). Existing schedules keep their stored UTC time; the value
+  // sent to the API is always UTC.
+  onMount(async () => {
+    if (existing) return;
+    try {
+      const data = await api<{ server?: { timezone?: string } }>('/api/system/settings');
+      const timezone = data?.server?.timezone?.trim() ?? '';
+      if (!timezone) return;
+      const fallback = kind === 'scrub' ? 'Sun 02:30' : '02:30';
+      if (runAt !== fallback) return;
+      runAt =
+        kind === 'scrub'
+          ? zonedWeeklyRunAt('Sun', '02:30', timezone)
+          : zonedTimeToUtcRunAt('02:30', timezone);
+    } catch {
+      // A missing setting keeps the historical 02:30 UTC default.
+    }
+  });
 
   // Both entry points resolve the same way: opening an existing schedule must
   // edit it instead of silently creating a duplicate for the same target.

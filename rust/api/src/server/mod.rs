@@ -1139,6 +1139,109 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn server_settings_round_trip_and_are_validated() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = build_router(state.clone());
+
+        let response = app
+            .clone()
+            .oneshot(signed(
+                Some("test-secret"),
+                "boss",
+                "naslos_admins",
+                axum::http::Method::GET,
+                "/api/system/settings",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["server"]["displayName"], "");
+        assert_eq!(value["server"]["timezone"], "");
+
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"server":{"displayName":" Family NAS ","timezone":" Europe/Berlin "}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["server"]["displayName"], "Family NAS");
+        assert_eq!(value["server"]["timezone"], "Europe/Berlin");
+
+        // A partial update keeps the other field.
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"server":{"timezone":"UTC"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.node_settings.server().display_name, "Family NAS");
+        assert_eq!(state.node_settings.server().timezone, "UTC");
+
+        // A bad timezone (or display name) is a 400 and changes nothing.
+        for body in [
+            r#"{"server":{"displayName":"Home","timezone":"Europe/Berlin; rm -rf /"}}"#,
+            r#"{"server":{"displayName":"Home","timezone":"/absolute"}}"#,
+            r#"{"server":{"displayName":"Home","timezone":""},"surprise":1}"#,
+        ] {
+            let response = app
+                .clone()
+                .oneshot(json_put("/api/system/settings", body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert_eq!(state.node_settings.server().display_name, "Family NAS");
+        assert_eq!(state.node_settings.server().timezone, "UTC");
+
+        // A bad server section in a combined body changes nothing else.
+        state
+            .node_settings
+            .update_buddy(crate::node_settings::BuddySettings {
+                receive_enabled: true,
+                receive_dataset: "tank/buddy".into(),
+                receive_host_path: "/var/mnt/tank/buddy".into(),
+                receive_path: "/pools/tank/buddy".into(),
+            })
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(json_put(
+                "/api/system/settings",
+                r#"{"buddy":{"receiveEnabled":false,"receiveDataset":""},"server":{"displayName":"x","timezone":"bad zone"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(state.node_settings.buddy().receive_enabled);
+
+        let viewer = signed(
+            Some("test-secret"),
+            "viewer",
+            "naslos_users",
+            axum::http::Method::PUT,
+            "/api/system/settings",
+            false,
+        );
+        let response = app.oneshot(viewer).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
     fn json_as(
         method: axum::http::Method,
         uri: &str,

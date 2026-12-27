@@ -233,6 +233,20 @@ pub struct NodeSettingsRecord {
     /// export round-trips; changing it is API-owned (`/api/setup/*`).
     #[serde(default)]
     pub setup: Option<NodeSettingsSetupRecord>,
+    /// Server display name and timezone (FR-EASY-11), additive in v7.
+    /// Accepted so an export round-trips; changing it is API-owned
+    /// (`PUT /api/system/settings`).
+    #[serde(default)]
+    pub server: Option<NodeSettingsServerRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsServerRecord {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub timezone: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1875,6 +1889,19 @@ fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Vec<SkipRe
             skips.push(SkipReport {
                 entry: "setup".to_string(),
                 reason: "first-run setup state is API-owned; change it with /api/setup/* after the import"
+                    .to_string(),
+            });
+        }
+    }
+    // The server display name/timezone are API-owned too (FR-EASY-11).
+    if let Some(server_record) = record.server.as_ref() {
+        let server = state.node_settings.server();
+        if server_record.display_name != server.display_name
+            || server_record.timezone != server.timezone
+        {
+            skips.push(SkipReport {
+                entry: "server".to_string(),
+                reason: "server settings are API-owned; apply them with PUT /api/system/settings after the import"
                     .to_string(),
             });
         }
