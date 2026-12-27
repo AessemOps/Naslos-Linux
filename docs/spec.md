@@ -4293,7 +4293,9 @@ Home/Apps (E5) compose those APIs without changing them.
   `node_settings::tests::server_settings_are_validated_and_exported`,
   `server::tests::server_settings_round_trip_and_are_validated`,
   `server::config_import::tests::node_settings_skip_report_tracks_guard_changes_and_is_labelled`,
-  `ui/tests/setup-wizard.spec.ts` — server basics save)*
+  `ui/tests/setup-wizard.spec.ts` — server basics save, `-UTC` rejection,
+  DST-boundary `zonedTimeToUtcRunAt` conversion and weekly Asia/Tokyo /
+  America/New_York / Europe/Berlin `zonedWeeklyRunAt` conversion)*
 - **FR-EASY-12** — The Storage step MUST read `POST /api/setup/plan` and follow
   D11: while a pool exists it MUST show the step as already set up with an
   explanation (Continue keeps it) and MUST only offer import (plus an explicit
@@ -4308,8 +4310,8 @@ Home/Apps (E5) compose those APIs without changing them.
   pools remain. A plan with no data disks MUST send no `eraseConsent`, and an
   unticked disk's serial MUST NEVER be submitted. **Check drives first** MUST
   map to `checkDrives`. *(tests: `ui/tests/setup-wizard.spec.ts` — per-serial
-  erase consent, no erase consent without a tick, zero-data plan, import with
-  keep box)*
+  erase consent, prototype-named serial safety, no erase consent without a tick,
+  zero-data plan, import with keep box)*
 - **FR-EASY-13** — Start-fresh MUST require typing `start fresh` exactly (no
   case or whitespace normalisation) and MUST require erase consent for every
   data disk in the start-fresh plan, including existing-pool members without
@@ -4318,8 +4320,11 @@ Home/Apps (E5) compose those APIs without changing them.
   `POST /api/setup/apply` (changed disk/pool or missing consent serial) MUST
   re-plan automatically, clear the consent ticks and typed confirmation, return
   to the storage choice with a clear message, and MUST NOT retry the stale
-  token. *(tests: `ui/tests/setup-wizard.spec.ts` — start fresh typed confirm,
-  409 re-plan)*
+  token. An expired/invalid consent token (`400`) MUST clear consent and
+  refresh the plan automatically; a running-job `409` MUST stay inline without
+  clearing the operator's ticks. *(tests: `ui/tests/setup-wizard.spec.ts` —
+  start fresh typed confirm, 409 re-plan, running-job 409, expired-token
+  refresh)*
 - **FR-EASY-14** — After apply the UI MUST show the job's step progress by
   polling `GET /api/setup/jobs/{id}` (progress bar + `aria-live` status, each
   step labelled with its state), mark Storage done on success, and offer a
@@ -4330,8 +4335,9 @@ Home/Apps (E5) compose those APIs without changing them.
   SMTP/ntfy notification settings components (including test-send); Backup
   describes Buddy and cloud backup and points to Backup after setup. Each is
   skippable per FR-EASY-10.
-  *(tests: `ui/tests/setup-wizard.spec.ts` — job progress, folders presets,
-  people, alerts SMTP save/test-send, skip/backup links)*
+  *(tests: `ui/tests/setup-wizard.spec.ts` — job progress and transient
+  error/404 handling, folders presets and load-error retry, people and
+  partial-failure refresh, alerts SMTP save/test-send, skip/backup copy)*
 - **FR-EASY-15** — The Apps step MUST define starter packs and filter them
   against the live `GET /api/catalog` snapshot: only charts present in the
   catalog are offered, missing apps are omitted, and a pack with no present
@@ -4676,7 +4682,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
 | `folders.spec.ts` — Easy Folders page (mocked) | FR-EASY-08 (Easy nav reaches `/folders`, folders and advanced datasets listed, wizard preset/permission/keep-versions request, pool retry, protocol from payload, API error only in top alert, rollback left-behind error shown, typed-confirmation delete, axe-clean in both themes; every API mocked, preview skip guard) |
 | `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, no-update-check neutral state, blocked-reason warn state with "Up to date" absent, backup source composition with all `503` sources treated as not configured and no partial note, partial notification-channel failure note, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
-| `setup-wizard.spec.ts` — first-run setup wizard (mocked) | FR-EASY-10/11/12/13/14/15 (welcome health cards, server basics, resume and skip, per-serial erase consent with no unticked serial sent, zero-data plan without eraseConsent, 409 re-plan, exact start-fresh confirmation, import with keep box, job progress polling, folders/people/alerts, starter-pack filtering against the catalog and Easy install defaults, finish/complete/dashboard, axe-clean welcome and storage summary in both themes; every API mocked, preview skip guard) |
+| `setup-wizard.spec.ts` — first-run setup wizard (mocked) | FR-EASY-10/11/12/13/14/15 (welcome health cards and partial-failure retry, focus moves to step headings, `aria-current="step"`, keyboard stepper, server basics/timezone helpers, resume and skip, per-serial erase consent and prototype-named serial safety with no unticked serial sent, zero-data plan without eraseConsent, 409 re-plan, running-job 409, expired-token refresh, exact start-fresh confirmation, import with keep box and selection reconciliation, job progress polling/transient error recovery/404 stop, folder presets and load-error retry, people and partial-failure refresh, alerts SMTP save/test-send, starter-pack filtering against the catalog and Easy install defaults, installed-list retry, finish/complete/dashboard, axe-clean every distinct step layout in both themes; every API mocked, preview skip guard) |
 | `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, domain loading/failure+Retry/no-base-domain states, app-detail empty state for an empty body and a 404, enabled/browseable exact-mountpoint SMB folder rule including subfolder/disabled/non-browseable/NFS exclusion mixed-case and supplementary-character code-point tie-break, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, Public and Private disabled when auth and TLS are both off even with N4 support and posted `localOnly: true` with no `level`, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams plus `level: 'public'` still defaulting to Local, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
 
 Share serving, the account mirror and group access involve the node, so they

@@ -305,7 +305,7 @@ focus to its heading, and step and job progress are announced through
 | Storage | Import existing pools, **Let Naslos decide** (Most space / Balanced / Most protection mapped to the planner's plans) or **Custom** (pick a plan; disk groups are shown for reference). See below for consent. |
 | Folders | Presets **Documents**, **Photos**, **Media**, **Backups** and **Time Machine** created through `POST /api/folders` in the chosen pool. Existing folders are shown as already created. |
 | People | Adds household accounts through the existing users API with the standard `naslos_users` group. |
-| Alerts | Reuses the existing SMTP and ntfy settings components (including their test-send buttons) and links to Notifications for more channels. |
+| Alerts | Reuses the existing SMTP and ntfy settings components (including their test-send buttons) and points to Notifications after setup for more channels. |
 | Remote access | A skippable placeholder that says **Set up later in Remote access**. It sits behind `$lib/easy/remoteAccess.ts`, calls no NetBird API, and N5 will fill it in. |
 | Backup | Describes Buddy and cloud backup; open them from Backup after setup; skippable. |
 | Apps | Starter packs filtered against the live `GET /api/catalog` snapshot. Each pack lists only charts that exist right now; an app absent from the catalog is omitted and a pack with none is hidden. Install opens the existing Easy install dialog with its catalog defaults. |
@@ -331,10 +331,15 @@ pools, usable bytes and tolerated failures. Consent boxes are separate:
 
 **Check drives first** maps to `checkDrives`. Applying posts to
 `POST /api/setup/apply` and shows the returned job's step progress by polling
-`GET /api/setup/jobs/{id}` with a progress bar and `aria-live` status. A `409`
-(a changed disk/pool or a missing consent serial) shows a clear message,
-re-plans automatically, clears stale ticks and returns to the step so a stale
-token can never be retried.
+`GET /api/setup/jobs/{id}` with a progress bar and `aria-live` status. A
+running-job `409` stays on the reviewed summary with an inline message and
+keeps the operator's ticks; an expired or invalid consent token (`400`) clears
+the ticks and refreshes the plan automatically ("Storage plan expired,
+refreshed"); any other `409` (a changed disk/pool or a missing consent serial)
+shows a clear message, re-plans automatically, clears stale ticks and returns
+to the step so a stale token can never be retried. A `404`/`410` on the job
+poll is terminal, while transient poll errors retry and clear when the job
+responds again.
 
 ## Verification
 
