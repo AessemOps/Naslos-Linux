@@ -343,8 +343,8 @@ must answer even when kube-apiserver/Traefik are down.
    appears. Only `<nas-domain>` (unless it is the node hostname/FQDN) needs
    `machine.certSANs` via the existing guarded patch path; the ACME wildcard
    certificate covers Traefik only, not the Talos API certificate.
-2. **Dashboard-by-IP fallback (D8, no managed domain).** All dashboard/API/portal
-   IngressRoutes match `Host(<domain>)` only
+2. **Dashboard-by-IP fallback (D8, no managed domain).** At N0 all dashboard/API/portal
+   IngressRoutes matched `Host(<domain>)` only
    (`charts/naslos/templates/ingress.yaml:17,43`,
    `charts/naslos/templates/ingress-api.yaml:20,58,88,116`). A browser opening
    `https://<node-netbird-ip>/` sends `Host: <node-netbird-ip>`, which matches
@@ -649,11 +649,10 @@ rescue path and Talos address pinning are in place:
   `group:naslos_admins` `two_factor` rule ahead of every `one_factor`
   catch-all (including promoted apexes and app subdomains); the portal
   Service uses `AUTHELIA_NAMESPACE` (tested in `rust/api/src/authelia.rs`).
-  The chart
-  accepts scalar-or-list CIDR values for `ingressPluginsCIDR`,
-  `publicIngressCIDR`, `nfsClientCIDR`, `apps.localOnlyCIDR` and `netbirdCIDR`,
-  and admits the NetBird range in Traefik's NetworkPolicy (and the optional
-  host firewall 443/50000).
+  The chart accepts scalar-or-list CIDR values for `nodeCIDR`,
+  `ingressPluginsCIDR`, `publicIngressCIDR`, `nfsClientCIDR`,
+  `apps.localOnlyCIDR` and `netbirdCIDR`, and admits the NetBird range in
+  Traefik's NetworkPolicy (and the optional host firewall 443/50000).
 - **No managed domain (D8):** the API renders a raw-IP route
   (`Host(<netbird-ip>)`, NetBird CIDR allowlist only, default TLS certificate)
   while connected; `dashboardUrl`/`rescueDashboardUrl` report the raw IP; the
@@ -677,7 +676,13 @@ rescue path and Talos address pinning are in place:
   changes/DELETE cleanup serialized under one lock, provider/credential
   change cleanup before overwrite (abort 502 on failure), bounded out-of-band
   DNS re-verification, shared-domain certSAN reconciliation after enrolment,
-  `/api/metrics` exclusion on the remote host, and admin-gated Easy Home card.
+  `/api/metrics` exclusion on the remote host, admin-gated Easy Home card,
+  persisted DNS provider/credential identity with config-import cleanup and a
+  legacy-mismatch repair path, refresh-failure ownership preservation,
+  validation-before-cleanup for rejected domain updates, same-provider
+  credential rotation cleanup, retrying raw-IP Authelia sync with status
+  errors, non-claiming certSAN ownership with bounded re-verification, and
+  reconcile/watchdog lock ordering.
 
 **Live caveats from the 2026-12-27 drill:** pin etcd/kubelet address subnets
 (LAN CIDR) so the control plane does not advertise on `wt0`; `svc ext-netbird`
@@ -690,20 +695,20 @@ once N2 applies a config.
   public) and covers account network-range changes. If the account has a
   custom network range or IPv6 range, include those CIDRs too. Keep LAN CIDR
   for local clients.
-- The chart's `networkPolicy.ingressPluginsCIDR`, `publicIngressCIDR`,
-  `nfsClientCIDR`, and `apps.localOnlyCIDR` are single strings
-  (`charts/naslos/values.yaml:1088-1124,699-701`) and the templates emit one
-  `ipBlock`/one `sourceRange`; N3/N4 must extend these to accept multiple CIDRs
-  (or add a dedicated NetBird CIDR field rendered alongside them). The
-  installer/VM overlays already have `publicIngressCIDR: 0.0.0.0/0`, which
-  admits peers at Traefik's NetworkPolicy, but a LAN-only profile does not, and
-  per-app Local/Private `ipAllowList` still needs the NetBird CIDR.
+- Pre-N3 finding (now resolved): the chart's `networkPolicy.nodeCIDR`,
+  `ingressPluginsCIDR`, `publicIngressCIDR`, `nfsClientCIDR` and
+  `apps.localOnlyCIDR` were single strings. N3 makes all of them (plus
+  `networkPolicy.netbirdCIDR`) scalar-or-list, renders every entry into
+  NetworkPolicy `ipBlock`s/sourceRange arrays, adds a dedicated `netbirdCIDR`
+  (default `100.64.0.0/10`) admitted on the LAN-only profile, and feeds LAN +
+  NetBird CIDRs into the remote route allowlists (FR-NB-10/11).
 - Publish `nas.<domain>` as an A record to `<node-netbird-ip>` via the existing
   managed DNS providers (D8), reconciling when `wt0` changes (re-enrolment or
   account range change). Never publish a public record for a Private app.
-- Without a managed domain, add a dashboard route for the raw NetBird IP (or
-  document that `<domain>` must be the IP), accepting the certificate/cookie
-  warning; current routes are `Host(<domain>)` only.
+- Without a managed domain, N3 renders a raw-IP dashboard route
+  (`Host(<netbird-ip>)`) with the certificate warning accepted; the connected
+  IP is also wired into Authelia's exact-host session cookie and rules (no
+  wildcard), so raw-IP login works (FR-NB-11).
 - Keep the Talos `<nas-domain>` certSAN patch (the overlay IP is auto-SAN;
   verify on scratch) and the firewall notes from finding 5 in the N3/N6
   checklist.
@@ -1301,8 +1306,8 @@ curl -vk "https://$NB_IP/" \
   Traefik/Authelia response (HTTP `302` to `/authelia` or `200`; **not** a
   timeout/000). A TLS warning on the scratch VM is acceptable unless the scratch
   domain certificate is valid; record the exact warning/subject.
-- `curl-dashboard-bare-ip.txt` records the current D8 gap (expected `404`
-  because the current IngressRoutes match `Host(<domain>)` only).
+- `curl-dashboard-bare-ip.txt` records the D8 gap found in N0 (404 then because
+  routes matched `Host(<domain>)` only; N3 now renders the raw-IP route).
 - `tcpdump-443-node.txt` shows `<peer-netbird-ip>` → `NB_IP:443` arriving on
   `wt0` (interface name is in the capture line).
 - `tcpdump-443-traefik-pod.txt` shows the source IP Traefik sees. Expected:

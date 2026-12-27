@@ -12,7 +12,7 @@ export type RemoteAccessState = 'not-set-up' | 'connected' | 'disconnected';
 export interface RemoteAccessRescue {
   /** Raw NetBird IP of this node. */
   ip: string;
-  /** Dashboard URL by raw overlay IP (certificate/cookie warning accepted). */
+  /** Dashboard URL by raw overlay IP (certificate warning accepted; Authelia gets an exact-host cookie/rule). */
   dashboardUrl: string;
   /** Talos API endpoint by raw overlay IP. */
   talosAddress: string;

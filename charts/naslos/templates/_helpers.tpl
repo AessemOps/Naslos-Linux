@@ -97,9 +97,9 @@ Usage: {{ include "naslos.image" .Values.api.image }}
 
 
 {{/*
-Normalise a scalar-or-list CIDR value (networkPolicy.ingressPluginsCIDR,
-publicIngressCIDR, nfsClientCIDR, netbirdCIDR, apps.localOnlyCIDR) to a JSON
-array. A string stays a one-element list and an empty value yields [] so
+Normalise a scalar-or-list CIDR value (networkPolicy.nodeCIDR,
+networkPolicy.ingressPluginsCIDR, publicIngressCIDR, nfsClientCIDR,
+netbirdCIDR, apps.localOnlyCIDR) to a JSON array. A string stays a one-element list and an empty value yields [] so
 existing scalar values keep working (FR-NB-10).
 */}}
 {{- define "naslos.cidrList" -}}
