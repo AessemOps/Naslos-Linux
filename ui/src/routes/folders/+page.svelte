@@ -143,6 +143,7 @@
   let wizardOpen = false;
   let saving = false;
   let formError = '';
+  let nameError = '';
   let selectedPresetId = PRESETS[0].id;
   let folderName = PRESETS[0].name;
   let preset: PermissionPreset = PRESETS[0].preset;
@@ -177,19 +178,20 @@
     }
   }
 
-  async function loadPools() {
-    if (poolsLoaded || loadingPools) return;
+  async function loadPools(force = false) {
+    if (loadingPools || (poolsLoaded && !force)) return;
     loadingPools = true;
     poolsError = '';
     try {
       const data = await api<Array<{ name: string }>>('/api/volumes/zfs');
       pools = (data ?? []).map((p) => p.name).filter(Boolean);
       if (!pool && pools.length > 0) pool = pools[0];
+      poolsLoaded = true;
     } catch (e) {
+      poolsLoaded = false;
       poolsError = errorMessage(e, 'Could not load storage pools.');
     } finally {
       loadingPools = false;
-      poolsLoaded = true;
     }
   }
 
@@ -199,12 +201,14 @@
     preset = choice.preset;
     timeMachine = choice.timeMachine;
     keepVersions = choice.keepVersions;
+    nameError = '';
   }
 
   function openWizard() {
     const first = PRESETS[0];
     applyPreset(first);
     formError = '';
+    nameError = '';
     wizardOpen = true;
     void loadPools();
   }
@@ -225,8 +229,9 @@
 
   async function createFolder() {
     if (saving) return;
-    formError = validateFolderName();
-    if (formError) return;
+    formError = '';
+    nameError = validateFolderName();
+    if (nameError) return;
     if (!pool) {
       formError = pools.length === 0 ? 'No storage pool is available yet.' : 'Choose a storage pool.';
       return;
@@ -258,9 +263,10 @@
     const extra = folder.keepVersions
       ? ', its snapshot schedule and its snapshots'
       : '';
+    const protocol = protocolLabel(folder.share?.protocol || 'smb');
     const confirmed = await confirmAction({
       title: `Delete folder ${folder.name}?`,
-      message: `This deletes the folder's SMB share${extra}, and the data in dataset ${folder.dataset}. Apps or other shares still using it will block the delete. Type ${folder.name} to confirm.`,
+      message: `This deletes the folder's ${protocol} share${extra}, and the data in dataset ${folder.dataset}. Apps or other shares still using it will block the delete. Type ${folder.name} to confirm.`,
       confirmLabel: 'Delete folder',
       tone: 'danger',
       typedConfirmation: folder.name
@@ -278,6 +284,14 @@
     } finally {
       deletingName = '';
     }
+  }
+
+  function protocolLabel(protocol: string): string {
+    const value = (protocol || 'smb').toLowerCase();
+    if (value === 'smb') return 'SMB';
+    if (value === 'nfs') return 'NFS';
+    if (value === 'afp') return 'AFP';
+    return value.toUpperCase();
   }
 
   function versionsLabel(folder: FolderView): string {
@@ -361,7 +375,11 @@
             <div class="grid grid-cols-2 gap-2 text-sm">
               <div>
                 <div class="text-xs text-gray-500">Shared over</div>
-                <div>SMB{folder.timeMachine ? ' · Time Machine' : ''}</div>
+                <div>
+                  {protocolLabel(folder.share?.protocol || 'smb')}{folder.timeMachine
+                    ? ' · Time Machine'
+                    : ''}
+                </div>
               </div>
               <div>
                 <div class="text-xs text-gray-500">Versions</div>
@@ -459,7 +477,7 @@
       id="folder-name"
       required
       hint="Letters, numbers, '.', '_' or '-'."
-      error={formError && formError.toLowerCase().includes('name') ? formError : ''}
+      error={nameError}
     >
       <input
         id="folder-name"
@@ -467,6 +485,9 @@
         autocomplete="off"
         spellcheck="false"
         bind:value={folderName}
+        on:input={() => {
+          if (nameError) nameError = '';
+        }}
       />
     </FormField>
 
@@ -491,6 +512,20 @@
         {/each}
       </select>
     </FormField>
+    {#if poolsError}
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-xs text-gray-400">The storage pool list could not be loaded.</span>
+        <Button
+          variant="secondary"
+          size="sm"
+          loading={loadingPools}
+          disabled={loadingPools}
+          on:click={() => loadPools(true)}
+        >
+          Retry
+        </Button>
+      </div>
+    {/if}
     {#if !loadingPools && poolsLoaded && pools.length === 0 && !poolsError}
       <p class="text-sm text-gray-400">
         No storage pool exists yet. <a class="text-naslos-link underline" href="/pools">Create a pool</a>

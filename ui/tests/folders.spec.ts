@@ -4,6 +4,22 @@ import AxeBuilder from '@axe-core/playwright';
 // Easy-mode Folders page (FR-EASY-05…08). Every API response is mocked so the
 // spec is deterministic and never touches a live node.
 
+test.use({ storageState: { cookies: [], origins: [] } });
+
+// A bare `playwright test` also selects this spec; skip unless the local vite
+// preview started by `npm run test:mocked` is reachable.
+test.beforeAll(async ({ baseURL, request }) => {
+  if (!baseURL || !/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(baseURL)) {
+    test.skip(true, 'folders mocks require the local vite preview');
+  }
+  try {
+    const res = await request.get('/');
+    if (!res.ok()) test.skip(true, 'the local vite preview is not serving the app');
+  } catch {
+    test.skip(true, 'the local vite preview is not running');
+  }
+});
+
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
 
 interface FolderFixture {
@@ -69,12 +85,15 @@ const initialAdvanced = [
 
 interface MockOptions {
   failCreate?: { status: number; body: unknown } | null;
+  failPoolsTimes?: number;
+  extraFolders?: FolderFixture[];
 }
 
 async function mockFolders(page: Page, options: MockOptions = {}) {
-  let folders = structuredClone(initialFolders);
+  let folders = [...structuredClone(initialFolders), ...(options.extraFolders ?? [])];
   const advanced = structuredClone(initialAdvanced);
   let failCreate = options.failCreate ?? null;
+  let failPoolsTimes = options.failPoolsTimes ?? 0;
   const createBodies: unknown[] = [];
   const deleteUrls: string[] = [];
 
@@ -114,7 +133,13 @@ async function mockFolders(page: Page, options: MockOptions = {}) {
         updatedAt: new Date().toISOString()
       });
     }
-    if (path === '/api/volumes/zfs') return json([{ name: 'tank' }]);
+    if (path === '/api/volumes/zfs') {
+      if (failPoolsTimes > 0) {
+        failPoolsTimes -= 1;
+        return json({ error: 'pool lookup failed' }, 500);
+      }
+      return json([{ name: 'tank' }]);
+    }
 
     if (path === '/api/folders' && request.method() === 'GET') {
       return json({ folders, advanced });
@@ -301,6 +326,70 @@ test('a failed create keeps the wizard open and reports left-behind resources', 
   await expect(alert).toContainText('tank/Broken');
   await expect(dialog).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Broken', exact: true })).toHaveCount(0);
+});
+
+test('pools load failure can be retried and errors go to the top alert only', async ({ page }) => {
+  const mock = await mockFolders(page, { failPoolsTimes: 1 });
+  await page.goto('/folders');
+  await page.getByRole('button', { name: 'New folder' }).click();
+
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('alert')).toContainText('pool lookup failed');
+  await expect(dialog.getByRole('button', { name: 'Create folder' })).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(dialog.locator('#folder-pool')).toHaveValue('tank');
+  await expect(dialog.getByRole('button', { name: 'Create folder' })).toBeEnabled();
+
+  // An API error is shown once, in the top alert, not duplicated on the name
+  // field, and the wizard stays open.
+  mock.setFailCreate({
+    status: 400,
+    body: { error: 'invalid pool name "tank "' }
+  });
+  await dialog.getByRole('button', { name: 'Create folder' }).click();
+  const alerts = dialog.getByRole('alert');
+  await expect(alerts).toHaveCount(1);
+  await expect(alerts).toContainText('invalid pool name');
+  await expect(dialog.locator('#folder-name-error')).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+
+  // Client-side name validation uses the dedicated field error only.
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await page.getByRole('button', { name: 'New folder' }).click();
+  await dialog.locator('#folder-name').fill('bad name');
+  await dialog.getByRole('button', { name: 'Create folder' }).click();
+  await expect(dialog.getByRole('alert')).toHaveCount(1);
+  await expect(dialog.locator('#folder-name-error')).toContainText('Use letters');
+  await expect(dialog.locator('.callout-bad')).toHaveCount(0);
+  expect(mock.createBodies).toHaveLength(1);
+});
+
+test('renders the share protocol from the folder payload', async ({ page }) => {
+  const base = structuredClone(initialFolders[0]);
+  await mockFolders(page, {
+    extraFolders: [
+      {
+        ...base,
+        name: 'SharedMedia',
+        dataset: 'tank/SharedMedia',
+        path: '/var/mnt/tank/SharedMedia',
+        share: {
+          name: 'SharedMedia',
+          path: '/var/mnt/tank/SharedMedia',
+          protocol: 'nfs',
+          enabled: true,
+          timeMachine: false
+        },
+        keepVersions: false,
+        schedule: null
+      }
+    ]
+  });
+  await page.goto('/folders');
+  const card = page.locator('article', { hasText: 'SharedMedia' });
+  await expect(card).toBeVisible();
+  await expect(card).toContainText('Shared over');
+  await expect(card).toContainText('NFS');
 });
 
 test('deleting a folder requires typing its name', async ({ page }) => {
