@@ -490,17 +490,17 @@ impl Manager {
         };
         match serde_json::from_slice::<Stored>(&data) {
             Ok(mut stored) => {
-                let mut generated = false;
+                let mut changed = false;
                 if let Some(record) = stored.pending.as_mut() {
                     if record.id.is_empty() {
                         record.id = new_id();
-                        generated = true;
+                        changed = true;
                     }
                     match strip_setup_key_from_config(&record.previous_config) {
                         Ok(snapshot) => {
                             if snapshot != record.previous_config {
                                 record.previous_config = snapshot;
-                                generated = true;
+                                changed = true;
                             }
                         }
                         Err(e) => {
@@ -518,23 +518,27 @@ impl Manager {
                                 "refused a machine-config snapshot that could not be sanitized"
                                     .to_string(),
                             );
-                            generated = true;
+                            changed = true;
                         }
+                    }
+                }
+                if let Some(dns) = stored.dns.as_mut() {
+                    let before = dns.provider_config.clone();
+                    dns.sanitize();
+                    if dns.provider_config != before {
+                        changed = true;
                     }
                 }
                 {
                     let mut runtime = self.runtime.lock().unwrap();
                     runtime.pending = stored.pending;
-                    runtime.dns = stored.dns.map(|mut dns| {
-                        dns.sanitize();
-                        dns
-                    });
+                    runtime.dns = stored.dns;
                     runtime.managed_cert_san = stored.cert_san;
                     runtime.raw_sso_desired = stored.raw_sso_desired;
                     runtime.raw_sso_applied = stored.raw_sso_applied;
                     runtime.raw_sso_error = stored.raw_sso_error;
                 }
-                if generated {
+                if changed {
                     let runtime = self.runtime.lock().unwrap();
                     self.persist_runtime(&runtime);
                 }

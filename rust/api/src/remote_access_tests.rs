@@ -3936,6 +3936,46 @@ async fn status_and_state_file_redact_legacy_provider_config_credentials() {
     );
 }
 
+#[test]
+fn load_persists_sanitized_legacy_dns_provider_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote-access.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "dns": {
+                "fqdn": "nas.example.test",
+                "target": "100.64.7.9",
+                "provider": "ovh",
+                "zone": "example.test",
+                "recordId": "1",
+                "owned": true,
+                "status": "ok",
+                "baseDomain": "example.test",
+                "credentialsSecret": "naslos-domain-example-test-creds",
+                "providerConfig": {
+                    "endpoint": "ovh-eu",
+                    "applicationKey": "legacy-secret-key"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let manager = Manager::new(node, keys, &path.display().to_string());
+    let state = manager.dns_state().expect("state loaded");
+    assert!(!state.provider_config.contains_key("applicationKey"));
+    assert_eq!(
+        state.provider_config.get("endpoint").map(String::as_str),
+        Some("ovh-eu")
+    );
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("legacy-secret-key"), "{saved}");
+    assert!(!saved.contains("applicationKey"), "{saved}");
+    assert!(saved.contains("ovh-eu"), "{saved}");
+}
+
 #[tokio::test]
 async fn secret_write_failure_after_cleanup_restores_secret_and_recreates_record() {
     let dir = tempfile::tempdir().unwrap();
