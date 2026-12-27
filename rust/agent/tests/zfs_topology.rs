@@ -1217,6 +1217,70 @@ config:
 }
 
 #[tokio::test]
+async fn group_named_real_aliases_stay_in_importable_ownership() {
+    // Synthetic: the captures have no exported pool whose real disk aliases
+    // are literally `logs`/`cache`; persistent GPT labels and mapper names
+    // survive ZFS writes and print stripped by `zpool import`.
+    let fixture = "  pool: fxowned
+    id: 9100
+ state: ONLINE
+action: The pool can be imported using its name or numeric identifier.
+config:
+
+\tfxowned         ONLINE
+\t  mirror-0      ONLINE
+\t    logs        ONLINE
+\t    cache       ONLINE
+";
+    let host = FakeHost::new();
+    seed(&host, &["sda"]);
+    std::fs::create_dir_all(host.root.join("dev/disk/by-partlabel")).unwrap();
+    std::fs::create_dir_all(host.root.join("dev/mapper")).unwrap();
+    std::os::unix::fs::symlink("../../sda", host.root.join("dev/disk/by-partlabel/logs")).unwrap();
+    std::os::unix::fs::symlink("../sdb", host.root.join("dev/mapper/cache")).unwrap();
+
+    let runner = Arc::new(DispatchRunner::new(&[("import", fixture)]));
+    let c = make_client(&host, runner);
+    let pools = c.list_importable().await.expect("list importable");
+    assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].topology, "mirror");
+    assert_eq!(
+        pools[0].disks.as_deref(),
+        Some(&["/dev/sda".to_string(), "/dev/sdb".to_string()][..])
+    );
+
+    let runner = Arc::new(DispatchRunner::new(&[
+        ("list -Hp -o", ""),
+        ("list -H -o", ""),
+        ("list tank", "ERR:no such pool"),
+        ("import", fixture),
+    ]));
+    let c = make_client(&host, runner);
+    let err = c
+        .create_pool(&PoolConfig {
+            name: "tank".into(),
+            disks: vec!["/dev/sda".into()],
+            ..Default::default()
+        })
+        .await
+        .expect_err("a `logs`-labelled disk of an exported pool must be refused");
+    assert!(err.to_string().contains("exported pool"), "{err:?}");
+
+    let runner = Arc::new(DispatchRunner::new(&[
+        ("list -Hp -o", ""),
+        ("list -H -o", ""),
+        ("list tank", ""),
+        ("import", fixture),
+    ]));
+    let c = make_client(&host, runner);
+    let err = c
+        .add_vdev("tank", "single", &["/dev/sdb".into()], false)
+        .await
+        .expect_err("a `cache`-mapped disk of an exported pool must be refused");
+    assert!(err.to_string().contains("exported pool"), "{err:?}");
+}
+
+#[tokio::test]
 async fn pools_strict_rejects_a_pool_with_no_member_disks() {
     // Synthetic: the captures contain no pool with zero member rows.
     let empty = "  pool: tank

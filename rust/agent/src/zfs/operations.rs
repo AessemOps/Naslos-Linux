@@ -2,8 +2,8 @@
 //! `zfs/operations.go`).
 
 use super::devices::{
-    args2, canonical_dev, disk_in_use, is_whole_disk, normalize_vdev_topology, validate_pool_name,
-    vdev_label, vdev_minimum_disks, whole_disk_path,
+    args2, canonical_dev, disk_in_use, is_kernel_device_node, normalize_vdev_topology,
+    validate_pool_name, vdev_label, vdev_minimum_disks, whole_disk_path,
 };
 use super::types::{
     ImportablePool, Pool, PoolConfig, PoolDevice, PoolExpand, PoolHealth, PoolIOStats, PoolScan,
@@ -1337,23 +1337,11 @@ fn canonical_zfs_device(host_root: &Path, name: &str) -> Option<String> {
     resolve_member_device(host_root, name).ok().flatten()
 }
 
-/// Whether a kernel device name is a device-mapper whole device (`dm-0`).
-fn is_dm_device(name: &str) -> bool {
-    name.strip_prefix("dm-")
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-}
-
 /// Whether a kernel device name is a zvol node (`zd0`, `zd16`). Zvols are
 /// block devices but not selectable whole disks.
 fn is_zvol_device(name: &str) -> bool {
     name.strip_prefix("zd")
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-}
-
-/// A kernel block-device node: whole disk, partition of one, or a
-/// device-mapper whole device.
-fn is_kernel_disk_node(name: &str) -> bool {
-    is_whole_disk(name) || is_dm_device(name) || whole_disk_path(&format!("/dev/{name}")).is_some()
 }
 
 /// Whether a config-tree leaf is a synthetic vdev label rather than a device
@@ -1378,29 +1366,32 @@ fn is_synthetic_vdev_label(name: &str) -> bool {
         })
 }
 
-/// Resolve one config-tree leaf to a kernel device path under the host's
-/// `/dev`.
+/// Resolve one config-tree leaf name to a kernel device under `/dev`.
 ///
-/// - Kernel nodes (`sda`, `sdc2`, `nvme0n1p1`, `dm-0`) and absolute `/dev/...`
-///   paths are canonicalized; a naming-convention fallback keeps hermetic test
-///   hosts without device nodes working.
-/// - Bare aliases (`scsi-…`, `wwn-0x…`, `pci-…`, or any alias that happens to
-///   look like a synthetic vdev label) printed by `zpool import`/`status` are
-///   looked up under every one-level `/dev/disk/<scheme>` directory,
-///   `/dev/mapper` and `/dev`. All candidates must agree on one kernel device;
-///   conflicting candidates fail closed as ambiguous.
-/// - Numeric GUIDs (a missing device), zvol nodes/dataset paths and vdev group
-///   names are not selectable disks and return `Ok(None)`.
-/// - An unresolved synthetic vdev label returns `Ok(None)` only after
-///   resolution fails; any other unresolvable alias is a fail-closed error,
-///   never a silently dropped member that could let a destructive request wipe
-///   the exported pool.
+/// The rules are deliberately one ordered algorithm:
+///
+/// 1. Numeric GUID rows (missing devices) and zvol/dataset-relative rows are
+///    not disks and return `Ok(None)`.
+/// 2. Every other name is probed first. An absolute `/dev/...` name is
+///    canonicalised directly; every non-absolute name — **including
+///    kernel-shaped names like `sda`, `nvme0n1` or `nvme-eui.x`** — is probed
+///    against every one-level `/dev/disk/<scheme>/<name>` under host_root,
+///    `/dev/mapper/<name>` and `/dev/<name>`. Each candidate goes through
+///    `canonical_dev` (it must stay under host `/dev`) and is kept only when
+///    it lands on a strict kernel device node (`is_kernel_device_node`).
+/// 3. All distinct canonical devices are compared literally: exactly one is
+///    returned; more than one fails closed with `ambiguous pool member alias`.
+///    A partition alias and a whole-disk alias for the same disk are therefore
+///    deliberately ambiguous (safe, never a silent pick).
+/// 4. If nothing resolved, a strict-grammar kernel name (or `/dev/<kernel>`)
+///    falls back to `/dev/<kernel>` so hermetic hosts without a `/dev` tree
+///    still work. Only after resolution fails, unresolved vdev-group names
+///    (`logs`/`cache`/`spares`/`spare`/`special`/`dedup`) and synthetic labels
+///    return `Ok(None)`, because those rows are normally non-leaf groups.
+///    Anything else fails closed with `cannot resolve pool member`.
 fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String>> {
     let name = raw.trim();
     if name.is_empty() || name.chars().all(|c| c.is_ascii_digit()) {
-        return Ok(None);
-    }
-    if is_vdev_group(name) {
         return Ok(None);
     }
     let bare_input = name.strip_prefix("/dev/").unwrap_or(name);
@@ -1412,11 +1403,8 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
         return Ok(None);
     }
 
-    let is_kernel = name.starts_with("/dev/") || is_kernel_disk_node(name);
     let candidates: Vec<String> = if name.starts_with("/dev/") {
         vec![name.to_string()]
-    } else if is_kernel {
-        vec![format!("/dev/{name}")]
     } else {
         let mut candidates = Vec::new();
         if let Ok(entries) = std::fs::read_dir(host_root.join("dev/disk")) {
@@ -1438,7 +1426,7 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
     for candidate in &candidates {
         if let Ok(canonical) = canonical_dev(host_root, candidate) {
             if let Some(bare) = canonical.strip_prefix("/dev/") {
-                if is_kernel_disk_node(bare) {
+                if is_kernel_device_node(bare) {
                     resolved.insert(canonical);
                 }
             }
@@ -1454,18 +1442,11 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
     if let Some(path) = resolved.into_iter().next() {
         return Ok(Some(path));
     }
-    if is_kernel {
-        let path = if name.starts_with("/dev/") {
-            name.to_string()
-        } else {
-            format!("/dev/{name}")
-        };
-        let bare = path.trim_start_matches("/dev/");
-        if !bare.contains('/') && is_kernel_disk_node(bare) {
-            return Ok(Some(path));
-        }
+    let bare_name = name.strip_prefix("/dev/").unwrap_or(name);
+    if !bare_name.contains('/') && is_kernel_device_node(bare_name) {
+        return Ok(Some(format!("/dev/{bare_name}")));
     }
-    if is_synthetic_vdev_label(name) {
+    if is_vdev_group(name) || is_synthetic_vdev_label(name) {
         return Ok(None);
     }
     Err(ZfsError::Other(format!(
@@ -1495,14 +1476,29 @@ fn collect_pool_member_disks(
     pool: &str,
     out: &mut Vec<String>,
 ) -> ZfsResult<()> {
-    for device in devices {
-        if let Some(children) = &device.devices {
-            // A non-leaf row is the pool root, a data vdev (mirror/raidz/…)
-            // or an auxiliary group (logs/special/cache/spares/dedup).
-            collect_pool_member_disks(host_root, children, pool, out)?;
+    collect_pool_member_disks_at(host_root, devices, pool, out, true)
+}
+
+fn collect_pool_member_disks_at(
+    host_root: &Path,
+    devices: &[PoolDevice],
+    pool: &str,
+    out: &mut Vec<String>,
+    top_level: bool,
+) -> ZfsResult<()> {
+    for (index, device) in devices.iter().enumerate() {
+        // Only the top-level root row is skipped by pool name; a leaf whose
+        // disk alias happens to equal the pool name is still resolved.
+        if top_level && index == 0 && device.name == pool {
+            if let Some(children) = &device.devices {
+                collect_pool_member_disks_at(host_root, children, pool, out, false)?;
+            }
             continue;
         }
-        if device.name == pool || is_vdev_group(&device.name) {
+        if let Some(children) = &device.devices {
+            // A non-leaf row is a data vdev (mirror/raidz/…) or an auxiliary
+            // group (logs/special/cache/spares/dedup).
+            collect_pool_member_disks_at(host_root, children, pool, out, false)?;
             continue;
         }
         let Some(path) = resolve_member_device(host_root, &device.name)? else {
@@ -1517,10 +1513,12 @@ fn collect_pool_member_disks(
 
 /// Active/importable pool topology from a parsed `zpool status -L` /
 /// `zpool import` config tree: the top-level data vdev rows under the pool
-/// row (auxiliary `logs`/`special`/`cache`/`spares`/`dedup` rows are ignored).
-/// Uses the same mirror / raidz1-3 / single names as the pool planners. Mixed
-/// or unrecognised top-level data-vdev classes fail closed with an empty
-/// string rather than letting the last row overstate redundancy.
+/// row (auxiliary non-leaf `logs`/`special`/`cache`/`spares`/`dedup` rows are
+/// ignored). Groups are classified structurally: a group has children, while
+/// a leaf named `logs` is a single-disk data vdev. Uses the same mirror /
+/// raidz1-3 / single names as the pool planners. Mixed or unrecognised
+/// top-level vdev classes fail closed with an empty string rather than
+/// letting the last row overstate redundancy.
 pub fn topology_from_health(health: &PoolHealth) -> String {
     let Some(root) = health.config.first() else {
         return String::new();
@@ -1530,7 +1528,7 @@ pub fn topology_from_health(health: &PoolHealth) -> String {
     };
     let mut found: Option<&'static str> = None;
     for child in children {
-        if is_vdev_group(&child.name) || child.name == root.name {
+        if is_vdev_group(&child.name) && child.devices.is_some() {
             continue;
         }
         let Some(class) = data_vdev_class(child) else {
@@ -1546,6 +1544,14 @@ pub fn topology_from_health(health: &PoolHealth) -> String {
 }
 
 fn data_vdev_class(child: &PoolDevice) -> Option<&'static str> {
+    let Some(children) = child.devices.as_ref() else {
+        // A leaf under the pool row is a single-disk top-level vdev, even if
+        // its alias is literally `logs`, `cache` or another group name.
+        return Some("single");
+    };
+    if children.is_empty() && !is_vdev_group(&child.name) {
+        return Some("single");
+    }
     let name = child.name.as_str();
     if is_vdev_group(name) {
         return None;
@@ -1558,10 +1564,6 @@ fn data_vdev_class(child: &PoolDevice) -> Option<&'static str> {
         Some("raidz2")
     } else if name.starts_with("raidz") {
         Some("raidz1")
-    } else if child.devices.is_none() {
-        // A non-aux top-level leaf is a single-disk vdev, whatever the disk's
-        // kernel or alias name looks like.
-        Some("single")
     } else {
         None
     }
@@ -1718,16 +1720,140 @@ mod tests {
     }
 
     #[test]
-    fn single_disk_topology_accepts_alias_and_mapper_leaves() {
+    fn single_disk_topology_accepts_alias_mapper_and_group_named_leaves() {
         for leaf in [
             "/dev/disk/by-id/ata-SCRATCH",
             "/dev/disk/by-path/pci-0000:00:1f.2-ata-1",
             "dm-0",
             "/dev/dm-0",
+            "logs",
+            "cache",
+            "spares",
+            "special",
+            "dedup",
         ] {
             let health = test_health(vec![test_dev("tank", Some(vec![test_dev(leaf, None)]))]);
             assert_eq!(topology_from_health(&health), "single", "{leaf}");
         }
+    }
+
+    #[test]
+    fn resolver_obeys_the_documented_rules_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for scheme in ["by-id", "by-label", "by-partlabel", "by-vdev"] {
+            std::fs::create_dir_all(root.join("dev/disk").join(scheme)).unwrap();
+        }
+        std::fs::create_dir_all(root.join("dev/mapper")).unwrap();
+        for name in ["sda", "sda1", "sdb", "sdc", "nvme0n1"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink(
+            "../../nvme0n1",
+            root.join("dev/disk/by-id/nvme-eui.0025388b2190b0c8"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../sdc", root.join("dev/disk/by-partlabel/sda")).unwrap();
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-partlabel/logs")).unwrap();
+        std::os::unix::fs::symlink("../sdb", root.join("dev/mapper/cache")).unwrap();
+        std::os::unix::fs::symlink("../../sda1", root.join("dev/disk/by-label/x")).unwrap();
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-id/x")).unwrap();
+        std::os::unix::fs::symlink("../../sdb", root.join("dev/disk/by-vdev/draid1-0-0")).unwrap();
+
+        // Kernel-looking alias resolves through its scheme symlink.
+        assert_eq!(
+            resolve_member_device(root, "nvme-eui.0025388b2190b0c8")
+                .unwrap()
+                .as_deref(),
+            Some("/dev/nvme0n1")
+        );
+        // A scheme alias colliding with an existing kernel node is ambiguous.
+        let err = resolve_member_device(root, "sda").unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous pool member alias")
+                && err.to_string().contains("/dev/sda")
+                && err.to_string().contains("/dev/sdc"),
+            "{err}"
+        );
+        // Group-named real aliases resolve instead of being skipped.
+        assert_eq!(
+            resolve_member_device(root, "logs").unwrap().as_deref(),
+            Some("/dev/sda")
+        );
+        assert_eq!(
+            resolve_member_device(root, "cache").unwrap().as_deref(),
+            Some("/dev/sdb")
+        );
+        // A partition alias and whole-disk alias for the same disk are
+        // deliberately compared literally and fail closed as ambiguous.
+        let err = resolve_member_device(root, "x").unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous pool member alias")
+                && err.to_string().contains("/dev/sda")
+                && err.to_string().contains("/dev/sda1"),
+            "{err}"
+        );
+        // A real alias matching the dRAID spare shape still resolves.
+        assert_eq!(
+            resolve_member_device(root, "draid1-0-0")
+                .unwrap()
+                .as_deref(),
+            Some("/dev/sdb")
+        );
+        // Unresolved device-looking alias fails closed.
+        let err = resolve_member_device(root, "wwn-0xdead").unwrap_err();
+        assert!(
+            err.to_string().contains("cannot resolve pool member"),
+            "{err}"
+        );
+        // Numeric GUID, zvol and dataset-relative rows are skipped.
+        assert_eq!(
+            resolve_member_device(root, "12345678901234567890").unwrap(),
+            None
+        );
+        assert_eq!(resolve_member_device(root, "zd0").unwrap(), None);
+        assert_eq!(resolve_member_device(root, "/dev/zd0").unwrap(), None);
+        assert_eq!(
+            resolve_member_device(root, "zvol/helper/data").unwrap(),
+            None
+        );
+        // Malformed kernel-like names fail the grammar and fail closed.
+        let err = resolve_member_device(root, "nvmeXpY").unwrap_err();
+        assert!(
+            err.to_string().contains("cannot resolve pool member"),
+            "{err}"
+        );
+
+        // Synthetic dRAID spare with no symlink is skipped.
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(empty.path().join("dev")).unwrap();
+        assert_eq!(
+            resolve_member_device(empty.path(), "draid1-0-0").unwrap(),
+            None
+        );
+        // Strict kernel name with no /dev tree uses the naming fallback.
+        assert_eq!(
+            resolve_member_device(empty.path(), "sda")
+                .unwrap()
+                .as_deref(),
+            Some("/dev/sda")
+        );
+        assert_eq!(
+            resolve_member_device(empty.path(), "/dev/nvme0n1")
+                .unwrap()
+                .as_deref(),
+            Some("/dev/nvme0n1")
+        );
+
+        // Group-named aliases are collected as whole disks.
+        let config = vec![test_dev(
+            "tank",
+            Some(vec![test_dev("logs", None), test_dev("cache", None)]),
+        )];
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &config, "tank", &mut disks).expect("collect aliases");
+        disks.sort();
+        assert_eq!(disks, vec!["/dev/sda", "/dev/sdb"]);
     }
 
     #[test]

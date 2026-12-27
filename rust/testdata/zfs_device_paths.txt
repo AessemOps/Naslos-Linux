@@ -3,7 +3,17 @@
 /dev/sdc2|/dev/sdc
 /dev/nvme0n1p1|/dev/nvme0n1
 /dev/mmcblk0p1|/dev/mmcblk0
+/dev/xvda1|/dev/xvda
+/dev/vdb12|/dev/vdb
+/dev/nvme12n3p4|/dev/nvme12n3
+/dev/mmcblk12p3|/dev/mmcblk12
 /dev/sdc|
+/dev/xvda|
+/dev/nvme0n1|
+/dev/nvme-eui.0025388b2190b0c8|
+/dev/nvme0n1p1x|
+/dev/sda1x|
+/dev/dm-0|
 /dev/zd32|
 /dev/mmcblk0boot0|
 /dev/mmcblk0rpmb|

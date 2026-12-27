@@ -535,23 +535,91 @@ pub fn validate_pool_create_options(options: &HashMap<String, String>) -> Result
     validate_dataset_create_options(options)
 }
 
-/// Map a partition device (`/dev/sdc2`, `/dev/nvme0n1p1`) to its whole disk.
-/// Returns `None` for a whole disk or a non-partition device.
-pub(crate) fn whole_disk_path(dev: &str) -> Option<String> {
-    let name = dev.strip_prefix("/dev/")?;
-    if name.starts_with("nvme") || name.starts_with("mmcblk") {
-        let pos = name.rfind('p')?;
-        let base = &name[..pos];
-        if base.chars().last().is_some_and(|c| c.is_ascii_digit()) {
-            return Some(format!("/dev/{base}"));
+fn nonempty_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `sd[a-z]+[0-9]*`, `vd...`, `hd...`, `xvd...`; returns (prefix, letters, digits).
+fn parse_sd_family(name: &str) -> Option<(&'static str, &str, &str)> {
+    for prefix in ["sd", "vd", "hd", "xvd"] {
+        let Some(rest) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        let split = rest
+            .find(|c: char| !c.is_ascii_lowercase())
+            .unwrap_or(rest.len());
+        if split == 0 {
+            return None;
+        }
+        let letters = &rest[..split];
+        let digits = &rest[split..];
+        if digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((prefix, letters, digits));
         }
         return None;
     }
-    if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") {
-        let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
-        if base.len() < name.len() && base.len() > 2 {
-            return Some(format!("/dev/{base}"));
+    None
+}
+
+/// `nvme[0-9]+n[0-9]+(p[0-9]+)?`; returns (whole-disk name, partition part).
+fn parse_nvme_name(name: &str) -> Option<(&str, Option<&str>)> {
+    let rest = name.strip_prefix("nvme")?;
+    let n_pos = rest.find('n')?;
+    let controller = &rest[..n_pos];
+    let after = &rest[n_pos + 1..];
+    if !nonempty_digits(controller) {
+        return None;
+    }
+    let (namespace, partition) = match after.split_once('p') {
+        Some((ns, part)) => {
+            if !nonempty_digits(part) {
+                return None;
+            }
+            (ns, Some(part))
         }
+        None => (after, None),
+    };
+    if !nonempty_digits(namespace) {
+        return None;
+    }
+    let base_end = "nvme".len() + controller.len() + 1 + namespace.len();
+    Some((&name[..base_end], partition))
+}
+
+/// `mmcblk[0-9]+(p[0-9]+)?`; returns (whole-disk name, partition part).
+fn parse_mmcblk_name(name: &str) -> Option<(&str, Option<&str>)> {
+    let rest = name.strip_prefix("mmcblk")?;
+    let (device, partition) = match rest.split_once('p') {
+        Some((device, part)) => {
+            if !nonempty_digits(part) {
+                return None;
+            }
+            (device, Some(part))
+        }
+        None => (rest, None),
+    };
+    if !nonempty_digits(device) {
+        return None;
+    }
+    let base_end = "mmcblk".len() + device.len();
+    Some((&name[..base_end], partition))
+}
+
+/// Map a partition device (`/dev/sdc2`, `/dev/nvme0n1p1`) to its whole disk.
+/// Returns `None` for a whole disk or a non-partition device.
+///
+/// Mirrors the agent's exact kernel grammar (`rust/agent/src/zfs/devices.rs`);
+/// both copies are checked by `testdata/zfs_device_paths.txt`.
+pub(crate) fn whole_disk_path(dev: &str) -> Option<String> {
+    let name = dev.strip_prefix("/dev/")?;
+    if let Some((prefix, letters, digits)) = parse_sd_family(name) {
+        return (!digits.is_empty()).then(|| format!("/dev/{prefix}{letters}"));
+    }
+    if let Some((base, partition)) = parse_nvme_name(name) {
+        return partition.map(|_| format!("/dev/{base}"));
+    }
+    if let Some((base, partition)) = parse_mmcblk_name(name) {
+        return partition.map(|_| format!("/dev/{base}"));
     }
     None
 }
