@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher, onMount } from 'svelte';
   import { api, ApiError } from '$lib/api';
-  import { zonedTimeToUtcRunAt } from '$lib/easy/timezone';
+  import { zonedTimeToUtcRunAt, zonedWeeklyRunAt } from '$lib/easy/timezone';
   import Button from '$lib/components/Button.svelte';
   import FormField from '$lib/components/FormField.svelte';
   import Modal from '$lib/components/Modal.svelte';
@@ -47,8 +47,10 @@
       if (!timezone) return;
       const fallback = kind === 'scrub' ? 'Sun 02:30' : '02:30';
       if (runAt !== fallback) return;
-      const utc = zonedTimeToUtcRunAt('02:30', timezone);
-      runAt = kind === 'scrub' ? `Sun ${utc}` : utc;
+      runAt =
+        kind === 'scrub'
+          ? zonedWeeklyRunAt('Sun', '02:30', timezone)
+          : zonedTimeToUtcRunAt('02:30', timezone);
     } catch {
       // A missing setting keeps the historical 02:30 UTC default.
     }

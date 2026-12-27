@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { zonedTimeToUtcRunAt } from '../src/lib/easy/timezone';
+import { zonedTimeToUtcRunAt, zonedWeeklyRunAt } from '../src/lib/easy/timezone';
 
 // First-run setup wizard (FR-EASY-10…15). Every API response is mocked and
 // every flow starts on the local `vite preview` build; no live node is touched.
@@ -763,6 +763,21 @@ test('timezone conversion uses the local calendar date across a DST boundary', (
   expect(
     zonedTimeToUtcRunAt('02:30', 'America/New_York', new Date('2026-07-15T12:00:00Z'))
   ).toBe('06:30');
+});
+
+test('weekly schedule defaults move both the weekday and time to UTC', () => {
+  expect(
+    zonedWeeklyRunAt('Sun', '02:30', 'Asia/Tokyo', new Date('2026-03-29T00:00:00Z'))
+  ).toBe('Sat 17:30');
+  expect(
+    zonedWeeklyRunAt('Sun', '02:30', 'America/New_York', new Date('2026-01-04T12:00:00Z'))
+  ).toBe('Sun 07:30');
+  expect(
+    zonedWeeklyRunAt('Sun', '02:30', 'America/New_York', new Date('2026-07-05T12:00:00Z'))
+  ).toBe('Sun 06:30');
+  expect(
+    zonedWeeklyRunAt('Sun', '02:30', 'Europe/Berlin', new Date('2026-01-04T12:00:00Z'))
+  ).toBe('Sun 01:30');
 });
 
 test('welcome shows the health cards and moves to server basics', async ({ page }) => {

@@ -169,6 +169,43 @@ export function zonedTimeToUtcRunAt(
   return `${pad2(out.getUTCHours())}:${pad2(out.getUTCMinutes())}`;
 }
 
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
+/**
+ * Convert a weekly local default (`Sun` + `HH:MM`) to the UTC weekday and
+ * time the API stores. Both the day-of-week and clock time move with the
+ * timezone offset (Asia/Tokyo Sunday 02:30 is Saturday 17:30 UTC).
+ */
+export function zonedWeeklyRunAt(
+  localWeekday: string,
+  localTime: string,
+  timezone: string,
+  reference: Date = new Date()
+): string {
+  const dayIndex = WEEKDAYS.findIndex(
+    (day) => day.toLowerCase() === (localWeekday ?? '').trim().slice(0, 3).toLowerCase()
+  );
+  const time = parseLocalTime(localTime);
+  const local = zonedParts(reference, timezone);
+  if (dayIndex < 0 || !time || !local) return `Sun ${pad2(time?.hour ?? 2)}:${pad2(time?.minute ?? 30)}`;
+  const referenceDay = new Date(Date.UTC(local.year, local.month - 1, local.day));
+  const delta = (dayIndex - referenceDay.getUTCDay() + 7) % 7;
+  const targetDay = new Date(
+    Date.UTC(local.year, local.month - 1, local.day + delta)
+  );
+  const out = wallClockToUtcDate(
+    {
+      year: targetDay.getUTCFullYear(),
+      month: targetDay.getUTCMonth() + 1,
+      day: targetDay.getUTCDate(),
+      hour: time.hour,
+      minute: time.minute
+    },
+    timezone
+  );
+  return `${WEEKDAYS[out.getUTCDay()]} ${pad2(out.getUTCHours())}:${pad2(out.getUTCMinutes())}`;
+}
+
 /** The UTC `HH:MM` for a new schedule whose local default is `02:00`. */
 export function defaultNewScheduleRunAt(
   timezone: string,
