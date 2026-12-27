@@ -194,7 +194,15 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   `/setup` page until setup is complete, while a node that already has a pool
   is seeded as set up in Advanced. Setup state is API-owned and included in the
   config export; Easy mode only hides and composes UI, leaving the API and RBAC
-  unchanged.
+  unchanged. Easy **Home** shows plain-language health cards for storage health
+  and capacity, the latest Buddy/cloud/replication backup, remote access (not
+  set up until NetBird remote access lands), software updates and an alerts
+  summary, each with loading/error/empty states and a link to the right page.
+  Easy **Apps** is a curated catalog grid with one-step install, a folder
+  picker built from datasets that have an SMB share, and exposure in plain
+  words — Only at home, Home + my devices (enabled once Remote access is
+  available) and Anyone on the Internet — mapped onto the existing exposure
+  flags (see [docs/easy-mode.md](docs/easy-mode.md)).
 
 ### Operations and automation
 
