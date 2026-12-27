@@ -449,6 +449,7 @@ interface WizardMockOptions {
   settingsPutGate?: Promise<void>;
   applyGate?: Promise<void>;
   foldersGetGate?: Promise<void>;
+  folderPostGate?: Promise<void>;
   appsGetGate?: Promise<void>;
 }
 
@@ -680,6 +681,7 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
       return json({ folders, advanced: [] });
     }
     if (path === '/api/folders' && method === 'POST') {
+      if (options.folderPostGate) await options.folderPostGate;
       const body = request.postDataJSON() as any;
       folderCreates.push(body);
       const created = {
@@ -1527,6 +1529,35 @@ test('folders creates the selected presets through POST /api/folders', async ({ 
   await page.getByRole('button', { name: 'Continue' }).click();
   await expect(page.getByRole('heading', { name: 'People', exact: true })).toBeVisible();
   expect(mock.stepPuts).toEqual([{ step: 'folders', status: 'done' }]);
+});
+
+test('folder creation locks stepper navigation until the POSTs settle', async ({ page }) => {
+  const gate = deferred();
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done', storage: 'done' },
+    pools: ['tank'],
+    folderPostGate: gate.promise
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
+  const postStarted = page.waitForRequest(
+    (request) => request.url().endsWith('/api/folders') && request.method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Create selected folders' }).click();
+  await postStarted;
+
+  const peopleCrumb = page.getByRole('button', { name: /5\. People/ });
+  await expect(peopleCrumb).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Skip setup' })).toBeDisabled();
+  await peopleCrumb.dispatchEvent('click');
+  await page.waitForTimeout(100);
+  await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
+
+  gate.resolve(undefined);
+  await expect(page.getByText('Created', { exact: true })).toHaveCount(3);
+  await expect(peopleCrumb).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Skip setup' })).toBeEnabled();
+  expect(mock.folderCreates).toHaveLength(3);
 });
 
 test('people adds a household user with the standard group', async ({ page }) => {

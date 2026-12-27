@@ -11,7 +11,7 @@
     email?: string;
   }
 
-  const dispatch = createEventDispatcher<{ next: void; back: void; skip: void }>();
+  const dispatch = createEventDispatcher<{ next: void; back: void; skip: void; working: boolean }>();
 
   let users: UserView[] = [];
   let usersError = '';
@@ -55,6 +55,7 @@
       return;
     }
     saving = true;
+    dispatch('working', true);
     try {
       await api('/api/users', {
         method: 'POST',
@@ -90,6 +91,7 @@
       }).`;
     } finally {
       saving = false;
+      dispatch('working', false);
     }
   }
 

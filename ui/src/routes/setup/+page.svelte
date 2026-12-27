@@ -279,12 +279,14 @@
         />
       {:else if currentId === 'folders'}
         <FoldersStep
+          on:working={(event) => onStepWorking(event.detail)}
           on:next={() => onNext('folders')}
           on:skip={() => onSkip('folders')}
           on:back={back}
         />
       {:else if currentId === 'people'}
         <PeopleStep
+          on:working={(event) => onStepWorking(event.detail)}
           on:next={() => onNext('people')}
           on:skip={() => onSkip('people')}
           on:back={back}

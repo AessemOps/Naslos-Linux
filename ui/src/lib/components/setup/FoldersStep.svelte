@@ -78,7 +78,7 @@
     folders?: FolderView[];
   }
 
-  const dispatch = createEventDispatcher<{ next: void; back: void; skip: void }>();
+  const dispatch = createEventDispatcher<{ next: void; back: void; skip: void; working: boolean }>();
 
   let loading = true;
   let loadError = '';
@@ -193,37 +193,42 @@
       return;
     }
     creating = true;
+    dispatch('working', true);
     const chosenPool = pool;
     let failed = 0;
-    for (const preset of chosen) {
-      if (existing.has(preset.name)) continue;
-      try {
-        await api('/api/folders', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: preset.name,
-            pool: chosenPool,
-            preset: preset.preset,
-            timeMachine: preset.timeMachine,
-            keepVersions: preset.keepVersions
-          })
-        });
-        existing.add(preset.name);
-        results = { ...results, [preset.id]: { status: 'created' } };
-      } catch (e) {
-        failed += 1;
-        results = {
-          ...results,
-          [preset.id]: {
-            status: 'error',
-            message: e instanceof Error ? e.message : String(e)
-          }
-        };
+    try {
+      for (const preset of chosen) {
+        if (existing.has(preset.name)) continue;
+        try {
+          await api('/api/folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: preset.name,
+              pool: chosenPool,
+              preset: preset.preset,
+              timeMachine: preset.timeMachine,
+              keepVersions: preset.keepVersions
+            })
+          });
+          existing.add(preset.name);
+          results = { ...results, [preset.id]: { status: 'created' } };
+        } catch (e) {
+          failed += 1;
+          results = {
+            ...results,
+            [preset.id]: {
+              status: 'error',
+              message: e instanceof Error ? e.message : String(e)
+            }
+          };
+        }
       }
+      if (failed > 0) createError = 'Some folders could not be created. See the message below.';
+    } finally {
+      creating = false;
+      dispatch('working', false);
     }
-    if (failed > 0) createError = 'Some folders could not be created. See the message below.';
-    creating = false;
   }
 
   onMount(load);
