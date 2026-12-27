@@ -380,6 +380,11 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/audit", ADMIN),
     route!("GET", "/api/audit/verify", ADMIN),
     route!("GET", "/api/audit/export", ADMIN),
+    // NetBird remote access (FR-NB). Admin-only and audited; the PUT body
+    // carries a setup key that the audit log never records.
+    route!("GET", "/api/remote-access/netbird", ADMIN),
+    route!("PUT", "/api/remote-access/netbird", ADMIN),
+    route!("DELETE", "/api/remote-access/netbird", ADMIN),
 ];
 
 /// Whether `template` matches the concrete `path`. Supports `{param}` segments

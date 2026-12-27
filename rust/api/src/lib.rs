@@ -42,6 +42,7 @@ pub mod pack;
 pub mod proc;
 pub mod providers;
 pub mod rbac;
+pub mod remote_access;
 pub mod reporting;
 pub mod routing;
 pub mod schedule;

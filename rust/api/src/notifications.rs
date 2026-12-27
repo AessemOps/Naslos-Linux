@@ -35,6 +35,10 @@ pub const EVENT_UPS_COMMS_LOST: &str = "ups_comms_lost";
 pub const EVENT_UPS_POWER_RESTORED: &str = "ups_power_restored";
 /// The Talos power-off failed; the API retries with backoff (FR-UPS-04).
 pub const EVENT_UPS_SHUTDOWN_FAILED: &str = "ups_shutdown_failed";
+/// NetBird remote access went down while enabled (FR-NB-08).
+pub const EVENT_REMOTE_ACCESS_LOST: &str = "remote_access_lost";
+/// NetBird remote access came back while enabled (FR-NB-08).
+pub const EVENT_REMOTE_ACCESS_RESTORED: &str = "remote_access_restored";
 /// The event name used by a channel's manual test action. It is not routable.
 pub const EVENT_TEST: &str = "test";
 
@@ -93,6 +97,15 @@ pub const INTRODUCED_EVENTS: &[IntroducedEvent] = &[
     IntroducedEvent {
         id: EVENT_BACKUP_FAILURE,
         release: "0.7.87",
+    },
+    // NetBird remote access lost/restored (FR-NB-08), introduced in 1.0.
+    IntroducedEvent {
+        id: EVENT_REMOTE_ACCESS_LOST,
+        release: "1.0.0",
+    },
+    IntroducedEvent {
+        id: EVENT_REMOTE_ACCESS_RESTORED,
+        release: "1.0.0",
     },
 ];
 
@@ -183,6 +196,8 @@ impl Default for Settings {
                 EVENT_UPS_POWER_RESTORED.to_string(),
                 EVENT_UPS_SHUTDOWN_FAILED.to_string(),
                 EVENT_BACKUP_FAILURE.to_string(),
+                EVENT_REMOTE_ACCESS_LOST.to_string(),
+                EVENT_REMOTE_ACCESS_RESTORED.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,

@@ -68,6 +68,8 @@ impl Default for Settings {
                 crate::notifications::EVENT_UPS_POWER_RESTORED.to_string(),
                 crate::notifications::EVENT_UPS_SHUTDOWN_FAILED.to_string(),
                 crate::notifications::EVENT_BACKUP_FAILURE.to_string(),
+                crate::notifications::EVENT_REMOTE_ACCESS_LOST.to_string(),
+                crate::notifications::EVENT_REMOTE_ACCESS_RESTORED.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,

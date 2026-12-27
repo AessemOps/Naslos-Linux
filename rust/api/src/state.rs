@@ -106,6 +106,8 @@ pub struct AppState {
     pub datasets_registry: Arc<crate::datasets::Registry>,
     /// API-owned node settings (D1): toggles that survive a web upgrade.
     pub node_settings: Arc<crate::node_settings::Store>,
+    /// NetBird remote-access guarded apply, status and alert state (FR-NB).
+    pub remote_access: Arc<crate::remote_access::Manager>,
     /// Per-user Easy/Advanced preferences keyed by uid (FR-EASY-03).
     pub account_preferences: Arc<crate::account_preferences::Preferences>,
     /// Network NUT client runtime (FR-UPS): the poll/supervisor state.
@@ -271,6 +273,7 @@ impl AppState {
         });
         let talos = crate::talos::TalosClient::from_env().map(Arc::new);
         let network = crate::network::Manager::from_env(talos.clone(), kube.clone());
+        let remote_access = crate::remote_access::Manager::from_env(talos.clone(), kube.clone());
         Ok(Self {
             proxy_secret,
             trusted_cidrs,
@@ -329,6 +332,7 @@ impl AppState {
             network,
             datasets_registry,
             node_settings: node_settings.clone(),
+            remote_access,
             account_preferences: Arc::new(crate::account_preferences::Preferences::from_env()),
             ups: Arc::new({
                 // Persist the in-progress shutdown record next to the other
@@ -409,6 +413,7 @@ impl AppState {
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
             node_settings: Arc::new(crate::node_settings::Store::new("")),
+            remote_access: crate::remote_access::Manager::unavailable(),
             account_preferences: Arc::new(crate::account_preferences::Preferences::new("")),
             ups: Arc::new(crate::ups::Runtime::new(
                 crate::node_settings::UpsSettings::default(),

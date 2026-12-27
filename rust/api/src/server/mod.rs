@@ -30,6 +30,7 @@ pub mod notifications;
 pub mod pods;
 pub mod providers;
 pub mod quotas;
+pub mod remote_access;
 pub mod replication;
 pub mod reports;
 pub mod setup;
@@ -463,6 +464,13 @@ fn owner_routes() -> Router<Arc<AppState>> {
         // `{id}` wildcard, and all of them before the `/api/{*rest}` fallback.
         .route("/api/network", get(network::network_get))
         .route("/api/network/changes", post(network::change_post))
+        // NetBird remote access (FR-NB, package N2). Admin-only, audited.
+        .route(
+            "/api/remote-access/netbird",
+            get(remote_access::netbird_get)
+                .put(remote_access::netbird_put)
+                .delete(remote_access::netbird_delete),
+        )
         .route(
             "/api/network/changes/{id}/revert",
             post(network::change_revert_post),
@@ -944,6 +952,18 @@ mod tests {
             ),
             (axum::http::Method::POST, "/api/setup/complete".to_string()),
             (axum::http::Method::POST, "/api/setup/rerun".to_string()),
+            (
+                axum::http::Method::GET,
+                "/api/remote-access/netbird".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/remote-access/netbird".to_string(),
+            ),
+            (
+                axum::http::Method::DELETE,
+                "/api/remote-access/netbird".to_string(),
+            ),
             (
                 axum::http::Method::POST,
                 "/api/volumes/zfs/tank/replace".to_string(),

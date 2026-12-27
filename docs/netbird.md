@@ -544,6 +544,18 @@ bullet list below is the N0 plan and its old pin references are historical.
 
 ### N2 — enrolment API, key custody, status
 
+**Status: implemented.** Code: [`rust/api/src/remote_access.rs`](../rust/api/src/remote_access.rs)
+(guarded apply, key custody, status, alerts), handlers in
+[`rust/api/src/server/remote_access.rs`](../rust/api/src/server/remote_access.rs),
+settings in [`rust/api/src/node_settings.rs`](../rust/api/src/node_settings.rs),
+route/RBAC wiring in [`rust/api/src/server/mod.rs`](../rust/api/src/server/mod.rs)
+and [`rust/api/src/rbac.rs`](../rust/api/src/rbac.rs), tests in
+[`rust/api/src/remote_access_tests.rs`](../rust/api/src/remote_access_tests.rs)
+and [`rust/api/tests/netbird.rs`](../rust/api/tests/netbird.rs), and UI API
+types in [`ui/src/lib/remoteAccessTypes.ts`](../ui/src/lib/remoteAccessTypes.ts).
+The scratch-VM drill is still the coordinator's post-review step (the UI page
+is N5).
+
 - Apply `ExtensionServiceConfig` through the existing
   `TalosClient::patch_config` path using the guarded `--mode=try`/`no-reboot`
   and watchdog pattern of FR-NET (`network/changes.rs`). Config apply restarts

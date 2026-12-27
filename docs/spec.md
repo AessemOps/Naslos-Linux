@@ -4199,6 +4199,97 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   unchanged at every level and the API/RBAC MUST remain unchanged (D10).
   *(tests: `ui/tests/easy-apps.spec.ts`)*
 
+
+### 3.20 Remote access — NetBird (`FR-NB`)
+
+- **FR-NB-01** — NetBird remote access MUST be API-owned node settings
+  (D1): a `remoteAccess` section in the API node-settings document carrying
+  the management URL (default NetBird Cloud, `https://api.netbird.io:443`,
+  D7), `enabled` and `lastApply`. `GET`, `PUT` and
+  `DELETE /api/remote-access/netbird` MUST be admin-only and audited.
+  `DELETE` MUST remove the `ExtensionServiceConfig`, purge the setup-key
+  Secret, clear the settings and leave the managed-DNS removal as an explicit
+  no-op hook until N3; no route claims server-side NetBird peer deletion
+  (D8 stores no API token). The `remoteAccess` section of
+  `GET /api/system/settings` MUST be the same secret-free view.
+  *(tests: `put_applies_guardedly_and_replacement_drops_the_key`,
+  `delete_stops_the_service_purges_the_secret_and_clears_settings`,
+  `network` route inventory/RBAC tests, `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
+- **FR-NB-02** — The setup key MUST be stored only in the Secret
+  `naslos-netbird-setup` in the key-custody namespace
+  (`datasetEncryption.keysNamespace`, default `naslos-keys`) under data field
+  `setupKey`. It MUST NOT be returned in any response, logged, put in audit
+  parameters, included in an error message, persisted in node settings or
+  passed on any argv. Any key-bearing machine-config patch MUST be written to
+  a mode-0600 file inside a private mode-0700 temporary directory, read by
+  `talosctl` through `@file`, and deleted immediately after apply. The API
+  MUST NOT read, write or print `/var/lib/netbird/config.json`.
+  *(tests: `setup_key_validation_bounds_and_charset_without_echoing_the_key`,
+  `put_applies_guardedly_and_replacement_drops_the_key`,
+  `write_temp_is_0600_in_a_private_directory_and_deletes_on_drop`,
+  `patch_errors_never_echo_the_setup_key`,
+  `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
+- **FR-NB-03** — `PUT /api/remote-access/netbird` MUST bound (maximum 256
+  characters) and charset-check the setup key without echoing it, and MUST
+  validate the management URL before any Secret or machine-config write:
+  https only, origin only (no credentials, query, fragment or path), and an
+  SSRF guard rejecting private, loopback, link-local, CGNAT and other
+  non-routable addresses unless the explicit `allowPrivateManagementUrl`
+  opt-in is set. The apply document MUST carry `NB_SETUP_KEY` and, only for a
+  non-default management URL, `NB_MANAGEMENT_URL`; it MUST NEVER set
+  `NB_ADMIN_URL`. *(tests:
+  `management_url_validation_enforces_https_origin_and_ssrf_rules`,
+  `document_builders_produce_the_required_shapes`,
+  `put_custom_management_url_sets_nb_management_url_only_then`)*
+- **FR-NB-04** — The enrolment document MUST be applied through the existing
+  `TalosClient::patch_config` path with the guarded `--mode=try` and watchdog
+  pattern: a prior document snapshot is persisted (without the key), a
+  no-reboot pre-patch adds the certSAN, the `netbird` document is applied in
+  `try` mode, and a failure, missing `wt0` within the guard window, or
+  replacement failure MUST revert the prior full document (and prior
+  settings) and purge the Secret. `DELETE` MUST remove the document with a
+  guarded patch that restores the prior snapshot if the patch fails.
+  *(tests: `put_reverts_the_snapshot_and_purges_the_key_on_apply_failure`,
+  `guarded_timeout_reverts_and_purges_the_key`,
+  `delete_failure_restores_the_previous_document`,
+  `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
+- **FR-NB-05** — Once enrolment succeeds (`wt0` has an address), the API MUST
+  drop `NB_SETUP_KEY` by REPLACING the document in one no-reboot patch: a
+  delete-selector document for `ExtensionServiceConfig` `name: netbird`
+  followed by a fresh document with a non-empty environment
+  (`NB_LOG_LEVEL=info`, plus `NB_MANAGEMENT_URL` for a custom server; never
+  `NB_SETUP_KEY`), avoiding strategic-merge `environment` concatenation, and
+  then purge the Secret. A re-apply with an existing document MUST also
+  replace rather than append.
+  *(tests: `document_builders_produce_the_required_shapes`,
+  `put_applies_guardedly_and_replacement_drops_the_key`,
+  `put_custom_management_url_sets_nb_management_url_only_then`)*
+- **FR-NB-06** — `GET /api/remote-access/netbird` MUST report `enabled`,
+  `managementUrl`, the `ext-netbird` service state (`running`, `stopped` or
+  `absent` from `TalosClient::services()`), the `wt0` NetBird IP (from
+  `addresses()`/`addresses_by_link()`), `connected` (service running AND a
+  `wt0` address), `lastApply`, `lastPoll` and at most `setupKeyPending`; it
+  MUST NEVER return the key. *(tests: `status_mapping_covers_running_stopped_absent_and_wt0`,
+  `put_applies_guardedly_and_replacement_drops_the_key`,
+  `netbird_route_keeps_the_key_out_of_argv_audit_and_responses`)*
+- **FR-NB-07** — `nas.<managed-domain>` MUST be added to `machine.certSANs`
+  through the guarded certSAN path only when a managed domain exists and the
+  name is not already covered by `machine.certSANs` or the node
+  hostname/FQDN, and the prior certSAN list MUST be part of the revert
+  snapshot. A node without a managed domain MUST get no new certSAN and only
+  rescue access by IP (D8). *(tests:
+  `cert_san_is_added_only_for_an_uncovered_managed_domain`,
+  `put_reverts_the_snapshot_and_purges_the_key_on_apply_failure`)*
+- **FR-NB-08** — While remote access is enabled, a bounded periodic status
+  poll MUST raise `remote_access_lost` when `wt0` or `ext-netbird` goes down
+  and `remote_access_restored` when it comes back, without repeating an alert
+  for an unchanged state and without a false loss during initial enrolment.
+  `REMOTE_ACCESS_POLL_SECONDS` MUST be bounded (default 10 s, clamp 2–300 s)
+  and the guarded-apply watchdog MUST still advance inside the `try` window
+  independently of that poll. *(tests:
+  `alert_transitions_only_fire_on_enabled_changes`,
+  `alert_spec` event/severity assertions; integration test route flow)*
+
 ---
 
 ## 4. API contracts (normative)
@@ -4304,6 +4395,9 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
 | `/api/network/changes` | POST | Start a guarded network change (`202`; `409` while pending or during an upgrade) |
 | `/api/network/changes/{id}` | GET | Change phase, target address, deadline and error |
 | `/api/network/changes/{id}/revert` | POST | Apply the saved previous config now (`202`) |
+| `/api/remote-access/netbird` | GET | NetBird status: enabled, management URL, `ext-netbird` service state, `wt0` NetBird IP, connected, last apply/poll, `setupKeyPending`; never the key (FR-NB-06) |
+| `/api/remote-access/netbird` | PUT | Enrol NetBird with a one-off `{setupKey, managementUrl?, allowPrivateManagementUrl?}` (admin, audited, key never echoed); validates URL/SSRF and applies the guarded `ExtensionServiceConfig` (FR-NB-02…05) |
+| `/api/remote-access/netbird` | DELETE | Remove the `ExtensionServiceConfig` document, purge the setup-key Secret and clear settings; no server-side peer deletion claim (FR-NB-01/04) |
 | `/api/buddy/v1/status` `/backups` | GET | Receiver report to a peer: free space, stored bytes, quota, sources, last backup (§3.8) |
 | `/api/buddy/v1/chains/{source}` | GET | Every stored chain of a source, newest first (a restore replays them in order) |
 | `/api/buddy/v1/chunks/{source}` | GET, PUT | List / fetch / upload one sealed chunk (`?chain=&index=`) |
@@ -4434,6 +4528,8 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `shares.spec.ts` — group restriction + AFP absent | FR-SHR-07, FR-SHR-02 (no AFP offered) |
 | `logo.spec.ts` | NFR-5, asset served as real PNG (SPA-fallback guard) |
 | `network.spec.ts` — inventory and client validation | FR-NET-01/02 (hostname, resolver and link shape; invalid CIDR/gateway blocked in the browser with no POST) |
+| `remote_access::tests` — NetBird unit suite | FR-NB-02/03/04/05/06/07/08 (key never echoed, 0600 private patch file deleted, SSRF cases, guarded revert, replacement document shape, status mapping, certSAN gating, alert transitions) |
+| `netbird.rs` — NetBird route integration test | FR-NB-01/02/04/06 (non-admin 403, key absent from argv/audit/responses, Secret in `naslos-keys`, `try` then replacement patch, DELETE) |
 | `network.spec.ts` — hub navigation | The Settings → Network card reaches `/settings/network` |
 | `mcp.spec.ts` — MCP settings | FR-MCP-01/02/03/07 (disabled-by-default view, token create/reveal-once/revoke flow, scope choice, recent-calls table; leaves the endpoint disabled and no tokens behind) |
 | `session.spec.ts` — expiry challenge (mocked) | FR-IDN-18 (an HTML 401 and a followed redirect to the portal both navigate to `/authelia/?rd=<current page>`; a genuine JSON 401 keeps the page and renders the API error) |

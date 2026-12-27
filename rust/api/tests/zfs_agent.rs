@@ -178,6 +178,7 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        remote_access: naslos_api::remote_access::Manager::unavailable(),
         account_preferences: std::sync::Arc::new(
             naslos_api::account_preferences::Preferences::new(""),
         ),
@@ -379,6 +380,7 @@ async fn no_agent_configured_is_502() {
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        remote_access: naslos_api::remote_access::Manager::unavailable(),
         account_preferences: std::sync::Arc::new(
             naslos_api::account_preferences::Preferences::new(""),
         ),
@@ -1644,6 +1646,7 @@ async fn zvols_without_an_agent_are_502() {
         ),
         datasets_registry: std::sync::Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
+        remote_access: naslos_api::remote_access::Manager::unavailable(),
         account_preferences: std::sync::Arc::new(
             naslos_api::account_preferences::Preferences::new(""),
         ),

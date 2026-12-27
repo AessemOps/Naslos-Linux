@@ -37,11 +37,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// v2 added the SMART self-test section (FR-DHK-07), v3 added the UPS NUT client
 /// section (FR-UPS), v4 added the disaster-recovery config-backup section
-/// (FR-CFG-08) and v5 added first-run setup state (FR-EASY-01); the sections
-/// are defaulted, so an older document loads and is backed up before the
-/// rewrite. A document with no setup record is seeded from whether a pool
-/// already exists ([`SetupSettings::seeded`]).
-pub const SCHEMA_VERSION: u32 = 5;
+/// (FR-CFG-08), v5 added first-run setup state (FR-EASY-01) and v6 added the
+/// NetBird remote-access section (FR-NB-01); the sections are defaulted, so an
+/// older document loads and is backed up before the rewrite. A document with
+/// no setup record is seeded from whether a pool already exists
+/// ([`SetupSettings::seeded`]).
+pub const SCHEMA_VERSION: u32 = 6;
+
+/// The default NetBird management server (NetBird Cloud, D7).
+pub const DEFAULT_NETBIRD_MANAGEMENT_URL: &str = "https://api.netbird.io:443";
 
 /// The fixed Secret the API writes UPS NUT credentials into. The Secret is the
 /// only place a username or password is stored; node settings and the config
@@ -77,6 +81,38 @@ pub struct NodeSettings {
     /// pool presence on its first start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<SetupSettings>,
+    /// NetBird remote-access settings (FR-NB-01), additive in v6. The setup
+    /// key is never stored here: it lives only in the `naslos-netbird-setup`
+    /// Secret in the key-custody namespace.
+    #[serde(default)]
+    pub remote_access: RemoteAccessSettings,
+}
+
+/// API-owned NetBird remote-access settings (FR-NB-01, D1, D7). The setup key
+/// is deliberately absent; it is stored only in a Secret and never returned.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAccessSettings {
+    #[serde(default = "default_management_url")]
+    pub management_url: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_apply: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn default_management_url() -> String {
+    DEFAULT_NETBIRD_MANAGEMENT_URL.to_string()
+}
+
+impl Default for RemoteAccessSettings {
+    fn default() -> Self {
+        Self {
+            management_url: default_management_url(),
+            enabled: false,
+            last_apply: None,
+        }
+    }
 }
 
 /// The interface mode chosen for the guided (Easy) or full (Advanced) UI.
@@ -697,6 +733,7 @@ impl Seed {
             // Deliberately absent so the first load seeds it from pool
             // presence, including after a web upgrade seeded from Helm values.
             setup: None,
+            remote_access: RemoteAccessSettings::default(),
         }
     }
 }
@@ -989,6 +1026,24 @@ impl Store {
         self.save_locked(&candidate).map_err(UpdateError::Failed)?;
         *current = candidate;
         self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The NetBird remote-access section (FR-NB-01).
+    pub fn remote_access(&self) -> RemoteAccessSettings {
+        self.inner.lock().unwrap().remote_access.clone()
+    }
+
+    /// Replace the NetBird remote-access section. Deliberately does not bump
+    /// the Buddy CAS generation; an unrelated save must not abort a reconcile.
+    pub fn update_remote_access(&self, settings: RemoteAccessSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.remote_access = settings;
+        self.save_locked(&candidate)?;
+        *current = candidate;
         Ok(())
     }
 
@@ -2627,5 +2682,31 @@ mod tests {
         assert!(map_rooted("/etc/passwd", "/var/mnt", "/pools").is_none());
         assert!(map_rooted("/var/mnt", "/var/mnt", "/pools").is_none());
         assert!(relative_to_root("/var/mntx/y", "/var/mnt").is_none());
+    }
+    #[test]
+    fn remote_access_defaults_and_persists_without_touching_buddy_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let defaults = store.remote_access();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.management_url, DEFAULT_NETBIRD_MANAGEMENT_URL);
+        assert!(defaults.last_apply.is_none());
+        let generation = store.generation();
+        let applied_at = chrono::Utc::now();
+        store
+            .update_remote_access(RemoteAccessSettings {
+                management_url: "https://mgmt.example.com:8443".into(),
+                enabled: true,
+                last_apply: Some(applied_at),
+            })
+            .unwrap();
+        assert_eq!(store.generation(), generation);
+        let reloaded = open_store(&dir).remote_access();
+        assert!(reloaded.enabled);
+        assert_eq!(reloaded.management_url, "https://mgmt.example.com:8443");
+        assert_eq!(reloaded.last_apply, Some(applied_at));
+        let raw = std::fs::read_to_string(dir.path().join("node-settings.json")).unwrap();
+        assert!(raw.contains("remoteAccess"));
+        assert!(!raw.to_ascii_lowercase().contains("setupkey"));
     }
 }

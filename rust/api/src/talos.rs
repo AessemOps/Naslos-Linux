@@ -496,6 +496,12 @@ impl TalosClient {
         Ok(all_json(&out))
     }
 
+    /// Raw `talosctl get svc -o json` values (FR-NB status reads).
+    pub async fn services(&self) -> Result<Vec<serde_json::Value>, String> {
+        let out = self.run(&["get", "svc", "-o", "json"]).await?;
+        Ok(all_json(&out))
+    }
+
     /// Raw `talosctl get routes -o json` values.
     pub async fn routes(&self) -> Result<Vec<serde_json::Value>, String> {
         let out = self.run(&["get", "routes", "-o", "json"]).await?;
@@ -585,10 +591,14 @@ impl TalosClient {
             "--mode".to_string(),
             mode.to_string(),
         ];
-        match endpoint {
+        let result = match endpoint {
             Some(ep) => self.run_at_owned(ep, &args).await.map(|_| ()),
             None => self.run_owned(&args).await.map(|_| ()),
-        }
+        };
+        // The key-bearing patch must be deleted right after apply, never left
+        // for the next process to find.
+        drop(file);
+        result
     }
 
     /// Apply a full machine configuration (the saved snapshot on revert).
@@ -621,10 +631,12 @@ impl TalosClient {
             "--mode".to_string(),
             mode.to_string(),
         ];
-        match endpoint {
+        let result = match endpoint {
             Some(ep) => self.run_at_owned(ep, &args).await.map(|_| ()),
             None => self.run_owned(&args).await.map(|_| ()),
-        }
+        };
+        drop(file);
+        result
     }
 
     async fn run_at_owned(&self, endpoint: &str, args: &[String]) -> Result<String, String> {
@@ -642,19 +654,47 @@ impl TalosClient {
     }
 }
 
-/// Write a payload to a private temp file for a `talosctl --patch @file` /
-/// `apply-config --file` argument. The file is removed when the value drops.
-fn write_temp(prefix: &str, data: &str) -> Result<tempfile::NamedTempFile, String> {
+/// A payload file in a private (0700) temporary directory. Dropping the value
+/// removes the directory and the file, so a key-bearing machine-config patch
+/// never outlives the `talosctl` call.
+struct PrivateTempFile {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl PrivateTempFile {
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+/// Write a payload to a 0600 file inside a private temp directory for a
+/// `talosctl --patch @file` / `apply-config --file` argument. The file and its
+/// directory are removed when the value drops.
+fn write_temp(prefix: &str, data: &str) -> Result<PrivateTempFile, String> {
     use std::io::Write;
-    let mut file = tempfile::Builder::new()
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let dir = tempfile::Builder::new()
         .prefix(&format!("naslos-{prefix}-"))
-        .tempfile()
+        .tempdir()
+        .map_err(|e| format!("creating a private temp dir for {prefix}: {e}"))?;
+    // tempfile creates 0700 directories on Unix; set it explicitly so the
+    // guarantee does not depend on the crate version.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("securing the temp {prefix} dir: {e}"))?;
+    let path = dir.path().join(prefix);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
         .map_err(|e| format!("creating a temp {prefix} file: {e}"))?;
     file.write_all(data.as_bytes())
         .map_err(|e| format!("writing the temp {prefix} file: {e}"))?;
     file.flush()
         .map_err(|e| format!("flushing the temp {prefix} file: {e}"))?;
-    Ok(file)
+    Ok(PrivateTempFile { _dir: dir, path })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1423,5 +1463,20 @@ mod tests {
             assert_eq!(recommendation.disks, expected);
             assert!(recommendation.human_readable_size.is_empty());
         }
+    }
+    #[test]
+    fn write_temp_is_0600_in_a_private_directory_and_deletes_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = write_temp("patch", "secret: value\n").unwrap();
+        let path = file.path().to_path_buf();
+        let dir = path.parent().unwrap().to_path_buf();
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret: value\n");
+        drop(file);
+        assert!(!path.exists(), "the patch file must be deleted on drop");
+        assert!(!dir.exists(), "the private temp dir must be cleaned up");
     }
 }
