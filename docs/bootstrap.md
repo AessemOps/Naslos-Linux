@@ -48,7 +48,7 @@ make dev-cluster
 
 ### The pinned ISO (installer)
 
-The validated schematic is
+The pinned (factory-verified) schematic is
 `e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`, with
 `siderolabs/zfs` and `siderolabs/netbird` at Talos **v1.14.8** (amd64 only).
 The boot ISO the desktop installer points at is
