@@ -617,8 +617,9 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
   `/dev/mapper` or `/dev` (or the listing fails closed); synthetic vdev labels
   such as dRAID distributed spares are skipped. A pool with an empty/missing
   member list or unknown topology is refused — setup never binds a pool with
-  zero disks or destroys it without its member serials/sizes, and the agent's
-  strict listing itself rejects such pools.
+  zero disks or destroys it without its member serials/sizes; the agent's
+  strict listing itself rejects a pool with an empty/missing member list, and
+  setup separately refuses an active pool whose topology is unknown.
 - Importable pools are parsed from the real `zpool import` config tree (no
   header row; one-token cache/spare members; numeric GUIDs for missing devices
   dropped) with the same depth/topology rules, alias resolution and
