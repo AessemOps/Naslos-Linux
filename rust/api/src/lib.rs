@@ -65,11 +65,11 @@ pub mod webhook;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-/// Install the process-level rustls crypto provider (ring, like the vmd
-/// crate) and return it. Load-bearing: the dependency graph enables both the
-/// ring and aws-lc-rs providers (axum-server pulls one, reqwest the other), so
-/// rustls refuses to guess at the first config build. `install_default` is
-/// idempotent.
+/// Install ring as the process-level rustls crypto provider (like the vmd
+/// crate) and return the active provider. The installed default is still
+/// consumed by vmd's axum-server path and reqwest's `get_default` preference.
+/// `install_default` is idempotent and keeps an already-installed provider;
+/// `get_default()` returns that existing default, falling back to ring.
 pub(crate) fn rustls_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
     let _ = rustls::crypto::ring::default_provider().install_default();

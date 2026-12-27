@@ -85,7 +85,7 @@ adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
 | include_dir | 0.7 | MIT | https://github.com/Michael-F-Bryan/include_dir |
 | ipnet | 2 | MIT OR Apache-2.0 | https://github.com/krisprice/ipnet |
 | ldap3 | 0.12 | MIT OR Apache-2.0 | https://github.com/inejge/ldap3 |
-| object_store | =0.14.3 (`aws-base` + `ring`; the S3 transport of cloud backup, signed with our reqwest client) | Apache-2.0 | https://github.com/apache/arrow-rs-object-store |
+| object_store | =0.14.3 (`aws-base` + `ring`; the S3 transport of cloud backup, signed with our reqwest client) | MIT OR Apache-2.0 | https://github.com/apache/arrow-rs-object-store |
 | portable-pty | 0.9 | MIT | https://github.com/wez/wezterm |
 | tar | 0.4 | MIT OR Apache-2.0 | https://github.com/alexcrichton/tar-rs |
 | libc | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
@@ -188,14 +188,13 @@ used instead.
 
 | Component | Pin | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
-| actions/checkout | v4 | MIT | https://github.com/actions/checkout |
-| actions/setup-node | v4 | MIT | https://github.com/actions/setup-node |
-| actions/setup-python | v5 | MIT | https://github.com/actions/setup-python |
+| actions/checkout | v7.0.1 | MIT | https://github.com/actions/checkout |
+| actions/setup-node | v7.2.0 | MIT | https://github.com/actions/setup-node |
 | dtolnay/rust-toolchain | stable (1.100.0) | MIT | https://github.com/dtolnay/rust-toolchain |
 | Swatinem/rust-cache | v2 | LGPL-3.0-only | https://github.com/Swatinem/rust-cache |
-| actions/upload-artifact | v4 | MIT | https://github.com/actions/upload-artifact |
-| actions/download-artifact | v4 | MIT | https://github.com/actions/download-artifact |
-| docker/login-action | v4.6.0 | Apache-2.0 | https://github.com/docker/login-action |
+| actions/upload-artifact | v7.0.2 | MIT | https://github.com/actions/upload-artifact |
+| actions/download-artifact | v8.0.2 | MIT | https://github.com/actions/download-artifact |
+| docker/login-action | v4.8.0 | Apache-2.0 | https://github.com/docker/login-action |
 | docker/setup-buildx-action | v4.4.1 | Apache-2.0 | https://github.com/docker/setup-buildx-action |
 | docker/build-push-action | v7.4.0 | Apache-2.0 | https://github.com/docker/build-push-action |
 | gitleaks (CLI) | v8.30.1 | MIT | https://github.com/gitleaks/gitleaks |
