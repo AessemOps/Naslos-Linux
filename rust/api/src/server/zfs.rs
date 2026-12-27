@@ -2827,6 +2827,37 @@ pub async fn datasets_promote_post(
 /// second create for the same name must still see the first one's Secret.
 static DATASET_CREATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Create a plain (unencrypted) dataset while the caller holds
+/// `lock_dataset(full)`. The lock is passed as a proof token rather than
+/// acquired here because the mutex is not reentrant: callers that need to run
+/// follow-up steps (folder create captures the GUID and provisions ownership)
+/// hold the same guard across create → capture → provision.
+///
+/// Callers are responsible for validating the pool/name/options and checking
+/// that the pool exists before calling this core.
+pub(crate) async fn create_dataset_locked(
+    state: &AppState,
+    _guard: &tokio::sync::OwnedMutexGuard<()>,
+    pool: &str,
+    name: &str,
+    options: &HashMap<String, String>,
+) -> Result<(), (StatusCode, String)> {
+    let client = state.agent.clone().ok_or((
+        StatusCode::BAD_GATEWAY,
+        "agent client not configured".to_string(),
+    ))?;
+    client
+        .create_dataset(pool, name, options)
+        .await
+        .map_err(|e| agent_error_pair(&e))?;
+    tracing::info!(
+        "created dataset {}/{}",
+        logsafe::field(pool),
+        logsafe::field(name)
+    );
+    Ok(())
+}
+
 pub async fn datasets_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
     let req: CreateDatasetBody = match read_json(body).await {
         Ok(r) => r,
@@ -2869,22 +2900,14 @@ pub async fn datasets_post(State(state): State<Arc<AppState>>, body: Body) -> Re
     };
 
     let Some(plan) = plan else {
-        return match client
-            .create_dataset(&req.pool, &req.name, &req.options)
+        return match create_dataset_locked(&state, &_guard, &req.pool, &req.name, &req.options)
             .await
         {
-            Ok(()) => {
-                tracing::info!(
-                    "created dataset {}/{}",
-                    logsafe::field(&req.pool),
-                    logsafe::field(&req.name)
-                );
-                json(
-                    StatusCode::CREATED,
-                    serde_json::json!({ "status": "dataset created", "name": format!("{}/{}", req.pool, req.name) }),
-                )
-            }
-            Err(e) => write_agent_error(&e),
+            Ok(()) => json(
+                StatusCode::CREATED,
+                serde_json::json!({ "status": "dataset created", "name": format!("{}/{}", req.pool, req.name) }),
+            ),
+            Err((status, message)) => json(status, serde_json::json!({ "error": message })),
         };
     };
 

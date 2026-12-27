@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
@@ -45,6 +46,13 @@ struct FakeAgent {
     pause_acl_put: Arc<AtomicBool>,
     acl_paused: Arc<Notify>,
     acl_release: Arc<Notify>,
+    pause_dataset_create: Arc<AtomicBool>,
+    dataset_create_paused: Arc<Notify>,
+    dataset_create_release: Arc<Notify>,
+    wrong_mountpoint: Arc<AtomicBool>,
+    pause_share_apply: Arc<AtomicBool>,
+    share_apply_paused: Arc<Notify>,
+    share_apply_release: Arc<Notify>,
     fail_list_from: Arc<Mutex<Option<usize>>>,
 }
 
@@ -124,6 +132,13 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
     let pause_acl_put = Arc::new(AtomicBool::new(false));
     let acl_paused = Arc::new(Notify::new());
     let acl_release = Arc::new(Notify::new());
+    let pause_dataset_create = Arc::new(AtomicBool::new(false));
+    let dataset_create_paused = Arc::new(Notify::new());
+    let dataset_create_release = Arc::new(Notify::new());
+    let wrong_mountpoint = Arc::new(AtomicBool::new(false));
+    let pause_share_apply = Arc::new(AtomicBool::new(false));
+    let share_apply_paused = Arc::new(Notify::new());
+    let share_apply_release = Arc::new(Notify::new());
     let list_calls = Arc::new(AtomicUsize::new(0));
     let fail_list_from = Arc::new(Mutex::new(None));
 
@@ -179,10 +194,18 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
                 let datasets = datasets.clone();
                 let owners = owners.clone();
                 let calls = calls.clone();
+                let pause = pause_dataset_create.clone();
+                let paused = dataset_create_paused.clone();
+                let release = dataset_create_release.clone();
+                let wrong_mountpoint = wrong_mountpoint.clone();
                 move |Path(pool): Path<String>, Json(body): Json<Value>| {
                     let datasets = datasets.clone();
                     let owners = owners.clone();
                     let calls = calls.clone();
+                    let pause_flag = pause.clone();
+                    let paused = paused.clone();
+                    let release = release.clone();
+                    let wrong_mountpoint = wrong_mountpoint.clone();
                     async move {
                         let name = body
                             .get("name")
@@ -194,23 +217,33 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
                             .unwrap()
                             .push(format!("POST /api/v1/datasets/{pool}"));
                         let full = format!("{pool}/{name}");
-                        let mountpoint = format!("/var/mnt/{full}");
-                        let mut list = datasets.lock().unwrap();
-                        if list
-                            .iter()
-                            .any(|d| d["name"].as_str() == Some(full.as_str()))
+                        let mountpoint = if wrong_mountpoint.load(Ordering::SeqCst) {
+                            format!("/var/mnt/{full}-wrong")
+                        } else {
+                            format!("/var/mnt/{full}")
+                        };
                         {
-                            return (
-                                StatusCode::CONFLICT,
-                                Json(json!({ "error": format!("dataset {full} already exists") })),
-                            )
-                                .into_response();
+                            let mut list = datasets.lock().unwrap();
+                            if list
+                                .iter()
+                                .any(|d| d["name"].as_str() == Some(full.as_str()))
+                            {
+                                return (
+                                    StatusCode::CONFLICT,
+                                    Json(json!({ "error": format!("dataset {full} already exists") })),
+                                )
+                                    .into_response();
+                            }
+                            list.push(dataset_json(&full, &mountpoint));
+                            owners.lock().unwrap().insert(
+                                mountpoint.clone(),
+                                ("0".to_string(), "0".to_string(), "0755".to_string()),
+                            );
                         }
-                        list.push(dataset_json(&full, &mountpoint));
-                        owners.lock().unwrap().insert(
-                            mountpoint,
-                            ("0".to_string(), "0".to_string(), "0755".to_string()),
-                        );
+                        if pause_flag.swap(false, Ordering::SeqCst) {
+                            paused.notify_one();
+                            release.notified().await;
+                        }
                         (
                             StatusCode::CREATED,
                             Json(json!({ "status": "dataset created", "name": full })),
@@ -350,9 +383,15 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
             put({
                 let calls = calls.clone();
                 let fail = fail_share_apply.clone();
+                let pause = pause_share_apply.clone();
+                let paused = share_apply_paused.clone();
+                let release = share_apply_release.clone();
                 move |Json(_body): Json<Value>| {
                     let calls = calls.clone();
                     let fail = fail.clone();
+                    let pause_flag = pause.clone();
+                    let paused = paused.clone();
+                    let release = release.clone();
                     async move {
                         calls
                             .lock()
@@ -364,6 +403,10 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
                                 Json(json!({ "error": "shares apply failed" })),
                             )
                                 .into_response();
+                        }
+                        if pause_flag.swap(false, Ordering::SeqCst) {
+                            paused.notify_one();
+                            release.notified().await;
                         }
                         Json(json!({
                             "applied": true,
@@ -490,6 +533,13 @@ async fn spawn_fake(initial_datasets: Vec<Value>) -> FakeAgent {
         pause_acl_put,
         acl_paused,
         acl_release,
+        pause_dataset_create,
+        dataset_create_paused,
+        dataset_create_release,
+        wrong_mountpoint,
+        pause_share_apply,
+        share_apply_paused,
+        share_apply_release,
         fail_list_from,
     }
 }
@@ -1195,11 +1245,12 @@ async fn failed_rollback_when_dataset_is_replaced_leaves_replacement_untouched()
     );
     assert!(state.shares.lock().unwrap().get("Documents").is_err());
     assert!(
-        fake.calls
+        !fake
+            .calls
             .lock()
             .unwrap()
             .iter()
-            .all(|c| c != "DELETE /api/v1/datasets/tank/Documents?guid=guid-tank/Documents"),
+            .any(|c| c.starts_with("DELETE /api/v1/datasets/tank/Documents?")),
         "the replaced dataset must not be destroyed: {:?}",
         fake.calls.lock().unwrap()
     );
@@ -1815,4 +1866,360 @@ async fn schedule_steps_validate_keep_bounds() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body["error"].as_str().unwrap().contains("keep"));
     }
+}
+
+#[tokio::test]
+async fn dataset_swap_between_create_and_capture_is_blocked_by_dataset_lock() {
+    let (fake, state) = setup_existing().await;
+    fake.pause_dataset_create.store(true, Ordering::SeqCst);
+    let task_state = state.clone();
+    let create_task = tokio::spawn(async move { create_documents(task_state).await });
+    fake.dataset_create_paused.notified().await;
+
+    // A concurrent direct destroy and replacement create must wait on the
+    // dataset lock held by the folder create across create → capture →
+    // provisioning → share creation.
+    let delete_state = state.clone();
+    let mut delete_task = tokio::spawn(async move {
+        call(
+            delete_state,
+            "DELETE",
+            "/api/datasets?name=tank/Documents&confirm=tank/Documents",
+            None,
+        )
+        .await
+    });
+    let create_state = state.clone();
+    let mut recreate_task = tokio::spawn(async move {
+        call(
+            create_state,
+            "POST",
+            "/api/datasets",
+            Some(json!({ "pool": "tank", "name": "Documents" })),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut delete_task)
+            .await
+            .is_err(),
+        "a concurrent destroy must block while the folder create holds the dataset lock"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut recreate_task)
+            .await
+            .is_err(),
+        "a concurrent replacement create must block while the folder create holds the dataset lock"
+    );
+
+    fake.dataset_create_release.notify_one();
+    let (status, body) = create_task.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (delete_status, delete_body) = delete_task.await.unwrap();
+    assert_eq!(delete_status, StatusCode::CONFLICT, "{delete_body}");
+    let (recreate_status, recreate_body) = recreate_task.await.unwrap();
+    assert_eq!(recreate_status, StatusCode::CONFLICT, "{recreate_body}");
+
+    assert_eq!(
+        fake.provisioned.lock().unwrap().as_slice(),
+        ["/var/mnt/tank/Documents"],
+        "only the original dataset is provisioned"
+    );
+    assert_eq!(
+        dataset_guid(&fake, "tank/Documents").as_deref(),
+        Some("guid-tank/Documents"),
+        "no replacement dataset may be created"
+    );
+    assert_eq!(
+        fake.datasets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| d["name"].as_str() == Some("tank/Documents"))
+            .count(),
+        1,
+        "a replacement dataset must not be created"
+    );
+    assert!(state.shares.lock().unwrap().get("Documents").is_ok());
+    assert_preexisting_intact(&fake, &state);
+}
+
+#[tokio::test]
+async fn create_rejects_vm_reserved_vms_name_before_any_mutation() {
+    let (fake, state) = setup_existing().await;
+    let calls_before = fake.calls.lock().unwrap().clone();
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/folders",
+        Some(json!({
+            "name": "vms",
+            "pool": "tank",
+            "preset": "private"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("reserved for VM storage"),
+        "{body}"
+    );
+    assert_eq!(
+        *fake.calls.lock().unwrap(),
+        calls_before,
+        "a reserved name must be rejected before touching the agent"
+    );
+    assert!(!has_dataset(&fake, "tank/vms"));
+    assert!(state.shares.lock().unwrap().get("vms").is_err());
+    assert_preexisting_intact(&fake, &state);
+}
+
+#[tokio::test]
+async fn create_rejects_a_mountpoint_mismatch_before_provisioning() {
+    let (fake, state) = setup_existing().await;
+    fake.wrong_mountpoint.store(true, Ordering::SeqCst);
+    let (status, body) = create_documents(state.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["failedStep"], "mountpoint");
+    assert!(
+        fake.provisioned.lock().unwrap().is_empty(),
+        "a dataset at the wrong mountpoint must not be provisioned"
+    );
+    assert!(!has_dataset(&fake, "tank/Documents"));
+    assert!(state.shares.lock().unwrap().get("Documents").is_err());
+    assert_preexisting_intact(&fake, &state);
+}
+
+#[tokio::test]
+async fn delete_destroy_failure_after_dataset_replacement_does_not_restore() {
+    let (fake, state) = setup_existing().await;
+    let (status, body) = create_documents(state.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let schedule_id = body["schedule"]["id"].as_str().unwrap().to_string();
+    fake.pause_share_apply.store(true, Ordering::SeqCst);
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        call(
+            task_state,
+            "DELETE",
+            "/api/folders/Documents?confirm=Documents",
+            None,
+        )
+        .await
+    });
+    fake.share_apply_paused.notified().await;
+    {
+        let mut datasets = fake.datasets.lock().unwrap();
+        datasets.retain(|d| d["name"].as_str() != Some("tank/Documents"));
+        datasets.push(dataset_json_with_guid(
+            "tank/Documents",
+            "/var/mnt/tank/Documents",
+            "guid-replacement",
+        ));
+    }
+    fake.share_apply_release.notify_one();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["failedStep"], "destroy");
+    let not_restored = body["notRestored"].as_array().unwrap();
+    assert_eq!(not_restored.len(), 2, "{body}");
+    assert!(not_restored
+        .iter()
+        .any(|e| e["kind"] == "share" && e["name"] == "Documents"));
+    assert!(not_restored
+        .iter()
+        .any(|e| e["kind"] == "schedule" && e["name"] == schedule_id));
+    assert!(body["leftBehind"].as_array().unwrap().is_empty());
+    assert!(body["rolledBack"].as_array().unwrap().is_empty());
+    assert!(body["error"].as_str().unwrap().contains("not restored"));
+    assert_eq!(
+        dataset_guid(&fake, "tank/Documents").as_deref(),
+        Some("guid-replacement"),
+        "the replacement dataset must stay untouched"
+    );
+    assert!(
+        state.shares.lock().unwrap().get("Documents").is_err(),
+        "the share must not be re-exported against the replacement dataset"
+    );
+    assert!(state.storage_schedules.get(&schedule_id).is_none());
+    let records = audit_records(&state);
+    let rollback = records
+        .iter()
+        .find(|r| r["action"]["name"] == "folders.rollback.failed")
+        .unwrap_or_else(|| panic!("incomplete restore must be audited: {records:?}"));
+    assert_eq!(
+        rollback["action"]["params"]["notRestored"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_preexisting_intact(&fake, &state);
+}
+
+#[tokio::test]
+async fn delete_destroy_failure_after_dataset_disappears_does_not_restore() {
+    let (fake, state) = setup_existing().await;
+    let (status, body) = create_documents(state.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let schedule_id = body["schedule"]["id"].as_str().unwrap().to_string();
+    fake.pause_share_apply.store(true, Ordering::SeqCst);
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        call(
+            task_state,
+            "DELETE",
+            "/api/folders/Documents?confirm=Documents",
+            None,
+        )
+        .await
+    });
+    fake.share_apply_paused.notified().await;
+    fake.datasets
+        .lock()
+        .unwrap()
+        .retain(|d| d["name"].as_str() != Some("tank/Documents"));
+    fake.share_apply_release.notify_one();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["failedStep"], "destroy");
+    let not_restored = body["notRestored"].as_array().unwrap();
+    assert_eq!(not_restored.len(), 2, "{body}");
+    assert!(not_restored
+        .iter()
+        .any(|e| e["kind"] == "share" && e["name"] == "Documents"));
+    assert!(not_restored
+        .iter()
+        .any(|e| e["kind"] == "schedule" && e["name"] == schedule_id));
+    assert!(!has_dataset(&fake, "tank/Documents"));
+    assert!(state.shares.lock().unwrap().get("Documents").is_err());
+    assert!(state.storage_schedules.get(&schedule_id).is_none());
+    assert_preexisting_intact(&fake, &state);
+}
+
+#[tokio::test]
+async fn delete_removes_disabled_schedules_and_restores_them_on_failure() {
+    let (fake, state) = setup_existing().await;
+    let (status, body) = create_documents(state.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let docs_schedule = body["schedule"]["id"].as_str().unwrap().to_string();
+    seed_schedule_full(&state, "sched-disabled", "tank/Documents", 3, false);
+
+    fake.fail_dataset_destroy.store(true, Ordering::SeqCst);
+    let (status, body) = call(
+        state.clone(),
+        "DELETE",
+        "/api/folders/Documents?confirm=Documents",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["failedStep"], "destroy");
+    let restored: Vec<&str> = body["rolledBack"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(restored.contains(&"share Documents"), "{body}");
+    assert!(
+        restored.iter().any(|r| r.contains(&docs_schedule)),
+        "{body}"
+    );
+    assert!(restored.contains(&"schedule sched-disabled"), "{body}");
+    assert!(state.storage_schedules.get(&docs_schedule).is_some());
+    let disabled = state
+        .storage_schedules
+        .get("sched-disabled")
+        .expect("disabled schedule restored");
+    assert!(!disabled.enabled);
+    assert!(has_dataset(&fake, "tank/Documents"));
+    assert!(state.shares.lock().unwrap().get("Documents").is_ok());
+
+    fake.fail_dataset_destroy.store(false, Ordering::SeqCst);
+    let (status, body) = call(
+        state.clone(),
+        "DELETE",
+        "/api/folders/Documents?confirm=Documents",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut deleted: Vec<&str> = body["deletedSchedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    deleted.sort_unstable();
+    let mut expected = vec![docs_schedule.as_str(), "sched-disabled"];
+    expected.sort_unstable();
+    assert_eq!(deleted, expected, "{body}");
+    assert!(state
+        .storage_schedules
+        .list()
+        .iter()
+        .all(|s| s.target != "tank/Documents"));
+    assert!(!has_dataset(&fake, "tank/Documents"));
+    assert_preexisting_intact(&fake, &state);
+}
+
+#[tokio::test]
+async fn delete_reports_a_schedule_remove_save_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("schedules");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store_path = store_dir.join("storage-schedules.json");
+    let fake = spawn_fake(vec![
+        dataset_json("tank", "/var/mnt/tank"),
+        dataset_json("tank/Existing", "/var/mnt/tank/Existing"),
+    ])
+    .await;
+    let mut app = AppState::for_test(SECRET);
+    app.agent = Some(Arc::new(AgentClient::new(&fake.base, "token", "").unwrap()));
+    app.shares = Mutex::new(SharesManager::new("", "/var/mnt"));
+    app.samba_users = Mutex::new(SambaUserStore::new(""));
+    app.storage_schedules = Arc::new(StorageScheduleStore::new(store_path.to_str().unwrap()));
+    let state = Arc::new(app);
+    seed_share(&state, "Existing", "/var/mnt/tank/Existing");
+    let (status, body) = create_documents(state.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let schedule_id = body["schedule"]["id"].as_str().unwrap().to_string();
+
+    // Make every future save fail deterministically (ENOTDIR even as root).
+    std::fs::remove_dir_all(&store_dir).unwrap();
+    std::fs::write(&store_dir, b"not a directory").unwrap();
+
+    let (status, body) = call(
+        state.clone(),
+        "DELETE",
+        "/api/folders/Documents?confirm=Documents",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["failedStep"], "schedule");
+    let left = body["leftBehind"].as_array().unwrap();
+    assert!(
+        left.iter()
+            .any(|e| e["kind"] == "schedule" && e["name"] == schedule_id),
+        "{body}"
+    );
+    assert!(
+        body["error"].as_str().unwrap().contains("remains"),
+        "{body}"
+    );
+    assert!(state.storage_schedules.get(&schedule_id).is_some());
+    assert!(has_dataset(&fake, "tank/Documents"));
+    assert!(state.shares.lock().unwrap().get("Documents").is_ok());
+    let records = audit_records(&state);
+    assert!(
+        records
+            .iter()
+            .any(|r| r["action"]["name"] == "folders.rollback.failed"),
+        "a reported schedule leftover must be audited: {records:?}"
+    );
 }

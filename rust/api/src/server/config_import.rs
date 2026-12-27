@@ -2298,6 +2298,9 @@ async fn apply_plan(state: &Arc<AppState>, plan: &mut Plan) {
 }
 
 fn apply_shares(state: &AppState, plans: &mut [SharePlan]) {
+    // Serialize share-record writes with every async share/folder mutation
+    // that holds APPLY_LOCK (this runs in spawn_blocking).
+    let _apply = crate::server::shares::lock_apply_blocking();
     let mut manager = state.shares.lock().unwrap();
     for plan in plans {
         if !is_write(&plan.outcome) {

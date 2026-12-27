@@ -1366,3 +1366,37 @@ fn node_settings_skip_report_tracks_guard_changes_and_is_labelled() {
     );
     assert!(plan_node_settings(&document, &state).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_shares_waits_for_the_share_apply_lock() {
+    use std::time::Duration;
+    let state = std::sync::Arc::new(crate::state::AppState::for_test("secret"));
+    let guard = crate::server::shares::lock_apply().await;
+    let mut plans = vec![SharePlan {
+        entry: "imp".to_string(),
+        create: crate::shares::CreateShareRequest {
+            name: "imp".to_string(),
+            path: "/var/mnt/tank/imp".to_string(),
+            protocol: crate::shares::Protocol::Smb,
+            browseable: Some(true),
+            enabled: Some(true),
+            ..Default::default()
+        },
+        existing: None,
+        outcome: Outcome::Created(None),
+    }];
+    let state_for_writes = state.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        apply_shares(&state_for_writes, &mut plans);
+        plans
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        state.shares.lock().unwrap().get("imp").is_err(),
+        "config import share writes must wait for APPLY_LOCK"
+    );
+    drop(guard);
+    let applied = handle.await.unwrap();
+    assert!(state.shares.lock().unwrap().get("imp").is_ok());
+    assert!(matches!(applied[0].outcome, Outcome::Created(_)));
+}
