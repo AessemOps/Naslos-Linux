@@ -63,7 +63,7 @@ unmodified Talos installation, administered through a web UI.
 
 | Constraint | Requirement |
 | --- | --- |
-| OS | Stock Talos Linux with the official `siderolabs/zfs` Image Factory extension |
+| OS | Stock Talos Linux with the official `siderolabs/zfs` and `siderolabs/netbird` Image Factory extensions (`netbird` inert until configured) |
 | Cluster | Kubernetes ≥ 1.30 across the `naslos` and `naslos-privileged` namespaces |
 | Architecture | amd64 |
 | Deployment | Helm umbrella chart `charts/naslos` |
