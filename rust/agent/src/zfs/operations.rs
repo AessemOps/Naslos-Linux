@@ -1371,14 +1371,16 @@ fn is_synthetic_vdev_label(name: &str) -> bool {
 /// The rules are deliberately one ordered algorithm:
 ///
 /// 1. Probe first. An absolute `/dev/...` name is canonicalised directly.
-///    Every other non-empty slash-free name — **including all-digit names,
-///    `zd0`-shaped names, kernel-shaped names like `sda` or `nvme-eui.x`, and
-///    vdev-group/synthetic-looking names** — is probed against every
-///    one-level `/dev/disk/<scheme>/<name>` under host_root,
-///    `/dev/mapper/<name>` and `/dev/<name>`. Names containing `/` or `..`
-///    are never joined onto scheme directories. Each candidate goes through
-///    `canonical_dev` (it must stay under host `/dev`) and is kept only when
-///    it lands on a strict kernel device node (`is_kernel_device_node`).
+///    Every other non-empty slash-free name other than `.` or `..` —
+///    **including all-digit names, `zd0`-shaped names, kernel-shaped names
+///    like `sda` or `nvme-eui.x`, and vdev-group/synthetic-looking names** —
+///    is probed against every one-level `/dev/disk/<scheme>/<name>` under
+///    host_root, `/dev/mapper/<name>` and `/dev/<name>`. Names containing
+///    `/`, or equal to `.` or `..`, are never joined onto scheme directories
+///    (a slash-free single component such as `data..backup` is still probed).
+///    Each candidate goes through `canonical_dev` (it must stay under host
+///    `/dev`) and is kept only when it lands on a strict kernel device node
+///    (`is_kernel_device_node`).
 /// 2. All distinct canonical devices are compared literally: more than one
 ///    fails closed with `ambiguous pool member alias`. A partition alias and
 ///    a whole-disk alias for the same disk are therefore deliberately
@@ -1388,14 +1390,15 @@ fn is_synthetic_vdev_label(name: &str) -> bool {
 ///    `/dev/<kernel>`) falls back to `/dev/<kernel>` so hermetic hosts
 ///    without a `/dev` tree still work.
 /// 5. Only after all of the above, an unresolved leaf returns `Ok(None)` when
-///    it is a numeric GUID, a zvol (`zdN`, `/dev/zdN`, `/dev/zvol/...`), a
-///    relative dataset row (contains `/`, does not start with `/`, has no
-///    `..` component), a vdev-group name (`logs`/`cache`/`spares`/`spare`/
-///    `special`/`dedup`) or a synthetic vdev label (dRAID distributed spare
-///    `draid<P>-<V>-<S>` and `indirect-`/`removing-`/`replacing-`/`spare-N`).
-/// 6. Everything else — including empty names, `..` traversal names and
-///    absolute non-`/dev` paths such as `/etc/passwd` — fails closed with
-///    `cannot resolve pool member`.
+///    it is a bare (slash-free) numeric GUID, a zvol (`zdN`, `/dev/zdN`,
+///    `/dev/zvol/...`), a relative dataset row (contains `/`, does not start
+///    with `/`, has no `..` component), a vdev-group name (`logs`/`cache`/
+///    `spares`/`spare`/`special`/`dedup`) or a synthetic vdev label (dRAID
+///    distributed spare `draid<P>-<V>-<S>` and `indirect-`/`removing-`/
+///    `replacing-`/`spare-N`).
+/// 6. Everything else — including empty names, `.`/`..` traversal names and
+///    absolute non-`/dev` paths such as `/etc/passwd` or `/dev/<digits>` —
+///    fails closed with `cannot resolve pool member`.
 fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String>> {
     let name = raw.trim();
     let mut candidates: Vec<String> = Vec::new();
@@ -1404,8 +1407,8 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
     } else if !name.is_empty()
         && !name.starts_with('/')
         && !name.contains('/')
-        && !name.contains("..")
         && name != "."
+        && name != ".."
     {
         if let Ok(entries) = std::fs::read_dir(host_root.join("dev/disk")) {
             let mut schemes: Vec<String> = entries
@@ -1445,7 +1448,8 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
     if !bare_name.contains('/') && is_kernel_device_node(bare_name) {
         return Ok(Some(format!("/dev/{bare_name}")));
     }
-    if !bare_name.is_empty() && bare_name.chars().all(|c| c.is_ascii_digit()) {
+    if !name.contains('/') && !bare_name.is_empty() && bare_name.chars().all(|c| c.is_ascii_digit())
+    {
         return Ok(None);
     }
     if is_zvol_device(bare_name) || name.starts_with("/dev/zvol/") {
@@ -1813,6 +1817,8 @@ mod tests {
         link("dev/disk/by-label/Ω", "../../sda");
         link("dev/disk/by-label/fxowned", "../../sda");
         link("dev/disk/by-vdev/draid3-0-0", "../../null");
+        link("dev/disk/by-partlabel/data..backup", "../../sda");
+        link("dev/mapper/vg..vol", "../sdb");
         link("dev/disk/by-id/null-link", "../../null");
         link("dev/disk/by-id/zvol-link", "../../zd0");
         link("dev/disk/by-id/file-link", "../../file");
@@ -1858,6 +1864,8 @@ mod tests {
             (Root::Main, "zd1", Expected::Device("/dev/sdb")),
             (Root::Main, "draid1-0-0", Expected::Device("/dev/sdb")),
             (Root::Main, "spare-1", Expected::Device("/dev/sdb")),
+            (Root::Main, "data..backup", Expected::Device("/dev/sda")),
+            (Root::Main, "vg..vol", Expected::Device("/dev/sdb")),
             (Root::Main, "Ω", Expected::Device("/dev/sda")),
             (Root::Main, "fxowned", Expected::Device("/dev/sda")),
             (Root::Main, "dm-0", Expected::Device("/dev/dm-0")),
@@ -1893,6 +1901,7 @@ mod tests {
             (Root::Main, "../sda", Expected::FailClosed),
             (Root::Main, "../../sda", Expected::FailClosed),
             (Root::Main, "a..b", Expected::FailClosed),
+            (Root::Main, "/dev/1234", Expected::FailClosed),
             (Root::Main, "/etc/passwd", Expected::FailClosed),
             (Root::Main, "//sda", Expected::FailClosed),
             (Root::Main, "/", Expected::FailClosed),

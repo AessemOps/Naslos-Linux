@@ -616,11 +616,13 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
   is an auxiliary group (`logs`/`special`/`cache`/`spares`/`dedup`), while a
   leaf named `logs` is a single-disk data vdev. Member resolution is one
   ordered algorithm: probe first — an absolute `/dev/...` name is canonicalised
-  directly, and every other non-empty slash-free name (including all-digit,
-  `zd0`-shaped, kernel-shaped names such as `nvme-eui…`, and
-  group/synthetic-looking names) is probed against every
+  directly, and every other non-empty slash-free name other than `.` or `..`
+  (including all-digit, `zd0`-shaped, kernel-shaped names such as `nvme-eui…`,
+  and group/synthetic-looking names, as well as single components containing
+  `..` such as `data..backup`) is probed against every
   `/dev/disk/<scheme>/<name>` directory, `/dev/mapper` and `/dev` (names
-  containing `/` or `..` are never joined onto scheme directories). Each
+  containing `/`, or equal to `.` or `..`, are never joined onto scheme
+  directories). Each
   candidate is canonicalised under the host `/dev` and kept only when it lands
   on a strict kernel node (`sd`/`vd`/`hd`/`xvd` plus digits,
   `nvmeNnN[pN]`, `mmcblkN[pN]`, `dm-N`). Distinct canonical devices are
@@ -629,11 +631,12 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
   ambiguous, not normalized), and exactly one is returned. If nothing
   resolved, a slash-free strict kernel name (or `/dev/<kernel>`) falls back to
   `/dev/<name>`. Only after all of that, an unresolved leaf is skipped when it
-  is a numeric GUID, a zvol (`zdN`, `/dev/zdN`, `/dev/zvol/...`), a relative
-  dataset row (contains `/`, is not absolute, has no `..` component), a
-  vdev-group name, or a synthetic vdev label (dRAID distributed spares and
-  `indirect-`/`removing-`/`replacing-`/`spare-N`). Everything else — including
-  empty names, `..` traversal names and absolute non-`/dev` paths — fails
+  is a bare (slash-free) numeric GUID, a zvol (`zdN`, `/dev/zdN`,
+  `/dev/zvol/...`), a relative dataset row (contains `/`, is not absolute, has
+  no `..` component), a vdev-group name, or a synthetic vdev label (dRAID
+  distributed spares and `indirect-`/`removing-`/`replacing-`/`spare-N`).
+  Everything else — including empty names, `.`/`..` traversal names and
+  absolute non-`/dev` paths (including unresolved `/dev/<digits>`) — fails
   closed. A pool with an empty/missing member list or unknown topology is
   refused — setup never binds a pool with zero disks or destroys it without
   its member serials/sizes; the agent's strict listing itself rejects a pool
