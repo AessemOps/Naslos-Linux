@@ -11,22 +11,30 @@
  * generic HTTP status line. */
 export class ApiError extends Error {
   readonly status: number;
+  /** Optional stable machine-readable error code (`body.code`), when present. */
+  readonly code?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
   }
 }
 
-async function errorMessage(res: Response): Promise<string> {
+interface ErrorBody {
+  message: string;
+  code?: string;
+}
+
+async function errorBody(res: Response): Promise<ErrorBody> {
   const statusLine = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
   // Authelia's forwardAuth challenge is HTML (an anchor to the portal), and the
   // session-expiry guard normally redirects on it before this runs. If a
   // rate-limited or raced challenge still reaches here, report the status only:
   // echoing the body would render the proxy's markup as a page error.
   if ((res.headers.get('content-type') ?? '').toLowerCase().includes('text/html')) {
-    return statusLine;
+    return { message: statusLine };
   }
 
   let text = '';
@@ -39,14 +47,19 @@ async function errorMessage(res: Response): Promise<string> {
   if (trimmed) {
     try {
       const body = JSON.parse(trimmed);
-      if (typeof body?.error === 'string' && body.error) return body.error;
-      if (typeof body?.message === 'string' && body.message) return body.message;
+      const code = typeof body?.code === 'string' && body.code ? body.code : undefined;
+      if (typeof body?.error === 'string' && body.error) {
+        return { message: body.error, code };
+      }
+      if (typeof body?.message === 'string' && body.message) {
+        return { message: body.message, code };
+      }
     } catch {
       // Not JSON: fall through to the plain text.
     }
-    return trimmed;
+    return { message: trimmed };
   }
-  return statusLine;
+  return { message: statusLine };
 }
 
 /**
@@ -61,7 +74,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!headers.has('Accept')) headers.set('Accept', 'application/json');
   const res = await fetch(path, { ...init, headers });
   if (!res.ok) {
-    throw new ApiError(res.status, await errorMessage(res));
+    const failure = await errorBody(res);
+    throw new ApiError(res.status, failure.message, failure.code);
   }
   if (res.status === 204) return undefined as T;
   const text = await res.text();

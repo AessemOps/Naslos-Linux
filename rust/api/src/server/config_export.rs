@@ -1070,6 +1070,13 @@ mod tests {
         assert_eq!(value["nodeSettings"]["setup"]["completed"], false);
         assert!(value["nodeSettings"]["setup"]["completedAt"].is_null());
         assert_eq!(value["nodeSettings"]["setup"]["defaultMode"], "easy");
+        assert_allowed(
+            "node settings server",
+            &value["nodeSettings"]["server"],
+            &["displayName", "timezone"],
+        );
+        assert_eq!(value["nodeSettings"]["server"]["displayName"], "");
+        assert_eq!(value["nodeSettings"]["server"]["timezone"], "");
 
         assert_eq!(value["shares"][0]["name"], "media");
         assert_eq!(value["shares"][0]["protocol"], "smb");

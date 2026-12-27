@@ -1365,6 +1365,35 @@ fn node_settings_skip_report_tracks_guard_changes_and_is_labelled() {
         .unwrap(),
     );
     assert!(plan_node_settings(&document, &state).is_empty());
+
+    // A server display-name/timezone difference is labelled "server".
+    document.node_settings = Some(
+        serde_json::from_value(json!({
+            "buddy": {},
+            "server": { "displayName": "Imported", "timezone": "Europe/Berlin" }
+        }))
+        .unwrap(),
+    );
+    let skips = plan_node_settings(&document, &state);
+    let server = skips
+        .iter()
+        .find(|skip| skip.entry == "server")
+        .expect("a server difference is reported");
+    assert!(
+        server.reason.contains("/api/system/settings"),
+        "{}",
+        server.reason
+    );
+
+    // The same (default) server section reports nothing.
+    document.node_settings = Some(
+        serde_json::from_value(json!({
+            "buddy": {},
+            "server": { "displayName": "", "timezone": "" }
+        }))
+        .unwrap(),
+    );
+    assert!(plan_node_settings(&document, &state).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -664,6 +664,7 @@ async fn apply_refuses_a_changed_plan_serial_or_tampered_token() {
     let (status, body) = apply_create(&state, "balanced", &tampered, json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body["error"].as_str().unwrap().contains("token"));
+    assert_eq!(body["code"], "consent_token_stale");
 
     // Serial change between plan and apply aborts with 409.
     talos.set_test_discovery(

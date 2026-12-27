@@ -59,7 +59,7 @@ extensions). Nothing is forked.
   existing-pool set; it re-validates before every step, refuses a changed disk
   or pool set, requires explicit erase consent by serial, never touches
   existing pools without the exact typed start-fresh confirmation, and can run
-  SMART short tests first (FR-SETUP; the wizard UI is E3).
+  SMART short tests first (FR-SETUP; the `/setup` wizard drives it).
 - **Grow or repair a pool without rebuilding it.** Widen a RAIDZ vdev by one
   disk (OpenZFS RAIDZ expansion, with live progress), add a hot spare with
   optional **auto-replace** (the extension ships `zed` but starts no ZED
@@ -210,8 +210,19 @@ extensions). Nothing is forked.
   Apps, Remote access, Backup, Users, Settings) and the full grouped sidebar;
   the choice is stored server-side per uid so it follows the user across
   browsers. New installs default to Easy and send admins to a skippable
-  `/setup` page until setup is complete, while a node that already has a pool
-  is seeded as set up in Advanced. Setup state is API-owned and included in the
+  `/setup` first-run wizard until setup is complete, while a node that already
+  has a pool is seeded as set up in Advanced. The wizard checks the node's
+  health (system, free disks, apps, VM support), saves the server display name
+  and timezone, then walks through storage (import existing pools or let the
+  planner choose Most space / Balanced / Most protection, with an "Almost done"
+  summary, a separate erase checkbox named by model and serial per data disk,
+  a keep box, and an exact typed `start fresh` confirmation), folders (presets),
+  people (household accounts), alerts (email or ntfy with test-send), an
+  optional remote-access placeholder, backup guidance, starter-pack apps filtered
+  against the live catalog, and a finish progress step. Steps after storage can
+  be skipped and the wizard resumes at the first incomplete step; every
+  storage-submitting step is re-planned on a 409. Setup state and the server
+  display name/timezone live in API-owned node settings and are included in the
   config export; Easy mode only hides and composes UI, leaving the API and RBAC
   unchanged. The Easy **Folders** page creates a folder as one composed object
   — a ZFS dataset, an enabled browseable SMB share (optional Time Machine), an ACL permission
@@ -356,7 +367,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [external-directory](docs/external-directory.md) | Optional external LDAP source (FR-EXT) |
 | [rbac-audit](docs/rbac-audit.md) | Role model and append-only audit log |
 | [shares](docs/shares.md) / [acl](docs/acl.md) | SMB, NFS, Time Machine, and ACL decisions |
-| [easy-mode](docs/easy-mode.md) | Easy mode and composed Folders (transactional create, typed-confirmation delete) |
+| [easy-mode](docs/easy-mode.md) | Easy mode, the `/setup` first-run wizard, and composed Folders (transactional create, typed-confirmation delete) |
 | [app-catalog](docs/app-catalog.md) | Catalog, schema forms, Helm lifecycle, exposure |
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |

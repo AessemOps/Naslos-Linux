@@ -3993,11 +3993,13 @@ TCP 3493; there is no USB handling and no new privileged pod. See
 D10: one UI with a per-user Easy/Advanced toggle. Easy mode only hides and
 composes UI; the API and RBAC are unchanged. D11: the wizard is triggered by
 seeded state. E1 owns the setup state, its endpoints, the shell redirect and the
-per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
-(E5) land in their packages.
+per-user preference; the wizard UI (E3, FR-EASY-10…15), folders (E4) and Easy
+Home/Apps (E5) compose those APIs without changing them.
 
 - **FR-EASY-01** — First-run setup state MUST live in the API-owned node
-  settings (`setup` section of `node-settings.json`, schema v5): `completed`,
+  settings (`setup` section of `node-settings.json`, schema v7; v5 added the
+  setup section, v6 added NetBird remote access and v7 added the `server`
+  section): `completed`,
   `completedAt` (JSON string or `null`, always serialized), `steps{}` mapping
   step names to `done` or `skipped`, and `defaultMode` (`easy` or `advanced`).
   On load, a document with no setup record is seeded once from storage
@@ -4253,6 +4255,99 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `ui/tests/folders.spec.ts` (run in the `mocked` project so no live node is
   required, with a preview-reachability skip guard). *(tests:
   `ui/tests/folders.spec.ts`)*
+- **FR-EASY-10** — The UI MUST provide the `/setup` first-run wizard at
+  `ui/src/routes/setup/+page.svelte` for admins, replacing the E1 placeholder;
+  non-admins MUST still never see it (FR-EASY-04). The steps MUST be Welcome,
+  Server basics, Storage, Folders, People, Alerts, Remote access, Backup, Apps
+  and Finish. Welcome MUST render System, Storage (free disks and kinds), Apps
+  and VM (KVM availability, RAM, cores) health cards from the existing
+  `/api/system/version`, `/api/dashboard`, `/api/disks`, `/api/apps`,
+  `/api/virt/capabilities` and `/api/virt/vms` endpoints with loading/error
+  states and a retry. Every step after Storage MUST be skippable; done/skipped
+  MUST persist through `PUT /api/setup/steps/{step}`, and a reload MUST resume
+  at the first step that is neither done nor skipped (Finish when all are).
+  Moving between steps MUST move keyboard focus to the step heading, the step
+  list MUST expose `aria-current="step"`, step and job progress MUST use
+  `aria-live`/`progressbar`, Settings MUST keep the E1 re-run entry, no step
+  may use `{@html}` with API data, and the wizard MUST be axe-clean in both
+  themes. The Remote access step MUST be a skippable placeholder with the copy
+  "Set up later in Remote access" behind the `$lib/easy/remoteAccess.ts` seam
+  and MUST NOT call a NetBird API (N2/N5 land later). *(tests:
+  `ui/tests/setup-wizard.spec.ts` — welcome cards and partial-failure retry,
+  focus moves to each step heading, `aria-current="step"`, keyboard stepper
+  activation, resume, skip, remote access placeholder, and axe-clean scans of
+  every distinct step layout in both themes)*
+- **FR-EASY-11** — Server basics MUST edit the server display name and display
+  timezone through `PUT /api/system/settings` in a `server` section of
+  node-settings.json (schema v7, additive and defaulted; a v5 document MUST
+  migrate losslessly with a backup). `displayName` MUST be trimmed, at most 64
+  characters and free of control characters; `timezone` MUST be trimmed, empty
+  (UTC default) or an IANA-shaped name of at most 64 characters. A bad value in
+  any section of a combined `PUT /api/system/settings` body MUST return `400`
+  and change nothing. The `server` section MUST be included in
+  `GET /api/system/settings` and the config export, and config import MUST
+  accept it and report a skip when it differs (API-owned). The timezone MUST
+  seed new-schedule defaults (the pool schedule modal derives its default UTC
+  run-at from it) and the setup preview; normal timestamp displays remain
+  browser-local, the display name is stored for future use, and Talos and every
+  stored schedule remain in UTC. *(tests: `node_settings::tests::a_v5_document_gains_server_settings_losslessly`,
+  `node_settings::tests::server_settings_are_validated_and_exported`,
+  `server::tests::server_settings_round_trip_and_are_validated`,
+  `server::config_import::tests::node_settings_skip_report_tracks_guard_changes_and_is_labelled`,
+  `node_settings::tests::a_v6_document_keeps_remote_access_and_gains_server_defaults_on_v7_migration`,
+  `ui/tests/setup-wizard.spec.ts` — server basics save, `-UTC` rejection,
+  DST-boundary `zonedTimeToUtcRunAt` conversion and weekly Asia/Tokyo /
+  America/New_York / Europe/Berlin `zonedWeeklyRunAt` conversion)*
+- **FR-EASY-12** — The Storage step MUST read `POST /api/setup/plan` and follow
+  D11: while a pool exists it MUST show the step as already set up with an
+  explanation (Continue keeps it) and MUST only offer import (plus an explicit
+  **Start fresh instead** choice); create controls MUST otherwise be shown
+  only while no pool exists. It MUST offer importable pools with their
+  contents, **Let Naslos decide** ("What matters most?": Most space / Balanced
+  / Most protection mapped to the planner's plans), and **Custom** (pick a plan;
+  disk groups are shown for reference only). The flow MUST end at an **Almost done** summary showing the
+  exact pools, usable bytes and tolerated failures. Consent boxes MUST be
+  separate: one erase checkbox per data-bearing disk naming the disk by model
+  AND serial (feeding `eraseConsent` by serial), and a keep box when existing
+  pools remain. A plan with no data disks MUST send no `eraseConsent`, and an
+  unticked disk's serial MUST NEVER be submitted. **Check drives first** MUST
+  map to `checkDrives`. *(tests: `ui/tests/setup-wizard.spec.ts` — per-serial
+  erase consent, prototype-named serial safety, no erase consent without a tick,
+  zero-data plan, import with keep box)*
+- **FR-EASY-13** — Start-fresh MUST require typing `start fresh` exactly (no
+  case or whitespace normalisation) and MUST require erase consent for every
+  data disk in the start-fresh plan, including existing-pool members without
+  signatures. Applying MUST send the exact `eraseConsent` serials, `startFresh`
+  and `confirm`, plus optional `checkDrives`. A `409` from
+  `POST /api/setup/apply` (changed disk/pool or missing consent serial) MUST
+  re-plan automatically, clear the consent ticks and typed confirmation, return
+  to the storage choice with a clear message, and MUST NOT retry the stale
+  token. An expired/invalid consent token (`400`) MUST clear consent and
+  refresh the plan automatically; a running-job `409` MUST stay inline without
+  clearing the operator's ticks. *(tests: `ui/tests/setup-wizard.spec.ts` —
+  start fresh typed confirm, 409 re-plan, running-job 409, expired-token
+  refresh)*
+- **FR-EASY-14** — After apply the UI MUST show the job's step progress by
+  polling `GET /api/setup/jobs/{id}` (progress bar + `aria-live` status, each
+  step labelled with its state), mark Storage done on success, and offer a
+  back-to-plan path on failure. The post-storage steps MUST use existing APIs:
+  Folders creates the Documents, Photos, Media, Backups and Time Machine
+  presets through `POST /api/folders`; People adds household users through
+  `POST /api/users` with the `naslos_users` group; Alerts reuses the existing
+  SMTP/ntfy notification settings components (including test-send); Backup
+  describes Buddy and cloud backup and points to Backup after setup. Each is
+  skippable per FR-EASY-10.
+  *(tests: `ui/tests/setup-wizard.spec.ts` — job progress and transient
+  error/404 handling, folders presets and load-error retry, people and
+  partial-failure refresh, alerts SMTP save/test-send, skip/backup copy)*
+- **FR-EASY-15** — The Apps step MUST define starter packs and filter them
+  against the live `GET /api/catalog` snapshot: only charts present in the
+  catalog are offered, missing apps are omitted, and a pack with no present
+  app is hidden. Installing an offered app MUST open the existing Easy install
+  dialog with its catalog defaults. Finish MUST show a per-step progress view
+  and call `POST /api/setup/complete` before opening the dashboard.
+  *(tests: `ui/tests/setup-wizard.spec.ts` — starter-pack filtering, Easy
+  install defaults, finish/complete/dashboard)*
 - **FR-EASY-20** — In Easy mode `/` MUST render the Easy Home health cards
   instead of the Advanced dashboard; Advanced mode MUST keep the current
   dashboard unchanged. The cards MUST cover storage health and capacity, the
@@ -4528,7 +4623,7 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   `settle_completion_discards_a_stale_status_sample`,
   `settle_deadline_failed_live_read_keeps_baseline_and_emits_no_alert`,
   `cleanup_backoff_is_exponential_and_capped`,
-  `a_v5_document_migrates_to_v6_with_remote_access_default_and_backup`,
+  `a_v5_document_migrates_to_v7_with_remote_access_and_server_defaults_and_backup`,
   `alert_spec` event/severity assertions; integration test route flow)*
 
 ---
@@ -4713,7 +4808,7 @@ operator and read-only users receive `403` on owner routes.
 - **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" }, "selfTest"?: { "device", "lastShortStarted"?, "lastLongStarted"?, "lastShort"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "lastLong"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "pending"?: { "kind", "startedAt" } } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03); `selfTest` is present only after the scheduler has touched the disk (FR-DHK-07).
 - **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
-- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool }, "setup": { "completed": bool, "completedAt": string|null, "steps": {}, "defaultMode": "easy"|"advanced" } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
+- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool }, "setup": { "completed": bool, "completedAt": string|null, "steps": {}, "defaultMode": "easy"|"advanced" }, "server": { "displayName": string, "timezone": string } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).
 - **DM-11 CloudDestination / DestinationInput / Chain**: `Destination = { "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle": bool, "allowInsecureHttp": bool, "enabled": bool, "credentialsManaged": bool, "hasAccessKey": bool, "hasSecretKey": bool, "hasSessionToken": bool, "conditionalCreate": bool, "createdAt", "lastTestAt"?, "lastError"? }`; `DestinationInput` is the editable fields plus write-only `accessKeyId?`, `secretAccessKey?`, `sessionToken?`, `credentialsSecret?` (blank keeps; there is no clear-token flag in WP-1). `Chain = { "chain", "lineage", "kind": "full"|"incremental", "fromSnapshot", "toSnapshot", "fromGuid", "toGuid", "sequence", "createdAt", "chunks", "plainBytes", "raw": bool }` — `chain` is the link id used by restore/verify, `lineage` the full's id; `raw` means a dataset key is required to restore (FR-REP-11/12).
 - **DM-12 CloudJob / CloudSchedule**: `CloudJob = { "id", "kind": "send"|"restore"|"verify", "destination", "source", "dataset"?, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "error"?, "progress": { "chunk", "totalChunks"?, "plainBytes", "uploaded", "skipped", "link"?, "links"? }, "result"?: { "chain", "snapshot", "kind", "plainBytes", "pruned"?, "chunks"?, "missingIndices"?: { [chain]: number[] }, "badIndices"?: { [chain]: number[] } } }`; `CloudSchedule = { "id", "dataset", "destinations": [id], "cadence": "hourly"|"daily"|"weekly", "runAt"?, "keepLineages", "enabled", "lastRun"?, "lastResult"?, "lastError"?, "nextRun"?, "destinationResults"?: { [id]: "ok"|"failed: <category>" } }`. One running job per `(destination, source)`; restore also holds its target dataset (FR-REP-11/13).
@@ -4783,6 +4878,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
 | `folders.spec.ts` — Easy Folders page (mocked) | FR-EASY-08 (Easy nav reaches `/folders`, folders and advanced datasets listed, wizard preset/permission/keep-versions request, pool retry, protocol from payload, API error only in top alert, rollback left-behind error shown, typed-confirmation delete, axe-clean in both themes; every API mocked, preview skip guard) |
 | `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, no-update-check neutral state, blocked-reason warn state with "Up to date" absent, backup source composition with all `503` sources treated as not configured and no partial note, partial notification-channel failure note, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
+| `setup-wizard.spec.ts` — first-run setup wizard (mocked) | FR-EASY-10/11/12/13/14/15 (welcome health cards and partial-failure retry, focus moves to step headings, `aria-current="step"`, keyboard stepper, server basics/timezone helpers, resume and skip, per-serial erase consent and prototype-named serial safety with no unticked serial sent, zero-data plan without eraseConsent, 409 re-plan, running-job 409, expired-token refresh, exact start-fresh confirmation, import with keep box and selection reconciliation, job progress polling/transient error recovery/404 stop, folder presets and load-error retry, people and partial-failure refresh, alerts SMTP save/test-send, starter-pack filtering against the catalog and Easy install defaults, installed-list retry, finish/complete/dashboard, axe-clean every distinct step layout in both themes; every API mocked, preview skip guard) |
 | `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, domain loading/failure+Retry/no-base-domain states, app-detail empty state for an empty body and a 404, enabled/browseable exact-mountpoint SMB folder rule including subfolder/disabled/non-browseable/NFS exclusion mixed-case and supplementary-character code-point tie-break, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, Public and Private disabled when auth and TLS are both off even with N4 support and posted `localOnly: true` with no `level`, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams plus `level: 'public'` still defaulting to Local, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
 
 Share serving, the account mirror and group access involve the node, so they
