@@ -568,9 +568,10 @@ setup key and key-bearing patch string are volatile-wiped with a drop guard
 and compiler fence, `PrivateTempFile` zero-fills the patch file before unlink
 on success and write-error paths (logging wipe failures), and a pre-existing
 `NB_SETUP_KEY` is stripped semantically from snapshots (only the netbird
-document is rewritten, other documents stay byte-for-byte; escaped key names
-removed, unrelated prefixes kept; unsanitizable snapshots quarantined with
-stage flags/attempts reset). The
+document is rewritten, while other documents and `---`/`...` markers — with
+trailing comments/spaces, CRLF and final-newline style — stay byte-for-byte;
+escaped key names removed, unrelated prefixes kept; unsanitizable snapshots
+quarantined with stage flags/attempts reset). The
 scratch-VM drill is still the coordinator's post-review step (the UI page is
 N5).
 

@@ -4383,7 +4383,9 @@ per-user preference; the wizard UI itself (E3), folders (E4) and Easy Home/Apps
   as `NB_SETUP\u005fKEY=...` is removed while an unrelated
   `NB_SETUP_KEY_LEGACY=...` is kept) from any persisted or restored snapshot;
   only the netbird document is rewritten and every other document/separator
-  stays byte-for-byte. A persisted snapshot that cannot be sanitized MUST be
+  (including column-0 `---`/`...` markers with trailing comments or spaces,
+  CRLF and final-newline style) stays byte-for-byte. A persisted snapshot that
+  cannot be sanitized MUST be
   quarantined without persisting the raw value (resetting `purge_done`,
   `settings_done`, `attempts` and `retry_at`, keeping `replace_done = true`
   and empty `previous_config`), and cleanup MUST still purge the Secret and

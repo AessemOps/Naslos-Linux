@@ -2059,18 +2059,121 @@ async fn load_quarantine_resets_finalizing_flags_and_high_attempts() {
 
 #[test]
 fn strip_setup_key_rewrites_only_the_netbird_document() {
-    let netbird = "apiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - NB_SETUP_KEY=fixture-value\n  - NB_LOG_LEVEL=debug\n";
-    let other = "# keep this comment verbatim\nkind: KeepMe\nvalues:\n  quoted: 'single'\n";
-    let raw = format!("{MACHINE_CONFIG}---\n{netbird}---\n{other}");
-    let stripped = strip_setup_key_from_config(&raw).unwrap();
-    assert!(
-        stripped.starts_with(MACHINE_CONFIG),
-        "non-netbird documents and separators must stay byte-for-byte"
-    );
-    assert!(
-        stripped.ends_with(&format!("---\n{other}")),
-        "later non-netbird documents must stay byte-for-byte"
-    );
-    assert!(!stripped.contains("NB_SETUP_KEY=fixture-value"));
-    assert!(stripped.contains("NB_LOG_LEVEL=debug"));
+    let nb_lf = "apiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - NB_SETUP_KEY=fixture-value\n  - NB_LOG_LEVEL=debug\n";
+    let nb_no_nl = nb_lf.trim_end_matches('\n');
+    let nb_crlf = nb_lf.replace('\n', "\r\n");
+    let nb_escaped = "apiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\nenvironment:\n  - \"NB_SETUP\\u005fKEY=escaped-value\"\n  - NB_LOG_LEVEL=debug\n";
+    let other_ext = "apiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: other\nenvironment:\n  - NB_LOG_LEVEL=warn\n  - NB_SETUP_KEY_LEGACY=keep\n# trailing comment\n";
+    let no_netbird = "---\nkind: KeepMe\nblob: |\n  ---\n--- # marker\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: other\nenvironment:\n  - NB_LOG_LEVEL=warn\n...\n";
+
+    let cases: Vec<(&str, String, Option<String>, Vec<&str>)> = vec![
+        (
+            "comment and trailing-space markers, netbird in the middle",
+            "kind: Before\nvalue: 'single'\n--- # comment\n{NB}--- \nkind: After\n".to_string(),
+            Some(nb_lf.to_string()),
+            vec!["NB_LOG_LEVEL=debug"],
+        ),
+        (
+            "indented marker inside a block scalar, netbird last",
+            "kind: Before\nblob: |\n  line1\n  ---\n  line2\n---\n{NB}".to_string(),
+            Some(nb_lf.to_string()),
+            vec!["NB_LOG_LEVEL=debug"],
+        ),
+        (
+            "leading marker and document end markers, netbird first",
+            "---\n{NB}...\n---\nkind: Tail\n...\n".to_string(),
+            Some(nb_lf.to_string()),
+            vec!["NB_LOG_LEVEL=debug"],
+        ),
+        (
+            "CRLF document and markers, netbird in the middle",
+            "apiVersion: v1alpha1\r\nkind: Before\r\n--- # crlf\r\n{NB}--- \r\nkind: Tail\r\n"
+                .to_string(),
+            Some(nb_crlf),
+            vec!["NB_LOG_LEVEL=debug"],
+        ),
+        (
+            "no final newline, netbird last",
+            "kind: Before\n---\n{NB}".to_string(),
+            Some(nb_no_nl.to_string()),
+            vec!["NB_LOG_LEVEL=debug"],
+        ),
+        (
+            "second non-netbird ExtensionServiceConfig keeps its bytes",
+            format!("---\n{{NB}}---\n{other_ext}...\n"),
+            Some(nb_lf.to_string()),
+            vec!["NB_LOG_LEVEL=debug"],
+        ),
+        (
+            "escaped key name is removed with a rewrite",
+            "kind: Before\n---\n{NB}---\nkind: After\n".to_string(),
+            Some(nb_escaped.to_string()),
+            vec!["NB_LOG_LEVEL=debug"],
+        ),
+        (
+            "no netbird document is byte-identical",
+            no_netbird.to_string(),
+            None,
+            vec![],
+        ),
+    ];
+
+    for (name, template, nb_body, expected_env) in cases {
+        let raw = match &nb_body {
+            Some(body) => template.replace("{NB}", body),
+            None => template.clone(),
+        };
+        let stripped = strip_setup_key_from_config(&raw).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let Some(body) = nb_body else {
+            assert_eq!(stripped, raw, "{name}: must be byte-identical");
+            continue;
+        };
+        let parts: Vec<&str> = template.split("{NB}").collect();
+        assert_eq!(parts.len(), 2, "{name}");
+        let prefix = parts[0];
+        let suffix = parts[1];
+        assert!(
+            stripped.starts_with(prefix),
+            "{name}: untouched prefix bytes changed\n{stripped:?}"
+        );
+        assert!(
+            stripped.ends_with(suffix),
+            "{name}: untouched suffix bytes changed\n{stripped:?}"
+        );
+        assert!(stripped.len() >= prefix.len() + suffix.len(), "{name}");
+        let rewritten = &stripped[prefix.len()..stripped.len() - suffix.len()];
+        assert!(
+            !rewritten.contains("NB_SETUP_KEY="),
+            "{name}: key remains\n{rewritten}"
+        );
+        assert!(
+            !rewritten.contains("escaped-value"),
+            "{name}: escaped key remains\n{rewritten}"
+        );
+        if !body.ends_with('\n') {
+            assert!(
+                !rewritten.ends_with('\n'),
+                "{name}: final-newline style changed"
+            );
+        }
+        let value: serde_yaml::Value =
+            serde_yaml::from_str(rewritten).unwrap_or_else(|e| panic!("{name}: {e}\n{rewritten}"));
+        let env: Vec<String> = value
+            .get("environment")
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            env,
+            expected_env
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect::<Vec<_>>(),
+            "{name}: {rewritten}"
+        );
+    }
 }

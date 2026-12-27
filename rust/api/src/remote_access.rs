@@ -1045,13 +1045,34 @@ pub fn has_netbird_extension(raw: &str) -> bool {
     false
 }
 
+/// A column-0 YAML document start (`---`) or end (`...`) marker, optionally
+/// followed by whitespace and/or a `#` comment. Indented markers (for example
+/// inside a block scalar) are ordinary body content.
+fn is_yaml_document_marker(line: &str) -> bool {
+    let bare = line.trim_end_matches(['\r', '\n']);
+    let rest = if let Some(rest) = bare.strip_prefix("---") {
+        rest
+    } else if let Some(rest) = bare.strip_prefix("...") {
+        rest
+    } else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    let tail = rest.trim_start_matches([' ', '\t']);
+    tail.is_empty() || tail.starts_with('#')
+}
+
 fn split_yaml_documents(raw: &str) -> Vec<(String, String)> {
     let mut docs = Vec::new();
     let mut separator = String::new();
     let mut body = String::new();
     for line in raw.split_inclusive('\n') {
-        let bare = line.trim_end_matches(['\r', '\n']);
-        if bare == "---" {
+        if is_yaml_document_marker(line) {
             if !body.is_empty() || !separator.is_empty() {
                 docs.push((std::mem::take(&mut separator), std::mem::take(&mut body)));
             }
@@ -1123,8 +1144,14 @@ pub fn strip_setup_key_from_config(raw: &str) -> Result<String, String> {
         }
         out.push_str(&separator);
         if doc_changed {
-            let rendered = serde_yaml::to_string(&value)
+            let mut rendered = serde_yaml::to_string(&value)
                 .map_err(|e| format!("could not encode the sanitized machine config: {e}"))?;
+            if !body.ends_with('\n') && rendered.ends_with('\n') {
+                rendered.pop();
+            }
+            if body.contains("\r\n") {
+                rendered = rendered.replace('\n', "\r\n");
+            }
             out.push_str(&rendered);
         } else {
             out.push_str(&body);
