@@ -741,7 +741,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 | `networkPolicy.cloudEgress` | `true` | dedicated API egress: public HTTPS:443 (`cloudEgressCIDRs`, default `0.0.0.0/0`) plus each `cloudPrivateEndpoints` `{cidr, port}` |
 | `networkPolicy.cloudPrivateEndpoints` | `[]` | RFC1918 S3/MinIO endpoints; also feeds `CLOUD_PRIVATE_CIDRS`. Plaintext needs the destination's `allowInsecureHttp` acknowledgement |
 | `networkPolicy.podCIDR` | `10.244.0.0/16` | always blocked as a cloud endpoint (with `serviceCIDR` and the node IP) |
-| `networkPolicy.netbirdCIDR` | `100.64.0.0/10` | NetBird overlay CIDR(s) admitted to Traefik and the `nas.<domain>`/raw-IP dashboard allowlist (RFC 6598 CGNAT, not public). `ingressPluginsCIDR`, `publicIngressCIDR`, `nfsClientCIDR`, `apps.localOnlyCIDR` and `netbirdCIDR` accept a scalar or a list (FR-NB-10) |
+| `networkPolicy.netbirdCIDR` | `100.64.0.0/10` | NetBird overlay CIDR(s) admitted to Traefik and the `nas.<domain>`/raw-IP dashboard allowlist (RFC 6598 CGNAT, not public). `nodeCIDR`, `ingressPluginsCIDR`, `publicIngressCIDR`, `nfsClientCIDR`, `apps.localOnlyCIDR` and `netbirdCIDR` accept a scalar or a list (FR-NB-10) |
 | `namespace` | (removed) | every template uses `.Release.Namespace`, so `helm -n <ns>` decides it (AUDIT-L9) |
 
 ## ZFS ARC

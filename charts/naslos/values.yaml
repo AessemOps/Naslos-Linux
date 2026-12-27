@@ -1111,6 +1111,7 @@ networkPolicy:
   #   that would admit every pod in the cluster.
   # `nodeCIDR`: host/node addresses for hostNetwork services (agent :9090, the
   #   Talos API :50000, samba/nfs). Required for egress to those once enforced.
+  #   A list of CIDRs is accepted as well as a single string.
   # `serviceCIDR`: the Service ClusterIP range (Talos default 10.96.0.0/12).
   # `podCIDR`: the cluster pod range. Always blocked for cloud endpoints (a
   #   destination must never resolve into the cluster), even when a private

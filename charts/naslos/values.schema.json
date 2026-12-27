@@ -268,7 +268,12 @@
       "additionalProperties": true,
       "properties": {
         "enabled": { "type": "boolean" },
-        "nodeCIDR": { "type": "string" },
+        "nodeCIDR": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
         "serviceCIDR": { "type": "string" },
         "ingressPluginsCIDR": {
           "oneOf": [

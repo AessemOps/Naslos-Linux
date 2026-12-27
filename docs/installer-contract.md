@@ -121,8 +121,9 @@ plus overrides:
 the packed `values-installer.yaml` (`0.0.0.0/0`) and adds the public
 Traefik-ingress allow for internet-facing nodes. The engine MUST leave it as
 the pack sets it; the LAN `ingressPluginsCIDR` still limits non-public entry.
-The LAN CIDR override values may be a scalar string or a list of CIDR strings;
-the chart renders both forms (FR-NB-10). `networkPolicy.netbirdCIDR`
+The LAN CIDR override values (`networkPolicy.nodeCIDR`,
+`ingressPluginsCIDR`, `nfsClientCIDR`) may be a scalar string or a list of CIDR
+strings; the chart renders both forms (FR-NB-10). `networkPolicy.netbirdCIDR`
 (default `100.64.0.0/10`) is pack-owned and not an installer override.
 
 The chart generates `naslos-openldap`/`naslos-openldap-tls` itself (no
