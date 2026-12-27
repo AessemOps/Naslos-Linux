@@ -65,6 +65,24 @@ pub mod webhook;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+/// Install ring as the process-level rustls crypto provider (like the vmd
+/// crate) and return the active provider. The installed default is still
+/// consumed by vmd's axum-server path and reqwest's `get_default` preference.
+/// `install_default` is idempotent and keeps an already-installed provider;
+/// `get_default()` returns that existing default, falling back to ring.
+pub(crate) fn rustls_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(ring_crypto_provider)
+}
+
+#[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
+fn ring_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Serialize like Go's `json.NewEncoder.Encode`: JSON plus a trailing newline.
 pub fn json(status: StatusCode, value: serde_json::Value) -> Response {
     let mut body = serde_json::to_vec(&value).unwrap_or_default();

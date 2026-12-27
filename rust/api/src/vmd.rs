@@ -325,8 +325,7 @@ impl Client {
         if self.ca_file.trim().is_empty() {
             return Err("VMD_CA_FILE is required for the https console tunnel".to_string());
         }
-        #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = crate::rustls_crypto_provider();
         let pem = std::fs::read(&self.ca_file)
             .map_err(|e| format!("reading the vmd CA {}: {e}", self.ca_file))?;
         let mut roots = rustls::RootCertStore::empty();
@@ -339,7 +338,9 @@ impl Client {
             return Err("the vmd CA file contains no usable certificate".to_string());
         }
         Ok(std::sync::Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("building the vmd TLS configuration: {e}"))?
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         ))
