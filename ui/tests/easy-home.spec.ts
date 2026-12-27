@@ -89,6 +89,7 @@ function defaultData(): HomeData {
     updates: {
       enabled: true,
       current: '0.7.89',
+      checkedAt: '2026-12-18T09:30:00Z',
       available: null,
       stepping: { allowed: false, reason: '' }
     },
@@ -314,9 +315,13 @@ test('each card shows its empty state with a link to the right page', async ({ p
         zfs: { poolCount: 0, pools: [], lockedDatasets: [] }
       }
     },
-    // A 503 means the optional cloud backup feature is not configured; it must
-    // degrade to "no backups" rather than an error on the card.
-    failures: { '/api/cloud/jobs': 503 }
+    // A 503 from every backup source means the optional backup features are not
+    // configured; it must degrade to "no backups", not an error or partial note.
+    failures: {
+      '/api/buddy/jobs': 503,
+      '/api/cloud/jobs': 503,
+      '/api/replication/jobs': 503
+    }
   });
   await page.goto('/');
 
@@ -327,6 +332,7 @@ test('each card shows its empty state with a link to the right page', async ({ p
   );
 
   await expect(card(page, 'backup').getByText('No backups yet')).toBeVisible();
+  await expect(card(page, 'backup').getByText(/Some backup sources could not be checked/)).toHaveCount(0);
   await expect(card(page, 'backup').getByRole('link', { name: 'Open backups' })).toHaveAttribute(
     'href',
     '/backups'
@@ -387,6 +393,7 @@ test('Easy Home explains degraded storage, locked datasets, UPS alerts and updat
       updates: {
         enabled: true,
         current: '0.7.89',
+        checkedAt: '2026-12-18T09:30:00Z',
         available: { version: '0.8.0' },
         stepping: { allowed: true, reason: '' }
       }
@@ -481,6 +488,45 @@ test('a non-admin Easy Home degrades admin-only cards without requesting admin e
   await expect(card(page, 'alerts').getByText(/Alert settings are admin only/)).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(mock.requests.filter((path) => adminPaths.includes(path))).toEqual([]);
+});
+
+test('Updates shows a neutral status before any update check has run', async ({ page }) => {
+  await mockHome(page, {
+    data: {
+      updates: {
+        enabled: true,
+        current: '0.7.89',
+        checkedAt: '',
+        available: null,
+        stepping: { allowed: false, reason: 'no update check has run yet' },
+        blocked: 'no update check has run yet'
+      }
+    }
+  });
+  await page.goto('/');
+
+  const updates = card(page, 'updates');
+  await expect(updates.getByText('No update check has run yet')).toBeVisible();
+  await expect(updates.getByText('Open System to check for a newer release.')).toBeVisible();
+  await expect(updates.getByText('Up to date')).toHaveCount(0);
+  await expect(updates.getByText(/is the latest version/)).toHaveCount(0);
+  await expect(updates.getByRole('link', { name: 'Open system' })).toHaveAttribute('href', '/system');
+});
+
+test('Alerts notes a partial notification-channel failure instead of claiming no channel is set up', async ({
+  page
+}) => {
+  await mockHome(page, {
+    data: { notifications: { enabled: true } },
+    failures: { '/api/notifications/smtp': 500 }
+  });
+  await page.goto('/');
+
+  const alerts = card(page, 'alerts');
+  await expect(alerts.getByText('No active alerts')).toBeVisible();
+  await expect(alerts.getByText(/Alerts go to ntfy/)).toBeVisible();
+  await expect(alerts.getByText(/Some alert settings could not be checked/)).toBeVisible();
+  await expect(alerts.getByText(/No alert channel is set up yet/)).toHaveCount(0);
 });
 
 test('Advanced mode keeps the dashboard and its navigation', async ({ page }) => {

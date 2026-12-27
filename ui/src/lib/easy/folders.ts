@@ -67,6 +67,11 @@ function usableMountpoint(path: string): boolean {
   return path !== '' && path !== '.' && path !== '/';
 }
 
+/** Compare strings by UTF-16 code unit (Rust `str::cmp`), not locale. */
+function codeUnitCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * Datasets that have an enabled, browseable SMB share rooted exactly at their
  * mounted path, sorted by dataset name. A share rooted in a subfolder does not
@@ -107,7 +112,8 @@ export function foldersFromDatasetsAndShares(
   }
   for (const list of sharesByPath.values()) {
     list.sort((a, b) =>
-      String(typeof a.name === 'string' ? a.name : '').localeCompare(
+      codeUnitCompare(
+        String(typeof a.name === 'string' ? a.name : ''),
         String(typeof b.name === 'string' ? b.name : '')
       )
     );
@@ -120,7 +126,7 @@ export function foldersFromDatasetsAndShares(
         record && typeof record.name === 'string' && record.name && typeof record.hostPath === 'string'
     )
     .slice()
-    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    .sort((a, b) => codeUnitCompare(String(a.name), String(b.name)));
   for (const record of sortedRegistry) {
     const hostPath = cleanFolderPath(record.hostPath as string);
     if (!usableMountpoint(hostPath) || registryByPath.has(hostPath)) continue;
@@ -161,7 +167,7 @@ export function foldersFromDatasetsAndShares(
     });
   }
 
-  return folders.sort((a, b) => a.dataset.localeCompare(b.dataset));
+  return folders.sort((a, b) => codeUnitCompare(a.dataset, b.dataset));
 }
 
 /**

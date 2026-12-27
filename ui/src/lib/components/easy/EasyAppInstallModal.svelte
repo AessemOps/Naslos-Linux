@@ -45,6 +45,7 @@
   let app: CatalogAppDetail | null = null;
   let loadingApp = true;
   let appError = '';
+  let appEmpty = false;
 
   let foldersLoading = true;
   let foldersError = '';
@@ -65,9 +66,19 @@
   $: privateSupported = privateExposureSupported(app?.exposure);
   $: exposureAuth = app?.exposure?.auth !== false;
   $: exposureTls = app?.exposure?.tls !== false;
+  $: publicBlocked = !exposureAuth && !exposureTls;
+  $: if (level === 'public' && publicBlocked) level = defaultExposureLevel(false);
   $: choices = exposureChoices(exposureAuth).map((choice) => ({
     ...choice,
-    disabled: choice.id === 'private' && !privateSupported
+    disabled:
+      (choice.id === 'private' && !privateSupported) ||
+      (choice.id === 'public' && publicBlocked),
+    hint:
+      choice.id === 'private' && !privateSupported
+        ? PRIVATE_EXPOSURE_HINT
+        : choice.id === 'public' && publicBlocked
+          ? 'TLS and login are both off — this app stays on your home network'
+          : ''
   }));
   $: unsafePublic = level === 'public' && (!exposureAuth || !exposureTls);
   $: editableFolders = folders.map((folder) => ({
@@ -89,24 +100,36 @@
     (!app.privileged || privilegedConfirmed);
 
   function futureProofDefault(data: CatalogAppDetail): ExposureLevel {
-    const fallback = defaultExposureLevel(false);
-    if (!privateExposureSupported(data.exposure)) return fallback;
-    const reported = data.exposure?.level;
-    if (reported === 'local' || reported === 'private' || reported === 'public') {
-      return reported;
+    // Only a reported Private level is seeded as the default; a catalog
+    // 'local' or 'public' level still defaults to Local in Easy mode.
+    if (privateExposureSupported(data.exposure) && data.exposure?.level === 'private') {
+      return 'private';
     }
-    return fallback;
+    return defaultExposureLevel(false);
   }
 
   async function loadApp() {
     loadingApp = true;
     appError = '';
+    appEmpty = false;
     unsafeConfirmed = false;
     try {
-      const data = await api<CatalogAppDetail>(`/api/catalog/${encodeURIComponent(appName)}`);
-      if (!data || typeof data !== 'object') throw new Error('unexpected catalog response');
-      app = data;
-      level = futureProofDefault(data);
+      const data = await api<CatalogAppDetail | null>(
+        `/api/catalog/${encodeURIComponent(appName)}`
+      );
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        Array.isArray(data) ||
+        typeof (data as CatalogAppDetail).name !== 'string' ||
+        !(data as CatalogAppDetail).name
+      ) {
+        app = null;
+        appEmpty = true;
+        return;
+      }
+      app = data as CatalogAppDetail;
+      level = futureProofDefault(app);
     } catch (e) {
       app = null;
       appError =
@@ -260,7 +283,11 @@
   <AsyncState
     loading={loadingApp}
     error={appError}
+    empty={appEmpty}
     loadingText="Loading app..."
+    emptyTitle="This app is no longer available in the catalog"
+    emptyDetail="It may have been removed or the catalog changed. Close this dialog and refresh Apps."
+    emptyIcon="package"
     onRetry={loadApp}
   >
     {#if app}
@@ -376,8 +403,8 @@
                   id={`easy-exposure-${choice.id}-hint`}
                   class="block text-xs text-gray-400"
                 >
-                  {choice.description}{#if choice.disabled}
-                    <span class="font-medium"> {PRIVATE_EXPOSURE_HINT}</span>{/if}
+                  {choice.description}{#if choice.disabled && choice.hint}
+                    <span class="font-medium"> {choice.hint}</span>{/if}
                 </span>
               </span>
             </label>

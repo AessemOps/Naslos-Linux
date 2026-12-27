@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { get } from 'svelte/store';
+  import { onDestroy } from 'svelte';
   import CatalogBrowser from '$lib/components/CatalogBrowser.svelte';
   import EasyApps from '$lib/components/easy/EasyApps.svelte';
   import InstalledApps from '$lib/components/InstalledApps.svelte';
@@ -17,10 +16,20 @@
     { id: 'sources', label: 'Sources' }
   ] as const;
 
-  onMount(() => {
-    if (get(interfaceMode) !== 'advanced') return;
-    const stop = startAppUpdates();
-    return stop;
+  // The update summary is admin-only; follow the Easy/Advanced toggle so a
+  // switch to Easy stops the 60s poll instead of leaving it running.
+  let stopAppUpdates: (() => void) | null = null;
+  const unsubscribeMode = interfaceMode.subscribe((mode) => {
+    if (mode === 'advanced') {
+      if (!stopAppUpdates) stopAppUpdates = startAppUpdates();
+    } else if (stopAppUpdates) {
+      stopAppUpdates();
+      stopAppUpdates = null;
+    }
+  });
+  onDestroy(() => {
+    unsubscribeMode();
+    stopAppUpdates?.();
   });
 </script>
 

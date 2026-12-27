@@ -25,8 +25,8 @@ empty state, so one failing source never blanks the page.
 | **Storage** | `GET /api/dashboard` (`zfs.pools` health/capacity and `zfs.lockedDatasets`) | `/pools` | Loading; error + Retry; "No storage yet"; healthy; degraded/faulted pool; locked dataset; ≥ 90 % / ≥ 95 % capacity warning |
 | **Last backup** | `GET /api/buddy/jobs`, `GET /api/cloud/jobs` (send jobs only), `GET /api/replication/jobs` | `/backups` | Loading; error + Retry when every source fails; "No backups yet" when empty or a source answers `503` (feature not configured); latest job across the three sources (running/succeeded/failed/cancelled) |
 | **Remote access** | None yet — NetBird enrolment and status are packages N2/N5 | `/dns` (the Easy navigation's Remote access target until N5 ships the page) | Always "Not set up" for now, with loading/error plumbing ready for N5 to plug in a status source; no NetBird API is invented here |
-| **Updates** | `GET /api/system/updates` (existing web-upgrader state) | `/system` | Loading; error + Retry; update checks off; up to date; update available (ready or blocked with the API's reason) |
-| **Alerts** | `GET /api/dashboard` (unhealthy pools, locked datasets), `GET /api/system/ups/status` (on battery, low battery, shutdown), plus the admin-readable notification channel settings (`/api/notifications`, `…/webhook`, `…/smtp`, `…/syslog`) for the delivery summary | `/notifications` | Loading; error + Retry when the baseline health reads fail; "No active alerts" when nothing needs attention; "N items need attention" listing each issue; admin-only channel summary (or "No alert channel is set up yet"); baseline users see "Alert settings are admin only." and still get their health issues |
+| **Updates** | `GET /api/system/updates` (existing web-upgrader state) | `/system` | Loading; error + Retry; update checks off; neutral "No update check has run yet" when `checkedAt` is empty or `blocked` says no check has run; up to date; update available (ready or blocked with the API's reason) |
+| **Alerts** | `GET /api/dashboard` (unhealthy pools, locked datasets), `GET /api/system/ups/status` (on battery, low battery, shutdown), plus the admin-readable notification channel settings (`/api/notifications`, `…/webhook`, `…/smtp`, `…/syslog`) for the delivery summary | `/notifications` | Loading; error + Retry when the baseline health reads fail; "No active alerts" when nothing needs attention; "N items need attention" listing each issue; admin-only channel summary (or "No alert channel is set up yet", and a partial-check note when only some channel settings fail); baseline users see "Alert settings are admin only." and still get their health issues |
 
 Notes:
 
@@ -71,15 +71,20 @@ unchanged. Easy mode replaces the page with a curated catalog grid:
   requires the same explicit privileged confirmation as the Advanced wizard.
   Install failures are shown inline in the dialog; a successful enqueue is
   tracked by the existing app-jobs drawer. Loading, error (with Retry) and
-  empty states exist for the catalog, the app detail, folders and domains.
+  empty states exist for the catalog, the app detail (an empty/missing detail
+  response shows "This app is no longer available in the catalog" without
+  Retry), folders and domains (the empty domain state is the "No base domain is
+  configured" note).
 - **Folder picker instead of the dataset picker.** The Easy dialog lists
   folders derived UI-side from `/api/datasets`, `/api/shares` and
-  `/api/datasets/registry` (mirroring the E4 FR-EASY-06 `/api/folders` rule
-  without depending on it): a folder is a dataset with an **enabled,
-  browseable SMB share whose cleaned path equals the dataset's cleaned
-  mountpoint**. A share rooted in a subfolder does not classify its dataset as
-  a folder; when several shares match one dataset the lexicographically first
-  share names it. Each folder is matched to its dataset-registry record by
+  `/api/datasets/registry` (the E4 FR-EASY-06 folder rule without depending on
+  `/api/folders`): a folder is a dataset with an **enabled, browseable SMB
+  share whose cleaned path equals the dataset's cleaned mountpoint**. A
+  non-SMB, disabled or non-browseable share does not count, and a share rooted
+  in a subfolder does not classify its dataset as a folder; when several
+  shares match one dataset the share with the code-unit-smallest name (Rust
+  `str::cmp`, not locale collation) names it. Each folder is matched to its
+  dataset-registry record by
   normalised `hostPath === mountpoint`, and the selection sent as `datasets`
   is the **registry record `name`** (`POST /api/apps` rejects raw ZFS dataset
   names). Folders without a registry record are shown disabled with
@@ -108,10 +113,13 @@ unchanged. Easy mode replaces the page with a curated catalog grid:
   the catalog entry as before; an app with neither TLS nor auth is kept
   local-only as a fail-safe. The Public description is conditional on the
   catalog's `auth`: when `auth: false` it says Authelia sign-in is off instead
-  of promising it applies, and choosing Public for an entry with `auth: false`
-  or `tls: false` shows the Advanced wizard's unsafe-exposure warning and
-  requires its explicit confirmation checkbox before Install is enabled.
-  Authelia rules are unchanged at every level.
+  of promising it applies. Choosing Public for an entry with only one of
+  `auth`/`tls` off shows the Advanced wizard's unsafe-exposure warning and
+  requires its explicit confirmation checkbox before Install is enabled. When
+  **both `auth` and `tls` are false**, the Public choice is disabled with the
+  hint "TLS and login are both off — this app stays on your home network", so
+  the dialog and the local-only payload cannot disagree. Authelia rules are
+  unchanged at every level.
 
 ## Verification
 
@@ -120,16 +128,22 @@ run against a local `vite preview` build with no node or session (see
 `ui/playwright.config.ts`, `mocked` project):
 
 - `ui/tests/easy-home.spec.ts` — all five cards with links, per-card loading,
-  error + Retry, empty states, degraded/locked/UPS/update variants, backup
+  error + Retry, empty states (including all backup sources answering `503`
+  with no partial-failure note), degraded/locked/UPS/update variants, the
+  no-update-check neutral state, partial notification-channel failures, backup
   source composition, non-admin degradation (admin-only endpoints mocked `403`
   and asserted never requested, plus the admin-only alert-settings note),
   Advanced dashboard unchanged, and axe scans in both themes.
 - `ui/tests/easy-apps.spec.ts` — curated grid order, Advanced apps tabs
-  unchanged, catalog/folder/domain loading/error/empty states, the
-  enabled/browseable exact-mountpoint folder rule (including subfolder-only
-  exclusion), registry-name mapping and disabled unregistered/locked/occupied
+  unchanged, catalog/folder loading/error/empty states, domain loading,
+  failure + Retry and no-base-domain states, app-detail empty state, the
+  enabled/browseable exact-mountpoint folder rule (including subfolder-only,
+  disabled, non-browseable and NFS exclusion and the mixed-case code-unit
+  tie-break), registry-name mapping and disabled unregistered/locked/occupied
   folders, PUID/PGID override only with a folder, Local/Public exposure
-  mapping, unsafe Public exposure with `auth: false`, the disabled Private
-  level with the **Needs Remote access** hint, both the `exposure.levels` and
-  `exposure.level: 'private'` N4 seams, privileged confirmation, install error
-  handling, and axe scans of the grid and open dialog in both themes.
+  mapping, unsafe Public exposure with `auth: false`, Public disabled when
+  both auth and TLS are off, the disabled Private level with the **Needs
+  Remote access** hint, both the `exposure.levels` and `exposure.level:
+  'private'` N4 seams plus a `level: 'public'` fixture that still defaults to
+  Local, privileged confirmation, install error handling, and axe scans of the
+  grid and open dialog in both themes.

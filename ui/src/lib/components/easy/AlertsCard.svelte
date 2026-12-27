@@ -66,9 +66,12 @@
 
       let channelNames: string[] | null = null;
       let channelCheckFailed = false;
+      let channelPartialFailure = false;
       if ($isAdmin) {
         const channelSettled = settled.slice(2);
-        channelCheckFailed = channelSettled.every((result) => result.status === 'rejected');
+        const rejectedChannels = channelSettled.filter((result) => result.status === 'rejected').length;
+        channelCheckFailed = rejectedChannels === channelSettled.length;
+        channelPartialFailure = rejectedChannels > 0 && !channelCheckFailed;
         if (!channelCheckFailed) {
           channelNames = [];
           for (let index = 0; index < CHANNELS.length; index += 1) {
@@ -93,6 +96,10 @@
       if ($isAdmin) {
         if (channelCheckFailed) {
           channelLine = ' Alert settings could not be checked.';
+        } else if (channelPartialFailure && channelNames && channelNames.length > 0) {
+          channelLine = ` Alerts go to ${channelNames.join(', ')}. Some alert settings could not be checked.`;
+        } else if (channelPartialFailure) {
+          channelLine = ' Some alert settings could not be checked.';
         } else if (channelNames && channelNames.length > 0) {
           channelLine = ` Alerts go to ${channelNames.join(', ')}.`;
         } else {

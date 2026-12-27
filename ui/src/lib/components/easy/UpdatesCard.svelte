@@ -63,6 +63,16 @@
         detail = 'A newer release is ready to install.';
         return;
       }
+      if (!data?.checkedAt || data?.blocked === 'no update check has run yet') {
+        const reason = data?.blocked || data?.stepping?.reason || '';
+        tone = 'neutral';
+        statusLabel = 'No update check has run yet';
+        detail =
+          reason && reason !== 'no update check has run yet'
+            ? reason
+            : 'Open System to check for a newer release.';
+        return;
+      }
       tone = 'ok';
       statusLabel = 'Up to date';
       detail = data?.current

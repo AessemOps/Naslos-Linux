@@ -106,7 +106,8 @@ const datasets = [
     mounted: true,
     keystatus: 'available'
   },
-  { name: 'tank/occupied', mountpoint: '/var/mnt/tank/occupied', mounted: true, keystatus: 'available' }
+  { name: 'tank/occupied', mountpoint: '/var/mnt/tank/occupied', mounted: true, keystatus: 'available' },
+  { name: 'tank/case', mountpoint: '/var/mnt/tank/case', mounted: true, keystatus: 'available' }
 ];
 
 const shares = [
@@ -187,6 +188,22 @@ const shares = [
     protocol: 'smb',
     enabled: true,
     browseable: true
+  },
+  // Two matching shares whose names differ only by case: code-unit ordering
+  // (uppercase before lowercase) selects Zeta, while localeCompare may not.
+  {
+    name: 'Zeta',
+    path: '/var/mnt/tank/case',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
+  },
+  {
+    name: 'alpha',
+    path: '/var/mnt/tank/case',
+    protocol: 'smb',
+    enabled: true,
+    browseable: true
   }
 ];
 
@@ -200,7 +217,8 @@ const registry = [
     shared: false,
     attachedTo: []
   },
-  { name: 'occupied-app', hostPath: '/var/mnt/tank/occupied', shared: false, attachedTo: ['sonarr'] }
+  { name: 'occupied-app', hostPath: '/var/mnt/tank/occupied', shared: false, attachedTo: ['sonarr'] },
+  { name: 'case-app', hostPath: '/var/mnt/tank/case', shared: false, attachedTo: [] }
 ];
 
 const domains = {
@@ -237,7 +255,9 @@ async function mockEasyApps(page: Page, options: AppMockOptions = {}) {
   const jobPolls: string[] = [];
 
   function detailsFor(name: string) {
-    if (options.details?.[name]) return options.details[name];
+    if (options.details && Object.prototype.hasOwnProperty.call(options.details, name)) {
+      return options.details[name];
+    }
     const entry = catalog.find((item) => item.name === name);
     return catalogDetail(name, entry?.displayName ?? name, entry ?? {});
   }
@@ -340,12 +360,12 @@ async function openInstall(page: Page, displayName: string) {
   await expect(dialog(page)).toBeVisible();
 }
 
-async function waitForDialogReady(page: Page) {
+async function waitForDialogReady(page: Page, displayName = 'Jellyfin') {
   const scoped = dialog(page);
-  await expect(scoped.getByRole('heading', { name: /^Install / })).toBeVisible();
+  await expect(scoped.getByRole('heading', { name: `Install ${displayName}`, exact: true })).toBeVisible();
+  await expect(scoped.getByRole('group', { name: /Who can use this app/ })).toBeVisible();
   await expect(scoped.getByText('Loading folders…')).toHaveCount(0, { timeout: 5_000 });
   await expect(scoped.getByText('Checking your domain…')).toHaveCount(0, { timeout: 5_000 });
-  await expect(scoped.getByRole('group', { name: /Who can use this app/ })).toBeVisible();
 }
 
 test('Easy Apps shows a curated catalog grid and Advanced mode keeps the current apps page', async ({
@@ -435,8 +455,15 @@ test('the folder picker lists enabled browseable SMB folders and uses registry n
   await expect(occupied).toBeDisabled();
   await expect(scoped.getByText(/Attached to sonarr/)).toBeVisible();
 
-  // Not folders: no share, non-SMB share, subfolder-only share, disabled share,
-  // and a non-browseable share.
+  // Two mixed-case shares at one mountpoint: code-unit ordering chooses Zeta.
+  const caseFolder = scoped.getByRole('checkbox', { name: /tank\/case/ });
+  await expect(caseFolder).toBeEnabled();
+  await expect(caseFolder).toHaveValue('case-app');
+  await expect(scoped.getByRole('checkbox', { name: /Zeta/ })).toBeVisible();
+  await expect(scoped.getByRole('checkbox', { name: /alpha/ })).toHaveCount(0);
+
+  // Not folders: no share, non-SMB share at a mountpoint, subfolder-only share,
+  // disabled SMB share, and a non-browseable SMB share.
   await expect(scoped.getByRole('checkbox', { name: /tank\/private/ })).toHaveCount(0);
   await expect(scoped.getByRole('checkbox', { name: /tank\/nfs-only/ })).toHaveCount(0);
   await expect(scoped.getByRole('checkbox', { name: /tank\/subfolder-only/ })).toHaveCount(0);
@@ -711,6 +738,75 @@ test('Public exposure warns and requires confirmation when the catalog entry has
   expect('level' in body.exposure).toBe(false);
 });
 
+test('Public is disabled when both auth and TLS are off', async ({ page }) => {
+  const mock = await mockEasyApps(page, {
+    details: {
+      jellyfin: catalogDetail('jellyfin', 'Jellyfin', {
+        exposure: {
+          subdomain: 'jellyfin',
+          tls: false,
+          auth: false,
+          localOnly: false,
+          internet: true
+        }
+      })
+    }
+  });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await waitForDialogReady(page);
+  const scoped = dialog(page);
+
+  await expect(scoped.getByRole('radio', { name: 'Only at home' })).toBeChecked();
+  const publicChoice = scoped.getByRole('radio', { name: 'Anyone on the Internet' });
+  await expect(publicChoice).toBeDisabled();
+  await expect(scoped.locator('#easy-exposure-public-hint')).toContainText(
+    'TLS and login are both off — this app stays on your home network'
+  );
+  await expect(
+    scoped.getByText('This app will be exposed to the Internet without full protection')
+  ).toHaveCount(0);
+
+  await scoped.getByRole('button', { name: 'Install Jellyfin' }).click();
+  await expect.poll(() => mock.installPosts.length).toBe(1);
+  expect(mock.installPosts[0].exposure).toMatchObject({
+    tls: false,
+    auth: false,
+    localOnly: true
+  });
+  expect('level' in mock.installPosts[0].exposure).toBe(false);
+});
+
+test('a catalog exposure.level:public does not preselect Public in Easy mode', async ({ page }) => {
+  const mock = await mockEasyApps(page, {
+    details: {
+      jellyfin: catalogDetail('jellyfin', 'Jellyfin', {
+        exposure: {
+          subdomain: 'jellyfin',
+          tls: true,
+          auth: true,
+          localOnly: false,
+          internet: true,
+          level: 'public'
+        }
+      })
+    }
+  });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await waitForDialogReady(page);
+  const scoped = dialog(page);
+
+  await expect(scoped.getByRole('radio', { name: 'Only at home' })).toBeChecked();
+  await expect(scoped.getByRole('radio', { name: 'Anyone on the Internet' })).not.toBeChecked();
+  await expect(scoped.getByRole('radio', { name: 'Home + my devices' })).toBeEnabled();
+
+  await scoped.getByRole('button', { name: 'Install Jellyfin' }).click();
+  await expect.poll(() => mock.installPosts.length).toBe(1);
+  expect(mock.installPosts[0].exposure.localOnly).toBe(true);
+  expect('level' in mock.installPosts[0].exposure).toBe(false);
+});
+
 test('the dialog shows a domains error with Retry and gates install until it recovers', async ({
   page
 }) => {
@@ -723,6 +819,41 @@ test('the dialog shows a domains error with Retry and gates install until it rec
   await dialog(page).getByRole('button', { name: 'Retry domains' }).click();
   await expect(dialog(page).getByText('Domains are unavailable. Try again.')).toHaveCount(0);
   await expect(dialog(page).getByRole('button', { name: 'Install Jellyfin' })).toBeEnabled();
+});
+
+test('the dialog shows domain loading and no-base-domain states', async ({ page }) => {
+  const gate = deferred();
+  await mockEasyApps(page, { hold: { paths: ['/api/domains'], promise: gate.promise } });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await expect(dialog(page).getByRole('heading', { name: 'Install Jellyfin', exact: true })).toBeVisible();
+  await expect(dialog(page).getByText('Checking your domain…')).toBeVisible();
+  gate.resolve();
+  await expect(dialog(page).getByText('Checking your domain…')).toHaveCount(0);
+  await expect(dialog(page).getByText('Domains are unavailable. Try again.')).toHaveCount(0);
+
+  await page.unrouteAll();
+  await mockEasyApps(page, { domains: {} });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await waitForDialogReady(page);
+  await expect(
+    dialog(page).getByText(
+      'No base domain is configured, so the app will not get a public address until one is added.'
+    )
+  ).toBeVisible();
+  await expect(dialog(page).getByRole('button', { name: 'Install Jellyfin' })).toBeEnabled();
+});
+
+test('the dialog shows an empty state when the catalog no longer has the app', async ({ page }) => {
+  await mockEasyApps(page, { details: { jellyfin: {} } });
+  await page.goto('/apps');
+  await openInstall(page, 'Jellyfin');
+  await expect(
+    dialog(page).getByText('This app is no longer available in the catalog')
+  ).toBeVisible();
+  await expect(dialog(page).getByRole('button', { name: 'Retry' })).toHaveCount(0);
+  await expect(dialog(page).getByRole('button', { name: /Install Jellyfin/ })).toHaveCount(0);
 });
 
 test('Easy Apps shows app and install error states and recovers', async ({ page }) => {
