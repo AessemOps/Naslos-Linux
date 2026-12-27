@@ -1037,6 +1037,26 @@ test('prototype-named disk serials are never pre-ticked or consented silently', 
   ]);
 });
 
+test('storage Continue retries a failed done save before advancing', async ({ page }) => {
+  const succeeded = jobFixture({ state: 'succeeded', progress: { completed: 3, total: 3 } });
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done', server: 'done' },
+    plans: [noDataPlan()],
+    jobs: [succeeded],
+    failOnce: ['/api/setup/steps/storage']
+  });
+  await page.goto('/setup');
+  await page.getByRole('button', { name: 'Review plan' }).click();
+  await page.getByRole('button', { name: 'Apply storage plan' }).click();
+  await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('temporary failure');
+  await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
+  expect(mock.stepPuts).toEqual([{ step: 'storage', status: 'done' }]);
+});
+
 test('a plan with no data disks sends no eraseConsent at all', async ({ page }) => {
   const succeeded = jobFixture({ state: 'succeeded', progress: { completed: 3, total: 3 } });
   const mock = await mockWizard(page, {

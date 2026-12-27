@@ -26,6 +26,8 @@
   import LoadingState from '../LoadingState.svelte';
   import StatusBadge from '../StatusBadge.svelte';
 
+  export let busy = false;
+
   const dispatch = createEventDispatcher<{
     back: void;
     complete: void;
@@ -452,12 +454,12 @@
         {#if jobError || job.state === 'failed'}
           <p role="alert" class="callout callout-bad mt-4">{jobError || job.error || 'The storage setup job failed.'}</p>
           <div class="mt-4">
-            <Button variant="secondary" on:click={backToPlan}>Back to plan</Button>
+            <Button variant="secondary" disabled={busy} on:click={backToPlan}>Back to plan</Button>
           </div>
         {:else if jobSucceeded}
           <p role="status" class="callout callout-ok mt-4">Your storage pools are ready.</p>
           <div class="mt-4 flex flex-wrap gap-3 border-t border-naslos-border pt-4">
-            <Button on:click={() => dispatch('next')}>Continue</Button>
+            <Button disabled={busy} loading={busy} on:click={() => dispatch('next')}>Continue</Button>
           </div>
         {/if}
       </section>
@@ -633,12 +635,12 @@
         </p>
 
         <div class="mt-4 flex flex-wrap items-center gap-3 border-t border-naslos-border pt-4">
-          <Button variant="secondary" disabled={applying} on:click={() => (stage = 'choose')}>
+          <Button variant="secondary" disabled={applying || busy} on:click={() => (stage = 'choose')}>
             Back
           </Button>
           <Button
             loading={applying}
-            disabled={applying || Boolean(mode === 'import' ? importBlockedReason : planBlockedReason)}
+            disabled={applying || busy || Boolean(mode === 'import' ? importBlockedReason : planBlockedReason)}
             on:click={apply}
           >
             {mode === 'import' ? 'Import pool' : startFresh ? 'Start fresh and apply' : 'Apply storage plan'}
@@ -655,7 +657,7 @@
             {existingNames.length === 1 ? 'it' : 'them'} and continue with folders and apps next.
           </p>
           <div class="mt-3">
-            <Button variant="secondary" size="sm" on:click={beginStartFresh}>Start fresh instead</Button>
+            <Button variant="secondary" size="sm" disabled={busy} on:click={beginStartFresh}>Start fresh instead</Button>
           </div>
         </div>
 
@@ -705,8 +707,8 @@
         {/if}
 
         <div class="mt-6 flex flex-wrap items-center gap-3 border-t border-naslos-border pt-4">
-          <Button variant="secondary" on:click={() => dispatch('back')}>Back</Button>
-          <Button on:click={() => dispatch('complete')}>Continue with existing storage</Button>
+          <Button variant="secondary" disabled={busy} on:click={() => dispatch('back')}>Back</Button>
+          <Button disabled={busy} on:click={() => dispatch('complete')}>Continue with existing storage</Button>
         </div>
       </section>
     {:else}
@@ -849,14 +851,14 @@
         {/if}
 
         <div class="mt-6 flex flex-wrap items-center gap-3 border-t border-naslos-border pt-4">
-          <Button variant="secondary" on:click={() => dispatch('back')}>Back</Button>
+          <Button variant="secondary" disabled={busy} on:click={() => dispatch('back')}>Back</Button>
           {#if mode === 'import'}
-            <Button disabled={selectedImportPools.length === 0} on:click={openReview}>
+            <Button disabled={busy || selectedImportPools.length === 0} on:click={openReview}>
               Review import
             </Button>
           {:else}
             <Button
-              disabled={availablePlanIds(plan).length === 0 || !selectedPlan?.consentToken}
+              disabled={busy || availablePlanIds(plan).length === 0 || !selectedPlan?.consentToken}
               on:click={openReview}
             >
               Review plan

@@ -41,6 +41,7 @@
   let initialized = false;
   let currentId: SetupStepId = 'welcome';
   let headingEl: HTMLHeadingElement | null = null;
+  let pendingStorageDone: Promise<boolean> | null = null;
 
   $: steps = $setupState?.steps ?? {};
   $: persistedTotal = SETUP_STEPS.length - 1;
@@ -81,7 +82,7 @@
         body: JSON.stringify({ status })
       });
       setSetupStateFromResponse(data);
-      if (advance) {
+      if (advance && currentId === id) {
         const next = nextStepId(id) ?? 'finish';
         await goToStep(next);
       }
@@ -111,15 +112,27 @@
   }
 
   async function onStorageJobSucceeded() {
-    await markStep('storage', 'done', false);
+    pendingStorageDone = markStep('storage', 'done', false);
+    await pendingStorageDone;
   }
 
   async function advanceFromStorage() {
+    let saved = false;
+    if (pendingStorageDone) {
+      saved = await pendingStorageDone;
+    } else {
+      saved = stepStatus(steps, 'storage') === 'done';
+    }
+    if (!saved) {
+      saved = await markStep('storage', 'done', false);
+    }
+    if (!saved) return;
     const next = nextStepId('storage') ?? 'finish';
     await goToStep(next);
   }
 
   async function back() {
+    if (busy) return;
     const previous = previousStepId(currentId);
     if (previous) await goToStep(previous);
   }
@@ -239,6 +252,7 @@
         />
       {:else if currentId === 'storage'}
         <StorageStep
+          busy={busy}
           on:back={back}
           on:complete={onStorageComplete}
           on:next={advanceFromStorage}
