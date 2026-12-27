@@ -1647,7 +1647,7 @@ async fn two_pool_import_apply_succeeds() {
             "name": "alpha",
             "state": "ONLINE",
             "topology": "mirror",
-            "disks": ["/dev/sdf", "/dev/sfe"]
+            "disks": ["/dev/sdf", "/dev/sde"]
         },
         {
             "name": "beta",
@@ -1661,7 +1661,7 @@ async fn two_pool_import_apply_succeeds() {
         vec![
             system_disk(),
             disk("/dev/sdf", 2 * TB, "A1", "HDD"),
-            disk("/dev/sfe", 2 * TB, "A2", "HDD"),
+            disk("/dev/sde", 2 * TB, "A2", "HDD"),
             disk("/dev/sdg", 2 * TB, "B1", "HDD"),
         ],
         HashMap::new(),
