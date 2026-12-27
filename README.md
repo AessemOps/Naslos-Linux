@@ -218,7 +218,7 @@ extensions). Nothing is forked.
   summary, a separate erase checkbox named by model and serial per data disk,
   a keep box, and an exact typed `start fresh` confirmation), folders (presets),
   people (household accounts), alerts (email or ntfy with test-send), an
-  optional remote-access placeholder, backup links, starter-pack apps filtered
+  optional remote-access placeholder, backup guidance, starter-pack apps filtered
   against the live catalog, and a finish progress step. Steps after storage can
   be skipped and the wizard resumes at the first incomplete step; every
   storage-submitting step is re-planned on a 409. Setup state and the server
