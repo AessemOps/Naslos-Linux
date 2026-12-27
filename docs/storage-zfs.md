@@ -612,14 +612,27 @@ API is usable directly and its TypeScript types live in `ui/src/lib/setup.ts`.
   each active pool's `topology` is populated from its `zpool status -L` config
   tree (`mirror`, `raidz1`/`2`/`3`, `single`). Topology is fail-closed for
   mixed or unrecognised top-level vdev classes (empty string, which setup
-  refuses) and ignores `logs`/`special`/`cache`/`spares`/`dedup` rows. Member
-  aliases resolve to their kernel whole disk through any `/dev/disk/*` scheme,
-  `/dev/mapper` or `/dev` (or the listing fails closed); synthetic vdev labels
-  such as dRAID distributed spares are skipped. A pool with an empty/missing
-  member list or unknown topology is refused — setup never binds a pool with
-  zero disks or destroys it without its member serials/sizes; the agent's
-  strict listing itself rejects a pool with an empty/missing member list, and
-  setup separately refuses an active pool whose topology is unknown.
+  refuses). Groups are classified structurally: a non-leaf row with children
+  is an auxiliary group (`logs`/`special`/`cache`/`spares`/`dedup`), while a
+  leaf named `logs` is a single-disk data vdev. Member resolution is one
+  ordered algorithm: numeric GUID rows and zvol/dataset paths are skipped;
+  every other leaf — including kernel-shaped names such as `nvme-eui…` — is
+  probed against every `/dev/disk/<scheme>/<name>` directory, `/dev/mapper`
+  and `/dev`, canonicalised under the host `/dev`, and kept only when it
+  lands on a strict kernel node (`sd`/`vd`/`hd`/`xvd` plus digits,
+  `nvmeNnN[pN]`, `mmcblkN[pN]`, `dm-N`). Distinct canonical devices are
+  compared literally: exactly one is used, while more than one fails closed as
+  an ambiguous alias (a partition alias and a whole-disk alias for the same
+  disk are deliberately ambiguous, not normalized). A strict kernel name with
+  no `/dev` tree falls back to `/dev/<name>`. Skips apply only after resolution
+  fails: vdev-group names and synthetic vdev labels (dRAID distributed spares
+  and `indirect-`/`removing-`/`replacing-`/`spare-N`) are ignored because they
+  are normally non-leaf rows; any other unresolved alias fails closed. A pool
+  with an empty/missing member list or unknown topology is refused — setup
+  never binds a pool with zero disks or destroys it without its member
+  serials/sizes; the agent's strict listing itself rejects a pool with an
+  empty/missing member list, and setup separately refuses an active pool whose
+  topology is unknown.
 - Importable pools are parsed from the real `zpool import` config tree (no
   header row; one-token cache/spare members; numeric GUIDs for missing devices
   dropped) with the same depth/topology rules, alias resolution and
