@@ -275,7 +275,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   carrying the fix plus a lockstep `naslos-vX.Y.Z` installer, then a clean
   re-install of the scratch VM from that pack (the fresh-install exit drill).
 - **Merged on `master` since 0.7.89, not yet released or deployed
-  (2026-12-18):** everything below is on `master` only; the node still runs
+  (updated 2026-12-27):** everything below is on `master` only; the node still runs
   0.7.89 and the soak continues.
   - #391 — api/terminal images on alpine 3.25.1, kubectl v1.37.4, helm
     v4.3.3; `.trivyignore.yaml` keeps only path-scoped Go-toolchain ignores
@@ -296,8 +296,29 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     that drill runs**. Item 3 is refuted: the web upgrader will not move a
     node to a new schematic at the same Talos version, so N1 pairs the
     NetBird schematic (`e9b08940…0c21`) with a Talos v1.14.8 bump.
-- **Open E/N PRs:** #389 (E2 storage planner + consent-bound apply), #393
-  (E4 Folders), #392 (E5 Easy Home/Apps).
+  - #392 — Easy Home and Easy Apps (E5, FR-EASY-20…22): Home cards (storage,
+    alerts, updates incl. a blocked-reason state, apps), the Easy app install
+    dialog with Local/Private/Public exposure (Private only once N4 reports
+    support; never defaults to Public; TLS and auth both off locks to Local).
+  - #393 — Easy Folders (E4, FR-EASY-05…08): `GET|POST /api/folders`,
+    `DELETE /api/folders/{name}`; transactional create (dataset, root
+    ownership via a new agent `dataset-owner` step, SMB share, ACL, optional
+    Keep-versions schedule) with GUID-bound rollback, and delete with a
+    generation check before any restore.
+  - #397 — NetBird schematic (N1): `siderolabs/netbird` added to the
+    schematic (`e9b08940…0c21`, factory-verified; inert until configured) and
+    Talos/talosctl v1.14.7 → **v1.14.8** across every pin. The talosctl
+    Go-stdlib trivy ignores are dropped; only its x/net ignores
+    (CVE-2026-97044/97047) remain. **Release lockstep:** the
+    `Naslos-Installer` fallback pins (`cmd/naslos-install/main.go`,
+    `Makefile`, `scripts/build-sidecar.sh`, `desktop/ui/src/lib/steps.ts`
+    and their test fixtures) must be refreshed in the same-version installer
+    release (see the PR body). The live boot check (`netbird` listed by
+    `talosctl get extensions`) is pending the scratch-VM drill.
+- **Open E/N PRs:** #389 (E2 storage planner + consent-bound apply; parser
+  tests now built from real OpenZFS 2.4.4 output captured on the scratch VM).
+  N2 (NetBird enrolment API, `feature/netbird-api`) is in progress. E3 (setup
+  wizard) starts after #389 merges.
 - **OpenLDAP `command` override:** the StatefulSet still carries the old
   temporary `ulimit -Sn 8192` command override (the permanent cap is in the
   0.7.65 image). Helm's three-way merge keeps the live-only field; it is
