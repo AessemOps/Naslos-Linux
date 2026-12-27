@@ -43,7 +43,7 @@
     'Pacific/Auckland'
   ];
 
-  const dispatch = createEventDispatcher<{ next: void; back: void }>();
+  const dispatch = createEventDispatcher<{ next: void; back: void; working: boolean }>();
 
   let loading = true;
   let loadError = '';
@@ -92,6 +92,8 @@
       return;
     }
     saving = true;
+    dispatch('working', true);
+    let saved = false;
     try {
       await api('/api/system/settings', {
         method: 'PUT',
@@ -100,7 +102,7 @@
           server: { displayName: displayName.trim(), timezone: timezone.trim() }
         })
       });
-      dispatch('next');
+      saved = true;
     } catch (e) {
       error =
         e instanceof ApiError
@@ -108,7 +110,9 @@
           : 'Could not save the server settings. Check the API connection.';
     } finally {
       saving = false;
+      dispatch('working', false);
     }
+    if (saved) dispatch('next');
   }
 
   onMount(load);

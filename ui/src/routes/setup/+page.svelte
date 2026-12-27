@@ -38,6 +38,7 @@
   let skipError = '';
   let stepError = '';
   let busy = false;
+  let stepWorking = false;
   let initialized = false;
   let currentId: SetupStepId = 'welcome';
   let headingEl: HTMLHeadingElement | null = null;
@@ -46,6 +47,7 @@
   $: steps = $setupState?.steps ?? {};
   $: persistedTotal = SETUP_STEPS.length - 1;
   $: persistedDone = completedStepCount(steps);
+  $: navigationLocked = busy || stepWorking;
 
   function stepFor(id: SetupStepId) {
     return SETUP_STEPS.find((step) => step.id === id) ?? SETUP_STEPS[0];
@@ -98,25 +100,30 @@
     }
   }
 
-  async function onNext() {
-    await markStep(currentId, 'done', true);
+  async function onNext(id: SetupStepId) {
+    if (currentId !== id) return;
+    await markStep(id, 'done', true);
   }
 
-  async function onSkip() {
-    if (!isSkippableStep(currentId)) return;
-    await markStep(currentId, 'skipped', true);
+  async function onSkip(id: SetupStepId) {
+    if (currentId !== id) return;
+    if (!isSkippableStep(id)) return;
+    await markStep(id, 'skipped', true);
   }
 
-  async function onStorageComplete() {
-    await markStep('storage', 'done', true);
+  async function onStorageComplete(id: SetupStepId) {
+    if (currentId !== id) return;
+    await markStep(id, 'done', true);
   }
 
-  async function onStorageJobSucceeded() {
-    pendingStorageDone = markStep('storage', 'done', false);
+  async function onStorageJobSucceeded(id: SetupStepId) {
+    if (currentId !== id) return;
+    pendingStorageDone = markStep(id, 'done', false);
     await pendingStorageDone;
   }
 
-  async function advanceFromStorage() {
+  async function advanceFromStorage(id: SetupStepId) {
+    if (currentId !== id) return;
     let saved = false;
     if (pendingStorageDone) {
       saved = await pendingStorageDone;
@@ -131,19 +138,23 @@
     await goToStep(next);
   }
 
+  function onStepWorking(active: boolean) {
+    stepWorking = active;
+  }
+
   async function back() {
-    if (busy) return;
+    if (navigationLocked) return;
     const previous = previousStepId(currentId);
     if (previous) await goToStep(previous);
   }
 
   function jumpTo(id: SetupStepId) {
-    if (busy) return;
+    if (navigationLocked) return;
     void goToStep(id);
   }
 
   async function skipSetup() {
-    if (skipping) return;
+    if (skipping || navigationLocked) return;
     skipping = true;
     skipError = '';
     try {
@@ -173,7 +184,12 @@
           <span class="text-sm text-gray-400" aria-live="polite">
             Step {stepIndex(currentId) + 1} of {SETUP_STEPS.length}
           </span>
-          <Button variant="secondary" loading={skipping} disabled={skipping} on:click={skipSetup}>
+          <Button
+            variant="secondary"
+            loading={skipping}
+            disabled={skipping || navigationLocked}
+            on:click={skipSetup}
+          >
             Skip setup
           </Button>
         </div>
@@ -211,10 +227,11 @@
           <li>
             <button
               type="button"
-              class="rounded-lg border px-3 py-1.5 text-sm {step.id === currentId
+              class="rounded-lg border px-3 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50 {step.id === currentId
                 ? 'border-naslos-accent bg-naslos-primary/10 font-medium text-naslos-strong'
                 : 'border-naslos-border text-gray-400 hover:border-naslos-accent'}"
               aria-current={step.id === currentId ? 'step' : undefined}
+              disabled={navigationLocked}
               on:click={() => jumpTo(step.id)}
             >
               {index + 1}. {step.label}{#if status === 'done'}<span class="sr-only"> (done)</span>{:else if status === 'skipped'}<span class="sr-only"> (skipped)</span>{/if}
@@ -242,56 +259,58 @@
 
       {#if currentId === 'welcome'}
         <WelcomeStep
-          on:next={onNext}
+          on:next={() => onNext('welcome')}
           on:back={back}
         />
       {:else if currentId === 'server'}
         <ServerBasicsStep
-          on:next={onNext}
+          on:working={(event) => onStepWorking(event.detail)}
+          on:next={() => onNext('server')}
           on:back={back}
         />
       {:else if currentId === 'storage'}
         <StorageStep
           busy={busy}
+          on:working={(event) => onStepWorking(event.detail)}
           on:back={back}
-          on:complete={onStorageComplete}
-          on:next={advanceFromStorage}
-          on:job-succeeded={onStorageJobSucceeded}
+          on:complete={() => onStorageComplete('storage')}
+          on:next={() => advanceFromStorage('storage')}
+          on:job-succeeded={() => onStorageJobSucceeded('storage')}
         />
       {:else if currentId === 'folders'}
         <FoldersStep
-          on:next={onNext}
-          on:skip={onSkip}
+          on:next={() => onNext('folders')}
+          on:skip={() => onSkip('folders')}
           on:back={back}
         />
       {:else if currentId === 'people'}
         <PeopleStep
-          on:next={onNext}
-          on:skip={onSkip}
+          on:next={() => onNext('people')}
+          on:skip={() => onSkip('people')}
           on:back={back}
         />
       {:else if currentId === 'alerts'}
         <AlertsStep
-          on:next={onNext}
-          on:skip={onSkip}
+          on:next={() => onNext('alerts')}
+          on:skip={() => onSkip('alerts')}
           on:back={back}
         />
       {:else if currentId === 'remote'}
         <RemoteAccessStep
-          on:next={onNext}
-          on:skip={onSkip}
+          on:next={() => onNext('remote')}
+          on:skip={() => onSkip('remote')}
           on:back={back}
         />
       {:else if currentId === 'backup'}
         <BackupStep
-          on:next={onNext}
-          on:skip={onSkip}
+          on:next={() => onNext('backup')}
+          on:skip={() => onSkip('backup')}
           on:back={back}
         />
       {:else if currentId === 'apps'}
         <AppsStep
-          on:next={onNext}
-          on:skip={onSkip}
+          on:next={() => onNext('apps')}
+          on:skip={() => onSkip('apps')}
           on:back={back}
         />
       {:else}

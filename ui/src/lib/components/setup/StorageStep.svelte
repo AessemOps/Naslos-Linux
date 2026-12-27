@@ -33,6 +33,7 @@
     complete: void;
     next: void;
     'job-succeeded': void;
+    working: boolean;
   }>();
 
   const PLAN_ORDER: SetupPlanId[] = ['most-space', 'balanced', 'most-protection'];
@@ -223,6 +224,8 @@
     if (applying || !plan) return;
     if (mode === 'import' ? importBlockedReason : planBlockedReason) return;
     applying = true;
+    dispatch('working', true);
+    let startedJob = false;
     applyError = '';
     replanNotice = '';
     let body: SetupApplyRequest;
@@ -238,6 +241,7 @@
     } else {
       if (!selectedPlan?.consentToken) {
         applying = false;
+        dispatch('working', false);
         return;
       }
       body = buildCreateApplyRequest({
@@ -259,6 +263,7 @@
       jobSucceeded = false;
       succeededNotified = false;
       stage = 'job';
+      startedJob = true;
       pollJob(response.jobId);
     } catch (e) {
       const message = errorText(e, 'Could not start storage setup. Check the API connection.');
@@ -285,6 +290,7 @@
       }
     } finally {
       applying = false;
+      if (!startedJob) dispatch('working', false);
     }
   }
 
@@ -309,6 +315,7 @@
         }
         if (next.state === 'succeeded') {
           jobSucceeded = true;
+          dispatch('working', false);
           if (!succeededNotified) {
             succeededNotified = true;
             dispatch('job-succeeded');
@@ -316,10 +323,12 @@
           return;
         }
         jobError = next.error || 'The storage setup job failed.';
+        dispatch('working', false);
       } catch (e) {
         if (destroyed || token !== pollToken) return;
         if (e instanceof ApiError && (e.status === 404 || e.status === 410)) {
           jobError = errorText(e, 'The storage setup job is no longer available.');
+          dispatch('working', false);
           return;
         }
         pollError = errorText(e, 'Could not read the storage setup job.');
@@ -336,6 +345,7 @@
     pollError = '';
     jobSucceeded = false;
     stage = 'choose';
+    dispatch('working', false);
   }
 
   function diskLabel(disk: SetupDiskView): string {

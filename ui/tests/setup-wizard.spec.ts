@@ -446,6 +446,8 @@ interface WizardMockOptions {
   settings?: { displayName?: string; timezone?: string };
   failOnce?: string[];
   userFailure?: { status: number; error: string; creates?: boolean };
+  settingsPutGate?: Promise<void>;
+  applyGate?: Promise<void>;
 }
 
 async function mockWizard(page: Page, options: WizardMockOptions = {}) {
@@ -538,6 +540,7 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
     }
     if (path === '/api/system/settings') {
       if (method === 'PUT') {
+        if (options.settingsPutGate) await options.settingsPutGate;
         const body = request.postDataJSON() as any;
         settingsPuts.push(body);
         if (body?.server) {
@@ -562,6 +565,7 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
       return json(fixture);
     }
     if (path === '/api/setup/apply' && method === 'POST') {
+      if (options.applyGate) await options.applyGate;
       const body = request.postDataJSON() as any;
       applyBodies.push(body);
       if (applySequence.length > 0) {
@@ -847,6 +851,38 @@ test('timezone validation rejects -UTC and invalid IANA names client-side', asyn
   await expect(page.getByTestId('setup-timezone-invalid')).toHaveCount(0);
 });
 
+test('server basics Continue cannot be redirected by a stepper click while its save is in flight', async ({
+  page
+}) => {
+  const gate = deferred();
+  const mock = await mockWizard(page, {
+    steps: { welcome: 'done' },
+    settings: { timezone: 'UTC' },
+    settingsPutGate: gate.promise
+  });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { name: 'Server basics', exact: true })).toBeVisible();
+  await page.getByLabel('Server display name').fill('Family NAS');
+  const putStarted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith('/api/system/settings') && request.method() === 'PUT'
+  );
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await putStarted;
+
+  const foldersCrumb = page.getByRole('button', { name: /4\. Folders/ });
+  await expect(foldersCrumb).toBeDisabled();
+  await foldersCrumb.dispatchEvent('click');
+  await page.waitForTimeout(100);
+  await expect(page.getByRole('heading', { name: 'Server basics', exact: true })).toBeVisible();
+
+  gate.resolve(undefined);
+  await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'People', exact: true })).toHaveCount(0);
+  expect(mock.stepPuts).toEqual([{ step: 'server', status: 'done' }]);
+  expect(mock.folderCreates).toHaveLength(0);
+});
+
 test('welcome shows the health cards and moves to server basics', async ({ page }) => {
   const mock = await mockWizard(page, { steps: {} });
   await page.goto('/setup');
@@ -1039,6 +1075,11 @@ test('storage consent names disks by model and serial, never sends unticked seri
   await page.waitForTimeout(500);
   await expect(page.getByText('1 of 3 steps complete')).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Storage is ready' })).toHaveCount(0);
+  const foldersCrumb = page.getByRole('button', { name: /4\. Folders/ });
+  await expect(foldersCrumb).toBeDisabled();
+  await foldersCrumb.dispatchEvent('click');
+  await page.waitForTimeout(100);
+  await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
   gate.resolve(undefined);
   await expect(page.getByText('3 of 3 steps complete')).toBeVisible({ timeout: 10_000 });
   await expect(page.getByRole('heading', { name: 'Storage is ready' })).toBeVisible();
