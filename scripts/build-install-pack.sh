@@ -52,8 +52,8 @@ OVH_WEBHOOK_CHART_VERSION="0.9.17"
 OVH_WEBHOOK_CHART="bootstrap/cert-manager/cert-manager-webhook-ovh-${OVH_WEBHOOK_CHART_VERSION}.tgz"
 SCHEMATIC="bootstrap/schematic/naslos.yaml"
 
-TALOS_VERSION="v1.14.7"
-SCHEMATIC_ID="4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c"
+TALOS_VERSION="v1.14.8"
+SCHEMATIC_ID="e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21"
 # Kubernetes the pack pins. The installer generates the machine config with this
 # explicit version (not the machinery default) and the web upgrader targets it;
 # `scripts/check-system-pins.sh` keeps it in step with kubectl/talosctl.

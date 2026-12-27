@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-12-18.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2026-12-27.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -26,7 +26,7 @@ It also lists the GitHub Actions used by the CI/release workflows.
 
 | Component | Version / Pin | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
-| Talos Linux | v1.14+ | MPL-2.0 | https://github.com/siderolabs/talos |
+| Talos Linux | v1.14.8 | MPL-2.0 | https://github.com/siderolabs/talos |
 | Kubernetes | v1.37.x | Apache-2.0 | https://github.com/kubernetes/kubernetes |
 | Cilium | pinned manifest (`bootstrap/cilium/cilium.yaml`) | Apache-2.0 | https://github.com/cilium/cilium |
 | containerd | Talos-bundled | Apache-2.0 | https://github.com/containerd/containerd |
@@ -34,11 +34,13 @@ It also lists the GitHub Actions used by the CI/release workflows.
 | CoreDNS | Talos-bundled | Apache-2.0 | https://github.com/coredns/coredns |
 | OpenZFS | via `siderolabs/zfs` extension | CDDL-1.0 | https://github.com/openzfs/zfs |
 | `siderolabs/zfs` system extension | `bootstrap/schematic/naslos.yaml` | MPL-2.0 | https://github.com/siderolabs/extensions |
+| `siderolabs/netbird` system extension | `bootstrap/schematic/naslos.yaml` | MPL-2.0 | https://github.com/siderolabs/extensions |
+| NetBird client (bundled in the `siderolabs/netbird` extension) | 0.82.0 | BSD-3-Clause | https://github.com/netbirdio/netbird |
 | smartmontools (`smartctl`) | 7.5, static build, tarball sha256 `690b83ca331378da9ea0d9d61008c4b22dde391387b9bbad7f29387f2595f76e` | GPL-2.0-or-later | https://www.smartmontools.org/ |
 | Network UPS Tools (NUT) | protocol reference only (no code redistributed) | GPL-2.0-or-later | https://networkupstools.org/ |
 | Helm CLI (bundled in the API image) | v4.3.3 | Apache-2.0 | https://github.com/helm/helm |
 | kubectl (bundled in the API image) | v1.37.4 | Apache-2.0 | https://github.com/kubernetes/kubernetes |
-| talosctl (bundled in the API image) | v1.14.7 | MPL-2.0 | https://github.com/siderolabs/talos |
+| talosctl (bundled in the API image) | v1.14.8 | MPL-2.0 | https://github.com/siderolabs/talos |
 
 ## Base & build container images
 
@@ -295,6 +297,11 @@ AGPL, no QEMU code is linked or modified).
   `avahi`, and `nfs-ganesha`).
 - Redistributed components retain their original copyright and license notices.
   Nothing in this file grants additional rights or re-licenses third-party work.
+- The NetBird repository's root `LICENSE` is BSD-3-Clause except for the
+  `management/`, `signal/`, `relay/` and `combined/` directories, which are
+  AGPL-3.0-only under their own `LICENSE` files. `siderolabs/netbird` bundles
+  only the BSD-3-Clause NetBird client; the AGPLv3 server components are not
+  redistributed by Naslos.
 - CI: the `.github/workflows/` workflows use the pinned Actions listed under
   "CI & release tooling" (MIT / Apache-2.0) to run the gate sweep, scan for
   secrets, build and push the images and attach the pack to a release; the pack

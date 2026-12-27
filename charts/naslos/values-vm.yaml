@@ -272,9 +272,9 @@ release:
   profile: installer
   naslosVersion: "0.7.89"
   chartVersion: "0.7.89"
-  talosVersion: "v1.14.7"
+  talosVersion: "v1.14.8"
   kubernetesVersion: "v1.37.0"
-  schematicId: "4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c"
+  schematicId: "e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21"
 
 # Buddy Backup receive side (AUDIT-H2). The dataset exists on the node; before
 # this was set the release ran buddy.enabled=false while the peer API was live,

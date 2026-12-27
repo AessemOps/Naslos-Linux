@@ -57,8 +57,8 @@ naslos-install-pack-<version>/
 | `naslosVersion` | product/app version (`Chart.yaml` `appVersion`) |
 | `chartVersion` | umbrella chart version |
 | `chartAppVersion` | umbrella chart `appVersion` |
-| `talosVersion` | Talos version the pack targets (e.g. `v1.14.7`) |
-| `schematicId` | Image Factory schematic id for the ZFS installer/ISO |
+| `talosVersion` | Talos version the pack targets (e.g. `v1.14.8`) |
+| `schematicId` | Image Factory schematic id for the ZFS + NetBird installer/ISO |
 | `kubernetesVersion` | (additive) the Kubernetes version the installer generates and the web upgrader targets (e.g. `v1.37.0`) |
 | `isoUrls` | `{"metal-amd64": "https://factory.talos.dev/image/<schematicId>/<talosVersion>/metal-amd64.iso"}` |
 | `generatedAt` | UTC build timestamp |
@@ -253,11 +253,11 @@ still drives the wizard.
 
 ## 6. ISO
 
-For the pinned schematic (`4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c`)
-and Talos `v1.14.7` (amd64 only):
+For the pinned schematic (`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`,
+`zfs` + `netbird`) and Talos `v1.14.8` (amd64 only):
 
 ```
-https://factory.talos.dev/image/4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c/v1.14.7/metal-amd64.iso
+https://factory.talos.dev/image/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21/v1.14.8/metal-amd64.iso
 ```
 
 The installer shows this link (and its checksum) and does not download or write
@@ -284,8 +284,8 @@ release:
   profile: installer
   naslosVersion: 0.3.0
   chartVersion: 0.3.0
-  talosVersion: v1.14.7
-  schematicId: 4dd8…
+  talosVersion: v1.14.8
+  schematicId: e9b0…
   kubernetesVersion: v1.37.0
 ```
 

@@ -9,7 +9,15 @@ with an exact drill in [Scratch VM drill plan](#scratch-vm-drill-plan). The
 coordinator now has a scratch VM (current schematic, installer profile) and will
 execute that plan there.
 
-Upstream pins used for evidence:
+**N1 status (2026-12-27):** N1 landed the NetBird extension in
+`bootstrap/schematic/naslos.yaml` and paired it with a Talos patch bump: the
+pack pin is now Talos **v1.14.8** with schematic
+**`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`**. The N0
+evidence below was gathered at `v1.14.7` with the earlier ZFS-only schematic
+`4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c`; those
+references are **historical** and kept as the spike record.
+
+Upstream pins used for evidence (historical, N0):
 
 - Talos `v1.14.7` (the pack pin, `scripts/build-install-pack.sh:55`; web-upgrader
   release fact, `charts/naslos/values-vm.yaml:275`).
@@ -37,13 +45,16 @@ deliberately replaced with placeholders (`<node-lan-ip>`, `<domain>`,
 
 ### 1. Extension availability and schematic ID — PROVEN
 
-**Talos pin and schematic today.** The pack pins Talos `v1.14.7`
-(`scripts/build-install-pack.sh:55`, `bootstrap/vm/naslos-vm.yaml:47`,
+**Talos pin and schematic at N0 (historical).** At N0 the pack pinned Talos
+`v1.14.7` (`scripts/build-install-pack.sh:55`, `bootstrap/vm/naslos-vm.yaml:47`,
 `bootstrap/installer/naslos-installer.yaml.tmpl:52`), and the schematic with
-ZFS only (`bootstrap/schematic/naslos.yaml:10-15`) hashes to
+ZFS only (`bootstrap/schematic/naslos.yaml:10-15`) hashed to the historical
+ZFS-only ID
 `4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c`
 (`scripts/build-install-pack.sh:56`, `charts/naslos/values-vm.yaml:277`,
-`docs/installer-contract.md:256-260`).
+`docs/installer-contract.md:256-260`). N1 superseded both: the pack now pins
+Talos `v1.14.8` and schematic
+`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`.
 
 **Extension is listed for v1.14.7.** The Image Factory official extension list
 at <https://factory.talos.dev/version/v1.14.7/extensions/official> reports:
@@ -497,6 +508,10 @@ to them.
 ## Implications for N1–N5
 
 ### N1 — schematic and installer lockstep
+
+**Landed (2026-12-27):** Talos pin `v1.14.8`, schematic
+`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`; the
+bullet list below is the N0 plan and its old pin references are historical.
 
 - Add `siderolabs/netbird` to `bootstrap/schematic/naslos.yaml`; new ID
   **`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`**.

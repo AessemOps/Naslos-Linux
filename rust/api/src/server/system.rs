@@ -952,6 +952,53 @@ mod tests {
     }
 
     #[test]
+    fn netbird_schematic_bump_requires_the_v1_14_8_talos_target() {
+        const OLD: &str = "4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c";
+        const NEW: &str = "e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21";
+        let mut f = facts();
+        f.naslos_version = "0.7.89".into();
+        f.talos_version = "v1.14.7".into();
+        let mut c = candidate();
+        c.version = "0.7.90".into();
+        c.talos_version = "v1.14.8".into();
+        assert!(stepping(&f, &c, "v1.14.7", "v1.37.0").allowed);
+
+        let mut f_next = f.clone();
+        f_next.naslos_version = c.version.clone();
+        f_next.talos_version = c.talos_version.clone();
+        let mut c_after = c.clone();
+        c_after.version = f_next.naslos_version.clone();
+        assert!(candidate_stepping(&f_next, &c_after, "v1.14.7", "v1.37.0").allowed);
+        assert!(check_order("talos", &f_next, &c_after, "v1.14.7", "v1.37.0").is_ok());
+
+        // N0 finding 3: a schematic-only change at the same Talos version is
+        // refused, which is why the new schematic is paired with v1.14.8.
+        let mut c_same = c_after.clone();
+        c_same.talos_version = "v1.14.7".into();
+        let err = check_order("talos", &f_next, &c_same, "v1.14.7", "v1.37.0").unwrap_err();
+        assert!(err.contains("already at or ahead"), "{err}");
+
+        let old_pack = crate::pack::PackMetadata {
+            schematic_id: OLD.into(),
+            talos_version: "v1.14.7".into(),
+            ..Default::default()
+        };
+        let new_pack = crate::pack::PackMetadata {
+            schematic_id: NEW.into(),
+            talos_version: "v1.14.8".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            old_pack.talos_installer_image(),
+            "factory.talos.dev/installer/4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c:v1.14.7"
+        );
+        assert_eq!(
+            new_pack.talos_installer_image(),
+            "factory.talos.dev/installer/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21:v1.14.8"
+        );
+    }
+
+    #[test]
     fn check_order_kubernetes_requires_naslos_talos_and_a_real_step() {
         let f = facts();
         let mut c = candidate();

@@ -273,6 +273,10 @@ impl Server {
                     .delete(handlers::shares_folders_delete),
             )
             .route(
+                "/api/v1/shares/dataset-owner",
+                post(handlers::shares_dataset_owner_post),
+            )
+            .route(
                 "/api/v1/shares/acl",
                 get(handlers::shares_acl_get).put(handlers::shares_acl_put),
             )

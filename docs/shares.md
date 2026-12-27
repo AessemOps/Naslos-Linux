@@ -63,6 +63,7 @@ Agent endpoints (`naslos-agent`, in-cluster only):
 | PUT | `/api/v1/shares/config` | Write rendered config to the host |
 | GET | `/api/v1/shares/status` | Report applied revision + share counts |
 | GET | `/api/v1/shares/acl?path=` | Read the live ACL (`getfacl`) and the dataset's `acltype`/`xattr` |
+| POST | `/api/v1/shares/dataset-owner` | Provision a dataset root as a folder root: `{"path": "..."}` sets `10001:10000` and mode `02770` without following symlinks (Easy Folders use this before the first ACL preset) |
 | PUT | `/api/v1/shares/acl` | Apply access/default entries with `setfacl --set` (optional `-R`) |
 | GET / PUT | `/api/v1/shares/acltype` | Read the dataset ACL type / take a snapshot then `zfs set acltype` (FR-ACL-08) |
 

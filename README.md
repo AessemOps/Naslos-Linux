@@ -20,7 +20,8 @@ Naslos turns one machine into a storage box you can run from a browser. The
 operating system is stock [Talos Linux](https://www.talos.dev/): immutable,
 API-managed, and still upgradable with `talosctl upgrade`. Everything Naslos
 adds (ZFS, sharing, identity, apps, backups, monitoring) is shipped as a Helm
-chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
+chart, a Kubernetes workload, or an Image Factory schematic (ZFS + NetBird
+extensions). Nothing is forked.
 
 ## Why Naslos
 
@@ -205,7 +206,15 @@ chart, a Kubernetes workload, or an Image Factory schematic. Nothing is forked.
   `/setup` page until setup is complete, while a node that already has a pool
   is seeded as set up in Advanced. Setup state is API-owned and included in the
   config export; Easy mode only hides and composes UI, leaving the API and RBAC
-  unchanged. Easy **Home** shows plain-language health cards for storage health
+  unchanged. The Easy **Folders** page creates a folder as one composed object
+  — a ZFS dataset, an enabled browseable SMB share (optional Time Machine), an ACL permission
+  preset ("Only me", "Household can read", "Household can read and write") and
+  optional daily versions — through a preset wizard (Documents, Photos, Media,
+  Backups, Time Machine), rolls every step back if a later one fails and
+  reports anything left behind, lists non-folder datasets as advanced items,
+  and deletes only after typing the folder name through the existing
+  share/dataset guards (see [docs/easy-mode.md](docs/easy-mode.md)).
+  Easy **Home** shows plain-language health cards for storage health
   and capacity, the latest Buddy/cloud/replication backup, remote access (not
   set up until NetBird remote access lands), software updates and an alerts
   summary, each with loading/error/empty states and a link to the right page.
@@ -268,7 +277,7 @@ nfs/         NFS-Ganesha image + config
 terminal/    web-terminal image
 vmd/         naslos-vmd image (QEMU supervisor runtime)
 openldap/    OpenLDAP SSO image (identity store; the workloads live in charts/naslos)
-bootstrap/   schematic + ISO generator, Cilium manifest, VM + installer machine-config patches
+bootstrap/   schematic (ZFS + NetBird) + ISO generator, Cilium manifest, VM + installer machine-config patches
 scripts/     deploy-vm.sh, render-cilium.sh, build-install-pack.sh, audit.sh
 .github/     CI + release workflows (gate sweep, image push, digest-pinned pack)
 docs/        architecture, spec, API, storage, identity, catalog, installer contract, ops docs
@@ -332,7 +341,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [architecture](docs/architecture.md) | Design principles, system/deployment/component diagrams, data flows |
 | [spec](docs/spec.md) | Normative requirements (FR/SEC/NFR IDs) and contracts |
 | [api](docs/api.md) | HTTP API reference for `naslos-api` and `naslos-agent` |
-| [bootstrap](docs/bootstrap.md) | Image Factory schematic and the ZFS extension |
+| [bootstrap](docs/bootstrap.md) | Image Factory schematic and the ZFS + NetBird extensions |
 | [storage-zfs](docs/storage-zfs.md) | Pools, datasets, zvols, snapshots, storage classes |
 | [dataset-encryption](docs/dataset-encryption.md) | Key custody, boot unlock, encrypted send, migration (FR-ENC) |
 | [iscsi](docs/iscsi.md) / [nvmeof](docs/nvmeof.md) | iSCSI and NVMe-oF design spikes (go/no-go) |
@@ -340,6 +349,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [external-directory](docs/external-directory.md) | Optional external LDAP source (FR-EXT) |
 | [rbac-audit](docs/rbac-audit.md) | Role model and append-only audit log |
 | [shares](docs/shares.md) / [acl](docs/acl.md) | SMB, NFS, Time Machine, and ACL decisions |
+| [easy-mode](docs/easy-mode.md) | Easy mode and composed Folders (transactional create, typed-confirmation delete) |
 | [app-catalog](docs/app-catalog.md) | Catalog, schema forms, Helm lifecycle, exposure |
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |
