@@ -1384,21 +1384,23 @@ fn is_synthetic_vdev_label(name: &str) -> bool {
 /// - Kernel nodes (`sda`, `sdc2`, `nvme0n1p1`, `dm-0`) and absolute `/dev/...`
 ///   paths are canonicalized; a naming-convention fallback keeps hermetic test
 ///   hosts without device nodes working.
-/// - Bare aliases (`scsi-…`, `wwn-0x…`, `pci-…`) printed by `zpool import`
-///   are looked up under each one-level `/dev/disk/<scheme>` directory,
-///   `/dev/mapper` and `/dev` so they resolve to their kernel device (for
-///   example `/dev/sda`).
-/// - Numeric GUIDs (a missing device), zvol nodes/dataset paths, vdev group
-///   names and synthetic vdev labels are not selectable disks and return
-///   `Ok(None)`.
-/// - An unresolvable alias is a fail-closed error, never a silently dropped
-///   member that could let a destructive request wipe the exported pool.
+/// - Bare aliases (`scsi-…`, `wwn-0x…`, `pci-…`, or any alias that happens to
+///   look like a synthetic vdev label) printed by `zpool import`/`status` are
+///   looked up under every one-level `/dev/disk/<scheme>` directory,
+///   `/dev/mapper` and `/dev`. All candidates must agree on one kernel device;
+///   conflicting candidates fail closed as ambiguous.
+/// - Numeric GUIDs (a missing device), zvol nodes/dataset paths and vdev group
+///   names are not selectable disks and return `Ok(None)`.
+/// - An unresolved synthetic vdev label returns `Ok(None)` only after
+///   resolution fails; any other unresolvable alias is a fail-closed error,
+///   never a silently dropped member that could let a destructive request wipe
+///   the exported pool.
 fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String>> {
     let name = raw.trim();
     if name.is_empty() || name.chars().all(|c| c.is_ascii_digit()) {
         return Ok(None);
     }
-    if is_vdev_group(name) || is_synthetic_vdev_label(name) {
+    if is_vdev_group(name) {
         return Ok(None);
     }
     let bare_input = name.strip_prefix("/dev/").unwrap_or(name);
@@ -1432,14 +1434,25 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
         candidates.push(format!("/dev/{name}"));
         candidates
     };
+    let mut resolved: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for candidate in &candidates {
         if let Ok(canonical) = canonical_dev(host_root, candidate) {
             if let Some(bare) = canonical.strip_prefix("/dev/") {
                 if is_kernel_disk_node(bare) {
-                    return Ok(Some(canonical));
+                    resolved.insert(canonical);
                 }
             }
         }
+    }
+    if resolved.len() > 1 {
+        let devices: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        return Err(ZfsError::Other(format!(
+            "ambiguous pool member alias {raw:?}: resolves to multiple devices ({})",
+            devices.join(", ")
+        )));
+    }
+    if let Some(path) = resolved.into_iter().next() {
+        return Ok(Some(path));
     }
     if is_kernel {
         let path = if name.starts_with("/dev/") {
@@ -1451,6 +1464,9 @@ fn resolve_member_device(host_root: &Path, raw: &str) -> ZfsResult<Option<String
         if !bare.contains('/') && is_kernel_disk_node(bare) {
             return Ok(Some(path));
         }
+    }
+    if is_synthetic_vdev_label(name) {
+        return Ok(None);
     }
     Err(ZfsError::Other(format!(
         "cannot resolve pool member {raw:?} to a device on this node"
@@ -1486,10 +1502,7 @@ fn collect_pool_member_disks(
             collect_pool_member_disks(host_root, children, pool, out)?;
             continue;
         }
-        if device.name == pool
-            || is_vdev_group(&device.name)
-            || is_synthetic_vdev_label(&device.name)
-        {
+        if device.name == pool || is_vdev_group(&device.name) {
             continue;
         }
         let Some(path) = resolve_member_device(host_root, &device.name)? else {
@@ -1772,6 +1785,68 @@ mod tests {
             err.to_string().contains("cannot resolve pool member"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn member_disks_resolve_real_aliases_that_look_synthetic() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dev/disk/by-label")).unwrap();
+        std::fs::create_dir_all(root.join("dev/disk/by-vdev")).unwrap();
+        for name in ["sda", "sdb"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-label/spare-1")).unwrap();
+        std::os::unix::fs::symlink("../../sdb", root.join("dev/disk/by-vdev/draid1-0-0")).unwrap();
+        let config = vec![test_dev(
+            "tank",
+            Some(vec![test_dev(
+                "mirror-0",
+                Some(vec![
+                    test_dev("spare-1", None),
+                    test_dev("draid1-0-0", None),
+                ]),
+            )]),
+        )];
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &config, "tank", &mut disks).expect("aliases resolve");
+        disks.sort();
+        assert_eq!(disks, vec!["/dev/sda", "/dev/sdb"]);
+    }
+
+    #[test]
+    fn member_disks_fail_closed_on_ambiguous_bare_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dev/disk/by-label")).unwrap();
+        std::fs::create_dir_all(root.join("dev/disk/by-vdev")).unwrap();
+        for name in ["sda", "sdc"] {
+            std::fs::write(root.join("dev").join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-label/slot-0")).unwrap();
+        std::os::unix::fs::symlink("../../sdc", root.join("dev/disk/by-vdev/slot-0")).unwrap();
+        // The same basename under two schemes pointing at the same disk agrees.
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-label/agree-0")).unwrap();
+        std::os::unix::fs::symlink("../../sda", root.join("dev/disk/by-vdev/agree-0")).unwrap();
+
+        let ambiguous = test_health(vec![test_dev("tank", Some(vec![test_dev("slot-0", None)]))]);
+        let err = collect_pool_member_disks(root, &ambiguous.config, "tank", &mut Vec::new())
+            .expect_err("an ambiguous bare alias must fail closed");
+        assert!(
+            err.to_string().contains("ambiguous pool member alias")
+                && err.to_string().contains("/dev/sda")
+                && err.to_string().contains("/dev/sdc"),
+            "{err}"
+        );
+
+        let agreeing = test_health(vec![test_dev(
+            "tank",
+            Some(vec![test_dev("agree-0", None)]),
+        )]);
+        let mut disks = Vec::new();
+        collect_pool_member_disks(root, &agreeing.config, "tank", &mut disks)
+            .expect("agreeing schemes resolve");
+        assert_eq!(disks, vec!["/dev/sda"]);
     }
 
     #[test]

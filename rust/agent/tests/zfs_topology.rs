@@ -27,9 +27,11 @@ struct DispatchRunner {
 }
 
 impl DispatchRunner {
-    fn new(replies: &[(&str, &str)]) -> Self {
+    fn new<S: AsRef<str>, T: AsRef<str>>(replies: &[(S, T)]) -> Self {
         let mut map = HashMap::new();
         for (key, value) in replies {
+            let key = key.as_ref();
+            let value = value.as_ref();
             map.insert(
                 key.to_string(),
                 match value.strip_prefix("ERR:") {
@@ -163,21 +165,35 @@ fn status_with_logs(mirrored: bool) -> String {
     )
 }
 
-fn replies(pool_status: &str) -> Vec<(&'static str, String)> {
+fn replies_for(pool: &str, pool_status: &str) -> Vec<(String, String)> {
     vec![
-        ("list -Hp -o", "tank\t12.500000\n".to_string()),
-        ("list -H -o", "tank\t10T\t1T\t9T\tONLINE\n".to_string()),
-        ("list tank", String::new()),
-        ("status -L", pool_status.to_string()),
-        ("status tank", pool_status.to_string()),
-        ("import", String::new()),
+        ("list -Hp -o".to_string(), format!("{pool}\t12.500000\n")),
+        (
+            "list -H -o".to_string(),
+            format!("{pool}\t10T\t1T\t9T\tONLINE\n"),
+        ),
+        (format!("list {pool}"), String::new()),
+        (format!("status -L {pool}"), pool_status.to_string()),
+        (format!("status {pool}"), pool_status.to_string()),
+        ("import".to_string(), String::new()),
     ]
 }
 
-fn make_runner(pool_status: &str) -> Arc<DispatchRunner> {
-    let owned = replies(pool_status);
-    let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+fn replies(pool_status: &str) -> Vec<(String, String)> {
+    replies_for("tank", pool_status)
+}
+
+fn make_runner_for(pool: &str, pool_status: &str) -> Arc<DispatchRunner> {
+    let owned = replies_for(pool, pool_status);
+    let borrowed: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     Arc::new(DispatchRunner::new(&borrowed))
+}
+
+fn make_runner(pool_status: &str) -> Arc<DispatchRunner> {
+    make_runner_for("tank", pool_status)
 }
 
 #[test]
@@ -195,6 +211,7 @@ fn expansion_block_is_parsed_from_an_in_progress_status() {
 
 #[test]
 fn a_completed_expansion_is_parsed_without_progress_counters() {
+    // Synthetic: the captures contain no completed expansion.
     let status = "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME STATE\n\ttank ONLINE\n\nexpand: expanded raidz1-0 copied 10.8T in 17:02:49, on Sat Apr 26 13:27:08 2025\n\nerrors: No known data errors\n";
     let expand = parse_expand(status).expect("expand block");
     assert_eq!(expand.vdev, "raidz1-0");
@@ -546,14 +563,14 @@ async fn add_special_needs_the_pool_name_when_the_data_tolerates_two_failures() 
 #[tokio::test]
 async fn add_special_refuses_when_one_already_exists() {
     let host = FakeHost::new();
-    let runner = make_runner(C_STATUS_L);
+    let runner = make_runner_for("fxaux", C_STATUS_L);
     let calls = runner.calls();
     let c = make_client(&host, runner);
 
     seed(&host, &["sdg", "sdh"]);
     let disks = ["/dev/sdg".to_string(), "/dev/sdh".to_string()];
     let err = c
-        .add_special_vdev("tank", &disks, "tank")
+        .add_special_vdev("fxaux", &disks, "fxaux")
         .await
         .expect_err("a pool has at most one special vdev");
     assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
@@ -722,8 +739,11 @@ async fn add_log_refuses_a_disk_in_use() {
 async fn add_log_refuses_a_disk_of_an_exported_pool() {
     let host = FakeHost::new();
     let mut owned = replies(&status(false, false));
-    owned.push(("import", B_IMPORT.to_string()));
-    let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    owned.push(("import".to_string(), B_IMPORT.to_string()));
+    let borrowed: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let runner = Arc::new(DispatchRunner::new(&borrowed));
     let calls = runner.calls();
     let c = make_client(&host, runner);
@@ -1259,15 +1279,17 @@ async fn pools_strict_fails_on_a_status_error_while_pools_is_best_effort() {
 #[tokio::test]
 async fn active_pool_listing_reports_topology_for_pools_and_pools_strict() {
     let host = FakeHost::new();
-    let runner = make_runner(B_STATUS_L);
+    let runner = make_runner_for("fxraidz", B_STATUS_L);
     let c = make_client(&host, runner);
 
     let pools = c.pools().await.expect("list pools");
     assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].name, "fxraidz");
     assert_eq!(pools[0].topology, "raidz1");
 
     let strict = c.pools_strict().await.expect("strict list pools");
     assert_eq!(strict.len(), 1);
+    assert_eq!(strict[0].name, "fxraidz");
     assert_eq!(strict[0].topology, "raidz1");
     assert_eq!(
         strict[0].disks.as_ref().map(Vec::len),
@@ -1279,7 +1301,7 @@ async fn active_pool_listing_reports_topology_for_pools_and_pools_strict() {
 #[tokio::test]
 async fn pools_expose_the_fragmentation_percent() {
     let host = FakeHost::new();
-    let runner = make_runner(B_STATUS_L);
+    let runner = make_runner_for("fxraidz", B_STATUS_L);
     let calls = runner.calls();
     let c = make_client(&host, runner);
 
@@ -1574,11 +1596,11 @@ async fn offline_refuses_a_spare_and_the_only_stripe_disk() {
     // Captured A-status-L output has the kernel-named single pool `fxsingle`.
     let single = pool_block(A_STATUS_L, "fxsingle");
     let host = FakeHost::new();
-    let runner = make_runner(&single);
+    let runner = make_runner_for("fxsingle", &single);
     let calls = runner.calls();
     let c = make_client(&host, runner);
     let err = c
-        .offline_disk("tank", "sdb", false)
+        .offline_disk("fxsingle", "sdb", false)
         .await
         .expect_err("the only data disk must stay online");
     assert!(matches!(err, ZfsError::Validation(_)), "{err:?}");
