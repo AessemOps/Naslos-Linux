@@ -1540,6 +1540,20 @@ key and the key-bearing files were deleted after the drill.
   still held. **Not verified:** traffic from a separate NetBird peer and the
   source IP Traefik sees (no second peer could be enrolled on the
   workstation without root; it was not enrolled with the node's key).
+- **Talos dashboard warning while unconfigured:** with the extension installed
+  but no `ExtensionServiceConfig`, Talos boot's `startAllServices` task waits
+  for `ext-netbird` and the dashboard logs `task startAllServices (1/1):
+  service "ext-netbird" to be up/finished` every 15 s (the node is otherwise
+  up and healthy). With a config present the task completes in about 6 s.
+  Recorded as cosmetic; N2's Connect removes it.
+- **Overlay address in Talos/etcd:** once `wt0` exists Talos includes it in its
+  node addresses and the single-node etcd advertises its peer URL on the
+  overlay (`https://100.89.77.123:2380`; client URL stays the LAN IP). Removing
+  the `ExtensionServiceConfig` brought `wt0` down in about 4 s; etcd
+  re-selected the LAN peer URL and the cluster stayed `Ready`. Re-adding a
+  key-free config document reconnected from the persisted `/var` state in about
+  4 s with the same overlay IP. N3/N4 should still pin etcd/kubelet address
+  subnets if they want the control plane independent of NetBird.
 - **Drill 5 (Talos API on the overlay):** `openssl s_client` to
   `100.89.77.123:50000` presented the Talos API certificate (`CN=talos-la0-44b`,
   TLS 1.3) and then `alert certificate required` (mTLS), so the API is
