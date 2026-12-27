@@ -852,6 +852,11 @@ test('welcome shows the health cards and moves to server basics', async ({ page 
   await page.goto('/setup');
 
   await expect(page.getByRole('heading', { name: 'First-time setup', exact: true })).toBeVisible();
+  await expect(page.locator('#setup-step-heading')).toBeFocused();
+  await expect(page.getByRole('button', { name: /1\. Welcome/ })).toHaveAttribute(
+    'aria-current',
+    'step'
+  );
   await expect(page.getByTestId('setup-health-system')).toContainText('test-node');
   await expect(page.getByTestId('setup-health-storage')).toContainText('2 free disks ready for storage');
   await expect(page.getByTestId('setup-health-storage')).toContainText('HDD');
@@ -860,7 +865,17 @@ test('welcome shows the health cards and moves to server basics', async ({ page 
   await expect(page.getByTestId('setup-health-vms')).toContainText('4 cores');
 
   await page.getByRole('button', { name: 'Get started' }).click();
-  await expect(page.getByRole('heading', { name: 'Server basics', exact: true })).toBeVisible();
+  const serverHeading = page.getByRole('heading', { name: 'Server basics', exact: true });
+  await expect(serverHeading).toBeVisible();
+  await expect(serverHeading).toBeFocused();
+  await expect(page.getByRole('button', { name: /2\. Server basics/ })).toHaveAttribute(
+    'aria-current',
+    'step'
+  );
+  await expect(page.getByRole('button', { name: /1\. Welcome/ })).not.toHaveAttribute(
+    'aria-current',
+    'step'
+  );
   expect(mock.stepPuts).toEqual([{ step: 'welcome', status: 'done' }]);
 });
 
@@ -926,9 +941,24 @@ test('resumes at the first incomplete step when setup state is partially done', 
     }
   });
   await page.goto('/setup');
-  await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible();
+  const alertsHeading = page.getByRole('heading', { name: 'Alerts', exact: true });
+  await expect(alertsHeading).toBeVisible();
+  await expect(alertsHeading).toBeFocused();
+  await expect(page.getByRole('button', { name: /6\. Alerts/ })).toHaveAttribute(
+    'aria-current',
+    'step'
+  );
   await expect(page.getByRole('button', { name: /1\. Welcome \(done\)/ })).toBeVisible();
   await expect(page.getByRole('button', { name: /4\. Folders \(skipped\)/ })).toBeVisible();
+
+  // The stepper is keyboard-operable: focus a step button and activate it with Enter.
+  const serverCrumb = page.getByRole('button', { name: /2\. Server basics/ });
+  await serverCrumb.focus();
+  await page.keyboard.press('Enter');
+  const serverHeading = page.getByRole('heading', { name: 'Server basics', exact: true });
+  await expect(serverHeading).toBeVisible();
+  await expect(serverHeading).toBeFocused();
+  await expect(serverCrumb).toHaveAttribute('aria-current', 'step');
 });
 
 test('skip persists the skipped status and advances; remote access is a skippable placeholder', async ({
@@ -1575,9 +1605,8 @@ test('finish shows progress, calls POST /api/setup/complete and returns to the d
 });
 
 for (const theme of ['dark', 'light'] as const) {
-  test(`setup wizard welcome and storage summary are axe-clean in the ${theme} theme`, async ({
-    page
-  }) => {
+  test(`setup wizard step layouts are axe-clean in the ${theme} theme`, async ({ page }) => {
+    test.setTimeout(120_000);
     await preferTheme(page, theme);
     await mockWizard(page, { steps: {} });
     await page.goto('/setup');
@@ -1585,12 +1614,52 @@ for (const theme of ['dark', 'light'] as const) {
     await expect(page.getByTestId('setup-health-system')).toContainText('test-node');
     await expectAxeClean(page, `setup welcome (${theme} theme)`);
 
-    await page.unrouteAll();
-    await mockWizard(page, { steps: { welcome: 'done', server: 'done' } });
-    await page.goto('/setup');
+    await page.getByRole('button', { name: /2\. Server basics/ }).click();
+    await expect(page.getByRole('heading', { name: 'Server basics', exact: true })).toBeVisible();
+    await expect(page.getByLabel('Server display name')).toBeVisible();
+    await expectAxeClean(page, `setup server basics (${theme} theme)`);
+
+    await page.getByRole('button', { name: /3\. Storage/ }).click();
     await expect(page.getByRole('heading', { name: 'Storage', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Review plan' })).toBeVisible();
+    await expectAxeClean(page, `setup storage choose (${theme} theme)`);
     await page.getByRole('button', { name: 'Review plan' }).click();
     await expect(page.getByRole('heading', { name: 'Almost done' })).toBeVisible();
     await expectAxeClean(page, `setup storage summary (${theme} theme)`);
+
+    await page.getByRole('button', { name: /4\. Folders/ }).click();
+    await expect(page.getByRole('heading', { name: 'Folders', exact: true })).toBeVisible();
+    await expect(page.getByText('Choose folders to create')).toBeVisible();
+    await expectAxeClean(page, `setup folders (${theme} theme)`);
+
+    await page.getByRole('button', { name: /5\. People/ }).click();
+    await expect(page.getByRole('heading', { name: 'People', exact: true })).toBeVisible();
+    await expect(page.getByText('People who can sign in')).toBeVisible();
+    await expectAxeClean(page, `setup people (${theme} theme)`);
+
+    await page.getByRole('button', { name: /6\. Alerts/ }).click();
+    await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: /Enable SMTP/ })).toBeVisible();
+    await expectAxeClean(page, `setup alerts (${theme} theme)`);
+
+    await page.getByRole('button', { name: /7\. Remote access/ }).click();
+    await expect(page.getByRole('heading', { name: 'Remote access', exact: true })).toBeVisible();
+    await expect(page.getByText('Set up later in Remote access')).toBeVisible();
+    await expectAxeClean(page, `setup remote access (${theme} theme)`);
+
+    await page.getByRole('button', { name: /8\. Backup/ }).click();
+    await expect(page.getByRole('heading', { name: 'Backup', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Buddy backup' })).toBeVisible();
+    await expectAxeClean(page, `setup backup (${theme} theme)`);
+
+    await page.getByRole('button', { name: /9\. Apps/ }).click();
+    await expect(page.getByRole('heading', { name: 'Apps', exact: true })).toBeVisible();
+    await expect(page.getByTestId('setup-pack-media')).toContainText('Jellyfin');
+    await expectAxeClean(page, `setup apps (${theme} theme)`);
+
+    await page.getByRole('button', { name: /10\. Finish/ }).click();
+    await expect(page.getByRole('heading', { name: 'Finish', exact: true })).toBeVisible();
+    await expect(page.getByRole('progressbar', { name: 'Setup progress' })).toBeVisible();
+    await expectAxeClean(page, `setup finish (${theme} theme)`);
   });
 }

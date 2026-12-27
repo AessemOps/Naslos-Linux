@@ -356,14 +356,18 @@ Folders (package E4):
 
 Setup wizard (package E3):
 
-- Mocked Playwright: `ui/tests/setup-wizard.spec.ts` (welcome health cards,
-  server basics save, resume at the first incomplete step, skip, per-serial
-  erase consent with no unticked serial sent, zero-data plan without
-  `eraseConsent`, 409 re-plan, exact start-fresh confirmation, import with the
-  keep box, job progress polling, folder presets, household user creation,
-  SMTP save and test-send, starter-pack filtering and Easy install defaults,
-  finish/complete/dashboard, and axe-clean welcome + storage summary in both
-  themes; every API mocked with a preview skip guard).
+- Mocked Playwright: `ui/tests/setup-wizard.spec.ts` (welcome health cards
+  and partial-failure retry, focus moves to each step heading,
+  `aria-current="step"`, keyboard stepper activation, resume at the first
+  incomplete step, skip, per-serial erase consent with no unticked serial
+  sent, prototype-named serial safety, zero-data plan without `eraseConsent`,
+  409 re-plan, running-job 409, expired-token refresh, exact start-fresh
+  confirmation, import with the keep box, job progress polling and transient
+  error recovery, folder presets and load-error retry, household user creation
+  and partial-failure refresh, SMTP save and test-send, starter-pack filtering
+  and Easy install defaults, installed-list retry,
+  finish/complete/dashboard, and axe-clean scans of every distinct step layout
+  in both themes; every API mocked with a preview skip guard).
 - Rust: `node_settings::tests::a_v5_document_gains_server_settings_losslessly`,
   `node_settings::tests::server_settings_are_validated_and_exported`,
   `server::tests::server_settings_round_trip_and_are_validated`,

@@ -4272,8 +4272,10 @@ Home/Apps (E5) compose those APIs without changing them.
   themes. The Remote access step MUST be a skippable placeholder with the copy
   "Set up later in Remote access" behind the `$lib/easy/remoteAccess.ts` seam
   and MUST NOT call a NetBird API (N2/N5 land later). *(tests:
-  `ui/tests/setup-wizard.spec.ts` — welcome cards, resume, skip, remote access
-  placeholder, axe-clean welcome and storage summary in both themes)*
+  `ui/tests/setup-wizard.spec.ts` — welcome cards and partial-failure retry,
+  focus moves to each step heading, `aria-current="step"`, keyboard stepper
+  activation, resume, skip, remote access placeholder, and axe-clean scans of
+  every distinct step layout in both themes)*
 - **FR-EASY-11** — Server basics MUST edit the server display name and display
   timezone through `PUT /api/system/settings` in a `server` section of
   node-settings.json (schema v6, additive and defaulted; a v5 document MUST
