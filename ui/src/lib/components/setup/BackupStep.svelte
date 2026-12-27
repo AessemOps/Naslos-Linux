@@ -9,7 +9,7 @@
 <div>
   <p class="mb-5 text-sm text-gray-400">
     A backup keeps a second copy of your files somewhere else. You can set up Buddy or cloud
-    backup now from its page, or skip this step and do it later.
+    backup from Backup after setup, or skip this step and do it later.
   </p>
 
   <div class="grid gap-4 sm:grid-cols-2">

@@ -1036,6 +1036,11 @@ test('skip persists the skipped status and advances; remote access is a skippabl
     { step: 'alerts', status: 'skipped' },
     { step: 'remote', status: 'skipped' }
   ]);
+  await expect(
+    page.getByText(
+      'You can set up Buddy or cloud backup from Backup after setup, or skip this step and do it later.'
+    )
+  ).toBeVisible();
   await expect(page.getByText('Open Backup after setup to connect another Naslos node.')).toBeVisible();
   await expect(page.getByText('Open Backup after setup to add a cloud destination.')).toBeVisible();
 });
