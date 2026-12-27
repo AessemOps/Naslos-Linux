@@ -48,4 +48,4 @@ regexes = [
 [[allowlists]]
 description = "NetBird test fixture placeholder setup key"
 regexTarget = "match"
-regexes = ['''old_key = "OLDKEY-12345"''']
+regexes = ['''OLDKEY\-12345''']
