@@ -278,9 +278,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   (updated 2026-12-27):** everything below is on `master` only; the node still runs
   0.7.89 and the soak continues.
   - #391 — api/terminal images on alpine 3.25.1, kubectl v1.37.4, helm
-    v4.3.3; `.trivyignore.yaml` keeps only path-scoped Go-toolchain ignores
-    for the three vendored CLIs (expire 2027-01-31; drop the talosctl ones
-    with the Talos v1.14.8 bump). Merged at 13:38Z while the re-run Kilo Code
+    v4.3.3; `.trivyignore.yaml` keeps only path-scoped Go-toolchain/x-net
+    ignores for the vendored CLIs (expire 2027-01-31; the talosctl Go-stdlib
+    entries were dropped in #397, leaving only its x/net entries). Merged at 13:38Z while the re-run Kilo Code
     Review was in flight; Kilo then passed the merged head `1c29172` (no
     issues).
   - #387 — the fresh-install fix above.
@@ -297,8 +297,8 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     node to a new schematic at the same Talos version, so N1 pairs the
     NetBird schematic (`e9b08940…0c21`) with a Talos v1.14.8 bump.
   - #392 — Easy Home and Easy Apps (E5, FR-EASY-20…22): Home cards (storage,
-    alerts, updates incl. a blocked-reason state, apps), the Easy app install
-    dialog with Local/Private/Public exposure (Private only once N4 reports
+    last backup, remote access, updates incl. a blocked-reason state,
+    alerts), the curated Easy Apps grid and the Easy app install dialog with Local/Private/Public exposure (Private only once N4 reports
     support; never defaults to Public; TLS and auth both off locks to Local).
   - #393 — Easy Folders (E4, FR-EASY-05…08): `GET|POST /api/folders`,
     `DELETE /api/folders/{name}`; transactional create (dataset, root
