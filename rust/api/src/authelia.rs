@@ -168,14 +168,40 @@ struct Cookie {
 struct Rule {
     domain: String,
     policy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<Vec<String>>,
+}
+
+const ADMIN_GROUP_SUBJECT: &str = "group:naslos_admins";
+
+fn rule(domain: String, policy: &str, admins: bool) -> Rule {
+    Rule {
+        domain,
+        policy: policy.to_string(),
+        subject: admins.then(|| vec![ADMIN_GROUP_SUBJECT.to_string()]),
+    }
 }
 
 /// Render `cookies.yml` and `rules.yml` for the effective SSO list. The first
 /// domain is the primary: its apex rules come from the static chart config, so
-/// only non-primary apexes are emitted here, while the wildcard rule is emitted
-/// for every domain.
+/// only non-primary apexes are emitted here. Every domain's wildcard (and every
+/// non-primary apex) gets a `group:naslos_admins` `two_factor` rule AHEAD of
+/// the `one_factor` catch-all, because the parent-scoped session cookie also
+/// makes `nas.<domain>` and every app subdomain an admin-API path. Exact raw
+/// IP rescue hosts get a cookie and exact-host rules (no wildcard) so the
+/// no-managed-domain dashboard can authenticate.
 pub fn fragments(domains: &[String]) -> Result<(String, String), String> {
-    let cookies: Vec<Cookie> = domains
+    fragments_with_hosts(domains, &[])
+}
+
+/// Render the SSO fragments with extra exact hosts (the raw NetBird IP for the
+/// D8 rescue dashboard). IP hosts have no wildcard rule; they get an exact
+/// cookie and admin-two-factor-before-one-factor rules like the SSO apexes.
+pub fn fragments_with_hosts(
+    domains: &[String],
+    raw_hosts: &[String],
+) -> Result<(String, String), String> {
+    let mut cookies: Vec<Cookie> = domains
         .iter()
         .map(|d| Cookie {
             domain: d.clone(),
@@ -183,22 +209,41 @@ pub fn fragments(domains: &[String]) -> Result<(String, String), String> {
             default_redirection_url: format!("https://{d}/"),
         })
         .collect();
+    for host in raw_hosts {
+        let host = host.trim();
+        if host.is_empty() || cookies.iter().any(|cookie| cookie.domain == host) {
+            continue;
+        }
+        cookies.push(Cookie {
+            domain: host.to_string(),
+            authelia_url: format!("https://{host}/authelia/"),
+            default_redirection_url: format!("https://{host}/"),
+        });
+    }
 
     let primary = domains.first().cloned().unwrap_or_default();
-    let mut rules: Vec<Rule> = Vec::with_capacity(domains.len() * 2);
+    let mut rules: Vec<Rule> = Vec::with_capacity(domains.len() * 4 + raw_hosts.len() * 2);
+    // Non-primary promoted apex: admins need 2FA before the catch-all.
     for d in domains {
         if *d != primary {
-            rules.push(Rule {
-                domain: d.clone(),
-                policy: "one_factor".into(),
-            });
+            rules.push(rule(d.clone(), "two_factor", true));
+            rules.push(rule(d.clone(), "one_factor", false));
         }
     }
+    // Every app subdomain and `nas.<domain>`: admins 2FA first, then users.
     for d in domains {
-        rules.push(Rule {
-            domain: format!("*.{d}"),
-            policy: "one_factor".into(),
-        });
+        rules.push(rule(format!("*.{d}"), "two_factor", true));
+    }
+    for host in raw_hosts {
+        let host = host.trim();
+        if host.is_empty() {
+            continue;
+        }
+        rules.push(rule(host.to_string(), "two_factor", true));
+        rules.push(rule(host.to_string(), "one_factor", false));
+    }
+    for d in domains {
+        rules.push(rule(format!("*.{d}"), "one_factor", false));
     }
 
     let cookies_yaml =
@@ -211,7 +256,7 @@ pub fn fragments(domains: &[String]) -> Result<(String, String), String> {
 /// Pushes the SSO fragments into the cluster.
 #[async_trait::async_trait]
 pub trait Syncer: Send + Sync {
-    async fn sync(&self, domains: &[String]) -> Result<(), String>;
+    async fn sync(&self, domains: &[String], raw_hosts: &[String]) -> Result<(), String>;
     /// Replace the API-owned notifier fragment and restart Authelia when it
     /// changed (FR-IDN-22).
     async fn sync_notifier(&self, fragment: &str) -> Result<(), String>;
@@ -242,9 +287,9 @@ impl KubeSyncer {
 
 #[async_trait::async_trait]
 impl Syncer for KubeSyncer {
-    async fn sync(&self, domains: &[String]) -> Result<(), String> {
-        let (cookies, rules) =
-            fragments(domains).map_err(|e| format!("rendering SSO fragments: {e}"))?;
+    async fn sync(&self, domains: &[String], raw_hosts: &[String]) -> Result<(), String> {
+        let (cookies, rules) = fragments_with_hosts(domains, raw_hosts)
+            .map_err(|e| format!("rendering SSO fragments: {e}"))?;
         let current = self
             .client
             .get_json("configmap", &self.config_map, &self.namespace)
@@ -484,6 +529,115 @@ mod tests {
         }
         // Both the promoted apex and wildcard rules cover nas.<domain>.
         assert!(rules.contains("domain: promoted.example.net\n  policy: one_factor"));
+    }
+
+    fn policy_for(rules: &str, host: &str, groups: &[&str]) -> Option<String> {
+        let parsed: Vec<serde_yaml::Value> = serde_yaml::from_str(rules).unwrap();
+        for rule in parsed {
+            let domain = rule["domain"].as_str().unwrap_or("");
+            let matched = if let Some(suffix) = domain.strip_prefix("*.") {
+                host.ends_with(&format!(".{suffix}"))
+            } else {
+                host.eq_ignore_ascii_case(domain)
+            };
+            if !matched {
+                continue;
+            }
+            if let Some(subjects) = rule.get("subject").and_then(|v| v.as_sequence()) {
+                let subject_ok = subjects.iter().any(|subject| {
+                    let subject = subject.as_str().unwrap_or("");
+                    subject
+                        .strip_prefix("group:")
+                        .is_some_and(|group| groups.contains(&group))
+                });
+                if !subject_ok {
+                    continue;
+                }
+            }
+            return rule["policy"].as_str().map(str::to_string);
+        }
+        None
+    }
+
+    #[test]
+    fn admin_two_factor_rules_precede_every_one_factor_catch_all() {
+        let (_, rules) = fragments_with_hosts(
+            &["example.test".into(), "promoted.example.net".into()],
+            &["100.64.7.9".into()],
+        )
+        .unwrap();
+        let parsed: Vec<serde_yaml::Value> = serde_yaml::from_str(&rules).unwrap();
+        let position = |domain: &str, policy: &str, admin: bool| {
+            parsed
+                .iter()
+                .position(|rule| {
+                    rule["domain"] == domain
+                        && rule["policy"] == policy
+                        && rule["subject"].is_sequence() == admin
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing rule {domain} {policy} admin={admin}:
+{rules}"
+                    )
+                })
+        };
+        for domain in ["example.test", "promoted.example.net"] {
+            let wildcard = format!("*.{domain}");
+            assert!(
+                position(&wildcard, "two_factor", true) < position(&wildcard, "one_factor", false),
+                "admin two_factor must precede wildcard one_factor for {domain}"
+            );
+            // A password-only admin reaches nas.<domain> and an app subdomain
+            // only via two_factor, not the one_factor catch-all.
+            for host in [format!("nas.{domain}"), format!("app.{domain}")] {
+                assert_eq!(
+                    policy_for(&rules, &host, &["naslos_admins"]).as_deref(),
+                    Some("two_factor"),
+                    "admin on {host}"
+                );
+                assert_eq!(
+                    policy_for(&rules, &host, &["naslos_users"]).as_deref(),
+                    Some("one_factor"),
+                    "non-admin on {host}"
+                );
+            }
+        }
+        // Promoted apex also has the admin subject before one_factor.
+        assert!(
+            position("promoted.example.net", "two_factor", true)
+                < position("promoted.example.net", "one_factor", false)
+        );
+        assert_eq!(
+            policy_for(&rules, "promoted.example.net", &["naslos_admins"]).as_deref(),
+            Some("two_factor")
+        );
+        assert!(
+            position("100.64.7.9", "two_factor", true)
+                < position("100.64.7.9", "one_factor", false)
+        );
+        assert_eq!(
+            policy_for(&rules, "100.64.7.9", &["naslos_admins"]).as_deref(),
+            Some("two_factor")
+        );
+    }
+
+    #[test]
+    fn raw_ip_host_gets_an_exact_cookie_and_no_wildcard_rules() {
+        let (cookies, rules) =
+            fragments_with_hosts(&["example.test".into()], &["100.64.7.9".into()]).unwrap();
+        let parsed: Vec<serde_yaml::Value> = serde_yaml::from_str(&cookies).unwrap();
+        let ip_cookie = parsed
+            .iter()
+            .find(|entry| entry["domain"] == "100.64.7.9")
+            .expect("raw IP cookie");
+        assert_eq!(ip_cookie["authelia_url"], "https://100.64.7.9/authelia/");
+        assert_eq!(ip_cookie["default_redirection_url"], "https://100.64.7.9/");
+        assert!(!rules.contains("*.100.64.7.9"));
+        assert_eq!(
+            policy_for(&rules, "100.64.7.9", &["naslos_admins"]).as_deref(),
+            Some("two_factor")
+        );
     }
 
     #[test]

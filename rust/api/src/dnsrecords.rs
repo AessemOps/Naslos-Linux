@@ -769,11 +769,19 @@ impl DnsService {
         base_domain: &str,
         error: String,
     ) -> DnsState {
-        let mut state = previous.cloned().unwrap_or_default();
-        state.fqdn = fqdn.to_string();
-        state.target = target.to_string();
-        state.provider = provider.to_string();
-        state.base_domain = base_domain.to_string();
+        // Never overwrite the identity of an existing record state when a
+        // reconcile fails: the old provider/zone/record id/owned flag must stay
+        // usable for cleanup and retries (review finding 4).
+        let mut state = match previous {
+            Some(previous) => previous.clone(),
+            None => DnsState {
+                fqdn: fqdn.to_string(),
+                target: target.to_string(),
+                provider: provider.to_string(),
+                base_domain: base_domain.to_string(),
+                ..Default::default()
+            },
+        };
         state.status = "error".to_string();
         state.error = error;
         state.updated_at = Some(chrono::Utc::now());
@@ -790,6 +798,12 @@ impl DnsService {
             state.base_domain.clone()
         };
         let domain = self.domains.get(&base)?;
+        if !state.provider.is_empty() && state.provider != domain.dns_provider {
+            return Err(format!(
+                "refusing to delete record {} with provider {:?}: the domain now uses {:?}",
+                state.record_id, state.provider, domain.dns_provider
+            ));
+        }
         let api = self.api_for(&domain).await?;
         api.delete(&state.zone, &state.record_id).await?;
         api.refresh(&state.zone).await?;
@@ -1536,6 +1550,51 @@ mod tests {
             .reconcile_host_with_api(&api, &domain, "nas.example.test", "not-an-ip", None)
             .await;
         assert_eq!(bad.status, "error");
+    }
+
+    #[tokio::test]
+    async fn error_state_preserves_the_previous_record_identity() {
+        let previous = DnsState {
+            fqdn: "nas.old.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "old.example.test".into(),
+            record_id: "42".into(),
+            owned: true,
+            status: "ok".into(),
+            error: String::new(),
+            updated_at: None,
+            base_domain: "old.example.test".into(),
+        };
+        let service = DnsService::new(
+            None,
+            "naslos-apps",
+            Arc::new(crate::certs::Store::new("")),
+            None,
+        );
+        let api = FakeRecordApi::default();
+        api.records.lock().unwrap().push(ZoneRecord {
+            id: "7".into(),
+            record_type: "CNAME".into(),
+            target: "other.example.test".into(),
+        });
+        let failed = service
+            .reconcile_host_with_api(
+                &api,
+                &test_domain("cloudflare"),
+                "nas.new.example.test",
+                "100.64.7.10",
+                Some(&previous),
+            )
+            .await;
+        assert_eq!(failed.status, "error");
+        assert_eq!(failed.fqdn, "nas.old.example.test");
+        assert_eq!(failed.provider, "ovh");
+        assert_eq!(failed.zone, "old.example.test");
+        assert_eq!(failed.base_domain, "old.example.test");
+        assert_eq!(failed.record_id, "42");
+        assert!(failed.owned);
+        assert_eq!(failed.target, "100.64.7.9");
     }
 
     type Captured = Arc<Mutex<Vec<(String, String)>>>;

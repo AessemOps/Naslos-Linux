@@ -642,10 +642,14 @@ rescue path and Talos address pinning are in place:
   platform apps namespace with cross-namespace Services/middlewares, the
   domain wildcard TLS Secret, and an `ipAllowList.sourceRange` of LAN CIDRs
   (`ingressPluginsCIDR`) + NetBird CIDRs (`netbirdCIDR`, default
-  `100.64.0.0/10`, CGNAT and not public). Metrics, `/traefik` and `/mcp` are
-  deliberately excluded. Authelia's per-domain cookie (`<domain>`) and
-  wildcard rule (`*.<domain>`) cover `nas.<domain>` for both the primary and
-  promoted SSO domains (tested in `rust/api/src/authelia.rs`). The chart
+  `100.64.0.0/10`, CGNAT and not public). `/api/metrics`, `/traefik` and
+  `/mcp` are deliberately excluded from the remote host. Authelia's
+  per-domain cookie (`<domain>`) and wildcard rule (`*.<domain>`) cover
+  `nas.<domain>` for both the primary and promoted SSO domains, with a
+  `group:naslos_admins` `two_factor` rule ahead of every `one_factor`
+  catch-all (including promoted apexes and app subdomains); the portal
+  Service uses `AUTHELIA_NAMESPACE` (tested in `rust/api/src/authelia.rs`).
+  The chart
   accepts scalar-or-list CIDR values for `ingressPluginsCIDR`,
   `publicIngressCIDR`, `nfsClientCIDR`, `apps.localOnlyCIDR` and `netbirdCIDR`,
   and admits the NetBird range in Traefik's NetworkPolicy (and the optional
@@ -655,9 +659,10 @@ rescue path and Talos address pinning are in place:
   while connected; `dashboardUrl`/`rescueDashboardUrl` report the raw IP; the
   Easy Home remote-access card explains why no DNS name can be published and
   offers the raw-IP dashboard and Talos API (`<netbird-ip>:50000`) rescue
-  access. The certificate and cookie warnings are accepted: Authelia's
-  session cookie is scoped to a DNS domain, so the Talos API is the reliable
-  rescue path and the dashboard link is best-effort.
+  access. The current NetBird IP is also wired into Authelia's runtime
+  fragments as an exact-host session cookie and admin-two-factor/one-factor
+  rules (no wildcard), so the raw-IP dashboard can complete login; only the
+  certificate warning is accepted.
 - **Control-plane safety:** `bootstrap/vm/naslos-vm.yaml` and
   `bootstrap/installer/naslos-installer.yaml.tmpl` now pin
   `cluster.etcd.advertisedSubnets` and `listenSubnets` to the LAN subnet in
@@ -667,7 +672,12 @@ rescue path and Talos address pinning are in place:
 - **Spec:** FR-NB-09 (management A record), FR-NB-10 (routes/allowlist/cookie),
   FR-NB-11 (no-domain rescue) and FR-NB-12 (Talos address pinning) in
   `docs/spec.md`; N4 builds Private app exposure on the same list-capable
-  routing/DNS plumbing.
+  routing/DNS plumbing. Review hardening adds: admin `two_factor` before every
+  `one_factor` rule, read-only GET status with all reconciles/domain
+  changes/DELETE cleanup serialized under one lock, provider/credential
+  change cleanup before overwrite (abort 502 on failure), bounded out-of-band
+  DNS re-verification, shared-domain certSAN reconciliation after enrolment,
+  `/api/metrics` exclusion on the remote host, and admin-gated Easy Home card.
 
 **Live caveats from the 2026-12-27 drill:** pin etcd/kubelet address subnets
 (LAN CIDR) so the control plane does not advertise on `wt0`; `svc ext-netbird`

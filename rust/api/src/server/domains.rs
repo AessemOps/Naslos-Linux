@@ -132,11 +132,27 @@ fn apps_using_auth(state: &AppState, base_domain: &str) -> Vec<String> {
     names
 }
 
-async fn sync_sso_state(state: &AppState) -> Result<(), String> {
+/// Exact non-domain hosts Authelia must also protect: the current NetBird IP
+/// for the D8 raw-IP rescue dashboard (FR-NB-11).
+pub fn effective_sso_raw_hosts(state: &AppState) -> Vec<String> {
+    state
+        .remote_access
+        .raw_sso_host()
+        .filter(|host| !host.trim().is_empty())
+        .into_iter()
+        .collect()
+}
+
+/// Re-render the Authelia cookies/rules fragments (domain or raw-host change).
+pub(crate) async fn sync_sso_state(state: &AppState) -> Result<(), String> {
     let Some(sso) = &state.sso else {
         return Ok(());
     };
-    sso.sync(&effective_sso_domains(state)).await
+    sso.sync(
+        &effective_sso_domains(state),
+        &effective_sso_raw_hosts(state),
+    )
+    .await
 }
 
 /// Redact credential-bearing values from a runtime error before it is stored
@@ -337,18 +353,34 @@ pub async fn domain_detail_delete(
         Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
     };
     // Remove owned app records before the domain (and its credentials) goes
-    // away, so the provider API is still reachable.
+    // away, so the provider API is still reachable. Serialize the whole
+    // window with remote-access reconciliation so a poll cannot recreate the
+    // management record after cleanup and before the domain disappears.
     if let Some(manager) = &state.app_manager {
         manager.remove_dns_for_domain(&name).await;
     }
-    crate::remote_access::remove_managed_dns_for_domain(&state, &name).await;
-    if let Some(certs) = &state.certs {
-        if let Err(e) = certs.delete(&domain).await {
-            return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
+    {
+        let _reconcile = state.remote_access.lock_reconcile().await;
+        if let Err(e) =
+            crate::remote_access::remove_managed_dns_for_domain_locked(&state, &name).await
+        {
+            return json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": format!(
+                        "removing the managed remote-access DNS record for {name} failed: {e}"
+                    )
+                }),
+            );
         }
-    }
-    if let Err(e) = state.domains.delete(&name) {
-        return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
+        if let Some(certs) = &state.certs {
+            if let Err(e) = certs.delete(&domain).await {
+                return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
+            }
+        }
+        if let Err(e) = state.domains.delete(&name) {
+            return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
+        }
     }
     if domain.sso || name == state.base_domain {
         if let Err(e) = sync_sso_state(&state).await {
@@ -414,6 +446,7 @@ pub async fn domain_sso_post(
     if let Err(e) = sync_sso_state(&state).await {
         tracing::warn!("Authelia SSO sync failed: {e}");
     }
+    crate::remote_access::reconcile_now(&state).await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -585,6 +618,30 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
     let submitted_fields = fields.unwrap_or_default();
     let enforce_credentials =
         !supplied_credentials_only && (existing.is_none() || provider_changed);
+    let cleanup_managed_dns = existing.as_ref().is_some_and(|prev| {
+        prev.dns_provider != domain.dns_provider
+            || prev.credentials_secret != domain.credentials_secret
+            || (supplied_credentials_only && prev.provider_config != domain.provider_config)
+    });
+    // Hold the reconcile lock across cleanup, credential Secret writes,
+    // cert-manager apply and the store upsert so poll/status cannot race a
+    // provider/credential switch with the old or new credentials.
+    let reconcile_guard = state.remote_access.lock_reconcile().await;
+    if cleanup_managed_dns {
+        if let Err(e) =
+            crate::remote_access::remove_managed_dns_for_domain_locked(state, &domain.base_domain)
+                .await
+        {
+            return json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": format!(
+                        "removing the managed remote-access DNS record before changing the domain failed: {e}"
+                    )
+                }),
+            );
+        }
+    }
     if let Err(e) = apply_domain_fields(
         state,
         &mut domain,
@@ -622,6 +679,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
             serde_json::json!({ "error": e }),
         );
     }
+    drop(reconcile_guard);
     if let Some(manager) = &state.app_manager {
         manager.reconcile_dns_for_domain(&domain.base_domain).await;
     }

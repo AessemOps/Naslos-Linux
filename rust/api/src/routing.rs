@@ -533,10 +533,10 @@ pub fn render_remote_dashboard(
     } else {
         serde_json::json!({ "name": proxy_name, "namespace": platform_ns })
     };
-    let service = |name: &str, port: i64| {
+    let service = |name: &str, port: i64, namespace: &str| {
         let mut value = serde_json::json!({ "name": name, "port": port });
-        if platform_ns != route_ns {
-            value["namespace"] = serde_json::json!(platform_ns);
+        if namespace != route_ns {
+            value["namespace"] = serde_json::json!(namespace);
         }
         value
     };
@@ -548,9 +548,9 @@ pub fn render_remote_dashboard(
         own(&security_name),
     ];
     let portal_middlewares = vec![own(&allowlist_name), own(&security_name)];
-    let ui_service = service(&spec.ui_service, spec.ui_port);
-    let api_service = service(&spec.api_service, spec.api_port);
-    let authelia_service = service(&spec.authelia_service, spec.authelia_port);
+    let ui_service = service(&spec.ui_service, spec.ui_port, &platform_ns);
+    let api_service = service(&spec.api_service, spec.api_port, &platform_ns);
+    let authelia_service = service(&spec.authelia_service, spec.authelia_port, &authelia_ns);
 
     let mut tls = serde_json::json!({});
     if !spec.tls_secret.trim().is_empty() {
@@ -564,7 +564,7 @@ pub fn render_remote_dashboard(
             "entryPoints": ["websecure"],
             "routes": [
                 {
-                    "match": format!("Host(`{host}`) && PathPrefix(`/api`)"),
+                    "match": format!("Host(`{host}`) && PathPrefix(`/api`) && !PathPrefix(`/api/metrics`)"),
                     "kind": "Rule",
                     "priority": 20,
                     "middlewares": protected.clone(),
@@ -1325,6 +1325,43 @@ mod tests {
         assert!(render(&s).unwrap().is_empty());
     }
 
+    /// Tiny evaluator for the Host/PathPrefix/negation rule grammar used by
+    /// render_remote_dashboard so the tests can check a concrete path against
+    /// every rendered rule.
+    fn rendered_rule_matches(rule: &str, host: &str, path: &str) -> bool {
+        rule.split(" && ").all(|clause| {
+            let clause = clause.trim();
+            let (negated, clause) = match clause.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, clause),
+            };
+            let value = clause
+                .split_once('(')
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .map(|v| v.trim_matches('`'))
+                .unwrap_or("");
+            let matched = if clause.starts_with("Host(") {
+                host.eq_ignore_ascii_case(value)
+            } else if clause.starts_with("PathPrefix(") {
+                path.starts_with(value)
+            } else {
+                false
+            };
+            matched != negated
+        })
+    }
+
+    fn any_rendered_route_matches(objects: &[serde_json::Value], host: &str, path: &str) -> bool {
+        objects
+            .iter()
+            .filter(|o| {
+                o["kind"] == "IngressRoute"
+                    && o["spec"]["entryPoints"] != serde_json::json!(["web"])
+            })
+            .flat_map(|o| o["spec"]["routes"].as_array().cloned().unwrap_or_default())
+            .any(|r| rendered_rule_matches(r["match"].as_str().unwrap(), host, path))
+    }
+
     fn remote_spec() -> RemoteDashboardSpec {
         RemoteDashboardSpec {
             name_prefix: REMOTE_DASHBOARD_NAME_PREFIX.into(),
@@ -1368,7 +1405,9 @@ mod tests {
             .iter()
             .map(|r| r["match"].as_str().unwrap())
             .collect();
-        assert!(matches.contains(&"Host(`nas.example.test`) && PathPrefix(`/api`)"));
+        assert!(matches.contains(
+            &"Host(`nas.example.test`) && PathPrefix(`/api`) && !PathPrefix(`/api/metrics`)"
+        ));
         assert!(matches.contains(&"Host(`nas.example.test`) && PathPrefix(`/authelia`)"));
         assert!(matches
             .iter()
@@ -1381,14 +1420,17 @@ mod tests {
         // namespace; the portal reaches Authelia too.
         let ui = routes
             .iter()
-            .find(|r| r["match"].as_str().unwrap().contains("!PathPrefix"))
+            .find(|r| r["match"].as_str().unwrap().contains("!PathPrefix(`/mcp`)"))
             .unwrap();
         assert_eq!(ui["services"][0]["name"], "naslos-ui");
         assert_eq!(ui["services"][0]["namespace"], "naslos");
         assert_eq!(ui["services"][0]["port"], 80);
         let api = routes
             .iter()
-            .find(|r| r["match"].as_str().unwrap().ends_with("PathPrefix(`/api`)"))
+            .find(|r| {
+                r["match"].as_str().unwrap().contains("PathPrefix(`/api`)")
+                    && !r["match"].as_str().unwrap().contains("!PathPrefix(`/api`)")
+            })
             .unwrap();
         assert_eq!(api["services"][0]["name"], "naslos-api");
         assert_eq!(api["services"][0]["namespace"], "naslos");
@@ -1433,6 +1475,28 @@ mod tests {
             .unwrap();
         let address = forward["spec"]["forwardAuth"]["address"].as_str().unwrap();
         assert!(address.contains("authelia_url=https://example.test/authelia/"));
+        // Concrete path evaluation: /api/metrics matches NO rendered rule,
+        // while the dashboard API and UI paths do.
+        assert!(!any_rendered_route_matches(
+            &objects,
+            "nas.example.test",
+            "/api/metrics"
+        ));
+        assert!(!any_rendered_route_matches(
+            &objects,
+            "nas.example.test",
+            "/api/metrics/"
+        ));
+        assert!(any_rendered_route_matches(
+            &objects,
+            "nas.example.test",
+            "/api/dashboard"
+        ));
+        assert!(any_rendered_route_matches(
+            &objects,
+            "nas.example.test",
+            "/"
+        ));
         // No Traefik dashboard/MCP/metrics route is added.
         let rendered = serde_json::to_string(&objects).unwrap();
         assert!(!rendered.contains("api@internal"));
@@ -1453,6 +1517,43 @@ mod tests {
                 .iter()
                 .any(|o| o["kind"] == "IngressRoute" && o["metadata"]["name"] == *name));
         }
+    }
+
+    #[test]
+    fn portal_service_uses_the_distinct_authelia_namespace() {
+        let mut s = remote_spec();
+        s.authelia_namespace = "identity".into();
+        let objects = render_remote_dashboard(&s).unwrap();
+        let route = objects
+            .iter()
+            .find(|o| {
+                o["kind"] == "IngressRoute" && o["metadata"]["name"] == REMOTE_DASHBOARD_NAME_PREFIX
+            })
+            .unwrap();
+        let portal = route["spec"]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["match"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("PathPrefix(`/authelia`)")
+            })
+            .unwrap();
+        assert_eq!(portal["services"][0]["name"], "naslos-authelia");
+        assert_eq!(portal["services"][0]["namespace"], "identity");
+        // UI and API stay in the platform namespace.
+        let api = route["spec"]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["match"].as_str().unwrap().contains("PathPrefix(`/api`)")
+                    && !r["match"].as_str().unwrap().contains("!PathPrefix(`/api`)")
+            })
+            .unwrap();
+        assert_eq!(api["services"][0]["namespace"], "naslos");
     }
 
     #[test]
