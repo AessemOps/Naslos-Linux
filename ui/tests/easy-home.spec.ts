@@ -113,7 +113,8 @@ function defaultData(): HomeData {
       dashboardUrl: null,
       rescueDashboardUrl: null,
       managementDns: null,
-      managementRouteError: null
+      managementRouteError: null,
+      managementCertSanError: null
     }
   };
 }
@@ -491,6 +492,7 @@ test('a non-admin Easy Home degrades admin-only cards without requesting admin e
     '/api/notifications/webhook',
     '/api/notifications/smtp',
     '/api/notifications/syslog',
+    '/api/remote-access/netbird',
     '/api/apps/updates'
   ];
   const failures = Object.fromEntries(adminPaths.map((path) => [path, 403]));
@@ -501,7 +503,7 @@ test('a non-admin Easy Home degrades admin-only cards without requesting admin e
   await expect(card(page, 'storage').getByText('Storage is healthy')).toBeVisible();
   await expect(card(page, 'backup').getByText('Admin only')).toBeVisible();
   await expect(card(page, 'updates').getByText('Admin only')).toBeVisible();
-  await expect(card(page, 'remote-access').getByText('Not set up', { exact: true })).toBeVisible();
+  await expect(card(page, 'remote-access').getByText('Admin only', { exact: true })).toBeVisible();
   await expect(card(page, 'alerts').getByText('No active alerts')).toBeVisible();
   await expect(card(page, 'alerts').getByText(/Nothing needs attention right now/)).toBeVisible();
   await expect(card(page, 'alerts').getByText(/Alert settings are admin only/)).toBeVisible();
@@ -591,7 +593,8 @@ test('remote access without a managed domain explains the limitation and offers 
         dashboardUrl: 'https://100.64.7.9',
         rescueDashboardUrl: 'https://100.64.7.9',
         managementDns: null,
-        managementRouteError: null
+        managementRouteError: null,
+        managementCertSanError: null
       }
     }
   });

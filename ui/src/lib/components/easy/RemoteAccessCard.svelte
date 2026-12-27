@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { loadRemoteAccessStatus, type RemoteAccessRescue } from '$lib/easy/remoteAccess';
+  import { isAdmin } from '$lib/stores/shell';
   import type { Tone } from '$lib/status';
   import EasyCard from './EasyCard.svelte';
 
@@ -12,6 +13,15 @@
   let rescue: RemoteAccessRescue | null = null;
 
   async function load() {
+    if (!$isAdmin) {
+      loading = false;
+      error = '';
+      rescue = null;
+      tone = 'neutral';
+      statusLabel = 'Admin only';
+      detail = 'Only an administrator can see remote access status.';
+      return;
+    }
     loading = true;
     error = '';
     rescue = null;
@@ -22,7 +32,7 @@
         if (status.rescue) {
           tone = 'warn';
           detail =
-            'Remote access is connected, but no managed domain is configured, so no DNS name can be published. Use the raw NetBird IP for rescue access (accept the certificate and cookie warning).';
+            'Remote access is connected, but no managed domain is configured, so no DNS name can be published. Use the raw NetBird IP for rescue access (accept the certificate warning).';
           rescue = status.rescue;
         } else {
           tone = 'ok';
@@ -70,7 +80,7 @@
         Dashboard:
         <a class="font-mono text-naslos-link hover:underline" href={rescue.dashboardUrl}
           >{rescue.dashboardUrl}</a
-        > (certificate and cookie warning accepted)
+        > (certificate warning accepted)
       </li>
       <li>Talos API: <span class="font-mono">{rescue.talosAddress}</span></li>
     </ul>
