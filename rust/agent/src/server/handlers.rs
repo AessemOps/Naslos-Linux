@@ -1791,6 +1791,35 @@ pub async fn shares_folders_delete(
 }
 
 #[derive(Default, Deserialize)]
+struct ShareOwnerRequest {
+    #[serde(default)]
+    path: String,
+}
+
+pub async fn shares_dataset_owner_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(shares) = state.shares.as_ref() else {
+        return shares_unavailable("share folders");
+    };
+    let req: ShareOwnerRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let shares = shares.clone();
+    let path = req.path.clone();
+    match tokio::task::spawn_blocking(move || shares.provision_dataset_root(&path)).await {
+        Ok(Ok(())) => json_response(
+            StatusCode::OK,
+            &json!({ "status": "dataset root ownership set", "path": req.path }),
+        ),
+        Ok(Err(msg)) => write_error(StatusCode::BAD_REQUEST, msg),
+        Err(e) => write_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Default, Deserialize)]
 struct AclRequest {
     #[serde(default)]
     path: String,

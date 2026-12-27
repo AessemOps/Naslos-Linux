@@ -573,6 +573,114 @@ not recurse, so a recursive migration's rollback names every snapshotted dataset
 individually (see [acl.md](acl.md)). Each rollback discards writes made after the
 migration snapshot, and datasets created after it are not removed.
 
+### Folders (Easy mode, see [easy-mode.md](easy-mode.md))
+
+A **folder** is a composed object: a ZFS dataset, an enabled/browseable SMB
+share rooted at that dataset's mountpoint (optionally flagged for Time Machine),
+a permission preset from the existing ACL allow-list, and an optional daily
+snapshot schedule ("Keep versions"). The routes are admin-only and audited
+(`folders.create`, `folders.delete`) like the dataset and share routes they
+compose; Easy mode is UI-only and does not widen RBAC.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/folders` | Datasets with an **enabled, browseable SMB** share rooted exactly at their mountpoint → `folders` (matching shares tie-broken by plain name order); every other dataset → `advanced`. Disabled schedules are not Keep versions. Requires the share store to have loaded (`503` otherwise) and the agent (`502` on failure) |
+| POST | `/api/folders` | Transactionally compose `{name, pool, preset, timeMachine?, keepVersions?, keep?}` (dataset → owner/mode `10001:10000` `02770` via agent → SMB share → ACL preset → optional schedule); `201` with `{status, name, dataset, path, preset, timeMachine, keepVersions, schedule, folder}` (folder is never null) |
+| DELETE | `/api/folders/{name}?confirm=<folder name>` | Typed-confirmation delete of a folder: refuses NFS/disabled/non-browseable shares (`409`), preflights the dataset-destroy guards with its own share excluded, removes every exact-target snapshot schedule regardless of `enabled`, compare-and-deletes the share, then destroys the dataset recursively bound to its captured GUID |
+
+Create request fields:
+
+- `name` — the folder name; must satisfy both the share-name rules (≤80
+  characters, no `/ \ [ ] " ' : * ? < > = + ; , # { }`) and the dataset
+  component rules (starts alphanumeric; letters, digits, `.`, `_`, `-`). The
+  dataset is `<pool>/<name>`, the share is `name` at
+  `<SHARES_ZFS_BASE>/<pool>/<name>` (default `/var/mnt/<pool>/<name>`).
+- `pool` — an existing ZFS pool; a missing pool is `404`.
+- `preset` — one of the existing allow-listed ACL presets (`private`,
+  `group-read`, `group-write`, `public-read`); unknown values are `400`.
+  Applied with `inherit: true` through the existing share ACL handler and its
+  service-account lockout guards (`shares.acl.set` audit included). Easy mode
+  offers `private` as **Only me**, `group-read` as **Household can read** and
+  `group-write` as **Household can read and write** (household = the standard
+  users group).
+- `timeMachine` — optional SMB Time Machine flag (default `false`).
+- `keepVersions` — when `true`, creates an enabled daily snapshot schedule on
+  the dataset at `02:00` UTC (default `keep: 7`); `keep` must be 1–365.
+
+Preflight rejects (before creating anything) the VM-reserved folder name `vms`
+(`<pool>/vms`; `409`), a dataset `<pool>/<name>` that already exists, a share
+with that name, a path overlapping any existing share in either direction
+(ancestor/descendant/equal via component-boundary `paths_overlap`), or an
+unloaded `shares`/`samba_users` store (`503`). Both create and delete hold one
+per-folder lock for their whole sequence; create also holds `lock_dataset(full)`
+across dataset create → GUID capture → mountpoint verification → owner
+provisioning (and through share creation). Success returns `folder` in the
+same shape as a `GET /api/folders` entry, built from the created
+dataset/share/schedule rather than a re-list:
+
+```json
+{
+  "name": "Documents",
+  "dataset": "tank/Documents",
+  "pool": "tank",
+  "path": "/var/mnt/tank/Documents",
+  "used": "0",
+  "avail": "1T",
+  "share": { "name": "Documents", "path": "/var/mnt/tank/Documents", "protocol": "smb", "enabled": true },
+  "timeMachine": false,
+  "keepVersions": true,
+  "schedule": { "id": "…", "kind": "snapshot", "target": "tank/Documents", "cadence": "daily", "runAt": "02:00", "keep": 7, "enabled": true }
+}
+```
+
+**Transactionality.** Steps run in order dataset → dataset-root owner/mode
+(`POST /api/v1/shares/dataset-owner`, `10001:10000` `02770` via the agent's
+symlink-safe `set_share_owner` path) → share → ACL → schedule. The created
+dataset's GUID and share identity are captured immediately. On any failure the
+handler rolls back only what this request created in reverse order: delete the
+schedule (if created; if its id cannot be determined, the schedule created for
+that target is deleted and reported as rolled back or left behind), delete the
+share with an APPLY_LOCK compare-and-delete helper that checks and deletes under
+one store lock and leaves a replaced or modified share untouched (typed
+Missing/Replaced/ApplyFailed* outcomes; Missing is not reported as left behind),
+then destroy the dataset non-recursively only when its current GUID equals the
+captured GUID (the ACL is removed with it). If the share rollback fails,
+dataset rollback is aborted and both are reported. A pre-existing dataset,
+share, ACL or schedule is never modified or destroyed. Config-import share
+writes take the same APPLY_LOCK through a blocking helper, so they cannot
+interleave with the compare-and-delete.
+The response keeps the failing step's status and adds
+`{failedStep, cause, rolledBack, leftBehind}`; when rollback itself fails,
+`leftBehind` lists `{kind, name, error}` entries, the `error` text names them,
+and the API writes a `folders.rollback.failed` audit record (component
+`folders`) with the same details.
+
+**Delete.** `confirm` must equal the folder (share) name (`400` otherwise,
+before any mutation). The share must be an enabled, browseable SMB share that
+points at a dataset mountpoint (`409` otherwise). The dataset-destroy guards
+are preflighted with the folder's own share excluded (VM-owned datasets,
+app-attached registry records, other overlapping shares, running
+replication/cloud jobs, zvol/pool-root refusals); a preflight refusal is a
+plain `{"error": ...}` with no `failedStep`/`rolledBack` and no mutations. The
+folder's exact-target snapshot schedules are removed regardless of `enabled`
+(only successful removals are tracked; not-found is already removed; a failed
+removal is reported and the store's remove is transactional), the share is
+deleted with the compare-and-delete helper, and the dataset is destroyed
+recursively bound to the captured GUID (its Keep-versions snapshots and child
+datasets). If share deletion fails, the tracked schedules removed before it
+are restored with `put_checked` (a refused restore is reported in
+`leftBehind`); the share handler's own failed `restore(previous)` is surfaced
+in the error. If dataset destruction fails, the datasets are re-listed and the
+share and tracked schedules are restored ONLY when the dataset still has the
+captured GUID and mountpoint; otherwise they are NOT restored and the response
+lists them in `notRestored` (also in the `folders.rollback.failed` audit). If
+the re-list itself fails, nothing is restored and every `notRestored` entry,
+the error and the audit carry `could not verify the dataset generation:
+<error>`. An incomplete restore is reported in `leftBehind` and audited
+`folders.rollback.failed`.
+Concurrent deletes are serialised by the per-folder lock and never resurrect a
+schedule.
+
 ### Buddy Backup (see also [buddy-backup.md](buddy-backup.md))
 
 | Method | Path | Description |

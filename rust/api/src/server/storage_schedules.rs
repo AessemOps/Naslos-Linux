@@ -459,10 +459,17 @@ impl StorageScheduleStore {
             return Err(error);
         }
         let mut guard = self.entries.lock().unwrap();
-        if guard.remove(id).is_none() {
+        if !guard.contains_key(id) {
             return Err(format!("schedule {id:?} not found"));
         }
-        self.save(&guard)
+        // Publish only after a successful save, like put_inner: a failed write
+        // must leave both memory and disk unchanged so a retry cannot see the
+        // schedule resurrect on restart.
+        let mut candidate = guard.clone();
+        candidate.remove(id);
+        self.save(&candidate)?;
+        *guard = candidate;
+        Ok(())
     }
 
     /// Replace a schedule's editable fields while preserving the runtime state
@@ -1185,6 +1192,34 @@ mod tests {
         entry.kind = ScheduleKind::Snapshot;
         assert!(store.put(entry).is_err());
         assert!(store.remove("new").is_err());
+    }
+
+    #[test]
+    fn a_failed_remove_save_leaves_the_schedule_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        // Make the store's parent path a regular file so every save fails with
+        // ENOTDIR/EEXIST even when tests run as root.
+        let blocker = dir.path().join("store");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("storage-schedules.json");
+        let mut entry = stored_schedule("keep", "tank/data", false, true);
+        entry.kind = ScheduleKind::Snapshot;
+        let store = StorageScheduleStore {
+            path: path.to_str().unwrap().to_string(),
+            entries: Mutex::new(HashMap::from([("keep".to_string(), entry)])),
+            load_error: Mutex::new(None),
+        };
+
+        let error = store.remove("keep").unwrap_err();
+        assert!(
+            error.contains("creating directory") || error.contains("temp file"),
+            "{error}"
+        );
+        assert!(
+            store.get("keep").is_some(),
+            "a failed save must not drop the entry from memory"
+        );
+        assert!(store.list().iter().any(|s| s.id == "keep"));
     }
 
     #[test]

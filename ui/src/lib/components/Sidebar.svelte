@@ -81,15 +81,15 @@
   ];
 
   // Easy navigation (FR-EASY-04, D10): a short, flat set of household tasks.
-  // Pages that do not exist yet link to the closest existing page until their
-  // dedicated Easy pages land (Folders in E4, Home/Apps in E5, Remote access in
-  // N5). Easy mode only hides and composes UI; the API and RBAC are unchanged.
+  // Remote access does not exist yet and links to `/dns` as a stand-in until
+  // package N5 lands its dedicated page; Home, Folders and Apps are live.
+  // Easy mode only hides and composes UI; the API and RBAC are unchanged.
   const easyNavGroups: NavGroup[] = [
     {
       label: 'Easy',
       items: [
         { name: 'Home', path: '/', icon: 'dashboard' },
-        { name: 'Folders', path: '/shares', icon: 'folder' },
+        { name: 'Folders', path: '/folders', icon: 'folder' },
         { name: 'Apps', path: '/apps', icon: 'package' },
         { name: 'Remote access', path: '/dns', icon: 'globe' },
         { name: 'Backup', path: '/backups', icon: 'cloud' },

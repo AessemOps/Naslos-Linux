@@ -180,6 +180,8 @@ read-only or operator, even if a future route is a GET:
   uninstall, namespace pool changes.
 - Host network changes, system upgrade/reboot/operations.
 - Pool destroy, device add/remove, dataset destroy.
+- Easy-mode folder create/delete (`/api/folders`): Easy mode only composes
+  UI and keeps the admin-only scope of the underlying dataset/share routes.
 - Buddy peer authorization, identity key creation/overwrite, restore.
 - Audit log read/verify/export.
 - Config export/import.

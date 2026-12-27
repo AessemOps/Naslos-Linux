@@ -1,7 +1,7 @@
 // Easy-mode folders are datasets with an enabled, browseable SMB share rooted
 // exactly at the dataset mountpoint (the same rule as the E4 `/api/folders`
 // listing), derived UI-side from the existing datasets, shares and dataset
-// registry APIs so Easy Apps does not depend on the unmerged folders endpoint.
+// registry APIs so Easy Apps does not depend on the `/api/folders` endpoint.
 
 export interface EasyFolder {
   /** ZFS dataset name (for example `tank/media`). */
