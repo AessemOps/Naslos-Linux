@@ -1255,7 +1255,8 @@ test('a running-job 409 keeps the reviewed plan and consent ticks', async ({ pag
       {
         status: 409,
         body: {
-          error: 'a storage setup job is already running (job-abc); wait for it to finish'
+          error: 'a storage setup job is already running (job-abc); wait for it to finish',
+          code: 'setup_job_running'
         }
       }
     ]
@@ -1283,7 +1284,13 @@ test('an expired consent token refreshes the plan automatically and clears the t
     steps: { welcome: 'done', server: 'done' },
     plans: [planFixture(), refreshed],
     applySequence: [
-      { status: 400, body: { error: 'the consent token has expired; re-run POST /api/setup/plan' } }
+      {
+        status: 400,
+        body: {
+          error: 'the consent token has expired; re-run POST /api/setup/plan',
+          code: 'consent_token_stale'
+        }
+      }
     ]
   });
   await page.goto('/setup');

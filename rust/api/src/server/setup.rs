@@ -50,7 +50,34 @@ use crate::talos::{
     PLAN_BALANCED, PLAN_MOST_PROTECTION, PLAN_MOST_SPACE,
 };
 
-type ApiErr = (StatusCode, String);
+#[derive(Debug)]
+struct ApiErr {
+    status: StatusCode,
+    message: String,
+    code: Option<&'static str>,
+}
+
+impl ApiErr {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            code: None,
+        }
+    }
+
+    fn coded(status: StatusCode, message: impl Into<String>, code: &'static str) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            code: Some(code),
+        }
+    }
+
+    fn from_tuple((status, message): (StatusCode, String)) -> Self {
+        Self::new(status, message)
+    }
+}
 
 const START_FRESH_CONFIRMATION: &str = "start fresh";
 const CONFIGURED_POOL_DEFAULT: &str = "tank";
@@ -389,38 +416,36 @@ struct LiveCluster {
 
 async fn gather_live(state: &AppState) -> Result<LiveCluster, ApiErr> {
     let talos = state.talos.clone().ok_or_else(|| {
-        (
+        ApiErr::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Talos client not configured".to_string(),
+            "Talos client not configured",
         )
     })?;
     let disks = talos
         .get_discovered_volumes()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let signatures = talos.get_discovered_signatures().await.map_err(|e| {
-        (
+        ApiErr::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cannot verify disk contents: {e}"),
         )
     })?;
-    let agent = state.agent.clone().ok_or_else(|| {
-        (
-            StatusCode::BAD_GATEWAY,
-            "agent client not configured".to_string(),
-        )
-    })?;
+    let agent = state
+        .agent
+        .clone()
+        .ok_or_else(|| ApiErr::new(StatusCode::BAD_GATEWAY, "agent client not configured"))?;
     // Strict reading for planning/apply: a pool whose status/member read
     // failed must not be bound with an empty disk list or planned around.
     let pools = agent.list_pools_strict().await.map_err(|e| {
-        (
+        ApiErr::new(
             StatusCode::BAD_GATEWAY,
             format!("strict pool listing failed: {}", e.message),
         )
     })?;
     for pool in &pools {
         if pool.disks.is_empty() {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::BAD_GATEWAY,
                 format!(
                     "existing pool {:?} has no readable member disks; refusing to plan or apply",
@@ -429,7 +454,7 @@ async fn gather_live(state: &AppState) -> Result<LiveCluster, ApiErr> {
             ));
         }
         if pool.topology.trim().is_empty() {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::BAD_GATEWAY,
                 format!(
                     "existing pool {:?} has no readable topology; refusing to plan or apply",
@@ -441,7 +466,7 @@ async fn gather_live(state: &AppState) -> Result<LiveCluster, ApiErr> {
     let importable = agent
         .list_importable_pools()
         .await
-        .map_err(|e| super::zfs::agent_failure(&e))?;
+        .map_err(|e| ApiErr::from_tuple(super::zfs::agent_failure(&e)))?;
     Ok(LiveCluster {
         disks,
         signatures,
@@ -846,7 +871,7 @@ pub async fn setup_plan_post(State(state): State<Arc<AppState>>, body: Body) -> 
     }
     let live = match gather_live(&state).await {
         Ok(live) => live,
-        Err((status, message)) => return fail(status, message),
+        Err(err) => return fail_api(err),
     };
     let planner_disks = planner_input(&live);
     let options = planner_options(&pool_name, req.start_fresh, &live);
@@ -1049,7 +1074,7 @@ async fn current_plan(
     let options = planner_options(pool_name, start_fresh, &live);
     let output = VolumeAdvisor::plan(&planner_disks, &options);
     let plan = output.plans.get(plan_id).cloned().ok_or_else(|| {
-        (
+        ApiErr::new(
             StatusCode::CONFLICT,
             format!(
                 "plan {plan_id:?} is not available for the current disks; re-run POST /api/setup/plan"
@@ -1227,7 +1252,7 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         plan_id.as_str(),
         PLAN_MOST_SPACE | PLAN_BALANCED | PLAN_MOST_PROTECTION
     ) {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::BAD_REQUEST,
             format!(
                 "plan must be one of {:?}, {:?} or {:?}",
@@ -1237,13 +1262,13 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
     }
     let pool_name = req.pool_name.trim().to_string();
     if pool_name.is_empty() {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::BAD_REQUEST,
             "poolName is required (use the value returned by POST /api/setup/plan)".to_string(),
         ));
     }
     if !super::zfs::is_valid_pool_name(&pool_name) {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::BAD_REQUEST,
             format!(
                 "invalid pool name {pool_name:?}: must start with a letter or digit and contain only letters, digits, '.', '_', ':' or '-'"
@@ -1251,7 +1276,7 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         ));
     }
     if req.consent_token.trim().is_empty() {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::BAD_REQUEST,
             "consentToken is required (get one from POST /api/setup/plan)".to_string(),
         ));
@@ -1260,27 +1285,27 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         .setup
         .signer
         .verify(&req.consent_token)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| ApiErr::coded(StatusCode::BAD_REQUEST, e, "consent_token_stale"))?;
     if decoded.action != "create" {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::CONFLICT,
             "the consent token is for a different action; re-run POST /api/setup/plan".to_string(),
         ));
     }
     if decoded.plan != plan_id {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::CONFLICT,
             "the plan changed since it was computed; re-run POST /api/setup/plan".to_string(),
         ));
     }
     if decoded.pool_name != pool_name {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::CONFLICT,
             "the pool name changed since planning; re-run POST /api/setup/plan".to_string(),
         ));
     }
     if decoded.start_fresh != req.start_fresh {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::CONFLICT,
             "startFresh changed since planning; re-run POST /api/setup/plan".to_string(),
         ));
@@ -1289,7 +1314,7 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
     // whether a pool exists at this instant: a pool appearing before preflight
     // must never be destroyed through a request that never confirmed it.
     if req.start_fresh && !exact_start_fresh_confirmation(&req.confirm) {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::BAD_REQUEST,
             format!("startFresh requires confirm set to exactly {START_FRESH_CONFIRMATION:?}"),
         ));
@@ -1303,16 +1328,16 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
     )
     .await?;
     if let Some(message) = disk_change_error(&decoded, &snapshot.output.disks) {
-        return Err((StatusCode::CONFLICT, message));
+        return Err(ApiErr::new(StatusCode::CONFLICT, message));
     }
     if !payload_matches(&snapshot.payload, &decoded) {
         if plan_fields_match(&snapshot.payload, &decoded) {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::CONFLICT,
                 "the set or membership of existing pools changed since planning; re-run POST /api/setup/plan".to_string(),
             ));
         }
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::CONFLICT,
             "the plan changed since it was computed; re-run POST /api/setup/plan".to_string(),
         ));
@@ -1324,7 +1349,7 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         .map(|pool| pool.name.clone())
         .collect();
     if !existing_pool_names.is_empty() && !req.start_fresh {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::CONFLICT,
             format!(
                 "a pool already exists ({}); a new pool can only be created while no pool exists (or with an explicit start-fresh plan and typed confirmation)",
@@ -1339,7 +1364,7 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         req.start_fresh,
         &[],
     )
-    .map_err(|message| (StatusCode::CONFLICT, message))?;
+    .map_err(|message| ApiErr::new(StatusCode::CONFLICT, message))?;
 
     Ok(PreparedCreate {
         consent: decoded,
@@ -1357,7 +1382,7 @@ async fn prepare_create(state: &AppState, req: &ApplyRequest) -> Result<Prepared
 
 async fn prepare_import(state: &AppState, req: &ApplyRequest) -> Result<PreparedImport, ApiErr> {
     if req.import_pools.is_empty() {
-        return Err((
+        return Err(ApiErr::new(
             StatusCode::BAD_REQUEST,
             "importPools must name at least one importable pool".to_string(),
         ));
@@ -1375,19 +1400,19 @@ async fn prepare_import(state: &AppState, req: &ApplyRequest) -> Result<Prepared
     for selection in &req.import_pools {
         let name = selection.name.trim().to_string();
         if name.is_empty() || !super::zfs::is_valid_pool_name(&name) {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::BAD_REQUEST,
                 format!("invalid importable pool name {name:?}"),
             ));
         }
         if !seen_names.insert(name.clone()) {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::BAD_REQUEST,
                 format!("pool {name:?} was selected twice"),
             ));
         }
         if selection.consent_token.trim().is_empty() {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::BAD_REQUEST,
                 format!(
                     "a consentToken is required for pool {name:?} (get it from POST /api/setup/plan)"
@@ -1398,16 +1423,16 @@ async fn prepare_import(state: &AppState, req: &ApplyRequest) -> Result<Prepared
             .setup
             .signer
             .verify(&selection.consent_token)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            .map_err(|e| ApiErr::coded(StatusCode::BAD_REQUEST, e, "consent_token_stale"))?;
         if decoded.action != "import" {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::CONFLICT,
                 "the consent token is for a different action; re-run POST /api/setup/plan"
                     .to_string(),
             ));
         }
         if decoded.pools.len() != 1 || decoded.pools[0].name != name {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::CONFLICT,
                 "the import plan changed since it was computed; re-run POST /api/setup/plan"
                     .to_string(),
@@ -1415,14 +1440,14 @@ async fn prepare_import(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         }
         let Some(pool) = importable_by_name.get(name.as_str()) else {
             if active_names.contains(name.as_str()) {
-                return Err((
+                return Err(ApiErr::new(
                     StatusCode::CONFLICT,
                     format!(
                         "pool {name:?} is already active; existing pools are never modified by import"
                     ),
                 ));
             }
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::CONFLICT,
                 format!(
                     "pool {name:?} is no longer available for import; re-run POST /api/setup/plan"
@@ -1431,7 +1456,7 @@ async fn prepare_import(state: &AppState, req: &ApplyRequest) -> Result<Prepared
         };
         let current = import_consent_payload(pool, &planner_disks, decoded.issued_at);
         if !payload_matches(&current, &decoded) {
-            return Err((
+            return Err(ApiErr::new(
                 StatusCode::CONFLICT,
                 import_change_message(&name, &decoded, &current),
             ));
@@ -1451,7 +1476,7 @@ async fn prepare_apply(state: &AppState, req: ApplyRequest) -> Result<PreparedAp
     match req.action.trim().to_ascii_lowercase().as_str() {
         "create" => prepare_create(state, &req).await.map(PreparedApply::Create),
         "import" => prepare_import(state, &req).await.map(PreparedApply::Import),
-        other => Err((
+        other => Err(ApiErr::new(
             StatusCode::BAD_REQUEST,
             format!("action must be \"create\" or \"import\", got {other:?}"),
         )),
@@ -1465,7 +1490,7 @@ pub async fn setup_apply_post(State(state): State<Arc<AppState>>, body: Body) ->
     };
     let prepared = match prepare_apply(&state, req).await {
         Ok(prepared) => prepared,
-        Err((status, message)) => return fail(status, message),
+        Err(err) => return fail_api(err),
     };
     let job = Arc::new(SetupJob::new(
         prepared.action(),
@@ -1473,8 +1498,9 @@ pub async fn setup_apply_post(State(state): State<Arc<AppState>>, body: Body) ->
         prepared.base_steps(),
     ));
     if let Err(running) = state.setup.jobs.add_if_idle(job.clone()) {
-        return fail(
+        return fail_coded(
             StatusCode::CONFLICT,
+            "setup_job_running",
             format!(
                 "a storage setup job is already running ({}); wait for it to finish",
                 running.id
@@ -1765,7 +1791,7 @@ async fn preflight_create(
     prepared: &PreparedCreate,
     progress: &JobProgress,
 ) -> Result<PreflightCreate, String> {
-    let live = gather_live(state).await.map_err(|(_, message)| message)?;
+    let live = gather_live(state).await.map_err(|err| err.message)?;
     let planner_disks = planner_input(&live);
     let decoded = &prepared.consent;
     // Check the bound pool set (D11) first so a pool appearing/changing gets a
@@ -2052,7 +2078,7 @@ async fn preflight_import(
     prepared: &PreparedImport,
     progress: &JobProgress,
 ) -> Result<Vec<String>, String> {
-    let live = gather_live(state).await.map_err(|(_, message)| message)?;
+    let live = gather_live(state).await.map_err(|err| err.message)?;
     let planner_disks = planner_input(&live);
     let importable_by_name: HashMap<&str, &crate::agent::ImportablePool> = live
         .importable
@@ -2373,6 +2399,17 @@ async fn run_drive_checks(state: &AppState, devices: &[String]) -> Result<String
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
     json(status, json!({ "error": message.into() }))
+}
+
+fn fail_coded(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
+    json(status, json!({ "error": message.into(), "code": code }))
+}
+
+fn fail_api(err: ApiErr) -> Response {
+    match err.code {
+        Some(code) => fail_coded(err.status, code, err.message),
+        None => fail(err.status, err.message),
+    }
 }
 
 fn setup_document(state: &AppState) -> serde_json::Value {

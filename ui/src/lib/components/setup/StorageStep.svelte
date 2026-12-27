@@ -80,24 +80,11 @@
   }
 
   function isRunningJobConflict(e: unknown): boolean {
-    return (
-      e instanceof ApiError &&
-      e.status === 409 &&
-      e.message.toLowerCase().includes('storage setup job is already running')
-    );
+    return e instanceof ApiError && e.status === 409 && e.code === 'setup_job_running';
   }
 
   function isExpiredConsentError(e: unknown): boolean {
-    if (!(e instanceof ApiError) || e.status !== 400) return false;
-    const message = e.message.toLowerCase();
-    return (
-      message.includes('consent token') &&
-      (message.includes('expired') ||
-        message.includes('invalid') ||
-        message.includes('malformed') ||
-        message.includes('version') ||
-        message.includes('issue time'))
-    );
+    return e instanceof ApiError && e.status === 400 && e.code === 'consent_token_stale';
   }
 
   function stopPolling() {
