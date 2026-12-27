@@ -272,8 +272,24 @@ impl AppState {
                 as Arc<dyn crate::authelia::Syncer>
         });
         let talos = crate::talos::TalosClient::from_env().map(Arc::new);
-        let network = crate::network::Manager::from_env(talos.clone(), kube.clone());
-        let remote_access = crate::remote_access::Manager::from_env(talos.clone(), kube.clone());
+        // One lock serializes every full-machine-config mutation across the
+        // FR-NET and remote-access surfaces (no cross-revert lockout).
+        let node_config_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let remote_access = crate::remote_access::Manager::from_env_with_lock(
+            talos.clone(),
+            kube.clone(),
+            node_config_lock.clone(),
+        );
+        let remote_pending = {
+            let remote = remote_access.clone();
+            Arc::new(move || remote.pending())
+        };
+        let network = crate::network::Manager::from_env_with(
+            talos.clone(),
+            kube.clone(),
+            node_config_lock,
+            remote_pending,
+        );
         Ok(Self {
             proxy_secret,
             trusted_cidrs,

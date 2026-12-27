@@ -243,6 +243,29 @@ async fn netbird_route_keeps_the_key_out_of_argv_audit_and_responses() {
         "the response must never contain the key"
     );
 
+    let response = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/api/system/settings",
+            "naslos_admins",
+            None,
+        ))
+        .await
+        .unwrap();
+    let (status, settings_text, settings) = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{settings_text}");
+    assert_eq!(settings["remoteAccess"]["enabled"], true);
+    assert_eq!(
+        settings["remoteAccess"]["managementUrl"],
+        "https://api.netbird.io:443"
+    );
+    assert!(settings["remoteAccess"]["lastApply"].is_string());
+    assert!(
+        !settings_text.contains(KEY),
+        "GET /api/system/settings must not contain the key"
+    );
+
     let secret: Value = serde_json::from_slice(
         &std::fs::read(state_dir.join("secret.json")).expect("the Secret was written"),
     )
@@ -381,6 +404,9 @@ async fn netbird_route_keeps_the_key_out_of_argv_audit_and_responses() {
     assert!(records
         .iter()
         .any(|r| r["action"]["name"] == "remote-access.netbird.update"));
+    assert!(records
+        .iter()
+        .any(|r| r["action"]["name"] == "remote-access.netbird.read"));
     assert!(records
         .iter()
         .any(|r| r["action"]["name"] == "remote-access.netbird.delete"));

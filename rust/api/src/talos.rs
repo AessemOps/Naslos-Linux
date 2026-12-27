@@ -668,6 +668,31 @@ impl PrivateTempFile {
     }
 }
 
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let Ok(metadata) = std::fs::metadata(&self.path) else {
+            return;
+        };
+        if metadata.len() == 0 {
+            return;
+        }
+        let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&self.path) else {
+            return;
+        };
+        let zeros = vec![0u8; 8192];
+        let mut remaining = metadata.len();
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            remaining -= chunk as u64;
+        }
+        let _ = file.sync_all();
+    }
+}
+
 /// Write a payload to a 0600 file inside a private temp directory for a
 /// `talosctl --patch @file` / `apply-config --file` argument. The file and its
 /// directory are removed when the value drops.

@@ -447,11 +447,16 @@ admin-only and audited:
   `NB_SETUP_KEY` and purges the Secret. Use a fresh limited-use key; reusing a
   consumed or deleted-peer key leaves the client waiting for login.
 - **Disconnect:** `DELETE /api/remote-access/netbird` stops `ext-netbird` by
-  deleting the `ExtensionServiceConfig` document (guarded, restored if the
-  patch fails), purges the Secret and clears the settings. It does **not**
-  delete the peer on the NetBird management server — Naslos stores no NetBird
-  API token (D8), so the peer stays listed offline until you remove it in the
-  NetBird dashboard. A later Connect needs a fresh setup key.
+  deleting the `ExtensionServiceConfig` document (guarded, restored from a
+  key-free snapshot if the patch fails), purges the Secret and persists the
+  cleared settings before clearing pending state or observing the disabled
+  transition. A purge or settings failure never restores a key-bearing
+  document. It does **not** delete the peer on the NetBird management server —
+  Naslos stores no NetBird API token (D8), so the peer stays listed offline
+  until you remove it in the NetBird dashboard. A later Connect needs a fresh
+  setup key. An FR-NET network change and a remote-access change
+  cannot overlap; both return `409` while the other is pending, because both
+  mutate the full machine config under one shared node-config lock.
 - **Managed DNS:** N2 creates no DNS records. Disconnect calls an explicit
   no-op hook; N3 owns removing `nas.<domain>` when it published it.
 - **Rescue:** with a managed domain, the API adds `nas.<domain>` to
@@ -470,8 +475,16 @@ admin-only and audited:
   default 10 s, clamp 2–300 s) and raises `remote_access_lost` when
   `ext-netbird`/`wt0` goes down and `remote_access_restored` when it returns;
   the guarded enrol watchdog runs every 2 s and reverts within the 45 s try
-  window. The pending change snapshot lives in `REMOTE_ACCESS_STATE`
-  (`/var/lib/naslos/remote-access.json`, mode `0600`, no key).
+  window. Pending cleanup (Secret purge/settings write) stays retryable until
+  it succeeds, and a 10–30 s settle window suppresses false lost/restored alerts
+  across the post-enrolment document-replacement restart. The pending change
+  snapshot lives in `REMOTE_ACCESS_STATE`
+  (`/var/lib/naslos/remote-access.json`, mode `0600`, no key; a pre-existing
+  `NB_SETUP_KEY` in machine config is stripped before snapshotting). The key
+  and key-bearing patch string are volatile-wiped in memory and the temporary
+  patch file is zero-filled before unlink; residual copies in the OS page
+  cache/backing store, crash dumps or the node's `/var/lib/netbird/config.json`
+  are outside the API's control and must not be inspected or copied.
 
 ## CPU metrics
 

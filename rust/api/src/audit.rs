@@ -1759,7 +1759,8 @@ fn is_security_read(method: &Method, path: &str) -> bool {
         && (path == "/api/audit"
             || path.starts_with("/api/audit/")
             || path == "/api/system/config/export"
-            || path == "/api/system/settings")
+            || path == "/api/system/settings"
+            || path == "/api/remote-access/netbird")
 }
 
 /// Whether a request must produce a durable begin/end pair: everything unsafe
@@ -2448,6 +2449,8 @@ mod tests {
     fn settings_read_is_audited_but_other_reads_are_not() {
         assert!(should_audit(&Method::GET, "/api/system/settings"));
         assert!(is_security_read(&Method::GET, "/api/system/settings"));
+        assert!(should_audit(&Method::GET, "/api/remote-access/netbird"));
+        assert!(is_security_read(&Method::GET, "/api/remote-access/netbird"));
         assert!(!should_audit(&Method::GET, "/api/system/version"));
         assert!(should_audit(&Method::PUT, "/api/system/settings"));
     }

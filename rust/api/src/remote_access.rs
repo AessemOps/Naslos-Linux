@@ -42,6 +42,8 @@ pub const NETBIRD_LINK: &str = "wt0";
 const MODE_LIVE: &str = "no-reboot";
 const MODE_TRY: &str = "try";
 const VERIFY_WINDOW_SECONDS: i64 = 45;
+const SETTLE_WINDOW_SECONDS: i64 = 30;
+const SETTLE_MIN_SECONDS: i64 = 10;
 const DEFAULT_POLL_SECONDS: u64 = 10;
 const MIN_POLL_SECONDS: u64 = 2;
 const MAX_POLL_SECONDS: u64 = 300;
@@ -247,8 +249,22 @@ impl std::fmt::Debug for SetupKey {
 
 impl Drop for SetupKey {
     fn drop(&mut self) {
-        self.0.clear();
+        zeroize_string(&mut self.0);
     }
+}
+
+/// Overwrite a String's bytes with volatile zeros before clearing it, so a
+/// setup key or a key-bearing patch does not remain in freed process memory.
+pub(crate) fn zeroize_string(value: &mut String) {
+    let len = value.len();
+    let ptr = value.as_mut_ptr();
+    for i in 0..len {
+        // SAFETY: `i` is within the initialized bytes of `value`.
+        unsafe {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+    }
+    value.clear();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,20 +272,31 @@ impl Drop for SetupKey {
 pub enum Phase {
     Applying,
     Verifying,
+    Finalizing,
+    Settling,
+    Reverting,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChangeRecord {
+    #[serde(default)]
+    id: String,
     phase: Phase,
     management_url: String,
     previous_settings: RemoteAccessSettings,
     /// The full machine-config snapshot taken before any patch, so a failed
-    /// or unconfirmed change reverts every field including the certSAN.
+    /// or unconfirmed change reverts every field including the certSAN. A
+    /// pre-existing `NB_SETUP_KEY` is stripped before persisting this.
     previous_config: String,
     previous_cert_sans: Vec<String>,
     applied_at: DateTime<Utc>,
     deadline: DateTime<Utc>,
+    /// Earliest time the post-replacement settle window may complete. Kept
+    /// across the restart so a pre-restart `connected` read cannot clear
+    /// pending before the service actually stops/restarts.
+    #[serde(default)]
+    settle_ready_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -290,12 +317,22 @@ pub struct Manager {
     keys: Arc<dyn KeyStore>,
     path: String,
     runtime: Mutex<Runtime>,
-    /// Serializes PUT/DELETE so two writes cannot race a guarded change.
-    operation: tokio::sync::Mutex<()>,
+    /// Shared with the FR-NET manager: serializes every full-machine-config
+    /// mutation (remote PUT/DELETE/watchdog and network start/tick/revert).
+    config_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Manager {
     pub fn new(node: Arc<dyn Node>, keys: Arc<dyn KeyStore>, path: &str) -> Arc<Self> {
+        Self::new_with_lock(node, keys, path, Arc::new(tokio::sync::Mutex::new(())))
+    }
+
+    pub fn new_with_lock(
+        node: Arc<dyn Node>,
+        keys: Arc<dyn KeyStore>,
+        path: &str,
+        config_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Arc<Self> {
         let manager = Self {
             node,
             keys,
@@ -305,7 +342,7 @@ impl Manager {
                 last_poll: None,
                 last_connected: None,
             }),
-            operation: tokio::sync::Mutex::new(()),
+            config_lock,
         };
         manager.load();
         Arc::new(manager)
@@ -314,6 +351,14 @@ impl Manager {
     pub fn from_env(
         talos: Option<Arc<crate::talos::TalosClient>>,
         kube: Option<Arc<crate::kube::Client>>,
+    ) -> Arc<Self> {
+        Self::from_env_with_lock(talos, kube, Arc::new(tokio::sync::Mutex::new(())))
+    }
+
+    pub fn from_env_with_lock(
+        talos: Option<Arc<crate::talos::TalosClient>>,
+        kube: Option<Arc<crate::kube::Client>>,
+        config_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> Arc<Self> {
         let path = std::env::var("REMOTE_ACCESS_STATE")
             .unwrap_or_else(|_| "/var/lib/naslos/remote-access.json".to_string());
@@ -325,7 +370,7 @@ impl Manager {
             Some(kube) => Arc::new(KubeKeyStore::from_env(kube)),
             None => Arc::new(UnavailableKeyStore),
         };
-        Self::new(node, keys, &path)
+        Self::new_with_lock(node, keys, &path, config_lock)
     }
 
     pub fn unavailable() -> Arc<Self> {
@@ -340,7 +385,31 @@ impl Manager {
             return;
         };
         match serde_json::from_slice::<Stored>(&data) {
-            Ok(stored) => self.runtime.lock().unwrap().pending = stored.pending,
+            Ok(mut stored) => {
+                let mut generated = false;
+                if let Some(record) = stored.pending.as_mut() {
+                    if record.id.is_empty() {
+                        record.id = new_id();
+                        generated = true;
+                    }
+                    if record.previous_config.contains("NB_SETUP_KEY") {
+                        match strip_setup_key_from_config(&record.previous_config) {
+                            Ok(snapshot) => {
+                                record.previous_config = snapshot;
+                                generated = true;
+                            }
+                            Err(e) => tracing::warn!(
+                                "could not sanitize the persisted remote access snapshot: {e}"
+                            ),
+                        }
+                    }
+                }
+                self.runtime.lock().unwrap().pending = stored.pending;
+                if generated {
+                    let pending = self.pending_record();
+                    self.persist(&pending);
+                }
+            }
             Err(e) => tracing::warn!("could not parse the remote access state store: {e}"),
         }
     }
@@ -368,13 +437,67 @@ impl Manager {
         self.runtime.lock().unwrap().pending.clone()
     }
 
-    fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         self.runtime.lock().unwrap().pending.is_some()
     }
 
     fn set_pending(&self, record: Option<ChangeRecord>) {
         let mut runtime = self.runtime.lock().unwrap();
         runtime.pending = record;
+        self.persist(&runtime.pending);
+    }
+
+    /// Change the phase/deadline of the pending record only when its id still
+    /// matches. Returns the updated record under the lock's snapshot.
+    fn transition(
+        &self,
+        id: &str,
+        phase: Phase,
+        deadline: Option<DateTime<Utc>>,
+    ) -> Option<ChangeRecord> {
+        let mut runtime = self.runtime.lock().unwrap();
+        let updated = match runtime.pending.as_mut() {
+            Some(record) if record.id == id => {
+                record.phase = phase;
+                if let Some(deadline) = deadline {
+                    record.deadline = deadline;
+                }
+                Some(record.clone())
+            }
+            _ => None,
+        };
+        if updated.is_some() {
+            self.persist(&runtime.pending);
+        }
+        updated
+    }
+
+    /// Enter the post-replacement settle window (minimum and maximum waits).
+    fn transition_settling(&self, id: &str) -> Option<ChangeRecord> {
+        let now = Utc::now();
+        let mut runtime = self.runtime.lock().unwrap();
+        let updated = match runtime.pending.as_mut() {
+            Some(record) if record.id == id && record.phase == Phase::Finalizing => {
+                record.phase = Phase::Settling;
+                record.deadline = now + chrono::Duration::seconds(SETTLE_WINDOW_SECONDS);
+                record.settle_ready_at = Some(now + chrono::Duration::seconds(SETTLE_MIN_SECONDS));
+                Some(record.clone())
+            }
+            _ => None,
+        };
+        if updated.is_some() {
+            self.persist(&runtime.pending);
+        }
+        updated
+    }
+
+    /// Finish a settled enrolment: clear pending and seed the alert baseline
+    /// at connected so the replacement restart cannot emit a false Lost or
+    /// Restored transition.
+    fn complete_settle(&self) {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.pending = None;
+        runtime.last_connected = Some(true);
         self.persist(&runtime.pending);
     }
 
@@ -560,7 +683,10 @@ pub async fn validate_management_url(raw: &str, allow_private: bool) -> Result<S
         if management_ip_blocked(&ip, allow_private) {
             return Err(blocked_url_message());
         }
-        canonical_host = host_trimmed.to_string();
+        canonical_host = match ip {
+            IpAddr::V6(v6) => format!("[{}]", v6),
+            IpAddr::V4(v4) => v4.to_string(),
+        };
     } else {
         let host = crate::alert_transport::normalize_host(host_trimmed)
             .map_err(|e| format!("invalid managementUrl host: {e}"))?;
@@ -658,6 +784,53 @@ pub fn has_netbird_extension(raw: &str) -> bool {
         }
     }
     false
+}
+
+/// Remove any pre-existing `NB_SETUP_KEY` from a machine-config snapshot
+/// before persisting or restoring it. A key-free document keeps its other
+/// environment entries (or gets `NB_LOG_LEVEL=info` if removing the key would
+/// leave it empty).
+pub fn strip_setup_key_from_config(raw: &str) -> Result<String, String> {
+    if !raw.contains("NB_SETUP_KEY") {
+        return Ok(raw.to_string());
+    }
+    let mut docs = Vec::new();
+    for doc in serde_yaml::Deserializer::from_str(raw) {
+        let mut value = serde_yaml::Value::deserialize(doc)
+            .map_err(|e| format!("could not sanitize the machine config snapshot: {e}"))?;
+        if value.get("kind").and_then(|v| v.as_str()) == Some("ExtensionServiceConfig")
+            && value.get("name").and_then(|v| v.as_str()) == Some(EXTENSION_NAME)
+        {
+            if let Some(env) = value
+                .get_mut("environment")
+                .and_then(|v| v.as_sequence_mut())
+            {
+                env.retain(|item| {
+                    !item
+                        .as_str()
+                        .is_some_and(|entry| entry.starts_with("NB_SETUP_KEY="))
+                });
+                if env.is_empty() {
+                    env.push(serde_yaml::Value::String("NB_LOG_LEVEL=info".to_string()));
+                }
+            }
+        }
+        docs.push(value);
+    }
+    let mut out = String::new();
+    for (index, value) in docs.iter().enumerate() {
+        if index > 0 {
+            out.push_str("---\n");
+        }
+        out.push_str(
+            &serde_yaml::to_string(value)
+                .map_err(|e| format!("could not encode the sanitized machine config: {e}"))?,
+        );
+    }
+    if out.contains("NB_SETUP_KEY") {
+        return Err("could not remove NB_SETUP_KEY from the machine config snapshot".to_string());
+    }
+    Ok(out)
 }
 
 fn extension_doc(environment: Vec<String>) -> Value {
@@ -832,14 +1005,24 @@ async fn read_live(node: &dyn Node) -> Result<LiveStatus, String> {
     Ok(map_live(&services, &addresses))
 }
 
-fn poll_interval() -> Duration {
-    let seconds = std::env::var("REMOTE_ACCESS_POLL_SECONDS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v > 0)
+fn bounded_poll_seconds(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_POLL_SECONDS)
-        .clamp(MIN_POLL_SECONDS, MAX_POLL_SECONDS);
-    Duration::from_secs(seconds)
+        .clamp(MIN_POLL_SECONDS, MAX_POLL_SECONDS)
+}
+
+fn poll_interval() -> Duration {
+    let raw = std::env::var("REMOTE_ACCESS_POLL_SECONDS").ok();
+    Duration::from_secs(bounded_poll_seconds(raw.as_deref()))
+}
+
+fn new_id() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    format!("{:x}", Utc::now().timestamp_nanos_opt().unwrap_or_default())
 }
 
 /// The bounded periodic poll interval (FR-NB-08).
@@ -887,20 +1070,68 @@ pub async fn status(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
 
 async fn revert_to_previous(state: &Arc<AppState>, record: &ChangeRecord) -> Result<(), String> {
     let manager = &state.remote_access;
-    let node_result = manager
-        .node
-        .replace(&record.previous_config, MODE_LIVE)
-        .await;
+    let snapshot = strip_setup_key_from_config(&record.previous_config)
+        .map_err(|e| format!("refusing to restore a key-bearing snapshot: {e}"))?;
+    let node_result = manager.node.replace(&snapshot, MODE_LIVE).await;
     let purge_result = manager.keys.purge().await;
     let settings_result = state
         .node_settings
         .update_remote_access(record.previous_settings.clone());
-    if node_result.is_ok() {
-        manager.set_pending(None);
+    let mut errors = Vec::new();
+    if let Err(e) = node_result {
+        errors.push(format!("restoring the previous machine config: {e}"));
     }
-    node_result?;
-    purge_result?;
-    settings_result
+    if let Err(e) = purge_result {
+        errors.push(format!("purging the NetBird setup key: {e}"));
+    }
+    if let Err(e) = settings_result {
+        errors.push(format!("restoring node settings: {e}"));
+    }
+    if errors.is_empty() {
+        manager.set_pending(None);
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+async fn revert_after_failure(state: &Arc<AppState>, record: &ChangeRecord) {
+    let manager = &state.remote_access;
+    let Some(record) = manager.transition(&record.id, Phase::Reverting, None) else {
+        return;
+    };
+    if let Err(e) = revert_to_previous(state, &record).await {
+        tracing::warn!("reverting the NetBird apply failed (will retry): {e}");
+    }
+}
+
+async fn finalize_record(state: &Arc<AppState>, record: &ChangeRecord) -> Result<(), String> {
+    let manager = &state.remote_access;
+    manager
+        .keys
+        .purge()
+        .await
+        .map_err(|e| format!("purging the NetBird setup key: {e}"))?;
+    let settings = RemoteAccessSettings {
+        management_url: record.management_url.clone(),
+        enabled: true,
+        last_apply: Some(record.applied_at),
+    };
+    state
+        .node_settings
+        .update_remote_access(settings)
+        .map_err(|e| format!("recording the NetBird apply: {e}"))
+}
+
+async fn finish_finalizing(state: &Arc<AppState>, record: &ChangeRecord) {
+    if let Err(e) = finalize_record(state, record).await {
+        tracing::warn!("finalizing the NetBird apply failed (will retry): {e}");
+        return;
+    }
+    // Always give the extension service a full settle window before trusting
+    // a connected observation: an immediate read can still see the
+    // pre-restart service.
+    state.remote_access.transition_settling(&record.id);
 }
 
 /// `PUT /api/remote-access/netbird`.
@@ -923,7 +1154,7 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
     };
     let key = SetupKey(request.setup_key);
     let manager = state.remote_access.clone();
-    let _operation = manager.operation.lock().await;
+    let _operation = manager.config_lock.lock().await;
     if !manager.node.configured() {
         return Err(ApiError::unavailable(
             "Talos is not configured on this instance",
@@ -932,6 +1163,11 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
     if !manager.keys.configured() {
         return Err(ApiError::unavailable(
             "the Kubernetes client is unavailable; cannot store the setup key",
+        ));
+    }
+    if state.network.pending_view().is_some() {
+        return Err(ApiError::conflict(
+            "a network change is pending; wait for it to finish before changing remote access",
         ));
     }
     if manager.pending() {
@@ -945,53 +1181,69 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
         .await
         .map_err(|e| ApiError::unavailable(format!("reading the machine config: {e}")))?;
     let cfg = MachineConfig::parse(&raw).map_err(ApiError::backend)?;
+    let snapshot = strip_setup_key_from_config(&raw).map_err(ApiError::backend)?;
     let existing = has_netbird_extension(&raw);
-    let apply_patch = apply_document(existing, key.expose(), &management_url)
-        .map_err(|e| ApiError::internal(key.redact(&e)))?;
     let running_hostname = manager.node.hostname().await;
     let cert_patch = managed_nas_domain(state)
         .and_then(|domain| cert_san_patch(&cfg, running_hostname.as_deref(), &domain));
 
     let previous_settings = state.node_settings.remote_access();
     let now = Utc::now();
-    let mut record = ChangeRecord {
+    let record = ChangeRecord {
+        id: new_id(),
         phase: Phase::Applying,
         management_url: management_url.clone(),
         previous_settings: previous_settings.clone(),
-        previous_config: raw.clone(),
+        previous_config: snapshot,
         previous_cert_sans: cfg.cert_sans.clone(),
         applied_at: now,
         deadline: now + chrono::Duration::seconds(VERIFY_WINDOW_SECONDS),
+        settle_ready_at: None,
     };
-    // Persist the snapshot before writing the Secret or touching the node so
-    // a crash mid-apply can always revert and purge.
+    // Persist the sanitized snapshot before writing the Secret or touching the
+    // node so a crash mid-apply can always revert and purge.
     manager.set_pending(Some(record.clone()));
     if let Err(e) = manager.keys.store(key.expose()).await {
         manager.set_pending(None);
         return Err(ApiError::backend(key.redact(&e)));
     }
 
+    let mut apply_patch = match apply_document(existing, key.expose(), &management_url) {
+        Ok(patch) => patch,
+        Err(e) => {
+            revert_after_failure(state, &record).await;
+            return Err(ApiError::internal(key.redact(&e)));
+        }
+    };
     if let Some(patch) = cert_patch.as_deref() {
         if let Err(e) = manager.node.patch(patch, MODE_LIVE).await {
             let message = key.redact(&e);
-            let _ = revert_to_previous(state, &record).await;
+            zeroize_string(&mut apply_patch);
+            revert_after_failure(state, &record).await;
             return Err(ApiError::backend(format!(
                 "applying the certificate SAN update: {message}"
             )));
         }
     }
-    if let Err(e) = manager.node.patch(&apply_patch, MODE_TRY).await {
+    let apply_result = manager.node.patch(&apply_patch, MODE_TRY).await;
+    zeroize_string(&mut apply_patch);
+    if let Err(e) = apply_result {
         let message = key.redact(&e);
-        let _ = revert_to_previous(state, &record).await;
+        revert_after_failure(state, &record).await;
         return Err(ApiError::backend(format!(
             "applying the NetBird configuration: {message}"
         )));
     }
     let applied_at = Utc::now();
-    record.phase = Phase::Verifying;
-    record.applied_at = applied_at;
-    record.deadline = applied_at + chrono::Duration::seconds(VERIFY_WINDOW_SECONDS);
-    manager.set_pending(Some(record));
+    let Some(verifying) = manager.transition(
+        &record.id,
+        Phase::Verifying,
+        Some(applied_at + chrono::Duration::seconds(VERIFY_WINDOW_SECONDS)),
+    ) else {
+        return Err(ApiError::internal(
+            "remote access state changed unexpectedly",
+        ));
+    };
 
     let settings = RemoteAccessSettings {
         management_url,
@@ -999,19 +1251,10 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
         last_apply: Some(applied_at),
     };
     if let Err(e) = state.node_settings.update_remote_access(settings) {
-        // Best effort: put the prior document and settings back and drop the
-        // stored key.
-        let record = manager
-            .pending_record()
-            .ok_or_else(|| ApiError::internal("remote access state disappeared"))?;
-        let revert = revert_to_previous(state, &record).await;
-        let message = match revert {
-            Ok(()) => e,
-            Err(revert_error) => format!("{e}; reverting the configuration failed: {revert_error}"),
-        };
+        revert_after_failure(state, &verifying).await;
         return Err(ApiError::internal(format!(
             "saving node settings: {}",
-            key.redact(&message)
+            key.redact(&e)
         )));
     }
     status(state).await
@@ -1028,7 +1271,7 @@ pub async fn delete(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         .require_loaded()
         .map_err(ApiError::internal)?;
     let manager = state.remote_access.clone();
-    let _operation = manager.operation.lock().await;
+    let _operation = manager.config_lock.lock().await;
     if !manager.node.configured() {
         return Err(ApiError::unavailable(
             "Talos is not configured on this instance",
@@ -1039,31 +1282,41 @@ pub async fn delete(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
             "the Kubernetes client is unavailable; cannot purge the setup key",
         ));
     }
+    if state.network.pending_view().is_some() {
+        return Err(ApiError::conflict(
+            "a network change is pending; wait for it to finish before changing remote access",
+        ));
+    }
     let raw = manager
         .node
         .machine_config()
         .await
         .map_err(|e| ApiError::unavailable(format!("reading the machine config: {e}")))?;
+    // Never restore a key-bearing document after a purge or settings failure.
+    let snapshot = strip_setup_key_from_config(&raw).map_err(ApiError::backend)?;
     if has_netbird_extension(&raw) {
         let delete_patch = delete_document().map_err(ApiError::internal)?;
         if let Err(e) = manager.node.patch(&delete_patch, MODE_LIVE).await {
-            let _ = manager.node.replace(&raw, MODE_LIVE).await;
+            let _ = manager.node.replace(&snapshot, MODE_LIVE).await;
             return Err(ApiError::backend(format!(
                 "removing the NetBird configuration: {e}"
             )));
         }
     }
     if let Err(e) = manager.keys.purge().await {
-        let _ = manager.node.replace(&raw, MODE_LIVE).await;
+        let _ = manager.node.replace(&snapshot, MODE_LIVE).await;
         return Err(ApiError::backend(format!(
             "purging the NetBird setup key: {e}"
         )));
     }
-    manager.set_pending(None);
-    state
+    if let Err(e) = state
         .node_settings
         .update_remote_access(RemoteAccessSettings::default())
-        .map_err(|e| ApiError::internal(format!("clearing node settings: {e}")))?;
+    {
+        let _ = manager.node.replace(&snapshot, MODE_LIVE).await;
+        return Err(ApiError::internal(format!("clearing node settings: {e}")));
+    }
+    manager.set_pending(None);
     if let Err(e) = remove_managed_dns_records(state).await {
         tracing::warn!("removing NetBird DNS records failed: {e}");
     }
@@ -1083,16 +1336,22 @@ pub async fn remove_managed_dns_records(_state: &AppState) -> Result<(), String>
 /// by tests; there is no timer inside this module.
 pub async fn advance_pending(state: &Arc<AppState>) {
     let manager = state.remote_access.clone();
-    let Some(record) = manager.pending_record() else {
+    let Some(snapshot) = manager.pending_record() else {
         return;
     };
-    match record.phase {
+    match snapshot.phase {
         Phase::Applying => {
-            // The API restarted mid-apply (or an earlier PUT failed to revert):
-            // restore the snapshot and purge the pending key.
-            let _operation = manager.operation.lock().await;
-            if let Err(e) = revert_to_previous(state, &record).await {
-                tracing::warn!("reverting an interrupted NetBird apply failed: {e}");
+            let _guard = manager.config_lock.lock().await;
+            let Some(current) = manager.pending_record() else {
+                return;
+            };
+            if current.id != snapshot.id || current.phase != Phase::Applying {
+                return;
+            }
+            if let Some(record) = manager.transition(&current.id, Phase::Reverting, None) {
+                if let Err(e) = revert_to_previous(state, &record).await {
+                    tracing::warn!("reverting an interrupted NetBird apply failed: {e}");
+                }
             }
         }
         Phase::Verifying => {
@@ -1104,47 +1363,85 @@ pub async fn advance_pending(state: &Arc<AppState>) {
                 .and_then(|values| netbird_ip(&values))
                 .is_some();
             if on_wire {
-                let _operation = manager.operation.lock().await;
-                // Re-check under the operation lock in case DELETE or a
-                // status write raced with the poll.
-                if manager.pending_record().map(|r| r.phase) == Some(Phase::Verifying) {
-                    match replacement_document(&record.management_url) {
-                        Ok(patch) => match manager.node.patch(&patch, MODE_LIVE).await {
-                            Ok(()) => {
-                                if let Err(e) = manager.keys.purge().await {
-                                    tracing::warn!("purging the NetBird setup key failed: {e}");
-                                }
-                                manager.set_pending(None);
-                                let mut settings = state.node_settings.remote_access();
-                                settings.enabled = true;
-                                settings.management_url = record.management_url.clone();
-                                settings.last_apply = Some(Utc::now());
-                                if let Err(e) = state.node_settings.update_remote_access(settings) {
-                                    tracing::warn!("recording the NetBird apply failed: {e}");
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("replacing the NetBird document failed: {e}");
-                                if let Err(e) = revert_to_previous(state, &record).await {
-                                    tracing::warn!("reverting the NetBird apply failed: {e}");
-                                }
-                            }
-                        },
-                        Err(e) => {
-                            tracing::warn!("building the NetBird replacement failed: {e}");
-                            if let Err(e) = revert_to_previous(state, &record).await {
-                                tracing::warn!("reverting the NetBird apply failed: {e}");
-                            }
+                let _guard = manager.config_lock.lock().await;
+                let Some(current) = manager.pending_record() else {
+                    return;
+                };
+                if current.id != snapshot.id || current.phase != Phase::Verifying {
+                    return;
+                }
+                match replacement_document(&current.management_url) {
+                    Ok(patch) => match manager.node.patch(&patch, MODE_LIVE).await {
+                        Ok(()) => {
+                            let Some(finalizing) =
+                                manager.transition(&current.id, Phase::Finalizing, None)
+                            else {
+                                return;
+                            };
+                            finish_finalizing(state, &finalizing).await;
                         }
+                        Err(e) => {
+                            tracing::warn!("replacing the NetBird document failed: {e}");
+                            revert_after_failure(state, &current).await;
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!("building the NetBird replacement failed: {e}");
+                        revert_after_failure(state, &current).await;
                     }
                 }
-            } else if Utc::now() >= record.deadline {
-                let _operation = manager.operation.lock().await;
-                if manager.pending_record().map(|r| r.deadline) == Some(record.deadline) {
+            } else if Utc::now() >= snapshot.deadline {
+                let _guard = manager.config_lock.lock().await;
+                let Some(current) = manager.pending_record() else {
+                    return;
+                };
+                if current.id != snapshot.id || current.phase != Phase::Verifying {
+                    return;
+                }
+                if let Some(record) = manager.transition(&current.id, Phase::Reverting, None) {
                     if let Err(e) = revert_to_previous(state, &record).await {
                         tracing::warn!("reverting the timed-out NetBird apply failed: {e}");
                     }
                 }
+            }
+        }
+        Phase::Finalizing => {
+            let _guard = manager.config_lock.lock().await;
+            let Some(current) = manager.pending_record() else {
+                return;
+            };
+            if current.id != snapshot.id || current.phase != Phase::Finalizing {
+                return;
+            }
+            finish_finalizing(state, &current).await;
+        }
+        Phase::Settling => {
+            let now = Utc::now();
+            let live = read_live(manager.node.as_ref()).await.ok();
+            let ready_at = snapshot.settle_ready_at.unwrap_or(snapshot.deadline);
+            let connected_after_min =
+                now >= ready_at && live.as_ref().is_some_and(|live| live.connected);
+            let expired = now >= snapshot.deadline;
+            if connected_after_min || expired {
+                let _guard = manager.config_lock.lock().await;
+                let Some(current) = manager.pending_record() else {
+                    return;
+                };
+                if current.id == snapshot.id && current.phase == Phase::Settling {
+                    manager.complete_settle();
+                }
+            }
+        }
+        Phase::Reverting => {
+            let _guard = manager.config_lock.lock().await;
+            let Some(current) = manager.pending_record() else {
+                return;
+            };
+            if current.id != snapshot.id || current.phase != Phase::Reverting {
+                return;
+            }
+            if let Err(e) = revert_to_previous(state, &current).await {
+                tracing::warn!("retrying the NetBird revert failed: {e}");
             }
         }
     }

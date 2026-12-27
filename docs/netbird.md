@@ -553,8 +553,15 @@ and [`rust/api/src/rbac.rs`](../rust/api/src/rbac.rs), tests in
 [`rust/api/src/remote_access_tests.rs`](../rust/api/src/remote_access_tests.rs)
 and [`rust/api/tests/netbird.rs`](../rust/api/tests/netbird.rs), and UI API
 types in [`ui/src/lib/remoteAccessTypes.ts`](../ui/src/lib/remoteAccessTypes.ts).
-The scratch-VM drill is still the coordinator's post-review step (the UI page
-is N5).
+The API serialises full-machine-config mutations with FR-NET under one shared
+node-config lock (mutual `409` while either surface is pending), audits the
+status GET, retries Secret purge/settings completion from a finalizing phase
+until both succeed, and uses a settle window so the post-enrolment replacement
+restart does not emit false lost/restored alerts. The setup key and key-bearing
+patch string are volatile-wiped, `PrivateTempFile` zero-fills the patch file
+before unlink, and a pre-existing `NB_SETUP_KEY` is stripped from any
+persisted/restored snapshot. The scratch-VM drill is still the coordinator's
+post-review step (the UI page is N5).
 
 - Apply `ExtensionServiceConfig` through the existing
   `TalosClient::patch_config` path using the guarded `--mode=try`/`no-reboot`
