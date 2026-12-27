@@ -3781,6 +3781,188 @@ async fn rotate_key_to_raw(
     }
 }
 
+/// Options for the shared dataset destroy core.
+pub(crate) struct DestroyDatasetOptions<'a> {
+    pub recursive: bool,
+    /// Bind the destroy to a dataset generation captured earlier. The destroy
+    /// is refused (409) unless the dataset currently present has this exact
+    /// GUID, so a replacement created under the same name is never destroyed.
+    /// `None` preserves the normal handler behaviour (capture the GUID inside
+    /// this call and verify it immediately before the agent call).
+    pub expected_guid: Option<&'a str>,
+    /// Ignore one share record in the consumer guard. Folder deletion uses it
+    /// only for its preflight, after checking that this share is its own.
+    pub exclude_share: Option<&'a str>,
+}
+
+fn agent_error_pair(err: &crate::agent::AgentError) -> (StatusCode, String) {
+    if err.status != 0 {
+        (
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            err.message.clone(),
+        )
+    } else {
+        (StatusCode::BAD_GATEWAY, err.to_string())
+    }
+}
+
+/// Shared dataset destroy core: zvol refusal, consumer guards, expected-GUID
+/// verification, key-Secret cleanup and the GUID-bound agent destroy.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn destroy_dataset_internal(
+    state: &AppState,
+    name: &str,
+    options: DestroyDatasetOptions<'_>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    if let Err(e) = validate_dataset_path(name) {
+        return Err((StatusCode::BAD_REQUEST, e));
+    }
+    let client = state.agent.clone().ok_or((
+        StatusCode::BAD_GATEWAY,
+        "agent client not configured".to_string(),
+    ))?;
+
+    // Serialize the whole check → GUID verification → destroy → key deletion
+    // sequence for this name. The agent locks the name as well.
+    let _guard = lock_dataset(name).await;
+
+    // A zvol and a filesystem can share a name; only /api/zvols may destroy a
+    // block volume.
+    let zvols = client
+        .list_zvols()
+        .await
+        .map_err(|e| agent_error_pair(&e))?;
+    if zvols.iter().any(|z| z.name == name) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("{name} is a zvol; block volumes are only deletable through /api/zvols"),
+        ));
+    }
+
+    let datasets = client
+        .list_datasets()
+        .await
+        .map_err(|e| agent_error_pair(&e))?;
+    let Some(target) = datasets.iter().find(|d| d.name == name).cloned() else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("dataset {name} does not exist"),
+        ));
+    };
+    let expected_guid = match options.expected_guid {
+        Some(expected) => {
+            if expected.is_empty() || target.guid != expected {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "dataset {name} changed or was recreated; refusing to destroy the replacement"
+                    ),
+                ));
+            }
+            Some(expected)
+        }
+        None => (!target.guid.is_empty()).then_some(target.guid.as_str()),
+    };
+    if let Err((status, message)) =
+        require_destroy_unblocked_excluding_share(state, name, &datasets, options.exclude_share)
+    {
+        return Err((status, message));
+    }
+
+    let (encrypted_subtree, encrypted_roots) = encryption_roots_in_subtree(&datasets, name);
+    let root_guids: Vec<(String, String)> = datasets
+        .iter()
+        .filter(|d| encrypted_roots.contains(&d.name))
+        .map(|d| (d.name.clone(), d.guid.clone()))
+        .collect();
+
+    // Re-validate the path and re-verify the GUIDs immediately before the
+    // destructive agent call: ownership checks above are asynchronous guesses
+    // about live state, and the key Secret may only be deleted for the exact
+    // dataset generation that was verified here.
+    if let Err(e) = validate_dataset_path(name) {
+        return Err((StatusCode::BAD_REQUEST, e));
+    }
+    let current = client
+        .list_datasets()
+        .await
+        .map_err(|e| agent_error_pair(&e))?;
+    let Some(current_target) = current.iter().find(|d| d.name == name) else {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("dataset {name} disappeared; retry the request"),
+        ));
+    };
+    if let Some(expected) = expected_guid {
+        if current_target.guid != expected {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("dataset {name} changed or was recreated; retry the request"),
+            ));
+        }
+    } else if !target.guid.is_empty() && current_target.guid != target.guid {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("dataset {name} changed or was recreated; retry the request"),
+        ));
+    }
+    for (root, guid) in &root_guids {
+        let unchanged = current
+            .iter()
+            .find(|d| d.name == *root)
+            .is_some_and(|d| d.guid == *guid || guid.is_empty());
+        if !unchanged {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "encryption root {root} changed while the destroy was being prepared; retry the request"
+                ),
+            ));
+        }
+    }
+
+    client
+        .destroy_dataset_with_guid(name, options.recursive, expected_guid)
+        .await
+        .map_err(|e| agent_error_pair(&e))?;
+    tracing::info!(
+        "destroyed dataset {} (recursive={}, encrypted={})",
+        logsafe::field(name),
+        options.recursive,
+        encrypted_subtree
+    );
+    // `true` only when there was nothing to delete or every delete
+    // succeeded; a missing Kubernetes client with roots to delete is not a
+    // successful crypto-shred. Only roots whose GUIDs were verified above are
+    // removed.
+    let mut keys_deleted = encrypted_roots.is_empty();
+    if let Some(kube) = state.kube.as_ref() {
+        keys_deleted = true;
+        let namespace = dataset_encryption::keys_namespace();
+        for root in &encrypted_roots {
+            let Ok(secret_name) = dataset_encryption::secret_name_for_dataset(root) else {
+                keys_deleted = false;
+                continue;
+            };
+            if let Err(e) = kube.delete("secret", &secret_name, &namespace).await {
+                keys_deleted = false;
+                tracing::warn!(
+                    "dataset {} was destroyed but its key Secret {} could not be deleted: {}",
+                    logsafe::field(root),
+                    logsafe::field(&secret_name),
+                    e
+                );
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "status": "dataset destroyed",
+        "name": name,
+        "guid": target.guid,
+        "keysDeleted": keys_deleted
+    }))
+}
+
 pub async fn datasets_delete(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
@@ -3800,141 +3982,19 @@ pub async fn datasets_delete(
             "destroying a dataset requires confirm=<dataset name>; the data and its snapshots are irrecoverable",
         );
     }
-    let client = match agent(&state) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-
-    // Serialize the whole check → GUID verification → destroy → key deletion
-    // sequence for this name. The agent locks the name as well.
-    let _guard = lock_dataset(&name).await;
-
-    // A zvol and a filesystem can share a name; only /api/zvols may destroy a
-    // block volume.
-    let zvols = match client.list_zvols().await {
-        Ok(zvols) => zvols,
-        Err(e) => return write_agent_error(&e),
-    };
-    if zvols.iter().any(|z| z.name == name) {
-        return json(
-            StatusCode::CONFLICT,
-            serde_json::json!({
-                "error": format!("{name} is a zvol; block volumes are only deletable through /api/zvols")
-            }),
-        );
-    }
-
-    let datasets = match client.list_datasets().await {
-        Ok(datasets) => datasets,
-        Err(e) => return write_agent_error(&e),
-    };
-    let Some(target) = datasets.iter().find(|d| d.name == name).cloned() else {
-        return json(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "error": format!("dataset {name} does not exist") }),
-        );
-    };
-    if let Err((status, message)) = require_destroy_unblocked(&state, &name, &datasets) {
-        return json(status, serde_json::json!({ "error": message }));
-    }
-
-    let (encrypted_subtree, encrypted_roots) = encryption_roots_in_subtree(&datasets, &name);
-    let root_guids: Vec<(String, String)> = datasets
-        .iter()
-        .filter(|d| encrypted_roots.contains(&d.name))
-        .map(|d| (d.name.clone(), d.guid.clone()))
-        .collect();
-
-    // Re-validate the path and re-verify the GUIDs immediately before the
-    // destructive agent call: ownership checks above are asynchronous guesses
-    // about live state, and the key Secret may only be deleted for the exact
-    // dataset generation that was verified here.
-    if let Err(e) = validate_dataset_path(&name) {
-        return bad_request(&e);
-    }
-    if query.get("confirm").map(String::as_str) != Some(name.as_str()) {
-        return bad_request("destroying a dataset requires confirm=<dataset name>");
-    }
-    let current = match client.list_datasets().await {
-        Ok(datasets) => datasets,
-        Err(e) => return write_agent_error(&e),
-    };
-    let Some(current_target) = current.iter().find(|d| d.name == name) else {
-        return json(
-            StatusCode::CONFLICT,
-            serde_json::json!({ "error": format!("dataset {name} disappeared; retry the request") }),
-        );
-    };
-    if !target.guid.is_empty() && current_target.guid != target.guid {
-        return json(
-            StatusCode::CONFLICT,
-            serde_json::json!({
-                "error": format!("dataset {name} changed or was recreated; retry the request")
-            }),
-        );
-    }
-    for (root, guid) in &root_guids {
-        let unchanged = current
-            .iter()
-            .find(|d| d.name == *root)
-            .is_some_and(|d| d.guid == *guid || guid.is_empty());
-        if !unchanged {
-            return json(
-                StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": format!("encryption root {root} changed while the destroy was being prepared; retry the request")
-                }),
-            );
-        }
-    }
-    let expected_guid = (!target.guid.is_empty()).then_some(target.guid.as_str());
-
-    match client
-        .destroy_dataset_with_guid(&name, recursive, expected_guid)
-        .await
+    match destroy_dataset_internal(
+        &state,
+        &name,
+        DestroyDatasetOptions {
+            recursive,
+            expected_guid: None,
+            exclude_share: None,
+        },
+    )
+    .await
     {
-        Ok(()) => {
-            tracing::info!(
-                "destroyed dataset {} (recursive={}, encrypted={})",
-                logsafe::field(&name),
-                recursive,
-                encrypted_subtree
-            );
-            // `true` only when there was nothing to delete or every delete
-            // succeeded; a missing Kubernetes client with roots to delete is
-            // not a successful crypto-shred. Only roots whose GUIDs were
-            // verified above are removed.
-            let mut keys_deleted = encrypted_roots.is_empty();
-            if let Some(kube) = state.kube.as_ref() {
-                keys_deleted = true;
-                let namespace = dataset_encryption::keys_namespace();
-                for root in &encrypted_roots {
-                    let Ok(secret_name) = dataset_encryption::secret_name_for_dataset(root) else {
-                        keys_deleted = false;
-                        continue;
-                    };
-                    if let Err(e) = kube.delete("secret", &secret_name, &namespace).await {
-                        keys_deleted = false;
-                        tracing::warn!(
-                            "dataset {} was destroyed but its key Secret {} could not be deleted: {}",
-                            logsafe::field(root),
-                            logsafe::field(&secret_name),
-                            e
-                        );
-                    }
-                }
-            }
-            json(
-                StatusCode::OK,
-                serde_json::json!({
-                    "status": "dataset destroyed",
-                    "name": name,
-                    "guid": target.guid,
-                    "keysDeleted": keys_deleted
-                }),
-            )
-        }
-        Err(e) => write_agent_error(&e),
+        Ok(value) => json(StatusCode::OK, value),
+        Err((status, message)) => json(status, serde_json::json!({ "error": message })),
     }
 }
 
@@ -4189,6 +4249,7 @@ async fn require_rollback_writers(
 /// Refuse a destroy while any live consumer owns the dataset. Only a job that
 /// is still writing blocks: finished jobs remain in the bounded history for
 /// the UI, but a completed replication must not freeze both datasets forever.
+#[cfg(test)]
 fn require_destroy_unblocked(
     state: &AppState,
     name: &str,

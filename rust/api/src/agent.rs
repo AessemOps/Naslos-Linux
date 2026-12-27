@@ -1400,6 +1400,17 @@ impl Client {
         .await
     }
 
+    /// Give a newly created dataset root the share service ownership and mode
+    /// (`10001:10000`, `02770`, or inherited ownership when the agent cannot
+    /// chown). Runs before the first ACL preset is applied to the folder.
+    pub async fn provision_dataset_root(&self, path: &str) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(reqwest::Method::POST, "/api/v1/shares/dataset-owner")
+                .json(&serde_json::json!({ "path": path })),
+        )
+        .await
+    }
+
     /// Read the live POSIX ACL of one share path (FR-ACL-03).
     pub async fn get_share_acl(&self, path: &str) -> Result<AgentAclView, AgentError> {
         self.do_json(self.request(

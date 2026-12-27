@@ -3,7 +3,7 @@
 use crate::agent::SharesConfigRequest;
 use crate::json;
 use crate::logsafe;
-use crate::shares::{CreateShareRequest, NssGroup, UpdateShareRequest};
+use crate::shares::{CreateShareRequest, NssGroup, Share, UpdateShareRequest};
 use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -18,34 +18,130 @@ use std::sync::Arc;
 /// newest state (R-054).
 static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// 503 when either persisted store failed to load. A corrupt store must never
-/// be replaced with an empty one by a mutation (R-008).
-fn store_unavailable(state: &AppState) -> Option<Response> {
+/// The first persisted store that failed to load, if any. A corrupt store must
+/// never be replaced with an empty one by a mutation (R-008).
+fn stores_error(state: &AppState) -> Option<String> {
     if let Err(e) = state.shares.lock().unwrap().require_loaded() {
-        return Some(json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "error": e }),
-        ));
+        return Some(e);
     }
     if let Err(e) = state.samba_users.lock().unwrap().require_loaded() {
-        return Some(json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "error": e }),
-        ));
+        return Some(e);
     }
     None
 }
 
-fn apply_failure(context: &str, err: String) -> Response {
-    let status = if err.contains("stale revision") {
+/// 503 when either persisted store failed to load.
+pub(crate) fn store_unavailable(state: &AppState) -> Option<Response> {
+    stores_error(state).map(|e| {
+        json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": e }),
+        )
+    })
+}
+
+fn apply_failure_status(err: &str) -> StatusCode {
+    if err.contains("stale revision") {
         StatusCode::CONFLICT
     } else {
         StatusCode::BAD_GATEWAY
-    };
+    }
+}
+
+fn apply_failure(context: &str, err: String) -> Response {
+    let status = apply_failure_status(&err);
     json(
         status,
         serde_json::json!({ "error": format!("{context}: {err}") }),
     )
+}
+
+/// Why a compare-and-delete could not remove the expected share. `record_present`
+/// is true only when the store is confirmed to still hold the share record (or
+/// was restored after a failed apply); false means the record is absent while
+/// the node may still be serving the previous config.
+#[derive(Debug)]
+pub(crate) struct ShareDeleteFailure {
+    pub status: StatusCode,
+    pub message: String,
+    pub record_present: bool,
+}
+
+/// Compare-and-delete one share under the shared apply lock: the current store
+/// record must still be the exact share the caller created/observed (ignoring
+/// the transient `locked` reconcile flag), otherwise nothing is changed and a
+/// replaced/repointed share is reported. On an apply failure the previous
+/// record is restored and a failed restore is surfaced, never ignored.
+pub(crate) async fn delete_share_if_unchanged(
+    state: &AppState,
+    expected: &Share,
+) -> Result<(), ShareDeleteFailure> {
+    let _apply = APPLY_LOCK.lock().await;
+    if let Some(error) = stores_error(state) {
+        return Err(ShareDeleteFailure {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: error,
+            record_present: true,
+        });
+    }
+    let current = match state.shares.lock().unwrap().get(&expected.name) {
+        Ok(share) => share,
+        Err(e) => {
+            return Err(ShareDeleteFailure {
+                status: StatusCode::CONFLICT,
+                message: format!("share {:?} is no longer present: {e}", expected.name),
+                record_present: false,
+            })
+        }
+    };
+    if !share_unchanged(&current, expected) {
+        return Err(ShareDeleteFailure {
+            status: StatusCode::CONFLICT,
+            message: format!(
+                "share {:?} was replaced or modified; refusing to delete the replacement",
+                expected.name
+            ),
+            record_present: true,
+        });
+    }
+    if let Err(e) = state.shares.lock().unwrap().delete(&expected.name) {
+        return Err(ShareDeleteFailure {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("deleting share {:?} from the store: {e}", expected.name),
+            record_present: true,
+        });
+    }
+    if let Err(e) = apply_shares_config_locked(state, None).await {
+        let restore = state.shares.lock().unwrap().restore(expected.clone());
+        match restore {
+            Ok(()) => {
+                return Err(ShareDeleteFailure {
+                    status: apply_failure_status(&e),
+                    message: format!("share deletion was not applied to the node: {e}"),
+                    record_present: true,
+                })
+            }
+            Err(restore_err) => {
+                return Err(ShareDeleteFailure {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: format!(
+                        "share deletion was not applied to the node: {e}; restoring the share record also failed: {restore_err}; the node may still serve the old config while the share is missing from the API store"
+                    ),
+                    record_present: false,
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compare share identity while ignoring the transient `locked` reconcile flag.
+fn share_unchanged(current: &Share, expected: &Share) -> bool {
+    let mut current = current.clone();
+    let mut expected = expected.clone();
+    current.locked = false;
+    expected.locked = false;
+    current == expected
 }
 
 #[allow(clippy::result_large_err)]
@@ -84,9 +180,21 @@ pub async fn shares_post(State(state): State<Arc<AppState>>, body: Body) -> Resp
     };
     if let Err(e) = apply_shares_config_locked(&state, None).await {
         // The node never got the new share: roll the record back so the next
-        // create does not see a phantom share, and report the failure.
-        let _ = state.shares.lock().unwrap().delete(&created.name);
-        return apply_failure("share was not applied to the node", e);
+        // create does not see a phantom share, and report the failure. A
+        // failed record rollback is surfaced instead of ignored.
+        match state.shares.lock().unwrap().delete(&created.name) {
+            Ok(()) => return apply_failure("share was not applied to the node", e),
+            Err(rollback_err) => {
+                return json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({
+                        "error": format!(
+                            "share was not applied to the node: {e}; removing the unapplied share record also failed: {rollback_err}"
+                        )
+                    }),
+                )
+            }
+        }
     }
     json(StatusCode::CREATED, serde_json::to_value(created).unwrap())
 }
@@ -129,7 +237,16 @@ pub async fn share_detail_put(
     };
     if let Err(e) = apply_shares_config_locked(&state, None).await {
         if let Some(previous) = previous {
-            let _ = state.shares.lock().unwrap().restore(previous);
+            if let Err(restore_err) = state.shares.lock().unwrap().restore(previous) {
+                return json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({
+                        "error": format!(
+                            "share change was not applied to the node: {e}; restoring the previous share record also failed: {restore_err}"
+                        )
+                    }),
+                );
+            }
         }
         return apply_failure("share change was not applied to the node", e);
     }
@@ -152,8 +269,19 @@ pub async fn share_detail_delete(
         return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
     }
     if let Err(e) = apply_shares_config_locked(&state, None).await {
-        let _ = state.shares.lock().unwrap().restore(previous);
-        return apply_failure("share deletion was not applied to the node", e);
+        match state.shares.lock().unwrap().restore(previous) {
+            Ok(()) => return apply_failure("share deletion was not applied to the node", e),
+            Err(restore_err) => {
+                return json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({
+                        "error": format!(
+                            "share deletion was not applied to the node: {e}; restoring the share record also failed: {restore_err}; the node may still serve the old config while the share is missing from the API store"
+                        )
+                    }),
+                )
+            }
+        }
     }
     json(
         StatusCode::OK,

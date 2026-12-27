@@ -1,20 +1,22 @@
-//! Easy-mode Folders (FR-EASY-05…07).
+//! Easy-mode Folders (FR-EASY-05…08).
 //!
-//! A folder is a composed object: one ZFS dataset, one SMB share rooted at the
-//! dataset mountpoint (optionally flagged for Time Machine), one ACL preset
-//! from the existing allow-list, and an optional daily snapshot schedule
-//! ("Keep versions"). Creating one orchestrates the existing dataset, share,
-//! ACL and storage-schedule handlers in order; every step after the first
-//! records what this request created so a failure rolls back only those
-//! resources in reverse order.
+//! A folder is a composed object: one ZFS dataset, one enabled/browseable SMB
+//! share rooted at the dataset mountpoint (optionally flagged for Time
+//! Machine), one ACL preset from the existing allow-list, and an optional
+//! daily snapshot schedule ("Keep versions"). Creating one orchestrates the
+//! existing dataset, share, ACL and storage-schedule handlers in order and
+//! serialises the whole sequence under one per-folder lock; failures roll back
+//! only what this request created, bound to the captured dataset GUID and share
+//! identity.
 
-use crate::agent::Dataset;
+use crate::agent::{AgentError, Dataset};
 use crate::audit::Pending;
 use crate::json;
 use crate::server::storage_schedules::{ScheduleKind, StorageSchedule};
+use crate::server::zfs::DestroyDatasetOptions;
 use crate::server::{share_acl, shares, storage_schedules, zfs};
 use crate::shares::acl::AclPreset;
-use crate::shares::{clean_path, validate_share_name, Share};
+use crate::shares::{clean_path, validate_share_name, Protocol, Share};
 use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -22,12 +24,30 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 const DEFAULT_KEEP_VERSIONS: usize = 7;
 const MAX_KEEP_VERSIONS: usize = 365;
 const KEEP_VERSIONS_RUN_AT: &str = "02:00";
+
+static FOLDER_LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+/// Serialize one folder's whole create/delete sequence under a single lock
+/// keyed by the folder (share) name, so two creates or a create/delete race
+/// cannot interleave their preflight, mutation and rollback steps.
+async fn lock_folder(name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let locks = FOLDER_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut locks = locks.lock().unwrap();
+        locks
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -44,6 +64,23 @@ struct CreateFolderBody {
     keep_versions: bool,
     #[serde(default)]
     keep: Option<usize>,
+}
+
+/// Identity of the dataset this request created, captured right after the
+/// create so rollback can refuse to destroy a replacement with a new GUID.
+#[derive(Debug, Clone)]
+struct CreatedDataset {
+    name: String,
+    guid: String,
+}
+
+impl CreatedDataset {
+    fn from_dataset(dataset: &Dataset) -> Self {
+        Self {
+            name: dataset.name.clone(),
+            guid: dataset.guid.clone(),
+        }
+    }
 }
 
 /// One folder as listed by `GET /api/folders`.
@@ -72,6 +109,20 @@ fn bad_request(message: impl Into<String>) -> Response {
     json(StatusCode::BAD_REQUEST, json!({ "error": message.into() }))
 }
 
+fn agent_failure(err: &AgentError) -> Failure {
+    let status = if err.status != 0 {
+        StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    let message = if err.status != 0 {
+        err.message.clone()
+    } else {
+        err.to_string()
+    };
+    Failure { status, message }
+}
+
 #[allow(clippy::result_large_err)]
 async fn into_result(resp: Response) -> Result<Value, Failure> {
     let status = resp.status();
@@ -94,9 +145,12 @@ async fn into_result(resp: Response) -> Result<Value, Failure> {
     }
 }
 
-/// The share record associated with a dataset as a folder: one rooted exactly
-/// at the dataset mountpoint. Shares pointed at subfolders are advanced share
-/// configurations and do not classify the dataset as a folder.
+/// E4 folder classification: an enabled, browseable SMB share rooted exactly
+/// at the dataset mountpoint. NFS/disabled/non-browseable shares are advanced.
+fn folder_share_eligible(share: &Share) -> bool {
+    share.protocol == Protocol::Smb && share.enabled && share.browseable
+}
+
 fn folder_share_for(dataset: &Dataset, shares: &[Share]) -> Option<Share> {
     let mountpoint = clean_path(dataset.mountpoint.trim());
     if mountpoint.is_empty() || mountpoint == "." || mountpoint == "/" {
@@ -104,19 +158,25 @@ fn folder_share_for(dataset: &Dataset, shares: &[Share]) -> Option<Share> {
     }
     let mut matches: Vec<Share> = shares
         .iter()
-        .filter(|share| clean_path(&share.path) == mountpoint)
+        .filter(|share| folder_share_eligible(share) && clean_path(&share.path) == mountpoint)
         .cloned()
         .collect();
     matches.sort_by(|a, b| a.name.cmp(&b.name));
     matches.into_iter().next()
 }
 
+/// The folder's Keep-versions schedule: an ENABLED exact-target snapshot
+/// schedule. Disabled schedules do not count; if several exist (legacy store),
+/// prefer the lexicographically first enabled one.
 fn snapshot_schedule_for(dataset: &str, schedules: &[StorageSchedule]) -> Option<StorageSchedule> {
     schedules
         .iter()
-        .find(|schedule| {
-            matches!(schedule.kind, ScheduleKind::Snapshot) && schedule.target == dataset
+        .filter(|schedule| {
+            schedule.enabled
+                && matches!(schedule.kind, ScheduleKind::Snapshot)
+                && schedule.target == dataset
         })
+        .min_by(|a, b| a.id.cmp(&b.id))
         .cloned()
 }
 
@@ -142,8 +202,8 @@ fn folder_view(dataset: &Dataset, share: Share, schedules: &[StorageSchedule]) -
     }
 }
 
-/// `GET /api/folders` — datasets with a share rooted at their mountpoint are
-/// folders; every other dataset is returned as an advanced item.
+/// `GET /api/folders` — datasets with an enabled, browseable SMB share rooted
+/// at their mountpoint are folders; every other dataset is an advanced item.
 pub async fn folders_get(State(state): State<Arc<AppState>>) -> Response {
     if let Err(e) = state.shares.lock().unwrap().require_loaded() {
         return json(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": e }));
@@ -251,53 +311,115 @@ fn describe_left_behind(left_behind: &[Value]) -> String {
         .join(", ")
 }
 
+/// Remove schedules targeting a dataset that were not present before a create
+/// step, used when a created schedule's response did not include a usable id.
+fn remove_unknown_created_schedules(
+    state: &AppState,
+    target: &str,
+    preexisting: &HashSet<String>,
+) -> (Vec<String>, Vec<Value>) {
+    let mut rolled_back = Vec::new();
+    let mut left_behind = Vec::new();
+    let created: Vec<StorageSchedule> = state
+        .storage_schedules
+        .list()
+        .into_iter()
+        .filter(|schedule| schedule.target == target && !preexisting.contains(&schedule.id))
+        .collect();
+    for schedule in created {
+        match state.storage_schedules.remove(&schedule.id) {
+            Ok(()) => rolled_back.push(format!("schedule {}", schedule.id)),
+            Err(e) if e.contains("not found") => {}
+            Err(e) => left_behind.push(json!({
+                "kind": "schedule",
+                "name": schedule.id,
+                "error": e,
+            })),
+        }
+    }
+    (rolled_back, left_behind)
+}
+
 /// Roll back only what this create request made, in reverse order: schedule,
-/// share, dataset. The ACL has no standalone resource (it lives on the newly
-/// created dataset root), so destroying the dataset removes it too.
+/// share, dataset. The ACL lives on the newly created dataset root, so
+/// destroying the dataset removes it too. Dataset rollback is bound to the
+/// captured GUID and aborted if the share rollback failed; the share rollback
+/// is bound to the captured share identity.
+#[allow(clippy::too_many_arguments)]
 async fn rollback_create(
     state: &Arc<AppState>,
     folder: &str,
     step: &str,
     failure: Failure,
-    dataset: Option<&str>,
-    share: Option<&str>,
-    schedule: Option<&str>,
+    dataset: Option<&CreatedDataset>,
+    share: Option<&Share>,
+    schedule: Option<&StorageSchedule>,
+    mut extra_rolled_back: Vec<String>,
+    mut extra_left_behind: Vec<Value>,
 ) -> Response {
     let mut rolled_back = Vec::new();
+    rolled_back.append(&mut extra_rolled_back);
     let mut left_behind = Vec::new();
+    left_behind.append(&mut extra_left_behind);
 
-    if let Some(id) = schedule {
-        let query = HashMap::from([("id".to_string(), id.to_string())]);
-        let resp = storage_schedules::schedules_delete(State(state.clone()), Query(query)).await;
-        match into_result(resp).await {
-            Ok(_) => rolled_back.push(format!("schedule {id}")),
+    if let Some(sched) = schedule {
+        match state.storage_schedules.remove(&sched.id) {
+            Ok(()) => rolled_back.push(format!("schedule {}", sched.id)),
+            Err(e) if e.contains("not found") => {
+                rolled_back.push(format!("schedule {} (already absent)", sched.id))
+            }
+            Err(e) => left_behind.push(json!({
+                "kind": "schedule",
+                "name": sched.id,
+                "error": e,
+            })),
+        }
+    }
+    let mut share_rollback_failed = false;
+    if let Some(created_share) = share {
+        match shares::delete_share_if_unchanged(state, created_share).await {
+            Ok(()) => rolled_back.push(format!("share {}", created_share.name)),
             Err(e) => {
-                left_behind.push(json!({ "kind": "schedule", "name": id, "error": e.message }))
+                left_behind.push(json!({
+                    "kind": "share",
+                    "name": created_share.name,
+                    "error": e.message,
+                }));
+                share_rollback_failed = true;
             }
         }
     }
-    if let Some(name) = share {
-        let resp = shares::share_detail_delete(State(state.clone()), Path(name.to_string())).await;
-        match into_result(resp).await {
-            Ok(_) => rolled_back.push(format!("share {name}")),
-            Err(e) => {
-                left_behind.push(json!({ "kind": "share", "name": name, "error": e.message }))
-            }
-        }
-    }
-    if let Some(name) = dataset {
-        // Non-recursive: the dataset was created empty by this request, so a
-        // child that appeared meanwhile was not created here and must not be
-        // destroyed with it.
-        let query = HashMap::from([
-            ("name".to_string(), name.to_string()),
-            ("confirm".to_string(), name.to_string()),
-        ]);
-        let resp = zfs::datasets_delete(State(state.clone()), Query(query)).await;
-        match into_result(resp).await {
-            Ok(_) => rolled_back.push(format!("dataset {name}")),
-            Err(e) => {
-                left_behind.push(json!({ "kind": "dataset", "name": name, "error": e.message }))
+    if let Some(created_dataset) = dataset {
+        if share_rollback_failed {
+            left_behind.push(json!({
+                "kind": "dataset",
+                "name": created_dataset.name,
+                "error": "dataset rollback aborted because the share rollback failed",
+            }));
+        } else if created_dataset.guid.is_empty() {
+            left_behind.push(json!({
+                "kind": "dataset",
+                "name": created_dataset.name,
+                "error": "dataset GUID could not be captured; refusing to destroy it",
+            }));
+        } else {
+            let destroy = zfs::destroy_dataset_internal(
+                state,
+                &created_dataset.name,
+                DestroyDatasetOptions {
+                    recursive: false,
+                    expected_guid: Some(&created_dataset.guid),
+                    exclude_share: None,
+                },
+            )
+            .await;
+            match destroy {
+                Ok(_) => rolled_back.push(format!("dataset {}", created_dataset.name)),
+                Err((_, message)) => left_behind.push(json!({
+                    "kind": "dataset",
+                    "name": created_dataset.name,
+                    "error": message,
+                })),
             }
         }
     }
@@ -337,8 +459,8 @@ async fn rollback_create(
     )
 }
 
-/// `POST /api/folders` — create the dataset, share, ACL preset and optional
-/// keep-versions snapshot schedule transactionally.
+/// `POST /api/folders` — create the dataset, root ownership, share, ACL preset
+/// and optional keep-versions snapshot schedule transactionally.
 pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Response {
     let req: CreateFolderBody = match zfs::read_json(body).await {
         Ok(req) => req,
@@ -365,11 +487,17 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
         return bad_request("keep is only valid when keepVersions is true");
     }
 
-    // Preflight before touching anything: the pool must exist, the target
-    // dataset and share must not already exist, and the path must not already
-    // be served. This guarantees a rollback can only ever delete resources
-    // this request created.
+    // Hold one lock for the whole folder sequence (preflight, create steps,
+    // rollback and response). Delete takes the same lock.
+    let _folder_lock = lock_folder(&req.name).await;
+
+    // Preflight before touching anything: the pool must exist, both share
+    // stores must have loaded, the target dataset and share must not already
+    // exist, and the path must not be served by an overlapping share.
     if let Err(resp) = zfs::require_pool(&state, &req.pool).await {
+        return resp;
+    }
+    if let Some(resp) = shares::store_unavailable(&state) {
         return resp;
     }
     let Some(client) = state.agent.clone() else {
@@ -378,9 +506,6 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
             json!({ "error": "agent client not configured" }),
         );
     };
-    if let Err(e) = state.shares.lock().unwrap().require_loaded() {
-        return json(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": e }));
-    }
     let datasets = match client.list_datasets().await {
         Ok(datasets) => datasets,
         Err(e) => return zfs::write_agent_error(&e),
@@ -409,13 +534,13 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
                     json!({ "error": format!("share {:?} already exists", req.name) }),
                 );
             }
-            if clean_path(&share.path) == clean_path(&path) {
+            if zfs::paths_overlap(&share.path, &path) {
                 return json(
                     StatusCode::CONFLICT,
                     json!({
                         "error": format!(
-                            "path {path} is already served by share {:?}",
-                            share.name
+                            "path {path} overlaps path {} served by share {:?}",
+                            share.path, share.name
                         )
                     }),
                 );
@@ -432,7 +557,88 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
     let dataset_resp =
         zfs::datasets_post(State(state.clone()), Body::from(dataset_body.to_string())).await;
     if let Err(failure) = into_result(dataset_resp).await {
-        return rollback_create(&state, &req.name, "dataset", failure, None, None, None).await;
+        return rollback_create(
+            &state,
+            &req.name,
+            "dataset",
+            failure,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+    }
+
+    // Capture the created dataset generation (GUID) immediately; rollback is
+    // bound to this GUID so a replacement under the same name is never touched.
+    let created_dataset = match client.list_datasets().await {
+        Ok(list) => match list.into_iter().find(|dataset| dataset.name == full) {
+            Some(dataset) => dataset,
+            None => {
+                let failure = Failure {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: format!(
+                        "dataset {full} was created but is missing from the agent listing"
+                    ),
+                };
+                let captured = CreatedDataset {
+                    name: full.clone(),
+                    guid: String::new(),
+                };
+                return rollback_create(
+                    &state,
+                    &req.name,
+                    "dataset",
+                    failure,
+                    Some(&captured),
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .await;
+            }
+        },
+        Err(e) => {
+            let failure = agent_failure(&e);
+            let captured = CreatedDataset {
+                name: full.clone(),
+                guid: String::new(),
+            };
+            return rollback_create(
+                &state,
+                &req.name,
+                "dataset",
+                failure,
+                Some(&captured),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+        }
+    };
+    let created_identity = CreatedDataset::from_dataset(&created_dataset);
+
+    // 1b. Give the fresh dataset root the share service ownership/mode
+    // (10001:10000, 02770) before the ACL guard reads its live owner.
+    if let Err(e) = client.provision_dataset_root(&path).await {
+        let failure = agent_failure(&e);
+        return rollback_create(
+            &state,
+            &req.name,
+            "owner",
+            failure,
+            Some(&created_identity),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
     }
 
     // 2. SMB share rooted at the new dataset.
@@ -446,9 +652,52 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
     });
     let share_resp =
         shares::shares_post(State(state.clone()), Body::from(share_req_body.to_string())).await;
-    if let Err(failure) = into_result(share_resp).await {
-        return rollback_create(&state, &req.name, "share", failure, Some(&full), None, None).await;
-    }
+    let created_share = match into_result(share_resp).await {
+        Ok(value) => match serde_json::from_value::<Share>(value) {
+            Ok(share) => share,
+            Err(e) => {
+                let fallback = state.shares.lock().unwrap().get(&req.name).ok();
+                match fallback {
+                    Some(share) => share,
+                    None => {
+                        let failure = Failure {
+                            status: StatusCode::INTERNAL_SERVER_ERROR,
+                            message: format!(
+                                "share {:?} was created but its response could not be read: {e}",
+                                req.name
+                            ),
+                        };
+                        return rollback_create(
+                            &state,
+                            &req.name,
+                            "share",
+                            failure,
+                            Some(&created_identity),
+                            None,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                        .await;
+                    }
+                }
+            }
+        },
+        Err(failure) => {
+            return rollback_create(
+                &state,
+                &req.name,
+                "share",
+                failure,
+                Some(&created_identity),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+        }
+    };
 
     // 3. ACL preset through the existing share ACL handler and its guards.
     let acl_body = json!({ "preset": preset.as_str(), "inherit": true });
@@ -464,16 +713,24 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
             &req.name,
             "acl",
             failure,
-            Some(&full),
-            Some(&req.name),
+            Some(&created_identity),
+            Some(&created_share),
             None,
+            Vec::new(),
+            Vec::new(),
         )
         .await;
     }
 
     // 4. Optional keep-versions snapshot schedule.
-    let mut schedule_id: Option<String> = None;
+    let mut created_schedule: Option<StorageSchedule> = None;
     if req.keep_versions {
+        let preexisting_ids: HashSet<String> = state
+            .storage_schedules
+            .list()
+            .into_iter()
+            .map(|schedule| schedule.id)
+            .collect();
         let schedule_body = json!({
             "kind": "snapshot",
             "target": full,
@@ -489,26 +746,33 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
         .await;
         match into_result(schedule_resp).await {
             Ok(value) => {
-                let id = value
+                let parsed = value
                     .get("schedule")
-                    .and_then(|s| s.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                match id {
-                    Some(id) if !id.is_empty() => schedule_id = Some(id),
+                    .cloned()
+                    .map(serde_json::from_value::<StorageSchedule>);
+                match parsed {
+                    Some(Ok(schedule)) if !schedule.id.is_empty() => {
+                        created_schedule = Some(schedule);
+                    }
                     _ => {
+                        let (extra_rolled, extra_left) =
+                            remove_unknown_created_schedules(&state, &full, &preexisting_ids);
                         let failure = Failure {
                             status: StatusCode::INTERNAL_SERVER_ERROR,
-                            message: "the schedule response did not include an id".to_string(),
+                            message: format!(
+                                "the schedule created for {full} could not be identified; the created schedule was removed"
+                            ),
                         };
                         return rollback_create(
                             &state,
                             &req.name,
                             "schedule",
                             failure,
-                            Some(&full),
-                            Some(&req.name),
+                            Some(&created_identity),
+                            Some(&created_share),
                             None,
+                            extra_rolled,
+                            extra_left,
                         )
                         .await;
                     }
@@ -520,31 +784,21 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
                     &req.name,
                     "schedule",
                     failure,
-                    Some(&full),
-                    Some(&req.name),
+                    Some(&created_identity),
+                    Some(&created_share),
                     None,
+                    Vec::new(),
+                    Vec::new(),
                 )
                 .await;
             }
         }
     }
 
-    let share = state.shares.lock().unwrap().get(&req.name).ok();
-    let schedule = schedule_id
-        .as_deref()
-        .and_then(|id| state.storage_schedules.get(id));
-    let created = {
-        let datasets = client.list_datasets().await.ok().unwrap_or_default();
-        datasets.into_iter().find(|d| d.name == full)
-    };
-    let folder = match (created, share) {
-        (Some(dataset), Some(share)) => Some(folder_view(
-            &dataset,
-            share,
-            &schedule.clone().into_iter().collect::<Vec<_>>(),
-        )),
-        _ => None,
-    };
+    // Build the success folder view from the created data, never from a
+    // fallible re-list, so a successful create can never return `folder: null`.
+    let schedules_for_view: Vec<StorageSchedule> = created_schedule.iter().cloned().collect();
+    let folder = folder_view(&created_dataset, created_share, &schedules_for_view);
     json(
         StatusCode::CREATED,
         json!({
@@ -555,16 +809,19 @@ pub async fn folders_post(State(state): State<Arc<AppState>>, body: Body) -> Res
             "preset": preset.as_str(),
             "timeMachine": req.time_machine,
             "keepVersions": req.keep_versions,
-            "schedule": schedule,
+            "schedule": created_schedule,
             "folder": folder,
         }),
     )
 }
 
-fn restore_schedules(state: &AppState, schedules: &[StorageSchedule]) -> Vec<Value> {
+/// Restore removed schedules with the checked insert (preserving the
+/// one-snapshot-schedule-per-tree invariant). Returns one entry per refused
+/// restore for `leftBehind`.
+fn restore_schedules_checked(state: &AppState, removed: &[StorageSchedule]) -> Vec<Value> {
     let mut left_behind = Vec::new();
-    for schedule in schedules {
-        if let Err(e) = state.storage_schedules.put(schedule.clone()) {
+    for schedule in removed {
+        if let Err(e) = state.storage_schedules.put_checked(schedule.clone()) {
             left_behind.push(json!({
                 "kind": "schedule",
                 "name": schedule.id,
@@ -591,13 +848,25 @@ pub async fn folder_delete(
             "deleting a folder requires confirm=<folder name>; its data and snapshots are irrecoverable",
         );
     }
-    if let Err(e) = state.shares.lock().unwrap().require_loaded() {
-        return json(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": e }));
+
+    let _folder_lock = lock_folder(&name).await;
+    if let Some(resp) = shares::store_unavailable(&state) {
+        return resp;
     }
     let share = match state.shares.lock().unwrap().get(&name) {
         Ok(share) => share,
         Err(e) => return json(StatusCode::NOT_FOUND, json!({ "error": e })),
     };
+    if !folder_share_eligible(&share) {
+        return json(
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!(
+                    "share {name:?} is not an enabled, browseable SMB share, so it is not a managed folder"
+                )
+            }),
+        );
+    }
     let Some(client) = state.agent.clone() else {
         return json(
             StatusCode::BAD_GATEWAY,
@@ -628,58 +897,85 @@ pub async fn folder_delete(
     if let Err(e) = zfs::validate_dataset_path(&dataset) {
         return bad_request(e);
     }
+    if target.guid.is_empty() {
+        return json(
+            StatusCode::CONFLICT,
+            json!({ "error": format!("dataset {dataset} has no GUID; refusing to destroy it") }),
+        );
+    }
     if let Err((status, message)) =
         zfs::require_destroy_unblocked_excluding_share(&state, &dataset, &datasets, Some(&name))
     {
         return json(status, json!({ "error": message }));
     }
 
-    // Remove the folder's snapshot schedule(s) first, restoring them if the
-    // delete fails later so the folder is never left half-removed.
+    // Remove the folder's enabled exact-target snapshot schedule(s) first,
+    // tracking only the ones whose remove succeeded; "not found" means another
+    // request already removed it and must not be restored.
     let schedules: Vec<StorageSchedule> = state
         .storage_schedules
         .list()
         .into_iter()
         .filter(|schedule| {
-            matches!(schedule.kind, ScheduleKind::Snapshot) && schedule.target == dataset
+            schedule.enabled
+                && matches!(schedule.kind, ScheduleKind::Snapshot)
+                && schedule.target == dataset
         })
         .collect();
-    let mut removed_ids: Vec<String> = Vec::new();
+    let mut removed: Vec<StorageSchedule> = Vec::new();
     for schedule in &schedules {
-        if let Err(e) = state.storage_schedules.remove(&schedule.id) {
-            let mut message = format!(
-                "folder delete failed removing snapshot schedule {}: {e}",
-                schedule.id
-            );
-            let left_behind = restore_schedules(&state, &schedules);
-            if !left_behind.is_empty() {
-                message.push_str(&format!(
-                    "; could not restore: {}",
-                    describe_left_behind(&left_behind)
-                ));
-                record_rollback_failure(
-                    &state,
-                    &name,
-                    "schedule",
+        match state.storage_schedules.remove(&schedule.id) {
+            Ok(()) => removed.push(schedule.clone()),
+            Err(e) if e.contains("not found") => {}
+            Err(e) => {
+                let mut message = format!(
+                    "folder delete failed removing snapshot schedule {}: {e}",
+                    schedule.id
+                );
+                let left_behind = restore_schedules_checked(&state, &removed);
+                if !left_behind.is_empty() {
+                    message.push_str(&format!(
+                        "; could not restore: {}",
+                        describe_left_behind(&left_behind)
+                    ));
+                    record_rollback_failure(
+                        &state,
+                        &name,
+                        "schedule",
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &message,
+                        &[],
+                        &left_behind,
+                    )
+                    .await;
+                }
+                return json(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    &message,
-                    &[],
-                    &left_behind,
-                )
-                .await;
+                    json!({ "error": message, "leftBehind": left_behind }),
+                );
             }
-            return json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "error": message, "leftBehind": left_behind }),
-            );
         }
-        removed_ids.push(schedule.id.clone());
     }
 
-    let share_resp = shares::share_detail_delete(State(state.clone()), Path(name.clone())).await;
-    if let Err(failure) = into_result(share_resp).await {
-        let left_behind = restore_schedules(&state, &schedules);
-        if !left_behind.is_empty() {
+    // Compare-and-delete the exact share observed above, under APPLY_LOCK.
+    if let Err(failure) = shares::delete_share_if_unchanged(&state, &share).await {
+        let left_behind = restore_schedules_checked(&state, &removed);
+        let mut left = left_behind;
+        let changed_or_missing =
+            !failure.record_present || failure.message.contains("replaced or modified");
+        if changed_or_missing {
+            left.push(json!({
+                "kind": "share",
+                "name": name,
+                "error": failure.message,
+            }));
+        }
+        let mut message = format!(
+            "folder delete failed removing share {name:?}: {}",
+            failure.message
+        );
+        if !left.is_empty() {
+            message.push_str(&format!("; left behind: {}", describe_left_behind(&left)));
             record_rollback_failure(
                 &state,
                 &name,
@@ -687,19 +983,9 @@ pub async fn folder_delete(
                 failure.status,
                 &failure.message,
                 &[],
-                &left_behind,
+                &left,
             )
             .await;
-        }
-        let mut message = format!(
-            "folder delete failed removing share {name:?}: {}",
-            failure.message
-        );
-        if !left_behind.is_empty() {
-            message.push_str(&format!(
-                "; could not restore: {}",
-                describe_left_behind(&left_behind)
-            ));
         }
         return json(
             failure.status,
@@ -707,30 +993,35 @@ pub async fn folder_delete(
                 "error": message,
                 "failedStep": "share",
                 "cause": failure.message,
-                "leftBehind": left_behind,
+                "leftBehind": left,
             }),
         );
     }
 
-    // Recursive destroy covers the folder's own snapshots (Keep versions) and
-    // child datasets, after the same guards checked above.
-    let destroy_query = HashMap::from([
-        ("name".to_string(), dataset.clone()),
-        ("recursive".to_string(), "true".to_string()),
-        ("confirm".to_string(), dataset.clone()),
-    ]);
-    let destroy_resp = zfs::datasets_delete(State(state.clone()), Query(destroy_query)).await;
-    match into_result(destroy_resp).await {
+    // Destroy the dataset this folder was listed as, bound to its captured
+    // GUID, recursively so its Keep-versions snapshots and child datasets are
+    // removed with it.
+    let destroy = zfs::destroy_dataset_internal(
+        &state,
+        &dataset,
+        DestroyDatasetOptions {
+            recursive: true,
+            expected_guid: Some(&target.guid),
+            exclude_share: None,
+        },
+    )
+    .await;
+    match destroy {
         Ok(_) => json(
             StatusCode::OK,
             json!({
                 "status": "folder deleted",
                 "name": name,
                 "dataset": dataset,
-                "deletedSchedules": removed_ids,
+                "deletedSchedules": removed.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
             }),
         ),
-        Err(failure) => {
+        Err((status, cause)) => {
             let mut rolled_back = Vec::new();
             let mut left_behind = Vec::new();
             let restore_share = shares::shares_post(
@@ -746,10 +1037,10 @@ pub async fn folder_delete(
                     "error": e.message,
                 })),
             }
-            let schedule_left = restore_schedules(&state, &schedules);
+            let schedule_left = restore_schedules_checked(&state, &removed);
             if schedule_left.is_empty() {
-                for id in &removed_ids {
-                    rolled_back.push(format!("schedule {id}"));
+                for schedule in &removed {
+                    rolled_back.push(format!("schedule {}", schedule.id));
                 }
             } else {
                 left_behind.extend(schedule_left);
@@ -759,17 +1050,14 @@ pub async fn folder_delete(
                     &state,
                     &name,
                     "destroy",
-                    failure.status,
-                    &failure.message,
+                    status,
+                    &cause,
                     &rolled_back,
                     &left_behind,
                 )
                 .await;
             }
-            let mut message = format!(
-                "folder delete failed destroying dataset {dataset}: {}",
-                failure.message
-            );
+            let mut message = format!("folder delete failed destroying dataset {dataset}: {cause}");
             if !rolled_back.is_empty() {
                 message.push_str(&format!("; restored {}", rolled_back.join(", ")));
             }
@@ -780,15 +1068,97 @@ pub async fn folder_delete(
                 ));
             }
             json(
-                failure.status,
+                status,
                 json!({
                     "error": message,
                     "failedStep": "destroy",
-                    "cause": failure.message,
+                    "cause": cause,
                     "rolledBack": rolled_back,
                     "leftBehind": left_behind,
                 }),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedule::Cadence;
+    use crate::server::storage_schedules::StorageScheduleStore;
+
+    fn schedule(id: &str, target: &str) -> StorageSchedule {
+        StorageSchedule {
+            id: id.into(),
+            kind: ScheduleKind::Snapshot,
+            target: target.into(),
+            cadence: Cadence::Daily,
+            run_at: "02:00".into(),
+            keep: 7,
+            recursive: false,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn test_state() -> AppState {
+        let mut state = AppState::for_test("secret");
+        state.storage_schedules = Arc::new(StorageScheduleStore::new(""));
+        state
+    }
+
+    #[test]
+    fn unknown_created_schedule_cleanup_removes_only_new_target_schedules() {
+        let state = test_state();
+        state
+            .storage_schedules
+            .put(schedule("pre", "tank/Docs"))
+            .unwrap();
+        state
+            .storage_schedules
+            .put(schedule("new", "tank/Docs"))
+            .unwrap();
+        state
+            .storage_schedules
+            .put(schedule("other", "tank/Other"))
+            .unwrap();
+        let preexisting: HashSet<String> = HashSet::from(["pre".to_string()]);
+        let (rolled_back, left_behind) =
+            remove_unknown_created_schedules(&state, "tank/Docs", &preexisting);
+        assert_eq!(rolled_back, vec!["schedule new".to_string()]);
+        assert!(left_behind.is_empty());
+        let ids: Vec<String> = state
+            .storage_schedules
+            .list()
+            .into_iter()
+            .map(|schedule| schedule.id)
+            .collect();
+        assert_eq!(ids, vec!["other".to_string(), "pre".to_string()]);
+
+        // A second pass finds nothing new and must not report absent entries.
+        let (rolled_back, left_behind) =
+            remove_unknown_created_schedules(&state, "tank/Docs", &preexisting);
+        assert!(rolled_back.is_empty());
+        assert!(left_behind.is_empty());
+    }
+
+    #[test]
+    fn restore_schedules_checked_reports_a_refused_restore() {
+        let state = test_state();
+        let removed = schedule("removed", "tank/Docs");
+        // A conflicting enabled schedule now covers the same dataset, so the
+        // checked restore must refuse and report the schedule as left behind.
+        state
+            .storage_schedules
+            .put(schedule("conflict", "tank/Docs"))
+            .unwrap();
+        let left_behind = restore_schedules_checked(&state, &[removed]);
+        assert_eq!(left_behind.len(), 1, "{left_behind:?}");
+        assert_eq!(left_behind[0]["kind"], "schedule");
+        assert_eq!(left_behind[0]["name"], "removed");
+        assert!(left_behind[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("already has snapshot schedule"));
     }
 }

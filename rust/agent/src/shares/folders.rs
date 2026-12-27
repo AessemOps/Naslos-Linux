@@ -193,6 +193,59 @@ impl SharesClient {
         Ok(full)
     }
 
+    /// Provision an existing dataset root as a folder root: set the share
+    /// service ownership (`10001:10000`, or the parent's ownership when the
+    /// agent may not chown) and mode `02770`, without following symlinks.
+    pub fn provision_dataset_root(&self, dir_path: &str) -> Result<(), String> {
+        let clean = self.clean_folder_path(dir_path)?;
+        if clean == DATASETS_BASE {
+            return Err(format!(
+                "{DATASETS_BASE} itself is not a folder dataset root"
+            ));
+        }
+
+        let host_base = self.host_path(DATASETS_BASE);
+        let base = std::fs::canonicalize(&host_base).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("datasets root does not exist: {DATASETS_BASE}")
+            } else {
+                format!("resolving {DATASETS_BASE}: {e}")
+            }
+        })?;
+        let mut current = open_dir_nofollow(&base)?;
+        let relative = clean.strip_prefix(DATASETS_BASE).unwrap_or_default();
+        let parts: Vec<&str> = relative.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return Err(format!(
+                "{DATASETS_BASE} itself is not a folder dataset root"
+            ));
+        }
+        for (index, part) in parts.iter().enumerate() {
+            let child = match open_child_dir(&current, part) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(format!("folder does not exist: {clean}"));
+                }
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ELOOP)
+                        || e.raw_os_error() == Some(libc::ENOTDIR) =>
+                {
+                    return Err(format!(
+                        "{clean} is not a real folder (a symlink is not allowed): {e}"
+                    ));
+                }
+                Err(e) => return Err(format!("opening {part} below {DATASETS_BASE}: {e}")),
+            };
+            if index + 1 == parts.len() {
+                set_share_owner(&child, &current)
+                    .map_err(|e| format!("setting ownership/mode on {clean}: {e}"))?;
+                return Ok(());
+            }
+            current = child;
+        }
+        Err(format!("folder does not exist: {clean}"))
+    }
+
     /// Remove an EMPTY directory; a non-empty one is deliberately refused.
     pub fn delete_folder(&self, dir_path: &str) -> Result<(), String> {
         let clean = self.clean_folder_path(dir_path)?;
@@ -332,6 +385,33 @@ mod tests {
             assert_eq!(meta.uid(), parent_meta.uid());
             assert_eq!(meta.gid(), parent_meta.gid());
         }
+    }
+
+    #[test]
+    fn provision_dataset_root_sets_share_ownership_and_mode() {
+        let (dir, client) = client();
+        let root = dir.path().join("var/mnt/tank/docs");
+        std::fs::create_dir_all(&root).unwrap();
+        // A fresh `zfs create` leaves the root root-owned with mode 0755.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        client.provision_dataset_root("/var/mnt/tank/docs").unwrap();
+        let meta = std::fs::metadata(&root).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, SHARE_DIR_MODE);
+        if unsafe { libc::geteuid() } == 0 {
+            assert_eq!(meta.uid(), SHARE_UID);
+            assert_eq!(meta.gid(), SHARE_GID);
+        } else {
+            let parent = std::fs::metadata(dir.path().join("var/mnt/tank")).unwrap();
+            assert_eq!(meta.uid(), parent.uid());
+            assert_eq!(meta.gid(), parent.gid());
+        }
+
+        assert!(client
+            .provision_dataset_root("/var/mnt/tank/missing")
+            .is_err());
+        assert!(client.provision_dataset_root(DATASETS_BASE).is_err());
+        assert!(client.provision_dataset_root("/etc/outside").is_err());
     }
 
     #[cfg(unix)]
