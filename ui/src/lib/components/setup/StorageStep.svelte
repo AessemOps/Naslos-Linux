@@ -671,7 +671,7 @@
               <input type="radio" name="setup-storage-mode" value="custom" bind:group={mode} class="mt-1" />
               <span>
                 <span class="block text-sm font-medium">Custom</span>
-                <span class="block text-xs text-gray-400">Pick a plan or a disk group yourself and see every pool it creates.</span>
+                <span class="block text-xs text-gray-400">Pick a plan yourself and see every pool and disk group it creates.</span>
               </span>
             </label>
             {#if (plan.importablePools ?? []).length > 0}
@@ -754,7 +754,8 @@
 
           {#if mode === 'custom' && (plan.groups ?? []).length > 0}
             <section class="mt-4" aria-labelledby="setup-storage-groups">
-              <h4 id="setup-storage-groups" class="text-sm font-bold">Disk groups</h4>
+              <h4 id="setup-storage-groups" class="text-sm font-bold">Disk groups (shown for reference)</h4>
+              <p class="mt-1 text-xs text-gray-500">A plan builds one pool per disk group below.</p>
               <ul class="mt-2 space-y-1 text-xs text-gray-400">
                 {#each plan.groups as group (group.id)}
                   <li class="rounded border border-naslos-border px-3 py-2">

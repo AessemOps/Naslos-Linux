@@ -4298,8 +4298,8 @@ Home/Apps (E5) compose those APIs without changing them.
   **Start fresh instead** choice); create controls MUST otherwise be shown
   only while no pool exists. It MUST offer importable pools with their
   contents, **Let Naslos decide** ("What matters most?": Most space / Balanced
-  / Most protection mapped to the planner's plans), and **Custom** (pick a plan
-  or disk group). The flow MUST end at an **Almost done** summary showing the
+  / Most protection mapped to the planner's plans), and **Custom** (pick a plan;
+  disk groups are shown for reference only). The flow MUST end at an **Almost done** summary showing the
   exact pools, usable bytes and tolerated failures. Consent boxes MUST be
   separate: one erase checkbox per data-bearing disk naming the disk by model
   AND serial (feeding `eraseConsent` by serial), and a keep box when existing
