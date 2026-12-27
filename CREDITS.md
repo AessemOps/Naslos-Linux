@@ -67,10 +67,10 @@ adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
 | --- | --- | --- | --- |
 | aes-gcm | 0.11 | Apache-2.0 OR MIT | https://github.com/RustCrypto/AEADs |
 | anyhow | 1 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow |
-| base64 | 0.22 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
+| base64 | 0.23 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
 | async-trait | 0.1 | MIT OR Apache-2.0 | https://github.com/dtolnay/async-trait |
 | axum | 0.8 | MIT | https://github.com/tokio-rs/axum |
-| axum-server | 0.7 | MIT | https://github.com/programatik29/axum-server |
+| axum-server | 0.9 | MIT | https://github.com/programatik29/axum-server |
 | bytes | 1 | MIT | https://github.com/tokio-rs/bytes |
 | chrono | 0.4 | MIT OR Apache-2.0 | https://github.com/chronotope/chrono |
 | clap | 4 | MIT OR Apache-2.0 | https://github.com/clap-rs/clap |
@@ -80,18 +80,18 @@ adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
 | http | 1 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
 | http-body-util | 0.1 | MIT | https://github.com/hyperium/http-body |
 | hyper-util | 0.1 | MIT | https://github.com/hyperium/hyper-util |
-| getrandom | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
+| getrandom | 0.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | hickory-resolver | 0.26 | MIT OR Apache-2.0 | https://github.com/hickory-dns/hickory-dns |
 | include_dir | 0.7 | MIT | https://github.com/Michael-F-Bryan/include_dir |
 | ipnet | 2 | MIT OR Apache-2.0 | https://github.com/krisprice/ipnet |
 | ldap3 | 0.12 | MIT OR Apache-2.0 | https://github.com/inejge/ldap3 |
-| object_store | =0.14.2 (`aws-base` + `ring`; the S3 transport of cloud backup, signed with our reqwest client) | Apache-2.0 | https://github.com/apache/arrow-rs-object-store |
-| portable-pty | 0.8 | MIT | https://github.com/wez/wezterm |
+| object_store | =0.14.3 (`aws-base` + `ring`; the S3 transport of cloud backup, signed with our reqwest client) | Apache-2.0 | https://github.com/apache/arrow-rs-object-store |
+| portable-pty | 0.9 | MIT | https://github.com/wez/wezterm |
 | tar | 0.4 | MIT OR Apache-2.0 | https://github.com/alexcrichton/tar-rs |
 | libc | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | reqwest | 0.12 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest |
-| rmcp | =3.12.0 (the Rust MCP SDK: Streamable HTTP server transport, `ServerHandler`) | MIT | https://github.com/modelcontextprotocol/rust-sdk |
-| jsonschema | 0.63 | MIT | https://github.com/Stranger6667/jsonschema |
+| rmcp | =3.16.0 (the Rust MCP SDK: Streamable HTTP server transport, `ServerHandler`) | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk |
+| jsonschema | 0.65 | MIT | https://github.com/Stranger6667/jsonschema |
 | rustls | 0.23 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
 | rustls-pemfile | 2 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/pemfile |
 | serde / serde_json | 1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
@@ -103,10 +103,10 @@ adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
 | thiserror | 2 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
 | tokio | 1 | MIT | https://github.com/tokio-rs/tokio |
 | tokio-rustls | 0.26 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls |
-| tokio-tungstenite | 0.29 | MIT | https://github.com/snapview/tokio-tungstenite |
+| tokio-tungstenite | 0.30 | MIT | https://github.com/snapview/tokio-tungstenite |
 | tokio-util | 0.7 | MIT | https://github.com/tokio-rs/tokio |
 | webpki-roots | 1 | CDLA-Permissive-2.0 | https://github.com/rustls/webpki-roots |
-| tower / tower-http | 0.5 / 0.6 | MIT | https://github.com/tower-rs/tower |
+| tower / tower-http | 0.5 / 0.7 | MIT | https://github.com/tower-rs/tower |
 | tracing / tracing-subscriber | 0.1 / 0.3 | MIT | https://github.com/tokio-rs/tracing |
 
 Transitive crates are recorded in [`rust/Cargo.lock`](rust/Cargo.lock); each is
@@ -121,8 +121,8 @@ Runtime dependencies:
 | @xterm/xterm | ^6.0.0 | MIT | https://github.com/xtermjs/xterm.js |
 | @xterm/addon-fit | ^0.11.0 | MIT | https://github.com/xtermjs/xterm.js |
 | @novnc/novnc | ^1.7.0 | MPL-2.0 | https://github.com/novnc/noVNC |
-| @fontsource/fira-sans | ^5.3.0 (self-hosted @font-face CSS + WOFF/WOFF2 files) | OFL-1.1 | https://github.com/fontsource/font-files |
-| @fontsource/fira-code | ^5.3.0 (self-hosted @font-face CSS + WOFF/WOFF2 files) | OFL-1.1 | https://github.com/fontsource/font-files |
+| @fontsource/fira-sans | ^5.3.1 (self-hosted @font-face CSS + WOFF/WOFF2 files) | OFL-1.1 | https://github.com/fontsource/font-files |
+| @fontsource/fira-code | ^5.3.1 (self-hosted @font-face CSS + WOFF/WOFF2 files) | OFL-1.1 | https://github.com/fontsource/font-files |
 
 Adapted assets (no dependency; path data copied into the source tree with a
 provenance header in `ui/src/lib/components/Icon.svelte`):
@@ -137,17 +137,17 @@ produce the shipped static assets):
 | Component | Version | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
 | @axe-core/playwright | 4.14.1 (dev-only; powers `ui/tests/a11y.spec.ts`, never shipped) | MPL-2.0 | https://github.com/dequelabs/axe-core-npm |
-| @playwright/test | ^1.65.1 | Apache-2.0 | https://github.com/microsoft/playwright |
-| @sveltejs/kit | ^3.4.1 | MIT | https://github.com/sveltejs/kit |
+| @playwright/test | ^1.66.1 | Apache-2.0 | https://github.com/microsoft/playwright |
+| @sveltejs/kit | ^3.5.3 | MIT | https://github.com/sveltejs/kit |
 | @sveltejs/adapter-static | ^4.0.1 | MIT | https://github.com/sveltejs/kit |
-| @sveltejs/vite-plugin-svelte | ^7.3.2 | MIT | https://github.com/sveltejs/vite-plugin-svelte |
+| @sveltejs/vite-plugin-svelte | ^7.3.3 | MIT | https://github.com/sveltejs/vite-plugin-svelte |
 | @tailwindcss/vite | ^4.3.5 | MIT | https://github.com/tailwindlabs/tailwindcss |
-| @types/node | ^26.6.11 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
-| svelte | ^5.59.2 | MIT | https://github.com/sveltejs/svelte |
-| svelte-check | ^4.7.8 | MIT | https://github.com/sveltejs/language-tools |
+| @types/node | ^26.6.12 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
+| svelte | ^5.61.1 | MIT | https://github.com/sveltejs/svelte |
+| svelte-check | ^4.8.1 | MIT | https://github.com/sveltejs/language-tools |
 | tailwindcss | ^4.3.5 | MIT | https://github.com/tailwindlabs/tailwindcss |
 | typescript | ^6.0.0 | Apache-2.0 | https://github.com/microsoft/TypeScript |
-| vite | ^8.4.0 | MIT | https://github.com/vitejs/vite |
+| vite | ^8.4.4 | MIT | https://github.com/vitejs/vite |
 
 The full transitive tree is pinned in
 [`ui/package-lock.json`](ui/package-lock.json).
@@ -191,7 +191,7 @@ used instead.
 | actions/checkout | v4 | MIT | https://github.com/actions/checkout |
 | actions/setup-node | v4 | MIT | https://github.com/actions/setup-node |
 | actions/setup-python | v5 | MIT | https://github.com/actions/setup-python |
-| dtolnay/rust-toolchain | stable (1.88) | MIT OR Apache-2.0 | https://github.com/dtolnay/rust-toolchain |
+| dtolnay/rust-toolchain | stable (1.100.0) | MIT | https://github.com/dtolnay/rust-toolchain |
 | Swatinem/rust-cache | v2 | LGPL-3.0-only | https://github.com/Swatinem/rust-cache |
 | actions/upload-artifact | v4 | MIT | https://github.com/actions/upload-artifact |
 | actions/download-artifact | v4 | MIT | https://github.com/actions/download-artifact |
@@ -302,6 +302,9 @@ AGPL, no QEMU code is linked or modified).
   AGPL-3.0-only under their own `LICENSE` files. `siderolabs/netbird` bundles
   only the BSD-3-Clause NetBird client; the AGPLv3 server components are not
   redistributed by Naslos.
+- `rmcp`: crate metadata for both 3.12 and 3.16 declares Apache-2.0 after an
+  upstream MIT→Apache-2.0 transition; the earlier MIT entry in this index was
+  stale.
 - CI: the `.github/workflows/` workflows use the pinned Actions listed under
   "CI & release tooling" (MIT / Apache-2.0) to run the gate sweep, scan for
   secrets, build and push the images and attach the pack to a release; the pack
