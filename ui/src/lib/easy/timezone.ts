@@ -157,13 +157,16 @@ function wallClockToUtcDate(local: WallClock, timezone: string): Date {
   const seen = new Set<number>();
   // Resolve the offset for the candidate instant itself; two passes settle the
   // common DST boundary because the offset can change between the guess and
-  // the actual UTC instant.
-  for (let pass = 0; pass < 3; pass += 1) {
-    if (seen.has(candidate)) break;
+  // the actual UTC instant. For a nonexistent spring-forward wall time the
+  // candidates oscillate; pick the later instant so the gap always shifts
+  // forward consistently across zones.
+  for (let pass = 0; pass < 4; pass += 1) {
+    if (seen.has(candidate)) return new Date(candidate);
     seen.add(candidate);
     const offset = timezoneOffsetMinutes(new Date(candidate), timezone);
     const next = targetAsUtc - offset * 60000;
-    if (next === candidate) break;
+    if (next === candidate) return new Date(candidate);
+    if (seen.has(next)) return new Date(Math.max(candidate, next));
     candidate = next;
   }
   return new Date(candidate);

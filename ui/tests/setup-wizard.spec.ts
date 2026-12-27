@@ -847,6 +847,21 @@ test('weekly schedule defaults move both the weekday and time to UTC', () => {
   ).toBe('Sun 01:30');
 });
 
+test('a spring-forward gap shifts the local schedule forward consistently', () => {
+  expect(
+    zonedTimeToUtcRunAt('02:30', 'Europe/Berlin', new Date('2026-03-29T00:30:00Z'))
+  ).toBe('01:30');
+  expect(
+    zonedTimeToUtcRunAt('02:30', 'America/New_York', new Date('2026-03-08T05:00:00Z'))
+  ).toBe('07:30');
+  expect(
+    zonedWeeklyRunAt('Sun', '02:30', 'Europe/Berlin', new Date('2026-03-29T00:30:00Z'))
+  ).toBe('Sun 01:30');
+  expect(
+    zonedWeeklyRunAt('Sun', '02:30', 'America/New_York', new Date('2026-03-08T05:00:00Z'))
+  ).toBe('Sun 07:30');
+});
+
 test('timezone validation rejects -UTC and invalid IANA names client-side', async ({ page }) => {
   expect(isValidIanaTimezone('-UTC')).toBe(false);
   expect(isValidIanaTimezone('+UTC')).toBe(false);
