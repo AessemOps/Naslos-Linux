@@ -772,8 +772,11 @@ and `apps::exposure_level_tests`; `scripts/audit.sh` has
   forwardAuth `authelia_url`; authenticated Private requires the managed
   domain to be in the SSO domain list. Validation/render failures withdraw the
   existing routes; locked/unknown-dataset withdrawal withdraws the route only
-  (lock check first); host conflict withdraws the route and deletes/queues the
-  Private A record and validation failure withholds Private DNS; the extra
+  (lock check first) but still deletes/queues an owned Private A when no
+  record is desired (disconnect/disable/no managed domain) and retries
+  pending cleanup/refresh without publishing while connected; host conflict
+  withdraws the route and deletes/queues the Private A record and validation
+  failure withholds Private DNS; the extra
   route is removed when hosts collapse or the app leaves Private. The
   normalised Private host also takes part in app host-uniqueness checks (and
   is revalidated on managed domain changes); the `.private` separator cannot
