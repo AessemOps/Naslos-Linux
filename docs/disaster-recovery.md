@@ -121,9 +121,10 @@ Configuration comes back first; data comes back from the ZFS side:
   (`POST /api/shares/apply` — the import never pushes share config for you).
 - If the pools must be recreated, create or import a pool first (**Storage**/
   **Pools**), then restore from the **cloud restore** (into a **new** dataset;
-  never in place) or the **Buddy restore** (into an existing destination
-  dataset) in that pool, then register the recovered dataset and point the
-  share at it. Both restores need a pool/parent dataset already present.
+  never in place) or the **Buddy restore** (into a new or existing dataset; an
+  existing destination is snapshotted and overwritten) in that pool, then
+  register the recovered dataset and point the share at it. Both restores need
+  a pool/parent dataset already present.
 
 ### 5. Cloud restore (data)
 
