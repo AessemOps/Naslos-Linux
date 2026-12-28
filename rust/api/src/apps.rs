@@ -268,6 +268,40 @@ impl DnsState {
             pending.sanitize();
         }
     }
+
+    pub(crate) fn without_pending_cleanup(&self) -> Self {
+        let mut copy = self.clone();
+        copy.pending_cleanup = None;
+        copy
+    }
+
+    pub(crate) fn pending_cleanup_list(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        let mut cursor = self.pending_cleanup.as_deref();
+        while let Some(pending) = cursor {
+            out.push(pending.without_pending_cleanup());
+            cursor = pending.pending_cleanup.as_deref();
+        }
+        out
+    }
+
+    pub(crate) fn with_pending_cleanup(mut self, pending: Vec<Self>) -> Self {
+        let mut chain: Option<Box<Self>> = None;
+        for entry in pending.into_iter().rev() {
+            let mut node = entry.without_pending_cleanup();
+            node.pending_cleanup = chain;
+            chain = Some(Box::new(node));
+        }
+        self.pending_cleanup = chain;
+        self
+    }
+
+    pub(crate) fn same_record_identity(&self, other: &Self) -> bool {
+        self.record_id == other.record_id
+            && self.zone == other.zone
+            && self.provider == other.provider
+            && self.fqdn == other.fqdn
+    }
 }
 
 /// A partial exposure update. Omitted fields keep their stored value instead

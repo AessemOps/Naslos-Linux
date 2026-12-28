@@ -829,39 +829,6 @@ impl DnsService {
         api.refresh(&state.zone).await?;
         Ok(())
     }
-
-    fn record_without_pending(state: &DnsState) -> DnsState {
-        let mut copy = state.clone();
-        copy.pending_cleanup = None;
-        copy
-    }
-
-    fn pending_cleanup_list(state: &DnsState) -> Vec<DnsState> {
-        let mut out = Vec::new();
-        let mut cursor = state.pending_cleanup.as_deref();
-        while let Some(pending) = cursor {
-            out.push(Self::record_without_pending(pending));
-            cursor = pending.pending_cleanup.as_deref();
-        }
-        out
-    }
-
-    fn with_pending_cleanup(mut state: DnsState, pending: Vec<DnsState>) -> DnsState {
-        let mut chain: Option<Box<DnsState>> = None;
-        for mut entry in pending.into_iter().rev() {
-            entry.pending_cleanup = chain;
-            chain = Some(Box::new(entry));
-        }
-        state.pending_cleanup = chain;
-        state
-    }
-
-    fn same_cleanup_record(a: &DnsState, b: &DnsState) -> bool {
-        a.record_id == b.record_id
-            && a.zone == b.zone
-            && a.provider == b.provider
-            && a.fqdn == b.fqdn
-    }
 }
 
 #[async_trait::async_trait]
@@ -1130,7 +1097,9 @@ pub trait ManagementDns: Send + Sync {
         previous: Option<&DnsState>,
     ) -> DnsState;
     /// Delete an owned management record (no-op for an adopted/missing one).
-    async fn delete_management_record(&self, state: &DnsState) -> Result<(), String>;
+    /// Pending cleanup entries that succeed are dropped from `state`; failed
+    /// entries remain queued.
+    async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String>;
 }
 
 impl DnsService {
@@ -1261,22 +1230,21 @@ impl ManagementDns for DnsService {
         // Preserve the new record's identity/ownership even when removing the
         // previous owned record fails: carry that previous identity as pending
         // cleanup and retry it on the next reconcile.
-        let mut pending = previous.map(Self::pending_cleanup_list).unwrap_or_default();
+        let mut pending = previous
+            .map(DnsState::pending_cleanup_list)
+            .unwrap_or_default();
         if !state.record_id.is_empty() {
             // A later reconcile may have selected the pending record again;
             // never delete the record that is now live state.
-            pending.retain(|entry| !Self::same_cleanup_record(entry, &state));
+            pending.retain(|entry| !entry.same_record_identity(&state));
         }
         if !state.record_id.is_empty() {
             if let Some(prev) = previous {
-                if prev.owned
-                    && !prev.record_id.is_empty()
-                    && !Self::same_cleanup_record(prev, &state)
-                {
-                    let candidate = Self::record_without_pending(prev);
+                if prev.owned && !prev.record_id.is_empty() && !prev.same_record_identity(&state) {
+                    let candidate = prev.without_pending_cleanup();
                     if !pending
                         .iter()
-                        .any(|entry| Self::same_cleanup_record(entry, &candidate))
+                        .any(|entry| entry.same_record_identity(&candidate))
                     {
                         pending.push(candidate);
                     }
@@ -1296,33 +1264,39 @@ impl ManagementDns for DnsService {
                 remaining.push(entry);
             }
         }
-        Self::with_pending_cleanup(state, remaining)
+        state.with_pending_cleanup(remaining)
     }
 
-    async fn delete_management_record(&self, state: &DnsState) -> Result<(), String> {
-        let mut main_error = None;
+    async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String> {
+        let mut errors = Vec::new();
+        let live = state.clone();
         if state.owned && !state.record_id.is_empty() {
-            if let Err(e) = self.delete_state(state).await {
-                main_error = Some(e);
+            match self.delete_state(state).await {
+                Ok(()) => {
+                    state.owned = false;
+                    state.record_id.clear();
+                }
+                Err(e) => errors.push(e),
             }
         }
-        let mut pending_error = None;
-        for pending in Self::pending_cleanup_list(state) {
+        let mut remaining = Vec::new();
+        for pending in state.pending_cleanup_list() {
             if !pending.owned || pending.record_id.is_empty() {
                 continue;
             }
-            if !state.record_id.is_empty() && Self::same_cleanup_record(&pending, state) {
+            if !live.record_id.is_empty() && live.same_record_identity(&pending) {
                 continue;
             }
             if let Err(e) = self.delete_state(&pending).await {
-                pending_error = Some(e);
-                break;
+                errors.push(format!("{}: {e}", pending.fqdn));
+                remaining.push(pending);
             }
         }
-        match (main_error, pending_error) {
-            (Some(main), Some(pending)) => Err(format!("{main}; pending cleanup: {pending}")),
-            (Some(error), None) | (None, Some(error)) => Err(error),
-            (None, None) => Ok(()),
+        *state = state.clone().with_pending_cleanup(remaining);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 }
@@ -2185,6 +2159,12 @@ mod tests {
                 );
             }
         }
+        if zone == "later.example.test" && id == "77" {
+            return (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({})),
+            );
+        }
         (
             axum::http::StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({})),
@@ -2322,7 +2302,7 @@ mod tests {
         // owned, tracked record.
         mock.fail_delete_old
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let retried = service
+        let mut retried = service
             .reconcile_management_record(
                 "new.example.test",
                 "nas.new.example.test",
@@ -2337,7 +2317,10 @@ mod tests {
         assert_eq!(mock.new_record.lock().unwrap().as_deref(), Some("21"));
 
         // Disconnect/removal deletes the new owned record.
-        service.delete_management_record(&retried).await.unwrap();
+        service
+            .delete_management_record(&mut retried)
+            .await
+            .unwrap();
         assert!(mock.new_record.lock().unwrap().is_none());
         let captured = mock.captured.lock().unwrap().clone();
         assert!(
@@ -2384,6 +2367,73 @@ mod tests {
         );
         assert!(
             captured.contains(&"REFRESH old.example.test".to_string()),
+            "{captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_management_record_continues_past_failing_pending_entry() {
+        let mock = Arc::new(CreateMock {
+            next_id: Mutex::new(20),
+            ..Default::default()
+        });
+        let (_dir, service, previous) = create_move_fixture(mock.clone()).await;
+        let mut head = previous;
+        let later = DnsState {
+            fqdn: "nas.later.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "later.example.test".into(),
+            record_id: "77".into(),
+            owned: true,
+            status: "ok".into(),
+            error: String::new(),
+            updated_at: None,
+            base_domain: "later.example.test".into(),
+            credentials_secret: "creds".into(),
+            provider_config: HashMap::from([("endpoint".to_string(), "ovh-eu".to_string())]),
+            refresh_pending: false,
+            pending_cleanup: None,
+        };
+        head.pending_cleanup = Some(Box::new(later));
+        let mut state = DnsState {
+            fqdn: "nas.new.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "new.example.test".into(),
+            record_id: "21".into(),
+            owned: false,
+            status: "ok".into(),
+            error: String::new(),
+            updated_at: None,
+            base_domain: "new.example.test".into(),
+            credentials_secret: "creds".into(),
+            provider_config: HashMap::from([("endpoint".to_string(), "ovh-eu".to_string())]),
+            refresh_pending: false,
+            pending_cleanup: Some(Box::new(head)),
+        };
+        mock.fail_delete_old
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let result = service.delete_management_record(&mut state).await;
+        assert!(result.is_err(), "the failing head is reported");
+        assert_eq!(state.record_id, "21");
+        assert!(!state.owned);
+        let remaining = state.pending_cleanup_list();
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert_eq!(remaining[0].record_id, "42");
+        assert!(remaining[0].pending_cleanup.is_none());
+        let captured = mock.captured.lock().unwrap().clone();
+        assert!(
+            captured.contains(&"DELETE old.example.test/42".to_string()),
+            "{captured:?}"
+        );
+        assert!(
+            captured.contains(&"DELETE later.example.test/77".to_string()),
+            "later pending entry must still be attempted: {captured:?}"
+        );
+        assert!(
+            captured.contains(&"REFRESH later.example.test".to_string()),
             "{captured:?}"
         );
     }

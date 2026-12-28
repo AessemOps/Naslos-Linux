@@ -2506,7 +2506,42 @@ impl crate::dnsrecords::ManagementDns for FakeManagementDns {
         state
     }
 
-    async fn delete_management_record(&self, state: &DnsState) -> Result<(), String> {
+    async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String> {
+        let mut errors = Vec::new();
+        let live = state.clone();
+        if state.owned && !state.record_id.is_empty() {
+            match self.delete_record_entry(state) {
+                Ok(()) => {
+                    state.owned = false;
+                    state.record_id.clear();
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        let mut remaining = Vec::new();
+        for pending in state.pending_cleanup_list() {
+            if !pending.owned || pending.record_id.is_empty() {
+                continue;
+            }
+            if !live.record_id.is_empty() && live.same_record_identity(&pending) {
+                continue;
+            }
+            if let Err(e) = self.delete_record_entry(&pending) {
+                errors.push(format!("{}: {e}", pending.fqdn));
+                remaining.push(pending);
+            }
+        }
+        *state = state.clone().with_pending_cleanup(remaining);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+impl FakeManagementDns {
+    fn delete_record_entry(&self, state: &DnsState) -> Result<(), String> {
         if self.fail_delete.load(Ordering::SeqCst) {
             return Err("provider delete failed".into());
         }

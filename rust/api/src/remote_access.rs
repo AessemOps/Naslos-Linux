@@ -1628,7 +1628,7 @@ pub async fn remove_managed_dns_records(state: &AppState) -> Result<(), String> 
 /// retries and status reports it.
 async fn remove_managed_dns_records_locked(state: &AppState) -> Result<(), String> {
     let manager = &state.remote_access;
-    let Some(previous) = manager.dns_state() else {
+    let Some(mut previous) = manager.dns_state() else {
         return Ok(());
     };
     let has_main = previous.owned && !previous.record_id.is_empty();
@@ -1639,7 +1639,7 @@ async fn remove_managed_dns_records_locked(state: &AppState) -> Result<(), Strin
     let Some(dns) = manager.management_dns() else {
         return Err("the managed DNS provider is unavailable".to_string());
     };
-    match dns.delete_management_record(&previous).await {
+    match dns.delete_management_record(&mut previous).await {
         Ok(()) => {
             manager.set_dns_state(None);
             Ok(())
