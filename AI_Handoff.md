@@ -352,8 +352,24 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     `remote_access_cleanup_failed` alert, and `remote_access_lost`/`restored`
     events. The Talos side was drilled on the scratch VM on 2026-12-27; the
     API itself has not been drilled end to end yet.
-- **Open E/N PRs:** #402 (E3 setup wizard) and #404 (N3 admin dashboard over
-  NetBird) are in merge-gate review.
+  - #402 — Setup wizard (E3, FR-EASY-10…15): `/setup` runs the ten steps
+    (welcome/health, server basics with display name + IANA-shaped timezone,
+    storage via the E2 planner with per-serial erase consent and `start fresh`,
+    folders, people, alerts, a skippable Remote access placeholder, backup
+    guidance, starter-pack apps filtered by the live catalog, finish). Steps
+    after Storage are skippable and resumable; node settings schema is v7
+    (adds `server`; keeps N2's `remoteAccess`).
+  - #404 — Admin dashboard over NetBird (N3, FR-NB-09…12): publishes
+    `nas.<domain>` A → NetBird IP through OVH/Cloudflare (ownership/adoption per
+    FR-DNS-09, identity snapshot + `pendingCleanup` retries, safe-filtered
+    provider config), renders the `nas.<domain>` routes and the raw-IP rescue
+    route with LAN+NetBird `ipAllowList` (chart CIDRs scalar-or-list, incl.
+    `nodeCIDR`), wires admin two-factor Authelia rules ahead of wildcard
+    one-factor rules and an exact raw-IP cookie/rule, pins etcd/kubelet to the
+    LAN subnet in the VM/installer profiles. **Not yet drilled live** (N3 is
+    unit/helm-tested only).
+- **Open E/N PRs:** N4 (Private app exposure, `feature/app-exposure-private`)
+  is in progress.
 - **OpenLDAP `command` override:** the StatefulSet still carries the old
   temporary `ulimit -Sn 8192` command override (the permanent cap is in the
   0.7.65 image). Helm's three-way merge keeps the live-only field; it is
