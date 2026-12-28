@@ -235,6 +235,14 @@ pub struct DnsState {
     /// next reconcile must retry the refresh while keeping the record owned.
     #[serde(rename = "refreshPending", default, skip_serializing_if = "is_false")]
     pub refresh_pending: bool,
+    /// A previous owned record whose cleanup failed after this record was
+    /// created/adopted; retried on the next reconcile and on deletion.
+    #[serde(
+        rename = "pendingCleanup",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_cleanup: Option<Box<DnsState>>,
 }
 
 fn serialize_safe_provider_config<S>(
@@ -256,6 +264,9 @@ impl DnsState {
     pub(crate) fn sanitize(&mut self) {
         self.provider_config =
             crate::server::config_export::safe_provider_config_values(&self.provider_config);
+        if let Some(pending) = self.pending_cleanup.as_mut() {
+            pending.sanitize();
+        }
     }
 }
 

@@ -2409,6 +2409,7 @@ impl FakeManagementDns {
             credentials_secret: "fake-creds".to_string(),
             provider_config: Default::default(),
             refresh_pending: false,
+            pending_cleanup: None,
         };
         let conflicting = inner
             .records
@@ -3718,6 +3719,7 @@ async fn legacy_provider_mismatch_state_is_released_so_delete_is_not_blocked() {
         credentials_secret: String::new(),
         provider_config: Default::default(),
         refresh_pending: false,
+        pending_cleanup: None,
     }));
     crate::remote_access::remove_managed_dns_records(&state)
         .await
@@ -3963,6 +3965,7 @@ async fn status_and_state_file_redact_legacy_provider_config_credentials() {
             ),
         ]),
         refresh_pending: false,
+        pending_cleanup: None,
     }));
     let view = super::status(&state).await.unwrap();
     let json = serde_json::to_string(&view).unwrap();

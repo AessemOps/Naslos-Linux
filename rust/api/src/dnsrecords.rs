@@ -829,6 +829,39 @@ impl DnsService {
         api.refresh(&state.zone).await?;
         Ok(())
     }
+
+    fn record_without_pending(state: &DnsState) -> DnsState {
+        let mut copy = state.clone();
+        copy.pending_cleanup = None;
+        copy
+    }
+
+    fn pending_cleanup_list(state: &DnsState) -> Vec<DnsState> {
+        let mut out = Vec::new();
+        let mut cursor = state.pending_cleanup.as_deref();
+        while let Some(pending) = cursor {
+            out.push(Self::record_without_pending(pending));
+            cursor = pending.pending_cleanup.as_deref();
+        }
+        out
+    }
+
+    fn with_pending_cleanup(mut state: DnsState, pending: Vec<DnsState>) -> DnsState {
+        let mut chain: Option<Box<DnsState>> = None;
+        for mut entry in pending.into_iter().rev() {
+            entry.pending_cleanup = chain;
+            chain = Some(Box::new(entry));
+        }
+        state.pending_cleanup = chain;
+        state
+    }
+
+    fn same_cleanup_record(a: &DnsState, b: &DnsState) -> bool {
+        a.record_id == b.record_id
+            && a.zone == b.zone
+            && a.provider == b.provider
+            && a.fqdn == b.fqdn
+    }
 }
 
 #[async_trait::async_trait]
@@ -1049,6 +1082,7 @@ impl AppDns for DnsService {
                 &domain.provider_config,
             ),
             refresh_pending: false,
+            pending_cleanup: None,
         };
 
         // Only after the new record exists and the new state is built, remove
@@ -1169,6 +1203,7 @@ impl DnsService {
                 &domain.provider_config,
             ),
             refresh_pending: false,
+            pending_cleanup: None,
         };
         if changed || pending_refresh {
             if let Err(e) = api.refresh(&state.zone).await {
@@ -1223,40 +1258,69 @@ impl ManagementDns for DnsService {
         let state = self
             .reconcile_host_with_api(api.as_ref(), &domain, fqdn, ip, previous)
             .await;
-        // The new record exists/updated even if its zone refresh is pending or
-        // it was adopted as a pre-existing matching record; do not lose
-        // tracking of the previous owned record on a domain move.
+        // Preserve the new record's identity/ownership even when removing the
+        // previous owned record fails: carry that previous identity as pending
+        // cleanup and retry it on the next reconcile.
+        let mut pending = previous.map(Self::pending_cleanup_list).unwrap_or_default();
+        if !state.record_id.is_empty() {
+            // A later reconcile may have selected the pending record again;
+            // never delete the record that is now live state.
+            pending.retain(|entry| !Self::same_cleanup_record(entry, &state));
+        }
         if !state.record_id.is_empty() {
             if let Some(prev) = previous {
                 if prev.owned && !prev.record_id.is_empty() && prev.record_id != state.record_id {
-                    if let Err(e) = self.delete_state(prev).await {
-                        tracing::warn!(
-                            "could not remove the previous management DNS record {}: {e}",
-                            prev.fqdn
-                        );
-                        // Keep the previous identity persisted until its
-                        // deletion succeeds; the next reconcile retries the
-                        // cleanup instead of orphaning the old record.
-                        let mut failed = prev.clone();
-                        failed.status = "error".to_string();
-                        failed.error = format!(
-                            "could not remove the previous management DNS record {}: {e}",
-                            prev.fqdn
-                        );
-                        failed.updated_at = Some(chrono::Utc::now());
-                        return failed;
+                    let candidate = Self::record_without_pending(prev);
+                    if !pending
+                        .iter()
+                        .any(|entry| Self::same_cleanup_record(entry, &candidate))
+                    {
+                        pending.push(candidate);
                     }
                 }
             }
         }
-        state
+        let mut remaining = Vec::new();
+        for entry in pending {
+            if !entry.owned || entry.record_id.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.delete_state(&entry).await {
+                tracing::warn!(
+                    "could not remove the previous management DNS record {}: {e}",
+                    entry.fqdn
+                );
+                remaining.push(entry);
+            }
+        }
+        Self::with_pending_cleanup(state, remaining)
     }
 
     async fn delete_management_record(&self, state: &DnsState) -> Result<(), String> {
-        if !state.owned || state.record_id.is_empty() {
-            return Ok(());
+        let mut main_error = None;
+        if state.owned && !state.record_id.is_empty() {
+            if let Err(e) = self.delete_state(state).await {
+                main_error = Some(e);
+            }
         }
-        self.delete_state(state).await
+        let mut pending_error = None;
+        for pending in Self::pending_cleanup_list(state) {
+            if !pending.owned || pending.record_id.is_empty() {
+                continue;
+            }
+            if !state.record_id.is_empty() && Self::same_cleanup_record(&pending, state) {
+                continue;
+            }
+            if let Err(e) = self.delete_state(&pending).await {
+                pending_error = Some(e);
+                break;
+            }
+        }
+        match (main_error, pending_error) {
+            (Some(main), Some(pending)) => Err(format!("{main}; pending cleanup: {pending}")),
+            (Some(error), None) | (None, Some(error)) => Err(error),
+            (None, None) => Ok(()),
+        }
     }
 }
 
@@ -1632,6 +1696,7 @@ mod tests {
             credentials_secret: "old-creds".into(),
             provider_config: std::collections::HashMap::new(),
             refresh_pending: false,
+            pending_cleanup: None,
         };
         let service = DnsService::new(
             None,
@@ -1928,6 +1993,7 @@ mod tests {
             credentials_secret: "creds".into(),
             provider_config: HashMap::from([("endpoint".to_string(), "ovh-eu".to_string())]),
             refresh_pending: false,
+            pending_cleanup: None,
         };
 
         // Target already has a matching A record (adopted, never owned): the
@@ -1954,8 +2020,8 @@ mod tests {
             "{captured:?}"
         );
 
-        // A failed cleanup keeps the previous identity so the next reconcile
-        // retries the deletion instead of dropping it.
+        // A failed cleanup keeps the NEW adopted state and carries the
+        // previous owned identity as pending cleanup for the next reconcile.
         mock.captured.lock().unwrap().clear();
         mock.fail_delete
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1967,15 +2033,18 @@ mod tests {
                 Some(&previous),
             )
             .await;
-        assert_eq!(failed.status, "error");
-        assert!(
-            failed.error.contains("could not remove the previous"),
-            "{}",
-            failed.error
-        );
-        assert_eq!(failed.fqdn, "nas.old.example.test");
-        assert_eq!(failed.record_id, "42");
-        assert!(failed.owned);
+        assert_eq!(failed.status, "ok");
+        assert!(!failed.owned);
+        assert_eq!(failed.fqdn, "nas.new.example.test");
+        assert_eq!(failed.record_id, "8");
+        let pending = failed
+            .pending_cleanup
+            .as_deref()
+            .expect("previous owned record pending cleanup");
+        assert_eq!(pending.fqdn, "nas.old.example.test");
+        assert_eq!(pending.record_id, "42");
+        assert!(pending.owned);
+        assert!(pending.pending_cleanup.is_none());
 
         mock.captured.lock().unwrap().clear();
         mock.fail_delete
@@ -1991,9 +2060,282 @@ mod tests {
         assert_eq!(retried.status, "ok");
         assert!(!retried.owned);
         assert_eq!(retried.record_id, "8");
+        assert!(retried.pending_cleanup.is_none());
         let captured = mock.captured.lock().unwrap().clone();
         assert!(
             captured.contains(&"DELETE old.example.test/42".to_string()),
+            "{captured:?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct CreateMock {
+        captured: Mutex<Vec<String>>,
+        fail_delete_old: std::sync::atomic::AtomicBool,
+        next_id: Mutex<u32>,
+        new_record: Mutex<Option<String>>,
+    }
+
+    async fn create_zone_records(
+        axum::extract::State(mock): axum::extract::State<Arc<CreateMock>>,
+        axum::extract::Path(zone): axum::extract::Path<String>,
+        axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
+    ) -> axum::Json<serde_json::Value> {
+        let sub = query.get("subDomain").cloned().unwrap_or_default();
+        mock.captured
+            .lock()
+            .unwrap()
+            .push(format!("LIST {zone} {sub}"));
+        if zone == "new.example.test" && sub == "nas" {
+            match mock.new_record.lock().unwrap().clone() {
+                Some(id) => axum::Json(serde_json::json!([id])),
+                None => axum::Json(serde_json::json!([])),
+            }
+        } else {
+            axum::Json(serde_json::json!([]))
+        }
+    }
+
+    async fn create_record_detail(
+        axum::extract::State(mock): axum::extract::State<Arc<CreateMock>>,
+        axum::extract::Path((zone, id)): axum::extract::Path<(String, String)>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        mock.captured
+            .lock()
+            .unwrap()
+            .push(format!("DETAIL {zone}/{id}"));
+        let current = mock.new_record.lock().unwrap().clone();
+        if zone == "new.example.test" && current.as_deref() == Some(id.as_str()) {
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "id": id.parse::<u32>().unwrap_or(0),
+                    "fieldType": "A",
+                    "target": "100.64.7.9"
+                })),
+            )
+        } else {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({})),
+            )
+        }
+    }
+
+    async fn create_record(
+        axum::extract::State(mock): axum::extract::State<Arc<CreateMock>>,
+        axum::extract::Path(zone): axum::extract::Path<String>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        mock.captured
+            .lock()
+            .unwrap()
+            .push(format!("CREATE {zone} {}", body));
+        if zone != "new.example.test" || body.get("fieldType") != Some(&serde_json::json!("A")) {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({})),
+            );
+        }
+        let mut next = mock.next_id.lock().unwrap();
+        *next += 1;
+        let id = *next;
+        *mock.new_record.lock().unwrap() = Some(id.to_string());
+        (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({ "id": id })),
+        )
+    }
+
+    async fn create_record_delete(
+        axum::extract::State(mock): axum::extract::State<Arc<CreateMock>>,
+        axum::extract::Path((zone, id)): axum::extract::Path<(String, String)>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        mock.captured
+            .lock()
+            .unwrap()
+            .push(format!("DELETE {zone}/{id}"));
+        if zone == "old.example.test" && id == "42" {
+            if mock
+                .fail_delete_old
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "message": "delete failed" })),
+                );
+            }
+            return (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({})),
+            );
+        }
+        if zone == "new.example.test" {
+            let mut current = mock.new_record.lock().unwrap();
+            if current.as_deref() == Some(id.as_str()) {
+                *current = None;
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({})),
+                );
+            }
+        }
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({})),
+        )
+    }
+
+    async fn create_zone_refresh(
+        axum::extract::State(mock): axum::extract::State<Arc<CreateMock>>,
+        axum::extract::Path(zone): axum::extract::Path<String>,
+    ) -> axum::Json<serde_json::Value> {
+        mock.captured
+            .lock()
+            .unwrap()
+            .push(format!("REFRESH {zone}"));
+        axum::Json(serde_json::json!({}))
+    }
+
+    fn create_mock(mock: Arc<CreateMock>) -> axum::Router {
+        use axum::routing::{get, post};
+        axum::Router::new()
+            .route(
+                "/domain/zone/{zone}/record",
+                get(create_zone_records).post(create_record),
+            )
+            .route(
+                "/domain/zone/{zone}/record/{id}",
+                get(create_record_detail).delete(create_record_delete),
+            )
+            .route("/domain/zone/{zone}/refresh", post(create_zone_refresh))
+            .with_state(mock)
+    }
+
+    #[tokio::test]
+    async fn domain_move_cleanup_failure_preserves_new_owned_record_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("kubectl");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{\"name\":\"creds\"},\"data\":{\"applicationKey\":\"YWs=\",\"applicationSecret\":\"YXM=\",\"consumerKey\":\"Y2s=\"}}'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let kube = Arc::new(crate::kube::Client::with_binary(
+            script.to_string_lossy().to_string(),
+            "naslos-apps",
+        ));
+        let domains_path = dir.path().join("domains.json").display().to_string();
+        let domains = Arc::new(crate::certs::Store::new(&domains_path));
+        domains.load().unwrap();
+        domains
+            .upsert(crate::certs::Domain {
+                base_domain: "new.example.test".into(),
+                dns_provider: "ovh".into(),
+                credentials_secret: "creds".into(),
+                provider_config: HashMap::from([("endpoint".to_string(), "ovh-eu".to_string())]),
+                ..Default::default()
+            })
+            .unwrap();
+        let mock = Arc::new(CreateMock {
+            next_id: Mutex::new(20),
+            ..Default::default()
+        });
+        let base = spawn(create_mock(mock.clone())).await;
+        let service = DnsService::new(Some(kube), "naslos-apps", domains, None)
+            .with_endpoints(Some(base), None);
+        let previous = DnsState {
+            fqdn: "nas.old.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "old.example.test".into(),
+            record_id: "42".into(),
+            owned: true,
+            status: "ok".into(),
+            error: String::new(),
+            updated_at: None,
+            base_domain: "old.example.test".into(),
+            credentials_secret: "creds".into(),
+            provider_config: HashMap::from([("endpoint".to_string(), "ovh-eu".to_string())]),
+            refresh_pending: false,
+            pending_cleanup: None,
+        };
+        mock.fail_delete_old
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Move to an empty domain: the new record is created and stays owned
+        // while the failed deletion of the previous owned record is pending.
+        let moved = service
+            .reconcile_management_record(
+                "new.example.test",
+                "nas.new.example.test",
+                "100.64.7.9",
+                Some(&previous),
+            )
+            .await;
+        assert_eq!(moved.status, "ok");
+        assert!(moved.owned, "the newly created record must stay owned");
+        assert_eq!(moved.fqdn, "nas.new.example.test");
+        assert_eq!(moved.target, "100.64.7.9");
+        assert_eq!(moved.record_id, "21");
+        let pending = moved
+            .pending_cleanup
+            .as_deref()
+            .expect("previous owned record pending cleanup");
+        assert_eq!(pending.fqdn, "nas.old.example.test");
+        assert_eq!(pending.record_id, "42");
+        assert!(pending.owned);
+        let captured = mock.captured.lock().unwrap().clone();
+        assert!(
+            captured
+                .iter()
+                .any(|call| call.starts_with("CREATE new.example.test")),
+            "{captured:?}"
+        );
+        assert!(
+            captured.contains(&"DELETE old.example.test/42".to_string()),
+            "{captured:?}"
+        );
+        assert!(
+            !captured.contains(&"DELETE new.example.test/21".to_string()),
+            "{captured:?}"
+        );
+
+        // Retry: the previous record is deleted and the new record remains the
+        // owned, tracked record.
+        mock.fail_delete_old
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let retried = service
+            .reconcile_management_record(
+                "new.example.test",
+                "nas.new.example.test",
+                "100.64.7.9",
+                Some(&moved),
+            )
+            .await;
+        assert_eq!(retried.status, "ok");
+        assert!(retried.owned);
+        assert_eq!(retried.record_id, "21");
+        assert!(retried.pending_cleanup.is_none());
+        assert_eq!(mock.new_record.lock().unwrap().as_deref(), Some("21"));
+
+        // Disconnect/removal deletes the new owned record.
+        service.delete_management_record(&retried).await.unwrap();
+        assert!(mock.new_record.lock().unwrap().is_none());
+        let captured = mock.captured.lock().unwrap().clone();
+        assert!(
+            captured.contains(&"DELETE new.example.test/21".to_string()),
+            "{captured:?}"
+        );
+        assert!(
+            captured.contains(&"REFRESH new.example.test".to_string()),
             "{captured:?}"
         );
     }

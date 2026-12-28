@@ -1589,6 +1589,7 @@ async fn reconcile_managed_dns_locked(
                 && prev.provider == domain.dns_provider
                 && prev.base_domain == base
                 && !prev.record_id.is_empty()
+                && prev.pending_cleanup.is_none()
         });
         if unchanged && !manager.dns_verify_due() {
             return previous;
@@ -1630,7 +1631,8 @@ async fn remove_managed_dns_records_locked(state: &AppState) -> Result<(), Strin
     let Some(previous) = manager.dns_state() else {
         return Ok(());
     };
-    if !previous.owned || previous.record_id.is_empty() {
+    let has_main = previous.owned && !previous.record_id.is_empty();
+    if !has_main && previous.pending_cleanup.is_none() {
         manager.set_dns_state(None);
         return Ok(());
     }
