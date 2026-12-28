@@ -52,7 +52,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
   - `0.7.90` (2026-12-28) — **Easy mode, NetBird remote access and the 1.0
-    docs (E1–E6, N1–N5; #387–#419).** Easy mode: per-user Easy/Advanced
+    docs (E1–E6, N1–N6; #387–#419).** Easy mode: per-user Easy/Advanced
     toggle, the `/setup` first-run wizard with the storage planner (consent
     token, per-serial erase consent, import), composed Folders, Easy Home
     health cards and the curated Easy Apps grid with plain-language exposure.
