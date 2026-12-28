@@ -698,8 +698,20 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
     }
     if let Err(e) = state.domains.upsert(domain.clone()) {
         restore_domain_secret(state, &secret_snapshot).await;
-        if let (Some(certs), Some(previous)) = (&state.certs, &existing) {
-            let _ = certs.apply(previous).await;
+        if let Some(certs) = &state.certs {
+            match &existing {
+                Some(previous) => {
+                    let _ = certs.apply(previous).await;
+                }
+                None => {
+                    if let Err(delete_err) = certs.delete(&domain).await {
+                        tracing::warn!(
+                            "could not roll back cert-manager resources for domain {}: {delete_err}",
+                            crate::logsafe::field(&domain.base_domain)
+                        );
+                    }
+                }
+            }
         }
         drop(reconcile_guard);
         if cleanup_managed_dns {
@@ -1218,6 +1230,69 @@ mod tests {
         async fn status(&self, _d: &Domain) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({}))
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingReconciler {
+        applied: std::sync::Mutex<Vec<String>>,
+        deleted: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::certs::Reconciler for RecordingReconciler {
+        async fn apply(&self, d: &Domain) -> Result<(), String> {
+            self.applied.lock().unwrap().push(d.base_domain.clone());
+            Ok(())
+        }
+
+        async fn delete(&self, d: &Domain) -> Result<(), String> {
+            self.deleted.lock().unwrap().push(d.base_domain.clone());
+            Ok(())
+        }
+
+        async fn status(&self, _d: &Domain) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_failure_for_a_new_domain_deletes_its_certificate_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let domains_path = dir.path().join("domains.json").display().to_string();
+        let domains = Arc::new(crate::certs::Store::new(&domains_path));
+        domains.load().unwrap();
+        // Force the store's save (after cert-manager apply) to fail.
+        std::fs::create_dir(&domains_path).unwrap();
+        let recorder = Arc::new(RecordingReconciler::default());
+        let mut state = AppState::for_test("test-secret");
+        state.domains = domains;
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+        let req = DomainRequest {
+            domain: Domain {
+                base_domain: "new.example.test".into(),
+                dns_provider: "passthrough".into(),
+                solver: Some(serde_json::json!({"webhook": {"token": "token"}})),
+                environment: "staging".into(),
+                ..Default::default()
+            },
+            fields: None,
+            solver_submitted: true,
+            environment_submitted: true,
+            ..Default::default()
+        };
+        let response = upsert_domain(&state, req, StatusCode::CREATED).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.domains.get("new.example.test").is_err());
+        assert_eq!(
+            *recorder.applied.lock().unwrap(),
+            vec!["new.example.test".to_string()]
+        );
+        assert_eq!(
+            *recorder.deleted.lock().unwrap(),
+            vec!["new.example.test".to_string()],
+            "a failed new-domain upsert must remove its Certificate/Issuer"
+        );
     }
 
     #[tokio::test]
