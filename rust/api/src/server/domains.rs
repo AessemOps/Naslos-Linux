@@ -400,6 +400,14 @@ pub async fn domain_detail_delete(
         if let Some(certs) = &state.certs {
             if let Err(e) = certs.delete(&domain).await {
                 drop(_reconcile);
+                if let Some(certs) = &state.certs {
+                    if let Err(apply_err) = certs.apply(&domain).await {
+                        tracing::warn!(
+                            "could not restore cert-manager resources for domain {}: {apply_err}",
+                            crate::logsafe::field(&name)
+                        );
+                    }
+                }
                 restore_app_dns(&state, &name).await;
                 crate::remote_access::reconcile_now(&state).await;
                 return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
@@ -409,6 +417,14 @@ pub async fn domain_detail_delete(
             drop(_reconcile);
             // Store::delete restores the entry on a persistence failure, so the
             // domain is still available for restoring app/management records.
+            if let Some(certs) = &state.certs {
+                if let Err(apply_err) = certs.apply(&domain).await {
+                    tracing::warn!(
+                        "could not restore cert-manager resources for domain {}: {apply_err}",
+                        crate::logsafe::field(&name)
+                    );
+                }
+            }
             restore_app_dns(&state, &name).await;
             crate::remote_access::reconcile_now(&state).await;
             return json(
@@ -1302,6 +1318,7 @@ mod tests {
     struct RecordingReconciler {
         applied: std::sync::Mutex<Vec<String>>,
         deleted: std::sync::Mutex<Vec<String>>,
+        fail_delete: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1313,6 +1330,9 @@ mod tests {
 
         async fn delete(&self, d: &Domain) -> Result<(), String> {
             self.deleted.lock().unwrap().push(d.base_domain.clone());
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("issuer delete failed after removing the certificate".into());
+            }
             Ok(())
         }
 
@@ -1388,5 +1408,80 @@ mod tests {
             stored.last_error
         );
         assert!(stored.last_error.contains("rejected the Issuer"));
+    }
+
+    #[tokio::test]
+    async fn domain_delete_restores_certificate_resources_when_cert_delete_fails() {
+        let recorder = Arc::new(RecordingReconciler::default());
+        recorder
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut state = AppState::for_test("test-secret");
+        state
+            .domains
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+        let response = domain_detail_delete(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("old.example.test".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(state.domains.get("old.example.test").is_ok());
+        assert_eq!(
+            *recorder.deleted.lock().unwrap(),
+            vec!["old.example.test".to_string()]
+        );
+        assert_eq!(
+            *recorder.applied.lock().unwrap(),
+            vec!["old.example.test".to_string()],
+            "aborting cert delete must re-apply the certificate/issuer"
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_delete_restores_certificate_resources_when_store_save_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("domains.json");
+        let store = Arc::new(crate::certs::Store::new(&path.display().to_string()));
+        store.load().unwrap();
+        store
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Replace the file with a directory so the post-delete save fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let recorder = Arc::new(RecordingReconciler::default());
+        let mut state = AppState::for_test("test-secret");
+        state.domains = store.clone();
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+        let response = domain_detail_delete(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("old.example.test".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            store.get("old.example.test").is_ok(),
+            "the store entry must survive a failed delete save"
+        );
+        assert_eq!(
+            *recorder.applied.lock().unwrap(),
+            vec!["old.example.test".to_string()],
+            "a failed store delete must re-apply the certificate/issuer"
+        );
     }
 }

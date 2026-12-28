@@ -2950,7 +2950,24 @@ impl Manager {
         if rec.orphaned {
             return Err(format!("app {name:?} is orphaned and cannot be reconciled"));
         }
-        self.reconcile_app_dns(&rec).await;
+        if rec.exposure.effective_level() == ExposureLevel::Private {
+            let datasets = if self.router.is_some() {
+                self.datasets_snapshot().await
+            } else {
+                None
+            };
+            if let Err(e) = self
+                .reconcile_private_exposure_gated(&rec, "", datasets.as_deref())
+                .await
+            {
+                tracing::warn!(
+                    "app {:?}: manual DNS reconcile withheld Private exposure: {e}",
+                    rec.name
+                );
+            }
+        } else {
+            self.reconcile_app_dns(&rec).await;
+        }
         self.view(name).await
     }
 
@@ -3192,6 +3209,30 @@ impl Manager {
         router.delete(&namespace, &rec.name).await
     }
 
+    /// Withdraw a locked/unknown-dataset route and mark the app withheld
+    /// (route-only; DNS is not touched).
+    async fn withhold_locked_route(&self, rec: &Record, locked: &[String]) -> Result<(), String> {
+        let Some(router) = &self.router else {
+            return Ok(());
+        };
+        let namespace = self.target_namespace(rec);
+        router.delete(&namespace, &rec.name).await.map_err(|e| {
+            format!(
+                "withdrawing the route for locked dataset(s) {}: {e}",
+                locked.join(", ")
+            )
+        })?;
+        if let Ok(mut set) = self.withheld_apps.lock() {
+            set.insert(rec.name.clone());
+        }
+        tracing::warn!(
+            "app {:?}: route withheld because dataset(s) {} are locked or unknown",
+            rec.name,
+            locked.join(", ")
+        );
+        Ok(())
+    }
+
     /// Delete/queue the Private app's owned DNS record using its saved
     /// identity while withholding the host. Always re-reads the persisted
     /// record so a stale caller snapshot cannot write back an old identity.
@@ -3245,6 +3286,17 @@ impl Manager {
         base_domain: &str,
         datasets: Option<&[crate::agent::Dataset]>,
     ) -> Result<(), String> {
+        if self.router.is_some() {
+            let locked = match self.lock_state_for(rec, datasets) {
+                Some(locked) if locked.is_empty() => None,
+                Some(locked) => Some(locked),
+                None => Some(vec!["unknown (agent unavailable)".to_string()]),
+            };
+            if let Some(locked) = locked {
+                self.withhold_locked_route(rec, &locked).await?;
+                return Ok(());
+            }
+        }
         if let Some((host, owner)) = self.host_conflict_for_record(rec) {
             let message = host_conflict_message(&host, &owner);
             let _ = self
@@ -3297,20 +3349,7 @@ impl Manager {
             None => Some(vec!["unknown (agent unavailable)".to_string()]),
         };
         if let Some(locked) = locked {
-            router.delete(&namespace, &rec.name).await.map_err(|e| {
-                format!(
-                    "withdrawing the route for locked dataset(s) {}: {e}",
-                    locked.join(", ")
-                )
-            })?;
-            if let Ok(mut set) = self.withheld_apps.lock() {
-                set.insert(rec.name.clone());
-            }
-            tracing::warn!(
-                "app {:?}: route withheld because dataset(s) {} are locked or unknown",
-                rec.name,
-                locked.join(", ")
-            );
+            self.withhold_locked_route(rec, &locked).await?;
             return Ok(());
         }
         if let Some((host, owner)) = self.host_conflict_for_record(rec) {
@@ -6161,6 +6200,7 @@ pub(crate) fn test_manager_with_dns(
     store_path: &str,
     records: Vec<Record>,
     router: Option<Arc<dyn Router>>,
+    datasets: Option<Arc<crate::datasets::Registry>>,
     app_dns: Option<Arc<dyn AppDns>>,
 ) -> Manager {
     let mgr = Manager::new(Config {
@@ -6185,7 +6225,7 @@ pub(crate) fn test_manager_with_dns(
         namespace_pool_limit: None,
         pool_settings_path: String::new(),
         kube: None,
-        datasets: None,
+        datasets,
         pool_provisioner_image: String::new(),
         app_dns,
         remote_exposure: None,
@@ -8716,6 +8756,7 @@ mod route_lock_tests {
             &path.display().to_string(),
             vec![private, public],
             Some(router.clone() as Arc<dyn Router>),
+            None,
             Some(dns.clone() as Arc<dyn AppDns>),
         );
         mgr.apply_remote_exposure(RemoteExposure {
@@ -8852,6 +8893,300 @@ mod route_lock_tests {
         );
         let error = mgr.store.get("media-private").unwrap().last_error;
         assert!(error.contains("media.example.test"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn manual_reconcile_dns_is_gated_for_conflicting_and_validation_failing_private_apps() {
+        struct GatedRouter {
+            applies: std::sync::Mutex<Vec<String>>,
+            deletes: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl Router for GatedRouter {
+            async fn apply(
+                &self,
+                rec: &Record,
+                _namespace: &str,
+                _base_domain: &str,
+                _sso_domains: &[String],
+            ) -> Result<(), String> {
+                if rec.name == "invalid-private" {
+                    return Err("route validation failed".into());
+                }
+                self.applies.lock().unwrap().push(rec.name.clone());
+                Ok(())
+            }
+            async fn delete(&self, _namespace: &str, name: &str) -> Result<(), String> {
+                self.deletes.lock().unwrap().push(name.to_string());
+                Ok(())
+            }
+        }
+        struct GatedDns {
+            reconciles: std::sync::Mutex<Vec<String>>,
+            clears: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AppDns for GatedDns {
+            async fn reconcile(&self, rec: &Record, _base_domain: &str) -> Option<DnsState> {
+                self.reconciles.lock().unwrap().push(rec.name.clone());
+                Some(DnsState {
+                    fqdn: format!("{}.example.test", rec.exposure.subdomain),
+                    target: "100.64.7.9".into(),
+                    provider: "ovh".into(),
+                    zone: "example.test".into(),
+                    record_id: "created".into(),
+                    owned: true,
+                    status: "ok".into(),
+                    base_domain: "example.test".into(),
+                    ..DnsState::default()
+                })
+            }
+            async fn remove(&self, _rec: &Record) -> Result<(), String> {
+                Ok(())
+            }
+            async fn clear_owned(&self, _rec: &Record) -> (Option<DnsState>, Option<String>) {
+                self.clears
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (None, None)
+            }
+        }
+
+        let router = Arc::new(GatedRouter {
+            applies: std::sync::Mutex::new(Vec::new()),
+            deletes: std::sync::Mutex::new(Vec::new()),
+        });
+        let dns = Arc::new(GatedDns {
+            reconciles: std::sync::Mutex::new(Vec::new()),
+            clears: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let old_state = DnsState {
+            fqdn: "media.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "old".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        let private = |name: &str, subdomain: &str| Record {
+            name: name.into(),
+            base_domain: "apps.example.test".into(),
+            exposure: Exposure {
+                subdomain: subdomain.into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Private,
+                ..Exposure::default()
+            },
+            dns: Some(old_state.clone()),
+            ..Record::default()
+        };
+        let conflict_public = Record {
+            name: "conflict-public".into(),
+            base_domain: "example.test".into(),
+            exposure: Exposure {
+                subdomain: "conflict".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Public,
+                ..Exposure::default()
+            },
+            ..Record::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.json");
+        let mgr = test_manager_with_dns(
+            &path.display().to_string(),
+            vec![
+                private("conflict-private", "conflict"),
+                conflict_public,
+                private("invalid-private", "invalid"),
+            ],
+            Some(router.clone() as Arc<dyn Router>),
+            None,
+            Some(dns.clone() as Arc<dyn AppDns>),
+        );
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        };
+
+        let conflict = mgr.reconcile_dns("conflict-private").await.unwrap();
+        assert!(conflict.record.dns.is_none());
+        assert!(
+            conflict.record.last_error.contains("conflict.example.test"),
+            "{}",
+            conflict.record.last_error
+        );
+        let invalid = mgr.reconcile_dns("invalid-private").await.unwrap();
+        assert!(invalid.record.dns.is_none());
+        assert!(
+            invalid
+                .record
+                .last_error
+                .contains("route validation failed"),
+            "{}",
+            invalid.record.last_error
+        );
+        assert!(
+            dns.reconciles.lock().unwrap().is_empty(),
+            "neither withheld Private app may publish an A record"
+        );
+        assert_eq!(dns.clears.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(router.applies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn locked_conflicting_private_app_withholds_once_and_skips_dns() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), Some(registry_with("/var/mnt/tank/media")));
+        let mut locked = record_with_dataset();
+        locked.exposure = Exposure {
+            subdomain: "plex".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        };
+        locked.base_domain = "apps.example.test".into();
+        let public = Record {
+            name: "plex-public".into(),
+            base_domain: "example.test".into(),
+            exposure: Exposure {
+                subdomain: "plex".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Public,
+                ..Exposure::default()
+            },
+            ..Record::default()
+        };
+        mgr.store.upsert(locked).unwrap();
+        mgr.store.upsert(public).unwrap();
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        };
+        let datasets = vec![locked_dataset()];
+        mgr.reconcile_key_state(Some(&datasets)).await.unwrap();
+        assert_eq!(router.deletes.lock().unwrap().as_slice(), ["plex"]);
+        assert!(router.applies.lock().unwrap().is_empty());
+        assert!(mgr.withheld_apps.lock().unwrap().contains("plex"));
+        let error = mgr.store.get("plex").unwrap().last_error;
+        assert!(
+            !error.contains("plex.example.test"),
+            "the lock check must run before the conflict check: {error}"
+        );
+        mgr.reconcile_key_state(Some(&datasets)).await.unwrap();
+        assert_eq!(
+            router.deletes.lock().unwrap().len(),
+            1,
+            "a second key-state tick sees the withheld app and is a no-op"
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_validation_failing_private_app_never_publishes_dns() {
+        struct RejectingRouter {
+            applies: std::sync::atomic::AtomicUsize,
+            deletes: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl Router for RejectingRouter {
+            async fn apply(
+                &self,
+                _rec: &Record,
+                _namespace: &str,
+                _base_domain: &str,
+                _sso_domains: &[String],
+            ) -> Result<(), String> {
+                self.applies
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err("route validation would fail".into())
+            }
+            async fn delete(&self, _namespace: &str, name: &str) -> Result<(), String> {
+                self.deletes.lock().unwrap().push(name.to_string());
+                Ok(())
+            }
+        }
+        struct TrackingDns {
+            reconciles: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AppDns for TrackingDns {
+            async fn reconcile(&self, rec: &Record, _base_domain: &str) -> Option<DnsState> {
+                self.reconciles
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(DnsState {
+                    fqdn: format!("{}.example.test", rec.exposure.subdomain),
+                    target: "100.64.7.9".into(),
+                    provider: "ovh".into(),
+                    zone: "example.test".into(),
+                    record_id: "created".into(),
+                    owned: true,
+                    status: "ok".into(),
+                    base_domain: "example.test".into(),
+                    ..DnsState::default()
+                })
+            }
+            async fn remove(&self, _rec: &Record) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let router = Arc::new(RejectingRouter {
+            applies: std::sync::atomic::AtomicUsize::new(0),
+            deletes: std::sync::Mutex::new(Vec::new()),
+        });
+        let dns = Arc::new(TrackingDns {
+            reconciles: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.json");
+        let locked = Record {
+            name: "invalid-locked".into(),
+            base_domain: "apps.example.test".into(),
+            datasets: vec!["media".into()],
+            exposure: Exposure {
+                subdomain: "invalid".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Private,
+                ..Exposure::default()
+            },
+            ..Record::default()
+        };
+        let mgr = test_manager_with_dns(
+            &path.display().to_string(),
+            vec![locked],
+            Some(router.clone() as Arc<dyn Router>),
+            Some(registry_with("/var/mnt/tank/media")),
+            Some(dns.clone() as Arc<dyn AppDns>),
+        );
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        };
+        let datasets = vec![locked_dataset()];
+        mgr.reconcile_key_state(Some(&datasets)).await.unwrap();
+        assert_eq!(
+            dns.reconciles.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a locked app must not publish Private DNS"
+        );
+        assert_eq!(router.applies.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            router.deletes.lock().unwrap().as_slice(),
+            ["invalid-locked"]
+        );
+        assert!(mgr.store.get("invalid-locked").unwrap().dns.is_none());
     }
 }
 
@@ -9062,6 +9397,7 @@ mod exposure_level_tests {
         let mgr = test_manager_with_dns(
             &path.display().to_string(),
             vec![pending_rec, clean_rec],
+            None,
             None,
             Some(dns.clone()),
         );

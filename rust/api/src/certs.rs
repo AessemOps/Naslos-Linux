@@ -614,4 +614,23 @@ mod tests {
         store.upsert(cloudflare("example.com")).unwrap();
         assert_eq!(store.list().len(), 1);
     }
+
+    #[test]
+    fn delete_restores_the_entry_when_persistence_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("domains.json");
+        let store = Store::new(&path.display().to_string());
+        store.load().unwrap();
+        store
+            .upsert(Domain {
+                base_domain: "example.test".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.delete("example.test").is_err());
+        let kept = store.get("example.test").expect("entry restored in memory");
+        assert_eq!(kept.base_domain, "example.test");
+    }
 }

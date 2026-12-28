@@ -873,27 +873,53 @@ impl DnsService {
         })
     }
 
-    async fn delete_state(&self, state: &DnsState) -> Result<(), String> {
-        if !state.owned || state.record_id.is_empty() {
-            return Ok(());
-        }
+    async fn api_for_state(&self, state: &DnsState) -> Result<Box<dyn RecordApi>, String> {
         let base = if state.base_domain.is_empty() {
             return Err("the DNS state has no base domain".to_string());
         } else {
             state.base_domain.clone()
         };
-        let api = if let Some(identity) = Self::identity_domain(state) {
-            self.api_for(&identity).await?
+        if let Some(identity) = Self::identity_domain(state) {
+            self.api_for(&identity).await
         } else {
             let domain = self.domains.get(&base)?;
             if !state.provider.is_empty() && state.provider != domain.dns_provider {
                 return Err(format!(
-                    "provider mismatch: refusing to delete record {} with provider {:?}: the domain now uses {:?}",
+                    "provider mismatch: refusing to talk to record {} with provider {:?}: the domain now uses {:?}",
                     state.record_id, state.provider, domain.dns_provider
                 ));
             }
-            self.api_for(&domain).await?
-        };
+            self.api_for(&domain).await
+        }
+    }
+
+    async fn retry_refresh_only(&self, state: &mut DnsState) -> Result<(), String> {
+        if !state.refresh_pending {
+            return Ok(());
+        }
+        let api = self.api_for_state(state).await?;
+        match api.refresh(&state.zone).await {
+            Ok(()) => {
+                state.refresh_pending = false;
+                state.status = "ok".to_string();
+                state.error.clear();
+                state.updated_at = Some(chrono::Utc::now());
+                Ok(())
+            }
+            Err(e) => {
+                state.status = "error".to_string();
+                state.error = e.clone();
+                state.updated_at = Some(chrono::Utc::now());
+                Err(e)
+            }
+        }
+    }
+
+    async fn delete_state(&self, state: &DnsState) -> Result<(), String> {
+        if !state.owned || state.record_id.is_empty() {
+            return Ok(());
+        }
+        let api = self.api_for_state(state).await?;
         api.delete(&state.zone, &state.record_id).await?;
         if let Err(e) = api.refresh(&state.zone).await {
             return Err(format!("{RECORD_DELETED_REFRESH_PREFIX}{e}"));
@@ -912,7 +938,7 @@ impl DnsService {
     /// records are never deleted.
     async fn reconcile_no_record(&self, previous: Option<&DnsState>) -> Option<DnsState> {
         let previous = previous?;
-        if !previous.owned && previous.pending_cleanup.is_none() {
+        if !previous.owned && previous.pending_cleanup.is_none() && !previous.refresh_pending {
             return None;
         }
         let mut state = previous.clone();
@@ -1110,8 +1136,16 @@ impl DnsService {
                 Ok(()) => {
                     next.owned = false;
                     next.record_id.clear();
+                    next.refresh_pending = false;
                 }
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    if e.starts_with(RECORD_DELETED_REFRESH_PREFIX) {
+                        next.owned = false;
+                        next.record_id.clear();
+                        next.refresh_pending = true;
+                    }
+                    errors.push(e);
+                }
             }
         }
         let mut remaining = Vec::new();
@@ -1141,7 +1175,8 @@ impl DnsService {
             }
         }
         next = next.with_pending_cleanup(remaining);
-        let keep = !next.record_id.is_empty() || next.pending_cleanup.is_some();
+        let keep =
+            !next.record_id.is_empty() || next.pending_cleanup.is_some() || next.refresh_pending;
         let mut result = keep.then_some(next);
         if !errors.is_empty() {
             let message = errors.join("; ");
@@ -1346,8 +1381,17 @@ impl DnsService {
             },
         };
 
+        let pending_refresh = previous.is_some_and(|prev| {
+            prev.refresh_pending
+                && owned
+                && !prev.record_id.is_empty()
+                && prev.record_id == record_id
+                && prev.fqdn.eq_ignore_ascii_case(&desired_fqdn)
+                && prev.base_domain.eq_ignore_ascii_case(&base)
+                && prev.provider == domain.dns_provider
+                && prev.zone.eq_ignore_ascii_case(&zone)
+        });
         let mut refresh_error: Option<String> = None;
-        let pending_refresh = previous.is_some_and(|prev| prev.refresh_pending);
         if changed || pending_refresh {
             if let Err(e) = api.refresh(&zone).await {
                 // Keep the newly created/updated identity even when the zone
@@ -1448,7 +1492,7 @@ impl AppDns for DnsService {
         let mut next = state.clone();
         let result = self.delete_management_record(&mut next).await;
         let live_present = next.owned && !next.record_id.is_empty();
-        let keep = live_present || next.pending_cleanup.is_some();
+        let keep = live_present || next.pending_cleanup.is_some() || next.refresh_pending;
         match result {
             Ok(()) => (keep.then_some(next), None),
             Err(e) => {
@@ -1537,9 +1581,12 @@ impl DnsService {
         let pending_refresh = previous.is_some_and(|prev| {
             prev.refresh_pending
                 && prev.owned
+                && !prev.record_id.is_empty()
                 && prev.record_id == record_id
-                && prev.fqdn == fqdn
-                && prev.zone == zone
+                && prev.fqdn.eq_ignore_ascii_case(fqdn)
+                && prev.base_domain.eq_ignore_ascii_case(&base)
+                && prev.provider == provider
+                && prev.zone.eq_ignore_ascii_case(&zone)
         });
         let mut state = DnsState {
             fqdn: fqdn.to_string(),
@@ -1655,19 +1702,29 @@ impl ManagementDns for DnsService {
     async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String> {
         let mut errors = Vec::new();
         let live = state.clone();
+        if state.refresh_pending && !(state.owned && !state.record_id.is_empty()) {
+            // A previous delete removed the provider record but the zone
+            // refresh failed: retry the refresh only (no second delete).
+            if let Err(e) = self.retry_refresh_only(state).await {
+                errors.push(e);
+            }
+        }
         if state.owned && !state.record_id.is_empty() {
             match self.delete_state(state).await {
                 Ok(()) => {
                     state.owned = false;
                     state.record_id.clear();
+                    state.refresh_pending = false;
                 }
                 Err(e) => {
                     if e.starts_with(RECORD_DELETED_REFRESH_PREFIX) {
                         // The live record is gone even though refresh failed;
-                        // clear its ownership so a caller restoring the domain
-                        // can recreate it.
+                        // clear ownership and keep a retryable refresh-pending
+                        // state so a caller restoring the domain can recreate
+                        // it and the failed refresh is retried.
                         state.owned = false;
                         state.record_id.clear();
+                        state.refresh_pending = true;
                     }
                     errors.push(e);
                 }
@@ -4427,6 +4484,134 @@ mod private_exposure_tests {
                 "A".to_string(),
                 "100.64.7.9".to_string()
             )]
+        );
+    }
+
+    #[tokio::test]
+    async fn public_adoption_does_not_inherit_previous_refresh_pending() {
+        let fixture = make_fixture(
+            vec![domain("example.test", Some("naslos"))],
+            vec![ddns_entry()],
+            active_context(),
+        );
+        fixture.api.records.lock().unwrap().push((
+            "media.example.test".into(),
+            ZoneRecord {
+                id: "existing".into(),
+                record_type: "CNAME".into(),
+                target: "naslos.example.net".into(),
+            },
+        ));
+        let previous = DnsState {
+            fqdn: "media.example.test".into(),
+            target: "naslos.example.net".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "old-adopted".into(),
+            owned: false,
+            status: "error".into(),
+            refresh_pending: true,
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        let mut rec = app(ExposureLevel::Public, "example.test", "media");
+        rec.dns = Some(previous);
+        fixture.api.fail_refresh.store(true, Ordering::SeqCst);
+        let state = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(state.status, "ok");
+        assert!(!state.owned);
+        assert_eq!(state.record_id, "existing");
+        assert!(!state.refresh_pending);
+        assert!(!fixture
+            .api
+            .writes()
+            .iter()
+            .any(|w| w.starts_with("REFRESH")));
+        assert!(!fixture
+            .api
+            .writes()
+            .iter()
+            .any(|w| w.starts_with("CREATE") || w.starts_with("UPDATE")));
+    }
+
+    #[tokio::test]
+    async fn delete_succeeded_refresh_failure_retries_refresh_without_second_delete() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let state = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        let mut local = app(ExposureLevel::Local, "example.test", "jellyfin");
+        local.dns = Some(state);
+        fixture.api.fail_refresh.store(true, Ordering::SeqCst);
+        let first = fixture
+            .service
+            .reconcile(&local, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(first.status, "error");
+        assert!(!first.owned);
+        assert!(first.record_id.is_empty());
+        assert!(first.refresh_pending);
+        assert!(fixture.api.snapshot().is_empty());
+        assert_eq!(
+            fixture
+                .api
+                .writes()
+                .iter()
+                .filter(|w| w.starts_with("DELETE"))
+                .count(),
+            1
+        );
+
+        local.dns = Some(first);
+        let second = fixture
+            .service
+            .reconcile(&local, "example.test")
+            .await
+            .unwrap();
+        assert!(second.refresh_pending);
+        assert_eq!(
+            fixture
+                .api
+                .writes()
+                .iter()
+                .filter(|w| w.starts_with("DELETE"))
+                .count(),
+            1,
+            "retrying the failed refresh must not delete again"
+        );
+
+        fixture.api.fail_refresh.store(false, Ordering::SeqCst);
+        local.dns = Some(second);
+        assert!(fixture
+            .service
+            .reconcile(&local, "example.test")
+            .await
+            .is_none());
+        assert_eq!(
+            fixture
+                .api
+                .writes()
+                .iter()
+                .filter(|w| w.starts_with("DELETE"))
+                .count(),
+            1
+        );
+        assert!(
+            fixture
+                .api
+                .writes()
+                .iter()
+                .filter(|w| w.starts_with("REFRESH"))
+                .count()
+                >= 3
         );
     }
 }

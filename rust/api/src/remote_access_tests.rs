@@ -2257,6 +2257,7 @@ struct FakeManagementDns {
     provider: StdMutex<String>,
     fail_reconcile: AtomicBool,
     fail_delete: AtomicBool,
+    fail_refresh: AtomicBool,
     delay_ms: StdMutex<Option<u64>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
@@ -2514,8 +2515,16 @@ impl crate::dnsrecords::ManagementDns for FakeManagementDns {
                 Ok(()) => {
                     state.owned = false;
                     state.record_id.clear();
+                    state.refresh_pending = false;
                 }
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    if e.starts_with(crate::dnsrecords::RECORD_DELETED_REFRESH_PREFIX) {
+                        state.owned = false;
+                        state.record_id.clear();
+                        state.refresh_pending = true;
+                    }
+                    errors.push(e);
+                }
             }
         }
         let mut remaining = Vec::new();
@@ -2576,6 +2585,12 @@ impl FakeManagementDns {
         if inner.records.len() != before {
             inner.deletes += 1;
             inner.events.push(format!("delete:{}", state.record_id));
+        }
+        if self.fail_refresh.load(Ordering::SeqCst) {
+            return Err(format!(
+                "{}simulated refresh failure",
+                crate::dnsrecords::RECORD_DELETED_REFRESH_PREFIX
+            ));
         }
         Ok(())
     }
@@ -3383,6 +3398,52 @@ async fn deleting_a_domain_aborts_on_dns_cleanup_failure_before_removal() {
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     assert!(state.domains.get("example.test").is_err());
     assert!(state.remote_access.dns_state().is_none());
+}
+
+#[tokio::test]
+async fn deleting_a_domain_recreates_management_dns_after_delete_refresh_failure() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    assert_eq!(fake.counts().0, 1);
+    assert!(fake.target_for("nas.example.test").is_some());
+
+    // The provider delete removes the A record, but the zone refresh fails.
+    // The handler must re-reconcile the management record on abort.
+    fake.fail_refresh.store(true, Ordering::SeqCst);
+    let response = crate::server::domains::domain_detail_delete(
+        axum::extract::State(state.clone()),
+        axum::extract::Path("example.test".to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(
+        state.domains.get("example.test").is_ok(),
+        "the domain record must survive the failed delete"
+    );
+    assert_eq!(
+        fake.counts().0,
+        2,
+        "the deleted management A record must be recreated"
+    );
+    assert!(fake.target_for("nas.example.test").is_some());
+    let restored = state.remote_access.dns_state().expect("recreated state");
+    assert_eq!(restored.status, "ok");
+    assert!(restored.owned);
+    assert!(!restored.refresh_pending);
+
+    fake.fail_refresh.store(false, Ordering::SeqCst);
+    let response = crate::server::domains::domain_detail_delete(
+        axum::extract::State(state.clone()),
+        axum::extract::Path("example.test".to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert!(state.domains.get("example.test").is_err());
 }
 
 #[tokio::test]
@@ -4689,6 +4750,7 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
         &app_store.display().to_string(),
         vec![record, conflict_private, conflict_public, invalid_private],
         Some(Arc::new(SelectiveRouter) as Arc<dyn crate::apps::Router>),
+        None,
         Some(dns.clone() as Arc<dyn AppDns>),
     ));
     *mgr.remote_exposure_handle().write().unwrap() = crate::apps::RemoteExposure {
