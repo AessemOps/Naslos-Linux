@@ -376,7 +376,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     per-domain TLS/forwardAuth and `[LAN, NetBird]` allowlists; host uniqueness
     incl. the Private host; remote-reconcile hook on connect/disconnect/IP/domain
     change; Easy Private seam enabled; `scripts/audit.sh` private-exposure
-    no-public-record guard. **Not yet drilled live** (unit/UI/helm-tested only).
+    no-public-record guard. **Not yet drilled live** (unit/routing/UI-tested only).
   - #408 — Remote access UI (N5, FR-NB-17; FR-EASY-04/10/20): admin-only
     `/remote-access` page backed by the shared `RemoteAccessFlow` component,
     reused as setup wizard step 7 (skippable/resumable). Guided flow: NetBird
@@ -400,7 +400,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     (installer, first login, `/setup` wizard, Easy/Advanced, everyday use, disk
     replacement, unlock after reboot, NetBird remote access, recovery/DR) linked
     from `docs/README.md` and the README; reconciles the spec/README/
-    installer-contract/netbird/easy-mode/deployment/disaster-recovery docs;
+    installer-contract/netbird/easy-mode/deployment/disaster-recovery/operations docs;
     clarifies Finish is not skippable (FR-EASY-10/14) with a mocked
     Finish-no-Skip assertion.
 - **E/N delivery:** E1–E6 and N1–N6 are all merged on `master` (final docs and
