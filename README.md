@@ -191,7 +191,14 @@ extensions). Nothing is forked.
   IP and Private app hosts A → NetBird IP through the existing
   OVH/Cloudflare providers and serves LAN+NetBird-CIDR-restricted dashboard
   and Private app routes; without one it offers raw-IP rescue access. The
-  full UI page lands in N5; see [docs/netbird.md](docs/netbird.md).
+  shared Remote access page (`/remote-access`, also the setup wizard's step 7)
+  guides account creation, a one-off setup key with the recommended `naslos`
+  policy, Connect with a pending poll, status and rescue details, errors,
+  confirmed Disconnect, and add-device steps; it is admin-only and never
+  echoes or logs the key. The Advanced install and exposure forms use the same
+  plain-language levels and gate Home + my devices on the capability and a
+  connected Remote access with a managed domain. See
+  [docs/netbird.md](docs/netbird.md).
 - **Virtual machines.** A first-party QEMU/KVM supervisor (`rust/vmd`): VM
   datasets under `<pool>/vms/<name>` with quota equal to the declared disk,
   UEFI/BIOS with optional Secure Boot and an optional TPM 2.0 (`swtpm`; the
@@ -224,8 +231,9 @@ extensions). Nothing is forked.
   summary, a separate erase checkbox named by model and serial per data disk,
   a keep box, and an exact typed `start fresh` confirmation), folders (presets),
   people (household accounts), alerts (email or ntfy with test-send), an
-  optional remote-access placeholder, backup guidance, starter-pack apps filtered
-  against the live catalog, and a finish progress step. Steps after storage can
+  guided remote-access setup sharing the `/remote-access` flow, backup
+  guidance, starter-pack apps filtered against the live catalog, and a finish
+  progress step. Steps after storage can
   be skipped and the wizard resumes at the first incomplete step; every
   storage-submitting step is re-planned on a 409. Setup state and the server
   display name/timezone live in API-owned node settings and are included in the

@@ -582,8 +582,8 @@ document is rewritten, while other documents and `---`/`...` markers — with
 trailing comments/spaces, CRLF and final-newline style — stay byte-for-byte;
 escaped key names removed, unrelated prefixes kept; unsanitizable snapshots
 quarantined with stage flags/attempts reset). The
-scratch-VM drill is still the coordinator's post-review step (the UI page is
-N5).
+scratch-VM drill is still the coordinator's post-review step; the UI page
+landed in N5 below.
 
 - Apply `ExtensionServiceConfig` through the existing
   `TalosClient::patch_config` path using the guarded `--mode=try`/`no-reboot`
@@ -801,22 +801,55 @@ and `apps::exposure_level_tests`; `scripts/audit.sh` has
 
 ### N5 — UI flow
 
-- "Connect" is immediate (service restart, no reboot): after applying the
-  config, show pending while `ext-netbird` starts and poll `wt0`; never tell
-  the user a reboot is required.
-- Instruct: create a NetBird account (link), create a **one-off/limited-use**
-  setup key with auto-assigned group `naslos`, paste into Connect, then show
-  status (service state, NetBird IP, `https://<nas-domain>` dashboard URL).
-- Remove the key after successful enrolment by replacing the
-  `ExtensionServiceConfig` document (delete selector + fresh non-empty
-  environment; never a shorter strategic-merge environment list). Explain
-  that a key is requested again only if the peer/login is invalidated, and
-  that "Disconnect" stops the local client (server-side peer removal needs a
-  NetBird API token, which D8 does not require and N2/N5 do not store).
-- Add "Add a phone or laptop" steps with official client links and the
-  dashboard/rescue caveat for nodes without a managed domain (D8). Reuse the
-  same flow as wizard step 7. Add the Local/Private/Public exposure selector
-  to app install/configure forms.
+**Status: implemented.** Code:
+[`ui/src/routes/remote-access/+page.svelte`](../ui/src/routes/remote-access/+page.svelte)
+and the shared
+[`ui/src/lib/components/RemoteAccessFlow.svelte`](../ui/src/lib/components/RemoteAccessFlow.svelte)
+(behind the [`ui/src/lib/easy/remoteAccess.ts`](../ui/src/lib/easy/remoteAccess.ts)
+seam), wizard step 7 in
+[`ui/src/lib/components/setup/RemoteAccessStep.svelte`](../ui/src/lib/components/setup/RemoteAccessStep.svelte),
+the sidebar entries ([`Sidebar.svelte`](../ui/src/lib/components/Sidebar.svelte)),
+the Easy Home link ([`RemoteAccessCard.svelte`](../ui/src/lib/components/easy/RemoteAccessCard.svelte))
+and the Advanced exposure selector
+([`ExposureForm.svelte`](../ui/src/lib/components/ExposureForm.svelte), capability
+passed from [`AppInstallModal.svelte`](../ui/src/lib/components/AppInstallModal.svelte)
+and [`AppExposureModal.svelte`](../ui/src/lib/components/AppExposureModal.svelte)).
+Mocked coverage: `ui/tests/remote-access.spec.ts`, plus the updated
+`ui/tests/setup-wizard.spec.ts` and `ui/tests/easy-home.spec.ts`.
+
+- **Page and access:** `/remote-access` is linked from the Easy and Advanced
+  sidebar and from the Easy Home card; wizard step 7 reuses the same component
+  and remains skippable/resumable. The page is admin-only: a non-admin sees an
+  admin-only message and no NetBird API call is made.
+- **Guided connect:** steps link to NetBird account creation
+  (`https://app.netbird.io`, `https://netbird.io`), instruct a one-off or
+  limited-use setup key auto-assigned to `naslos`, and show the recommended
+  policy (never use the built-in `All` group; TCP 443 from trusted groups to
+  `naslos`; optional TCP 50000 for admin devices only). The setup key input is
+  `type="password"`, never echoed, logged or placed in a URL, and is cleared
+  from component state immediately on submit. The optional management URL is
+  `https://` only; `allowPrivateManagementUrl` is sent only when the operator
+  explicitly checks the private-network opt-in.
+- **Immediate connect and status:** Connect is immediate (service restart, no
+  reboot). After `PUT`, the UI shows a pending state, polls `GET` until
+  `connected`/`netbirdIp` appears, and never asks for a reboot. Status shows
+  connected/disconnected/not set up, the NetBird IP, service state,
+  `lastApply`/`lastPoll`, the managed `https://nas.<domain>` dashboard URL, or
+  the raw-IP rescue URL plus Talos API `<netbird-ip>:50000` with the D8
+  certificate-warning caveat when no managed domain exists. Management DNS,
+  route, certSAN and Authelia errors and `setupKeyPending` are surfaced.
+  Disconnect (`DELETE`) requires confirmation and states that server-side peer
+  removal needs a NetBird API token, which Naslos does not store; the notes
+  explain that the key is removed after enrolment and is requested again only
+  if the peer/login is invalidated.
+- **Devices and exposure:** connected status shows "Add a phone or laptop"
+  with the official client download link and the raw-IP/rescue caveat for
+  nodes without a managed domain. The Advanced install/configure exposure
+  selector uses the Easy labels ("Only at home", "Home + my devices", "Anyone
+  on the Internet"), is gated by the catalog/app `levels` capability, and
+  disables Private with clear guidance when Remote access is not connected, no
+  managed domain exists, or TLS is off; the Easy D9 picker keeps its existing
+  API-level mapping.
 
 ### Recommended NetBird access policy
 

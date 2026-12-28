@@ -435,8 +435,8 @@ just-finished change. The install-time machine config remains in
 
 ## NetBird remote access: disconnect and rescue
 
-Remote access is configured from the API (the UI page lands in N5) and is
-admin-only and audited:
+Remote access is configured from the API or the admin-only guided UI at
+`/remote-access` (also setup wizard step 7) and is admin-only and audited:
 
 - **Connect:** `PUT /api/remote-access/netbird` with `{setupKey,
   managementUrl?}` (NetBird Cloud is the default; any self-hosted management
