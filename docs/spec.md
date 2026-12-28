@@ -4844,11 +4844,27 @@ Home/Apps (E5) compose those APIs without changing them.
   pre-existing matching A is adopted (`owned:false`) and never deleted, any
   other record at the name is left untouched and surfaced as a DNS error, and
   an IP change updates the owned A in place. Level changes MUST reconcile the
-  old owned record (including type changes at the same hostname, deleted
-  before the new record is planned) and queue a failed delete in
-  `pendingCleanup` for retry. DNS failures MUST NOT fail exposure changes or
-  the remote-access hook, and owned Private records MUST be removed on the
-  domain-removal path. *(tests:
+  old owned record: a same-hostname type/provider change MUST delete the owned
+  old record before planning the new one, while a different-hostname rename,
+  managed-domain move or Public→Private switch MUST keep the old record until
+  the new record exists and delete it afterwards; a failed new create MUST
+  leave the old owned record intact. Failed deletes MUST be queued in
+  `pendingCleanup` (preserving any existing chain when a same-name pre-delete
+  fails) and retried on the catalog cadence together with failed and
+  `refreshPending` states. DNS failures MUST NOT fail exposure changes or
+  the remote-access hook. Domain-scoped cleanup MUST remove only records
+  whose saved `baseDomain` matches the removed domain (falling back to the
+  app base only for legacy empty states), MUST delete matching
+  `pendingCleanup` entries without touching a live record on another domain,
+  and MUST run before a domain's provider/credentials Secret is overwritten
+  (upsert and config import), aborting with 502 on failure. *(tests:
+  `private_rename_create_failure_preserves_old_record_and_deletes_it_after_success`,
+  `same_name_pre_delete_failure_preserves_the_pending_cleanup_chain`,
+  `catalog_retry_reconciles_error_refresh_pending_and_pending_cleanup_states`,
+  `remove_domain_deletes_only_the_live_record_on_the_removed_domain`,
+  `remove_domain_handles_pending_entries_without_touching_another_live_domain`,
+  `remove_domain_falls_back_to_the_app_base_for_legacy_empty_state`,
+  `private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret`,
   `private_level_publishes_only_an_a_record_to_the_netbird_ip_never_a_cname`,
   `private_level_is_published_only_while_connected_with_ip_and_managed_domain`,
   `private_ip_change_updates_the_a_record_and_disconnect_removes_the_owned_record`,
@@ -4863,18 +4879,36 @@ Home/Apps (E5) compose those APIs without changing them.
   whose `sourceRange` is `[LAN CIDRs, NetBird CIDRs]` (LAN from
   `EXPOSURE_LOCAL_ONLY_CIDR`, NetBird from `networkPolicy.netbirdCIDR` /
   `REMOTE_ACCESS_NETBIRD_CIDRS`, default `100.64.0.0/10`), reaching the app's
-  Service cross-namespace with the same TLS Secret and Authelia forwardAuth
-  as today. Every Private route (catch-all and protected path) MUST carry the
-  allowlist; it MUST NEVER render an un-allowlisted/public route or `0.0.0.0/0`
-  and MUST refuse to render when the LAN or NetBird CIDR list is empty. Local
-  routes keep the LAN-only allowlist; Public keeps the existing un-allowlisted
-  route and CNAME path. Disconnecting remote access removes the Private DNS
-  record while LAN access remains on the local name. *(tests:
+  Service cross-namespace. Distinct hosts MUST be separate per-host
+  IngressRoutes (`<name>` for the base-domain host and `<name>-private` for
+  the managed-domain host), each with the wildcard TLS Secret resolved for
+  that host's domain (`tls_secret_for(base_domain)` vs
+  `tls_secret_for(managed_domain)`), and each host's forwardAuth
+  `authelia_url` MUST point at that host domain's Authelia portal (separate
+  middleware names for base vs managed). Because Authelia cookies/rules only
+  cover SSO domains, an authenticated Private host whose managed domain
+  differs from the base domain MUST require the managed domain to be in the
+  SSO domain list (reject the route otherwise). The extra route MUST be
+  deleted when the hosts collapse, the app leaves Private or the managed
+  domain goes away. Every Private route (catch-all and protected path) MUST
+  carry the allowlist; it MUST NEVER render an un-allowlisted/public route or
+  `0.0.0.0/0` and MUST refuse to render when the LAN or NetBird CIDR list is
+  empty or TLS is off. The managed Private host MUST participate in app
+  host-uniqueness checks alongside the local host (Store upsert/update,
+  install and exposure edits) and be revalidated when the selected managed
+  domain changes (a collision withholds the route/DNS and surfaces the
+  conflict on the app). Local routes keep the LAN-only allowlist; Public keeps
+  the existing un-allowlisted route and CNAME path. Disconnecting remote
+  access removes the Private DNS record while LAN access remains on the local
+  name. *(tests:
   `private_route_allows_lan_and_netbird_cidrs_and_keeps_the_local_host`,
   `private_route_never_renders_a_public_allowlist_or_collapses_hosts_it_shares`,
   `private_route_requires_lan_and_netbird_cidrs`,
+  `spec_for_resolves_per_domain_tls_secrets_and_auth_domains`,
   `local_route_uses_only_the_lan_allowlist_and_public_has_none`,
-  `legacy_local_only_spec_still_renders_the_lan_allowlist`)*
+  `legacy_local_only_spec_still_renders_the_lan_allowlist`,
+  `private_managed_host_takes_part_in_host_uniqueness`,
+  `managed_domain_change_revalidates_private_host_collisions`)*
 - **FR-NB-16** — The remote-access connect/disconnect/NetBird-IP/selected-domain
   reconcile hooks MUST update the shared exposure snapshot and reconcile all
   Private apps' DNS records and routes automatically; the same hook MUST be
@@ -5132,9 +5166,11 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `remote_access::tests` — NetBird unit suite | FR-NB-02/03/04/05/06/07/08/09/11 (key never echoed, 0600 private patch file deleted, SSRF cases, guarded revert, replacement document shape, status mapping, certSAN gating, alert transitions, management A record lifecycle/adoption/conflict/error, no-domain rescue) |
 | `dnsrecords::tests` — managed DNS A record suite | FR-DNS-09, FR-NB-09 (A record planning, OVH/Cloudflare create/update, adoption/conflict, error state preserves identity) |
 | `routing::tests` — remote dashboard route suite | FR-NB-10/11 (nas.<domain> UI/API/Authelia/allowlist/TLS, /api/metrics excluded, authelia namespace, raw-IP rescue route, CIDR list sourceRange) |
-| `routing::private_exposure_routing_tests` — Private app route suite | FR-NB-15 (LAN+NetBird allowlist on every Private route, local+managed hosts, single-host collapse, missing-CIDR refusal, Local LAN-only, Public un-allowlisted) |
-| `dnsrecords::private_exposure_tests` — Private app DNS suite | FR-NB-14 (A-only to NetBird IP, never CNAME, connect/disable/IP change, adoption/conflict, level-switch cleanup and pendingCleanup, startup preservation) |
-| `apps::exposure_level_tests` — exposure level model suite | FR-NB-13 (legacy migration, legacy flag sync, both-off fail-safe, Private TLS requirement, catalog `levels` capability, store load, DM-9 projection) |
+| `routing::private_exposure_routing_tests` — Private app route suite | FR-NB-15 (LAN+NetBird allowlist on every Private route, per-host routes and per-domain TLS Secrets/Authelia URLs, managed SSO requirement, single-host collapse/extra-route cleanup, missing-CIDR/TLS refusal, Local LAN-only, Public un-allowlisted) |
+| `dnsrecords::private_exposure_tests` — Private app DNS suite | FR-NB-14 (A-only to NetBird IP, never CNAME, connect/disable/IP change, adoption/conflict, level-switch and rename ordering, pendingCleanup preservation/retry, domain-scoped removal preserving other domains, legacy empty-base fallback, startup preservation) |
+| `apps::exposure_level_tests` — exposure level model suite | FR-NB-13 (legacy migration, legacy flag sync, both-off fail-safe, Private TLS requirement, catalog `levels` capability, store load, DM-9 projection, catalog retry selection, Private managed-host uniqueness) |
+| `apps::route_lock_tests` — route/exposure reconcile suite | FR-NB-13/16 (remote-exposure change-only reconcile, managed-domain host-collision revalidation) |
+| `remote_access::tests` — remote access suite | FR-NB-14/16 (provider/credential rotation cleans owned Private records before overwriting the Secret, 502 on cleanup failure) |
 | `authelia::tests` — SSO fragments suite | FR-APP-15, FR-NB-10/11 (cookie coverage, admin two_factor rules before one_factor for all SSO domains and raw-IP host) |
 | `upgrade::overrides::tests` — override rebuild suite | FR-NB-10 (scalar and list CIDR overrides preserved) |
 | `netbird.rs` — NetBird route integration test | FR-NB-01/02/04/06 (non-admin 403, key absent from argv/audit/responses, Secret in `naslos-keys`, `try` then replacement patch, DELETE) |

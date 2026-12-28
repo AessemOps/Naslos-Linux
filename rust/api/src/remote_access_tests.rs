@@ -4523,3 +4523,154 @@ async fn raw_sso_pending_cleanup_survives_restart() {
     );
     assert_eq!(restarted.remote_access.raw_sso_host(), None);
 }
+
+#[tokio::test]
+async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret() {
+    use crate::apps::{AppDns, DnsState, Exposure, ExposureLevel, Record};
+    use std::sync::Arc;
+
+    struct RecordingDns {
+        secret_file: std::path::PathBuf,
+        seen: Arc<StdMutex<String>>,
+        calls: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl AppDns for RecordingDns {
+        async fn reconcile(&self, rec: &Record, _base_domain: &str) -> Option<DnsState> {
+            rec.dns.clone()
+        }
+        async fn remove(&self, _rec: &Record) -> Result<(), String> {
+            Ok(())
+        }
+        async fn remove_domain(
+            &self,
+            rec: &Record,
+            base_domain: &str,
+            _app_base_domain: &str,
+        ) -> (Option<DnsState>, Option<String>) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return (
+                    rec.dns.clone(),
+                    Some(format!("simulated cleanup failure for {base_domain}")),
+                );
+            }
+            let current = std::fs::read_to_string(&self.secret_file).unwrap_or_default();
+            *self.seen.lock().unwrap() = current;
+            (None, None)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (kube, _log, secret_file, _fail) = install_secret_kubectl(dir.path());
+    std::fs::write(&secret_file, OLD_SECRET_FIXTURE).unwrap();
+    let initial_secret = std::fs::read_to_string(&secret_file).unwrap();
+    let seen = Arc::new(StdMutex::new(String::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(AtomicBool::new(true));
+    let dns = Arc::new(RecordingDns {
+        secret_file: secret_file.clone(),
+        seen: seen.clone(),
+        calls: calls.clone(),
+        fail: fail.clone(),
+    });
+    let record = Record {
+        name: "jellyfin".into(),
+        base_domain: "apps.example.test".into(),
+        exposure: Exposure {
+            subdomain: "jellyfin".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        },
+        dns: Some(DnsState {
+            fqdn: "jellyfin.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "a1".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            ..DnsState::default()
+        }),
+        ..Record::default()
+    };
+    let app_store = dir.path().join("apps.json");
+    let mgr = crate::apps::test_manager_with_dns(
+        &app_store.display().to_string(),
+        vec![record],
+        Some(dns.clone() as Arc<dyn AppDns>),
+    );
+
+    let mut state = AppState::for_test("test-secret");
+    state.node_settings = Arc::new(SettingsStore::new(""));
+    state.remote_access = Manager::new(FakeNode::new(MACHINE_CONFIG), FakeKeys::new(), "");
+    state.kube = Some(kube);
+    state.app_manager = Some(Arc::new(mgr));
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "ovh".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            sso: true,
+            primary: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let state = Arc::new(state);
+    let rotation = json!({
+        "baseDomain": "example.test",
+        "dnsProvider": "ovh",
+        "fields": {
+            "applicationKey": "rotated-key",
+            "applicationSecret": "rotated-secret",
+            "consumerKey": "rotated-consumer"
+        },
+        "environment": "staging"
+    });
+
+    // Failure removing the owned Private record aborts with 502 before the
+    // new credentials are written or the domain is changed.
+    assert_eq!(
+        put_domain(&state, rotation.clone()).await,
+        axum::http::StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(&secret_file).unwrap(),
+        initial_secret,
+        "secret must not be overwritten when Private cleanup failed"
+    );
+    assert_eq!(
+        state.domains.get("example.test").unwrap().dns_provider,
+        "ovh"
+    );
+
+    // Success: cleanup sees the OLD Secret (before apply writes the rotated
+    // one), then the Secret is rotated and the domain saved.
+    fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        put_domain(&state, rotation).await,
+        axum::http::StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        seen.lock().unwrap().as_str(),
+        initial_secret,
+        "Private cleanup must run before the rotated credentials are written"
+    );
+    assert_ne!(
+        std::fs::read_to_string(&secret_file).unwrap(),
+        initial_secret
+    );
+}

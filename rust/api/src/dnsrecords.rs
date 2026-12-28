@@ -1028,28 +1028,28 @@ impl DnsService {
                 && prev.fqdn.eq_ignore_ascii_case(&fqdn)
                 && prev.base_domain.eq_ignore_ascii_case(&domain_base)
                 && prev.provider == domain.dns_provider;
-            if !compatible && prev.owned && !prev.record_id.is_empty() {
+            if !compatible
+                && prev.owned
+                && !prev.record_id.is_empty()
+                && prev.fqdn.eq_ignore_ascii_case(&fqdn)
+            {
+                // Only a same-name type/provider change must be deleted before
+                // the new record is planned; a rename or managed-domain move
+                // keeps the old record until the new one exists (FR-DNS-09).
                 let old = prev.without_pending_cleanup();
                 match self.delete_state(&old).await {
                     Ok(()) => {
                         pre_handled = true;
                     }
-                    Err(e) if old.fqdn.eq_ignore_ascii_case(&fqdn) => {
-                        // The old owned record must go before a new A/CNAME can
-                        // be planned at the same name; preserve its identity.
-                        let mut failed = old;
+                    Err(e) => {
+                        // Preserve the previous identity AND any queued
+                        // pendingCleanup chain so earlier failed deletes are
+                        // not lost.
+                        let mut failed = prev.clone();
                         failed.status = "error".to_string();
                         failed.error = e;
                         failed.updated_at = Some(chrono::Utc::now());
                         return Some(failed);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "could not remove the previous app DNS record {}: {e}",
-                            old.fqdn
-                        );
-                        pending.push(old);
-                        pre_handled = true;
                     }
                 }
             }
@@ -1071,6 +1071,80 @@ impl DnsService {
         let remaining = self.retry_pending_cleanup(pending, Some(&state)).await;
         state = state.with_pending_cleanup(remaining);
         Some(state)
+    }
+
+    /// Remove only owned records whose saved domain matches `base_domain`.
+    /// A live record on another domain (and its identity) is preserved, while
+    /// matching pending cleanup entries are deleted even if the live record is
+    /// on another domain. A legacy state with an empty base falls back to the
+    /// app base domain.
+    async fn remove_owned_records_for_domain(
+        &self,
+        state: &DnsState,
+        base_domain: &str,
+        app_base_domain: &str,
+    ) -> (Option<DnsState>, Option<String>) {
+        let app_base = app_base_domain.trim();
+        let live_base = if state.base_domain.trim().is_empty() {
+            app_base
+        } else {
+            state.base_domain.trim()
+        };
+        let live_matches = live_base.eq_ignore_ascii_case(base_domain);
+        let mut next = state.clone();
+        if next.base_domain.trim().is_empty() && !live_base.is_empty() {
+            next.base_domain = live_base.to_string();
+        }
+        let mut errors = Vec::new();
+        if live_matches && next.owned && !next.record_id.is_empty() {
+            match self.delete_state(&next).await {
+                Ok(()) => {
+                    next.owned = false;
+                    next.record_id.clear();
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        let mut remaining = Vec::new();
+        for pending in state.pending_cleanup_list() {
+            let pending_base = if pending.base_domain.trim().is_empty() {
+                app_base
+            } else {
+                pending.base_domain.trim()
+            };
+            if !pending_base.eq_ignore_ascii_case(base_domain) {
+                remaining.push(pending);
+                continue;
+            }
+            if !pending.owned || pending.record_id.is_empty() {
+                continue;
+            }
+            if live_matches && state.owned && state.same_record_identity(&pending) {
+                continue;
+            }
+            let mut pending_for_delete = pending.clone();
+            if pending_for_delete.base_domain.trim().is_empty() && !app_base.is_empty() {
+                pending_for_delete.base_domain = app_base.to_string();
+            }
+            if let Err(e) = self.delete_state(&pending_for_delete).await {
+                errors.push(format!("{}: {e}", pending.fqdn));
+                remaining.push(pending);
+            }
+        }
+        next = next.with_pending_cleanup(remaining);
+        let live_present = next.owned && !next.record_id.is_empty();
+        let keep = !(live_matches && !live_present && next.pending_cleanup.is_none());
+        let mut result = keep.then_some(next);
+        if !errors.is_empty() {
+            let message = errors.join("; ");
+            if let Some(state) = result.as_mut() {
+                state.status = "error".to_string();
+                state.error = message.clone();
+                state.updated_at = Some(chrono::Utc::now());
+            }
+            return (result, Some(message));
+        }
+        (result, None)
     }
 
     /// Public: the existing FR-DNS-09 CNAME to the domain's DDNS target, with
@@ -1331,6 +1405,19 @@ impl AppDns for DnsService {
         };
         let mut state = state.clone();
         self.delete_management_record(&mut state).await
+    }
+
+    async fn remove_domain(
+        &self,
+        rec: &Record,
+        base_domain: &str,
+        app_base_domain: &str,
+    ) -> (Option<DnsState>, Option<String>) {
+        let Some(state) = &rec.dns else {
+            return (None, None);
+        };
+        self.remove_owned_records_for_domain(state, base_domain, app_base_domain)
+            .await
     }
 }
 
@@ -3026,6 +3113,7 @@ mod private_exposure_tests {
         next_id: Mutex<u32>,
         writes: Mutex<Vec<String>>,
         fail_delete: AtomicBool,
+        fail_create: AtomicBool,
     }
 
     impl MatrixApi {
@@ -3094,6 +3182,9 @@ mod private_exposure_tests {
             fqdn: &str,
             target: &str,
         ) -> Result<String, String> {
+            if self.fail_create.load(Ordering::SeqCst) {
+                return Err("create failed".into());
+            }
             let mut next = self.next_id.lock().unwrap();
             *next += 1;
             let id = format!("c{next}");
@@ -3125,6 +3216,9 @@ mod private_exposure_tests {
             Ok(())
         }
         async fn create_a(&self, _zone: &str, fqdn: &str, ip: &str) -> Result<String, String> {
+            if self.fail_create.load(Ordering::SeqCst) {
+                return Err("create failed".into());
+            }
             let mut next = self.next_id.lock().unwrap();
             *next += 1;
             let id = format!("a{next}");
@@ -3704,5 +3798,252 @@ mod private_exposure_tests {
         assert_eq!(preserved.record_id, state.record_id);
         assert_eq!(fixture.api.snapshot().len(), 1);
         assert_eq!(fixture.api.record_writes(), writes_before);
+    }
+
+    #[tokio::test]
+    async fn private_rename_create_failure_preserves_old_record_and_deletes_it_after_success() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let old = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let old_state = fixture
+            .service
+            .reconcile(&old, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(old_state.fqdn, "jellyfin.example.test");
+        let old_id = fixture.api.id_for("jellyfin.example.test");
+
+        let mut renamed = app(ExposureLevel::Private, "example.test", "media");
+        renamed.dns = Some(old_state);
+        fixture.api.fail_create.store(true, Ordering::SeqCst);
+        let failed = fixture
+            .service
+            .reconcile(&renamed, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(failed.status, "error");
+        assert_eq!(
+            failed.fqdn, "jellyfin.example.test",
+            "the old identity survives a failed new create"
+        );
+        assert_eq!(failed.record_id, old_id);
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.9".to_string()
+            )],
+            "the old owned record is not deleted before the new record exists"
+        );
+        assert!(!fixture
+            .api
+            .writes()
+            .iter()
+            .any(|w| w.starts_with("DELETE ")));
+
+        fixture.api.fail_create.store(false, Ordering::SeqCst);
+        renamed.dns = Some(failed);
+        let created = fixture
+            .service
+            .reconcile(&renamed, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(created.status, "ok");
+        assert_eq!(created.fqdn, "media.example.test");
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "media.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.9".to_string()
+            )],
+            "the old record is deleted only after the new record exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_name_pre_delete_failure_preserves_the_pending_cleanup_chain() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let pending = DnsState {
+            fqdn: "old.example.test".into(),
+            target: "100.64.7.8".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "p1".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        let previous = DnsState {
+            fqdn: "jellyfin.example.test".into(),
+            target: "naslos.example.net".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "c1".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        }
+        .with_pending_cleanup(vec![pending]);
+        fixture.api.fail_delete.store(true, Ordering::SeqCst);
+        let mut rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        rec.dns = Some(previous);
+        let failed = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(failed.status, "error");
+        let chain = failed.pending_cleanup_list();
+        assert_eq!(chain.len(), 1, "queued cleanup chain is preserved");
+        assert_eq!(chain[0].fqdn, "old.example.test");
+        assert_eq!(chain[0].record_id, "p1");
+    }
+
+    #[tokio::test]
+    async fn remove_domain_deletes_only_the_live_record_on_the_removed_domain() {
+        let fixture = make_fixture(
+            vec![
+                domain("example.test", None),
+                domain("apps.example.test", None),
+            ],
+            vec![],
+            active_context(),
+        );
+        let mut rec = app(ExposureLevel::Private, "apps.example.test", "jellyfin");
+        let state = fixture
+            .service
+            .reconcile(&rec, "apps.example.test")
+            .await
+            .unwrap();
+        assert_eq!(state.fqdn, "jellyfin.example.test");
+        assert_eq!(state.base_domain, "example.test");
+
+        // Removing the app base domain must not touch the live A record on the
+        // managed domain.
+        rec.dns = Some(state.clone());
+        let (next, err) = fixture
+            .service
+            .remove_domain(&rec, "apps.example.test", "apps.example.test")
+            .await;
+        assert!(err.is_none());
+        let kept = next.expect("live record state preserved");
+        assert!(kept.owned);
+        assert_eq!(kept.fqdn, "jellyfin.example.test");
+        assert_eq!(fixture.api.snapshot().len(), 1);
+
+        // Removing the managed domain deletes it and clears the state.
+        rec.dns = Some(kept);
+        let (next, err) = fixture
+            .service
+            .remove_domain(&rec, "example.test", "apps.example.test")
+            .await;
+        assert!(err.is_none());
+        assert!(next.is_none());
+        assert!(fixture.api.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_domain_handles_pending_entries_without_touching_another_live_domain() {
+        let fixture = make_fixture(
+            vec![
+                domain("example.test", None),
+                domain("apps.example.test", None),
+            ],
+            vec![],
+            active_context(),
+        );
+        fixture.api.records.lock().unwrap().push((
+            "old.apps.example.test".into(),
+            ZoneRecord {
+                id: "old".into(),
+                record_type: "A".into(),
+                target: "100.64.7.8".into(),
+            },
+        ));
+        fixture.api.records.lock().unwrap().push((
+            "jellyfin.example.test".into(),
+            ZoneRecord {
+                id: "live".into(),
+                record_type: "A".into(),
+                target: "100.64.7.9".into(),
+            },
+        ));
+        let live = DnsState {
+            fqdn: "jellyfin.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "live".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        let pending = DnsState {
+            fqdn: "old.apps.example.test".into(),
+            target: "100.64.7.8".into(),
+            provider: "ovh".into(),
+            zone: "apps.example.test".into(),
+            record_id: "old".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "apps.example.test".into(),
+            ..DnsState::default()
+        };
+        let mut rec = app(ExposureLevel::Private, "apps.example.test", "jellyfin");
+        rec.dns = Some(live.with_pending_cleanup(vec![pending]));
+        let (next, err) = fixture
+            .service
+            .remove_domain(&rec, "apps.example.test", "apps.example.test")
+            .await;
+        assert!(err.is_none());
+        let kept = next.expect("live record on another domain kept");
+        assert_eq!(kept.fqdn, "jellyfin.example.test");
+        assert!(kept.owned);
+        assert!(kept.pending_cleanup.is_none());
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.9".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_domain_falls_back_to_the_app_base_for_legacy_empty_state() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        fixture.api.records.lock().unwrap().push((
+            "nas.example.test".into(),
+            ZoneRecord {
+                id: "legacy".into(),
+                record_type: "A".into(),
+                target: "100.64.7.9".into(),
+            },
+        ));
+        let legacy = DnsState {
+            fqdn: "nas.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "legacy".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: String::new(),
+            ..DnsState::default()
+        };
+        let mut rec = app(ExposureLevel::Private, "example.test", "nas");
+        rec.dns = Some(legacy);
+        let (next, err) = fixture
+            .service
+            .remove_domain(&rec, "example.test", "example.test")
+            .await;
+        assert!(err.is_none());
+        assert!(next.is_none());
+        assert!(fixture.api.snapshot().is_empty());
     }
 }

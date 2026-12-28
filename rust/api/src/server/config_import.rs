@@ -2693,6 +2693,16 @@ async fn apply_domains(
             // reconciliation, exactly like PUT /api/domains (finding 1a).
             let _reconcile = state.remote_access.lock_reconcile().await;
             if cleanup_managed_dns {
+                // Delete owned app records with the old provider credentials
+                // before the imported domain's credentials/config replace them.
+                if let Some(manager) = &state.app_manager {
+                    if let Err(e) = manager.remove_dns_for_domain(&base_domain).await {
+                        plan.outcome = Outcome::Failed(format!(
+                            "removing the owned app DNS records before changing the imported domain: {e}"
+                        ));
+                        continue;
+                    }
+                }
                 if let Err(e) =
                     crate::remote_access::remove_managed_dns_for_domain_locked(state, &base_domain)
                         .await

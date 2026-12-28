@@ -1008,11 +1008,29 @@ pub trait Router: Send + Sync {
 /// Maintains the DNS record for an exposed app (FR-DNS-09).
 #[async_trait::async_trait]
 pub trait AppDns: Send + Sync {
-    /// Converge the app's CNAME. `None` means no record is desired (absent or
+    /// Converge the app's record. `None` means no record is desired (absent or
     /// removed); errors are returned as an error state, never as a failure.
     async fn reconcile(&self, rec: &Record, base_domain: &str) -> Option<DnsState>;
-    /// Delete the record this platform owns, if any.
+    /// Delete the record this platform owns, if any (uninstall).
     async fn remove(&self, rec: &Record) -> Result<(), String>;
+    /// Remove only the owned records (live and queued cleanup) under
+    /// `base_domain`, used before a domain's provider/credentials change or
+    /// removal. Records on another domain are preserved. `app_base_domain` is
+    /// the fallback for legacy states with an empty saved base. Returns the
+    /// trimmed state to keep (or `None` when nothing is left) plus an optional
+    /// cleanup error.
+    async fn remove_domain(
+        &self,
+        rec: &Record,
+        base_domain: &str,
+        app_base_domain: &str,
+    ) -> (Option<DnsState>, Option<String>) {
+        let _ = (base_domain, app_base_domain);
+        match self.remove(rec).await {
+            Ok(()) => (None, None),
+            Err(e) => (rec.dns.clone(), Some(e)),
+        }
+    }
 }
 
 /// A synchronous progress observer.
@@ -1891,7 +1909,8 @@ impl Manager {
         // An existing record must not lose its route/CNAME to a second app
         // silently claiming the same host (S-8). The catalog-default subdomain
         // goes through the same check as an explicit one.
-        self.ensure_host_available(&req.name, &exposure.subdomain, &base_domain)?;
+        self.ensure_host_available(&req.name, &exposure, &base_domain)?;
+        self.validate_private_auth_domain(&exposure)?;
         let (namespace, _reservation) = self.reserve_namespace(app.privileged)?;
         self.validate_resource_quota(&namespace, &values).await?;
         // A namespace handed back by a failed install can still hold that
@@ -2052,10 +2071,11 @@ impl Manager {
             updated_at: Some(now),
             ..Default::default()
         };
-        if let Err(e) = self
-            .store
-            .upsert_unique_host(rec.clone(), &self.base_domain)
-        {
+        if let Err(e) = self.store.upsert_unique_host_with_managed(
+            rec.clone(),
+            &self.base_domain,
+            &self.managed_domain(),
+        ) {
             // Helm succeeded but the platform cannot record the release.
             // Undo the install so a retry is not blocked by an unmanaged
             // release and no namespace-wide egress allow is left behind.
@@ -2429,7 +2449,8 @@ impl Manager {
         }
         // Moving an app onto a host another app already serves would silently
         // steal its route/CNAME (S-8).
-        self.ensure_host_available(name, &merged.subdomain, &base_domain)?;
+        self.ensure_host_available(name, &merged, &base_domain)?;
+        self.validate_private_auth_domain(&merged)?;
         let namespace = self.target_namespace(&rec);
         self.validate_internet(&namespace, &merged)?;
         if let Some(service) = &patch.service {
@@ -2445,14 +2466,17 @@ impl Manager {
         // Field-wise write under the store lock: only the exposure-related
         // fields this endpoint owns are replaced, so a concurrent value or
         // dataset write is never clobbered by a stale whole-record upsert.
-        let updated = self
-            .store
-            .update_unique_host(name, &self.base_domain, |current| {
+        let updated = self.store.update_unique_host_with_managed(
+            name,
+            &self.base_domain,
+            &self.managed_domain(),
+            |current| {
                 current.exposure = merged.clone();
                 current.base_domain = base_domain.clone();
                 current.updated_at = Some(Utc::now());
                 current.last_error.clear();
-            })?;
+            },
+        )?;
         // The route write honours the encrypted-dataset lock (FR-ENC-09), so a
         // locked app with an exposure edit keeps its route withdrawn.
         let datasets = self.datasets_snapshot().await;
@@ -2773,6 +2797,53 @@ impl Manager {
             .unwrap_or_default()
     }
 
+    fn managed_domain(&self) -> String {
+        self.remote_exposure()
+            .managed_domain
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    }
+
+    /// A Private app with auth requires the managed domain to be an Authelia
+    /// SSO domain so its cookies/rules cover the Private host.
+    fn validate_private_auth_domain(&self, exposure: &Exposure) -> Result<(), String> {
+        if exposure.effective_level() != ExposureLevel::Private || !exposure.auth {
+            return Ok(());
+        }
+        let managed = self.managed_domain();
+        if !managed.is_empty()
+            && !self
+                .sso_domains()
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&managed))
+        {
+            return Err(format!(
+                "Private exposure with auth requires the managed domain {managed:?} to be in the SSO domain list"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The first effective-host collision for `rec` against any other app
+    /// (local hosts and Private managed-domain hosts), if any.
+    fn host_conflict_for_record(&self, rec: &Record) -> Option<(String, String)> {
+        let managed = self.managed_domain();
+        let hosts = record_effective_hosts(rec, &self.base_domain, &managed);
+        if hosts.is_empty() {
+            return None;
+        }
+        let records = self.store.list();
+        host_owner_for_hosts(
+            records.iter(),
+            &rec.name,
+            &hosts,
+            &self.base_domain,
+            &managed,
+        )
+        .map(|(host, owner)| (host, owner.to_string()))
+    }
+
     /// The shared handle passed to the router and DNS service at startup.
     pub fn remote_exposure_handle(&self) -> Arc<std::sync::RwLock<RemoteExposure>> {
         self.remote_exposure.clone()
@@ -2825,6 +2896,17 @@ impl Manager {
                 continue;
             }
             if current.exposure.effective_level() == ExposureLevel::Private {
+                if let Some((host, owner)) = self.host_conflict_for_record(&current) {
+                    let message = host_conflict_message(&host, &owner);
+                    let _ = self
+                        .store
+                        .update(&current.name, |r| r.last_error = message.clone());
+                    tracing::warn!(
+                        "app {:?}: {message}; withholding Private DNS and route",
+                        current.name
+                    );
+                    continue;
+                }
                 self.reconcile_app_dns(&current).await;
                 if let Err(e) = self.apply_route(&current, "", datasets.as_deref()).await {
                     tracing::warn!(
@@ -2848,7 +2930,8 @@ impl Manager {
         self.view(name).await
     }
 
-    /// Reconcile every app whose exposure uses `base_domain`.
+    /// Reconcile every app whose exposure or saved/pending DNS state uses
+    /// `base_domain`.
     pub async fn reconcile_dns_for_domain(&self, base_domain: &str) {
         if self.app_dns.is_none() {
             return;
@@ -2857,66 +2940,101 @@ impl Manager {
             if rec.orphaned {
                 continue;
             }
-            let state_matches = rec
-                .dns
-                .as_ref()
-                .is_some_and(|state| state.base_domain.eq_ignore_ascii_case(base_domain));
-            if self.dns_base_domain(&rec).eq_ignore_ascii_case(base_domain) || state_matches {
+            let app_base = self.dns_base_domain(&rec);
+            let state_matches = rec.dns.as_ref().is_some_and(|state| {
+                let saved = if state.base_domain.trim().is_empty() {
+                    app_base.as_str()
+                } else {
+                    state.base_domain.trim()
+                };
+                saved.eq_ignore_ascii_case(base_domain)
+                    || state.pending_cleanup_list().iter().any(|pending| {
+                        let pending_base = if pending.base_domain.trim().is_empty() {
+                            app_base.as_str()
+                        } else {
+                            pending.base_domain.trim()
+                        };
+                        pending_base.eq_ignore_ascii_case(base_domain)
+                    })
+            });
+            if app_base.eq_ignore_ascii_case(base_domain) || state_matches {
                 self.reconcile_app_dns(&rec).await;
             }
         }
     }
 
-    /// Delete every record this platform owns under `base_domain` (used before
-    /// a domain or its credentials are removed).
-    pub async fn remove_dns_for_domain(&self, base_domain: &str) {
+    /// Delete only the owned records (live and pending cleanup) that belong to
+    /// `base_domain`, preserving a live record on another domain (FR-DNS-09/
+    /// FR-NB-14). Used before a domain's provider/credentials change or
+    /// removal. Returns an error if any owned record in that domain could not
+    /// be deleted; the trimmed state is still persisted.
+    pub async fn remove_dns_for_domain(&self, base_domain: &str) -> Result<(), String> {
         let Some(dns) = &self.app_dns else {
-            return;
+            return Ok(());
         };
+        let mut errors = Vec::new();
         for rec in self.store.list() {
-            let owned_here = rec.dns.as_ref().is_some_and(|state| {
-                (state.owned && state.base_domain.eq_ignore_ascii_case(base_domain))
-                    || state.pending_cleanup_list().iter().any(|pending| {
-                        pending.owned && pending.base_domain.eq_ignore_ascii_case(base_domain)
-                    })
-                    || (state.owned && self.dns_base_domain(&rec).eq_ignore_ascii_case(base_domain))
+            let Some(state) = rec.dns.as_ref() else {
+                continue;
+            };
+            let app_base = self.dns_base_domain(&rec);
+            let live_base = if state.base_domain.trim().is_empty() {
+                app_base.as_str()
+            } else {
+                state.base_domain.trim()
+            };
+            let live_owned_here = state.owned
+                && !state.record_id.is_empty()
+                && live_base.eq_ignore_ascii_case(base_domain);
+            let pending_here = state.pending_cleanup_list().iter().any(|pending| {
+                let pending_base = if pending.base_domain.trim().is_empty() {
+                    app_base.as_str()
+                } else {
+                    pending.base_domain.trim()
+                };
+                pending.owned
+                    && !pending.record_id.is_empty()
+                    && pending_base.eq_ignore_ascii_case(base_domain)
             });
-            if !owned_here {
+            if !live_owned_here && !pending_here {
                 continue;
             }
-            match dns.remove(&rec).await {
-                Ok(()) => {
-                    let _ = self.store.update(&rec.name, |r| r.dns = None);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "app {:?}: removing its DNS record before the domain changes: {e}",
-                        rec.name
-                    );
-                    let _ = self.store.update(&rec.name, |r| {
-                        if let Some(state) = &mut r.dns {
-                            state.status = "error".to_string();
-                            state.error = e.clone();
-                            state.updated_at = Some(Utc::now());
-                        }
-                    });
-                }
+            let (next, error) = dns.remove_domain(&rec, base_domain, &app_base).await;
+            if let Err(e) = self.store.update(&rec.name, |r| r.dns = next) {
+                errors.push(format!(
+                    "app {:?}: saving its DNS cleanup state: {e}",
+                    rec.name
+                ));
             }
+            if let Some(e) = error {
+                tracing::warn!(
+                    "app {:?}: removing its DNS record before the domain changes: {e}",
+                    rec.name
+                );
+                errors.push(format!("app {:?}: {e}", rec.name));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 
-    /// Retry records that failed (called from the catalog refresher loop).
+    /// Retry records that failed, are missing a publish refresh, or still have
+    /// queued pendingCleanup deletes (called from the catalog refresher loop).
     pub async fn reconcile_dns_errors(&self) {
         if self.app_dns.is_none() {
             return;
         }
         for rec in self.store.list() {
-            let failed = rec
-                .dns
-                .as_ref()
-                .map(|state| state.status == "error")
-                .unwrap_or(false);
-            if failed {
+            let retry = rec.dns.as_ref().map(dns_state_needs_retry).unwrap_or(false);
+            if retry {
+                if let Some((host, owner)) = self.host_conflict_for_record(&rec) {
+                    let message = host_conflict_message(&host, &owner);
+                    let _ = self.store.update(&rec.name, |r| r.last_error = message);
+                    continue;
+                }
                 self.reconcile_app_dns(&rec).await;
             }
         }
@@ -2937,9 +3055,15 @@ impl Manager {
         }
         if self.app_dns.is_some() {
             for rec in self.store.list() {
-                if !rec.orphaned {
-                    self.reconcile_app_dns(&rec).await;
+                if rec.orphaned {
+                    continue;
                 }
+                if let Some((host, owner)) = self.host_conflict_for_record(&rec) {
+                    let message = host_conflict_message(&host, &owner);
+                    let _ = self.store.update(&rec.name, |r| r.last_error = message);
+                    continue;
+                }
+                self.reconcile_app_dns(&rec).await;
             }
         }
         let Some(router) = &self.router else {
@@ -2992,6 +3116,13 @@ impl Manager {
         let Some(router) = &self.router else {
             return Ok(());
         };
+        if let Some((host, owner)) = self.host_conflict_for_record(rec) {
+            let message = host_conflict_message(&host, &owner);
+            let _ = self
+                .store
+                .update(&rec.name, |r| r.last_error = message.clone());
+            return Err(message);
+        }
         let namespace = self.target_namespace(rec);
         // Fail closed: an unknown lock state withholds the route just like a
         // locked dataset, so an app is never served over a possibly-empty
@@ -3130,15 +3261,24 @@ impl Manager {
     fn ensure_host_available(
         &self,
         name: &str,
-        subdomain: &str,
+        exposure: &Exposure,
         base_domain: &str,
     ) -> Result<(), String> {
-        let host = exposure_host(subdomain, base_domain, &self.base_domain);
-        if host.is_empty() {
+        let managed = self.managed_domain();
+        let hosts = exposure_hosts_for(
+            exposure.effective_level(),
+            &exposure.subdomain,
+            base_domain,
+            &self.base_domain,
+            &managed,
+        );
+        if hosts.is_empty() {
             return Ok(());
         }
         let records = self.store.list();
-        if let Some(owner) = host_owner(records.iter(), name, &host, &self.base_domain) {
+        if let Some((host, owner)) =
+            host_owner_for_hosts(records.iter(), name, &hosts, &self.base_domain, &managed)
+        {
             return Err(host_conflict_message(&host, owner));
         }
         Ok(())
@@ -5409,6 +5549,13 @@ pub struct DatasetProvision {
     pub newly_attached: Vec<String>,
 }
 
+/// Whether a persisted DNS state needs a retry on the catalog cadence: an
+/// error, a pending zone refresh, or a queued owned cleanup that still needs
+/// deleting.
+pub(crate) fn dns_state_needs_retry(state: &DnsState) -> bool {
+    state.status == "error" || state.refresh_pending || state.pending_cleanup.is_some()
+}
+
 pub fn validate_release_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("app name is required".to_string());
@@ -5447,7 +5594,85 @@ pub fn validate_subdomain(subdomain: &str) -> Result<(), String> {
     }
 }
 
-/// The name of the record (other than `name`) that already claims `host`.
+/// Every host an exposure effectively claims: the local host plus, for a
+/// Private app, `<subdomain>.<selected-managed-domain>`.
+pub fn exposure_hosts_for(
+    level: ExposureLevel,
+    subdomain: &str,
+    base_domain: &str,
+    default_base: &str,
+    managed_domain: &str,
+) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let host = exposure_host(subdomain, base_domain, default_base);
+    if !host.is_empty() {
+        hosts.push(host);
+    }
+    if level == ExposureLevel::Private {
+        let sub = subdomain.trim().to_ascii_lowercase();
+        let managed = managed_domain.trim().to_ascii_lowercase();
+        if !sub.is_empty() && !managed.is_empty() {
+            let private_host = format!("{sub}.{managed}");
+            if !hosts
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(&private_host))
+            {
+                hosts.push(private_host);
+            }
+        }
+    }
+    hosts
+}
+
+/// Effective hosts for a stored record using the selected managed domain.
+pub fn record_effective_hosts(
+    rec: &Record,
+    default_base: &str,
+    managed_domain: &str,
+) -> Vec<String> {
+    exposure_hosts_for(
+        rec.exposure.effective_level(),
+        &rec.exposure.subdomain,
+        &rec.base_domain,
+        default_base,
+        managed_domain,
+    )
+}
+
+/// The first `(host, owner)` collision between `hosts` and any other record's
+/// effective hosts.
+pub fn host_owner_for_hosts<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+    name: &str,
+    hosts: &[String],
+    default_base: &str,
+    managed_domain: &str,
+) -> Option<(String, &'a str)> {
+    if hosts.is_empty() {
+        return None;
+    }
+    for rec in records {
+        if rec.name == name {
+            continue;
+        }
+        let other_hosts = record_effective_hosts(rec, default_base, managed_domain);
+        for host in hosts {
+            if host.is_empty() {
+                continue;
+            }
+            if other_hosts
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(host))
+            {
+                return Some((host.clone(), rec.name.as_str()));
+            }
+        }
+    }
+    None
+}
+
+/// The name of the record (other than `name`) that already claims `host`
+/// (local hostname only; kept for legacy callers).
 pub fn host_owner<'a>(
     records: impl IntoIterator<Item = &'a Record>,
     name: &str,
@@ -5457,13 +5682,8 @@ pub fn host_owner<'a>(
     if host.is_empty() {
         return None;
     }
-    records
-        .into_iter()
-        .find(|rec| {
-            rec.name != name
-                && exposure_host(&rec.exposure.subdomain, &rec.base_domain, default_base) == host
-        })
-        .map(|rec| rec.name.as_str())
+    host_owner_for_hosts(records, name, &[host.to_string()], default_base, "")
+        .map(|(_, owner)| owner)
 }
 
 fn host_conflict_message(host: &str, owner: &str) -> String {
@@ -5590,9 +5810,25 @@ impl Store {
     /// per-app lock) cannot both claim the same `subdomain + baseDomain`
     /// (S-8). A conflict leaves the store unchanged.
     pub fn upsert_unique_host(&self, rec: Record, default_base: &str) -> Result<(), String> {
+        self.upsert_unique_host_with_managed(rec, default_base, "")
+    }
+
+    /// Like `upsert_unique_host`, also enforcing Private managed-domain hosts.
+    pub fn upsert_unique_host_with_managed(
+        &self,
+        rec: Record,
+        default_base: &str,
+        managed_domain: &str,
+    ) -> Result<(), String> {
         let mut guard = self.records.lock().unwrap();
-        let host = exposure_host(&rec.exposure.subdomain, &rec.base_domain, default_base);
-        if let Some(owner) = host_owner(guard.values(), &rec.name, &host, default_base) {
+        let hosts = record_effective_hosts(&rec, default_base, managed_domain);
+        if let Some((host, owner)) = host_owner_for_hosts(
+            guard.values(),
+            &rec.name,
+            &hosts,
+            default_base,
+            managed_domain,
+        ) {
             return Err(host_conflict_message(&host, owner));
         }
         let previous = guard.insert(rec.name.clone(), clone_record(&rec));
@@ -5619,6 +5855,17 @@ impl Store {
         default_base: &str,
         mutate: impl FnOnce(&mut Record),
     ) -> Result<Record, String> {
+        self.update_unique_host_with_managed(name, default_base, "", mutate)
+    }
+
+    /// Like `update_unique_host`, also enforcing Private managed-domain hosts.
+    pub fn update_unique_host_with_managed(
+        &self,
+        name: &str,
+        default_base: &str,
+        managed_domain: &str,
+        mutate: impl FnOnce(&mut Record),
+    ) -> Result<Record, String> {
         let mut guard = self.records.lock().unwrap();
         let previous = guard
             .get(name)
@@ -5629,9 +5876,10 @@ impl Store {
         };
         mutate(rec);
         let out = clone_record(rec);
-        let host = exposure_host(&out.exposure.subdomain, &out.base_domain, default_base);
-        let conflict = host_owner(guard.values(), name, &host, default_base)
-            .map(|owner| host_conflict_message(&host, owner));
+        let hosts = record_effective_hosts(&out, default_base, managed_domain);
+        let conflict =
+            host_owner_for_hosts(guard.values(), name, &hosts, default_base, managed_domain)
+                .map(|(host, owner)| host_conflict_message(&host, owner));
         if let Some(message) = conflict {
             guard.insert(name.to_string(), previous);
             return Err(message);
@@ -5700,6 +5948,66 @@ fn load_pool_settings(path: &str) -> Option<usize> {
             None
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) struct TestGitNoop;
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl crate::chartsrepo::GitBackend for TestGitNoop {
+    async fn sync(
+        &self,
+        _url: &str,
+        _branch: &str,
+        _commit: &str,
+        _dir: &str,
+        _auth: &crate::chartsrepo::GitAuth,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Build a Manager in tests with an isolated store and optional fake DNS.
+#[cfg(test)]
+pub(crate) fn test_manager_with_dns(
+    store_path: &str,
+    records: Vec<Record>,
+    app_dns: Option<Arc<dyn AppDns>>,
+) -> Manager {
+    let mgr = Manager::new(Config {
+        store_path: store_path.to_string(),
+        helm: Arc::new(helm::Client::new("naslos-apps")),
+        helm_privileged: None,
+        privileged_namespace: String::new(),
+        charts: Arc::new(crate::chartsrepo::Manager::new(
+            Arc::new(crate::chartsrepo::Store::new("")),
+            "",
+            std::time::Duration::from_secs(60),
+            None,
+            Arc::new(TestGitNoop),
+        )),
+        catalog: Arc::new(|| None),
+        router: None,
+        discoverer: None,
+        base_domain: String::new(),
+        sso_domains: None,
+        namespace_pool: Vec::new(),
+        privileged_namespace_pool: Vec::new(),
+        namespace_pool_limit: None,
+        pool_settings_path: String::new(),
+        kube: None,
+        datasets: None,
+        pool_provisioner_image: String::new(),
+        app_dns,
+        remote_exposure: None,
+        agent: None,
+    })
+    .unwrap();
+    for rec in records {
+        mgr.store.upsert(rec).expect("seed app record");
+    }
+    mgr
 }
 
 #[cfg(test)]
@@ -8119,6 +8427,64 @@ mod route_lock_tests {
         .await;
         assert_eq!(router.applies.lock().unwrap().len(), 2);
     }
+
+    #[tokio::test]
+    async fn managed_domain_change_revalidates_private_host_collisions() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), None);
+        let private = Record {
+            name: "media-private".into(),
+            base_domain: "apps.example.test".into(),
+            exposure: Exposure {
+                subdomain: "media".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Private,
+                ..Exposure::default()
+            },
+            ..Record::default()
+        };
+        let public = Record {
+            name: "media-public".into(),
+            base_domain: "example.test".into(),
+            exposure: Exposure {
+                subdomain: "media".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Public,
+                ..Exposure::default()
+            },
+            ..Record::default()
+        };
+        mgr.store.upsert(private).unwrap();
+        mgr.store.upsert(public).unwrap();
+        // With a managed domain where the Private host does not collide, the
+        // route applies; when the selected managed domain changes to one the
+        // other app already claims, revalidation refuses it.
+        mgr.apply_remote_exposure(RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("other.example.test".into()),
+        })
+        .await;
+        assert_eq!(router.applies.lock().unwrap().as_slice(), ["media-private"]);
+
+        mgr.apply_remote_exposure(RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        })
+        .await;
+        assert_eq!(
+            router.applies.lock().unwrap().len(),
+            1,
+            "a colliding managed-domain host is not re-applied"
+        );
+        let error = mgr.store.get("media-private").unwrap().last_error;
+        assert!(error.contains("media.example.test"), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -8250,5 +8616,185 @@ mod exposure_level_tests {
         let public = store.get("publicapp").unwrap();
         assert_eq!(public.exposure.effective_level(), ExposureLevel::Public);
         assert!(!public.exposure.local_only);
+    }
+
+    struct CountingDns {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AppDns for CountingDns {
+        async fn reconcile(&self, rec: &Record, _base_domain: &str) -> Option<DnsState> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            rec.dns.clone()
+        }
+        async fn remove(&self, _rec: &Record) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_retry_reconciles_error_refresh_pending_and_pending_cleanup_states() {
+        for state in [
+            DnsState {
+                status: "error".into(),
+                ..DnsState::default()
+            },
+            DnsState {
+                status: "ok".into(),
+                refresh_pending: true,
+                ..DnsState::default()
+            },
+            DnsState {
+                status: "ok".into(),
+                pending_cleanup: Some(Box::new(DnsState::default())),
+                ..DnsState::default()
+            },
+        ] {
+            assert!(dns_state_needs_retry(&state));
+        }
+        assert!(!dns_state_needs_retry(&DnsState {
+            status: "ok".into(),
+            ..DnsState::default()
+        }));
+
+        let dns = Arc::new(CountingDns {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.json");
+        let pending = DnsState {
+            fqdn: "old.example.test".into(),
+            target: "100.64.7.8".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "p1".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        let pending_rec = Record {
+            name: "pending".into(),
+            dns: Some(DnsState {
+                status: "ok".into(),
+                pending_cleanup: Some(Box::new(pending)),
+                ..DnsState::default()
+            }),
+            ..Record::default()
+        };
+        let clean_rec = Record {
+            name: "clean".into(),
+            dns: Some(DnsState {
+                status: "ok".into(),
+                ..DnsState::default()
+            }),
+            ..Record::default()
+        };
+        let mgr = test_manager_with_dns(
+            &path.display().to_string(),
+            vec![pending_rec, clean_rec],
+            Some(dns.clone()),
+        );
+        mgr.reconcile_dns_errors().await;
+        assert_eq!(dns.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn private_managed_host_takes_part_in_host_uniqueness() {
+        let store = Store::new("");
+        let public = Record {
+            name: "media-public".into(),
+            base_domain: "example.test".into(),
+            exposure: Exposure {
+                subdomain: "media".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Public,
+                ..Exposure::default()
+            },
+            ..Record::default()
+        };
+        store
+            .upsert_unique_host_with_managed(public.clone(), "example.test", "example.test")
+            .unwrap();
+        let private = Record {
+            name: "media-private".into(),
+            base_domain: "apps.example.test".into(),
+            exposure: Exposure {
+                subdomain: "media".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Private,
+                ..Exposure::default()
+            },
+            ..Record::default()
+        };
+        let err = store
+            .upsert_unique_host_with_managed(private.clone(), "example.test", "example.test")
+            .unwrap_err();
+        assert!(err.contains("media.example.test"), "{err}");
+
+        // Reverse direction: an existing Private remote host blocks an app
+        // claiming the same host locally.
+        let store = Store::new("");
+        store
+            .upsert_unique_host_with_managed(private, "example.test", "example.test")
+            .unwrap();
+        let err = store
+            .upsert_unique_host_with_managed(public, "example.test", "example.test")
+            .unwrap_err();
+        assert!(err.contains("media.example.test"), "{err}");
+
+        // Updating another app to a Private host that collides is rejected.
+        let store = Store::new("");
+        store
+            .upsert_unique_host_with_managed(
+                Record {
+                    name: "existing".into(),
+                    base_domain: "example.test".into(),
+                    exposure: Exposure {
+                        subdomain: "media".into(),
+                        tls: true,
+                        auth: true,
+                        level: ExposureLevel::Public,
+                        ..Exposure::default()
+                    },
+                    ..Record::default()
+                },
+                "example.test",
+                "example.test",
+            )
+            .unwrap();
+        store
+            .upsert_unique_host_with_managed(
+                Record {
+                    name: "mover".into(),
+                    base_domain: "apps.example.test".into(),
+                    exposure: Exposure {
+                        subdomain: "other".into(),
+                        tls: true,
+                        auth: true,
+                        level: ExposureLevel::Public,
+                        ..Exposure::default()
+                    },
+                    ..Record::default()
+                },
+                "example.test",
+                "example.test",
+            )
+            .unwrap();
+        let err = store
+            .update_unique_host_with_managed("mover", "example.test", "example.test", |r| {
+                r.exposure = Exposure {
+                    subdomain: "media".into(),
+                    tls: true,
+                    auth: true,
+                    level: ExposureLevel::Private,
+                    ..Exposure::default()
+                };
+            })
+            .unwrap_err();
+        assert!(err.contains("media.example.test"), "{err}");
     }
 }

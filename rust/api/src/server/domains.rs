@@ -352,15 +352,24 @@ pub async fn domain_detail_delete(
         Ok(d) => d,
         Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
     };
-    // Remove owned app records before the domain (and its credentials) goes
-    // away, so the provider API is still reachable. Serialize the whole
-    // window with remote-access reconciliation so a poll cannot recreate the
-    // management record after cleanup and before the domain disappears.
-    if let Some(manager) = &state.app_manager {
-        manager.remove_dns_for_domain(&name).await;
-    }
     {
         let _reconcile = state.remote_access.lock_reconcile().await;
+        // Remove owned app records before the domain (and its credentials) goes
+        // away, so the provider API is still reachable. Serialize the whole
+        // window with remote-access reconciliation so a poll cannot recreate
+        // the management record after cleanup and before the domain disappears.
+        if let Some(manager) = &state.app_manager {
+            if let Err(e) = manager.remove_dns_for_domain(&name).await {
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "error": format!(
+                            "removing the owned app DNS records for {name} failed: {e}"
+                        )
+                    }),
+                );
+            }
+        }
         if let Err(e) =
             crate::remote_access::remove_managed_dns_for_domain_locked(&state, &name).await
         {
@@ -659,6 +668,23 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         SecretSnapshot::empty()
     };
     if cleanup_managed_dns {
+        // Owned app records (Public CNAMEs and Private A records) capture the
+        // old provider/credentials identity. Delete them while the old Secret
+        // is still in place, BEFORE writing the new provider/credentials.
+        if let Some(manager) = &state.app_manager {
+            if let Err(e) = manager.remove_dns_for_domain(&domain.base_domain).await {
+                drop(reconcile_guard);
+                crate::remote_access::reconcile_now(state).await;
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "error": format!(
+                            "removing the owned app DNS records before changing the domain failed: {e}"
+                        )
+                    }),
+                );
+            }
+        }
         if let Err(e) =
             crate::remote_access::remove_managed_dns_for_domain_locked(state, &domain.base_domain)
                 .await

@@ -478,8 +478,9 @@ admin-only and audited:
   never deleted, and disconnect/disable/level/domain changes remove the owned
   record (LAN access stays on the local name). The same reconcile hooks and
   poll cadence update Private app records and routes (FR-NB-16).
-  Provider/credential changes delete the old owned
-  record with the old provider BEFORE overwriting the domain (502 on failure),
+  Provider/credential changes delete the old owned records (managed and
+  owned app/Private A records for that domain) with the old provider/Secret
+  BEFORE overwriting the domain or credentials Secret (502 on failure),
   domain DELETE aborts 502 on cleanup failure, and out-of-band provider
   deletes/edits/conflicts are detected on a bounded re-verify cadence; config
   import runs the same cleanup-before-overwrite, a refresh failure keeps the
