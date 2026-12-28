@@ -348,10 +348,10 @@ pub async fn domain_detail_delete(
     if let Some(response) = domain_store_unavailable(&state) {
         return response;
     }
-    let domain = match state.domains.get(&name) {
-        Ok(d) => d,
-        Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
-    };
+    if let Err(e) = state.domains.get(&name) {
+        return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
+    }
+    let current_sso;
     {
         let _reconcile = state.remote_access.lock_reconcile().await;
         // Re-read under the reconcile lock: a concurrent DELETE may already
@@ -361,14 +361,16 @@ pub async fn domain_detail_delete(
             Ok(d) => d,
             Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
         };
+        current_sso = current.sso;
         // Remove owned app records before the domain (and its credentials) goes
         // away, so the provider API is still reachable. Serialize the whole
         // window with remote-access reconciliation so a poll cannot recreate
         // the management record after cleanup and before the domain disappears.
         if let Some(manager) = &state.app_manager {
             if let Err(e) = manager.remove_dns_for_domain(&name).await {
-                drop(_reconcile);
                 restore_app_dns(&state, &name).await;
+                drop(_reconcile);
+                crate::remote_access::reconcile_now(&state).await;
                 return json(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({
@@ -382,7 +384,6 @@ pub async fn domain_detail_delete(
         if let Err(e) =
             crate::remote_access::remove_managed_dns_for_domain_locked(&state, &name).await
         {
-            drop(_reconcile);
             restore_app_dns(&state, &name).await;
             // If the provider delete succeeded but refresh/pending cleanup
             // failed, the management A is gone; re-reconcile it while the
@@ -392,6 +393,7 @@ pub async fn domain_detail_delete(
                 Some(state) => !state.owned || state.record_id.is_empty(),
                 None => true,
             };
+            drop(_reconcile);
             if management_gone {
                 crate::remote_access::reconcile_now(&state).await;
             }
@@ -418,8 +420,8 @@ pub async fn domain_detail_delete(
                         );
                     }
                 }
-                drop(_reconcile);
                 restore_app_dns(&state, &name).await;
+                drop(_reconcile);
                 crate::remote_access::reconcile_now(&state).await;
                 return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
             }
@@ -438,8 +440,8 @@ pub async fn domain_detail_delete(
                     }
                 }
             }
-            drop(_reconcile);
             restore_app_dns(&state, &name).await;
+            drop(_reconcile);
             crate::remote_access::reconcile_now(&state).await;
             return json(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -447,7 +449,7 @@ pub async fn domain_detail_delete(
             );
         }
     }
-    if domain.sso || name == state.base_domain {
+    if current_sso || name == state.base_domain {
         if let Err(e) = sync_sso_state(&state).await {
             tracing::warn!(
                 "Authelia SSO sync after removing {} failed: {e}",
@@ -729,8 +731,8 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         // is still in place, BEFORE writing the new provider/credentials.
         if let Some(manager) = &state.app_manager {
             if let Err(e) = manager.remove_dns_for_domain(&domain.base_domain).await {
-                drop(reconcile_guard);
                 restore_app_dns(state, &domain.base_domain).await;
+                drop(reconcile_guard);
                 crate::remote_access::reconcile_now(state).await;
                 return json(
                     StatusCode::BAD_GATEWAY,
@@ -746,8 +748,8 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
             crate::remote_access::remove_managed_dns_for_domain_locked(state, &domain.base_domain)
                 .await
         {
-            drop(reconcile_guard);
             restore_app_dns(state, &domain.base_domain).await;
+            drop(reconcile_guard);
             crate::remote_access::reconcile_now(state).await;
             return json(
                 StatusCode::BAD_GATEWAY,
@@ -761,9 +763,11 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
     }
     if let Err(e) = write_resolved_domain_fields(state, &mut domain, &resolved).await {
         restore_domain_secret(state, &secret_snapshot).await;
-        drop(reconcile_guard);
         if cleanup_managed_dns {
             restore_app_dns(state, &domain.base_domain).await;
+        }
+        drop(reconcile_guard);
+        if cleanup_managed_dns {
             crate::remote_access::reconcile_now(state).await;
         }
         return bad_request(&e);
@@ -800,9 +804,11 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
                 }
             }
         }
-        drop(reconcile_guard);
         if cleanup_managed_dns {
             restore_app_dns(state, &domain.base_domain).await;
+        }
+        drop(reconcile_guard);
+        if cleanup_managed_dns {
             crate::remote_access::reconcile_now(state).await;
         }
         return json(
@@ -1521,6 +1527,169 @@ mod tests {
         async fn status(&self, _d: &Domain) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({}))
         }
+    }
+
+    #[derive(Default)]
+    struct DetailReconciler {
+        applied: std::sync::Mutex<Vec<(String, Option<serde_json::Value>)>>,
+        deleted: std::sync::Mutex<Vec<(String, Option<serde_json::Value>)>>,
+        fail_delete: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::certs::Reconciler for DetailReconciler {
+        async fn apply(&self, d: &Domain) -> Result<(), String> {
+            self.applied
+                .lock()
+                .unwrap()
+                .push((d.dns_provider.clone(), d.solver.clone()));
+            Ok(())
+        }
+
+        async fn delete(&self, d: &Domain) -> Result<(), String> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((d.dns_provider.clone(), d.solver.clone()));
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("issuer delete failed after removing the certificate".into());
+            }
+            Ok(())
+        }
+
+        async fn status(&self, _d: &Domain) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn domain_delete_reapplies_the_current_domain_after_a_concurrent_upsert() {
+        let mut state = AppState::for_test("test-secret");
+        state
+            .domains
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                solver: Some(serde_json::json!({
+                    "webhook": { "token": "old" }
+                })),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let recorder = Arc::new(DetailReconciler {
+            fail_delete: std::sync::atomic::AtomicBool::new(true),
+            ..Default::default()
+        });
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+
+        let guard = state.remote_access.lock_reconcile().await;
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            domain_detail_delete(
+                axum::extract::State(task_state),
+                axum::extract::Path("old.example.test".to_string()),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "DELETE must block on the held reconcile lock"
+        );
+        // A concurrent PUT lands while DELETE is blocked on the lock.
+        state
+            .domains
+            .update("old.example.test", |d| {
+                d.dns_provider = "rfc2136".into();
+                d.solver = Some(serde_json::json!({
+                    "webhook": { "token": "new" }
+                }));
+            })
+            .unwrap();
+        drop(guard);
+        let response = task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let expected = (
+            "rfc2136".to_string(),
+            Some(serde_json::json!({ "webhook": { "token": "new" } })),
+        );
+        assert_eq!(
+            recorder.deleted.lock().unwrap().as_slice(),
+            std::slice::from_ref(&expected),
+            "certificate cleanup must use the under-lock re-read entry"
+        );
+        assert_eq!(
+            recorder.applied.lock().unwrap().as_slice(),
+            std::slice::from_ref(&expected),
+            "rollback must apply the under-lock re-read entry, not the stale pre-lock snapshot"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn domain_delete_store_abort_reapplies_the_current_domain_after_a_concurrent_upsert() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("domains.json");
+        let store = Arc::new(crate::certs::Store::new(&path.display().to_string()));
+        store.load().unwrap();
+        store
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                solver: Some(serde_json::json!({
+                    "webhook": { "token": "old" }
+                })),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let recorder = Arc::new(DetailReconciler::default());
+        let mut state = AppState::for_test("test-secret");
+        state.domains = store.clone();
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+
+        let guard = state.remote_access.lock_reconcile().await;
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            domain_detail_delete(
+                axum::extract::State(task_state),
+                axum::extract::Path("old.example.test".to_string()),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "DELETE must block on the held reconcile lock"
+        );
+        // A concurrent PUT lands while DELETE is blocked on the lock; the
+        // store write still succeeds before the path is sabotaged.
+        store
+            .update("old.example.test", |d| {
+                d.dns_provider = "rfc2136".into();
+                d.solver = Some(serde_json::json!({
+                    "webhook": { "token": "new" }
+                }));
+            })
+            .unwrap();
+        // Make the post-delete save fail so the in-memory entry is restored.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        drop(guard);
+        let response = task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(store.get("old.example.test").is_ok());
+        let expected = (
+            "rfc2136".to_string(),
+            Some(serde_json::json!({ "webhook": { "token": "new" } })),
+        );
+        assert_eq!(
+            recorder.applied.lock().unwrap().as_slice(),
+            &[expected],
+            "store-delete rollback must apply the under-lock re-read entry"
+        );
     }
 
     #[tokio::test]

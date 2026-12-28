@@ -1113,7 +1113,9 @@ impl DnsService {
     async fn retry_owned_cleanup(&self, state: &DnsState) -> (Option<DnsState>, Option<String>) {
         let mut next = state.clone();
         let mut errors = Vec::new();
+        let mut retried = false;
         if next.refresh_pending {
+            retried = true;
             if let Err(e) = self.retry_refresh_only(&mut next).await {
                 errors.push(e);
             }
@@ -1121,6 +1123,7 @@ impl DnsService {
         let mut remaining = Vec::new();
         for mut entry in state.pending_cleanup_list() {
             if entry.refresh_pending && !(entry.owned && !entry.record_id.is_empty()) {
+                retried = true;
                 if let Err(e) = self.retry_refresh_only(&mut entry).await {
                     errors.push(format!("{}: {e}", entry.fqdn));
                     remaining.push(entry);
@@ -1130,6 +1133,8 @@ impl DnsService {
             if !entry.owned || entry.record_id.is_empty() {
                 continue;
             }
+            retried = true;
+            let original = entry.clone();
             match self.delete_state(&entry).await {
                 Ok(()) => {}
                 Err(e) if e.starts_with(RECORD_DELETED_REFRESH_PREFIX) => {
@@ -1138,17 +1143,19 @@ impl DnsService {
                     entry.refresh_pending = true;
                     if let Err(re) = self.retry_refresh_only(&mut entry).await {
                         errors.push(format!("{}: {re}", entry.fqdn));
-                        remaining.push(entry);
+                        // Keep the saved identity so every reconcile path
+                        // re-attempts the idempotent delete before refresh.
+                        remaining.push(original);
                     }
                 }
                 Err(e) => {
                     errors.push(format!("{}: {e}", entry.fqdn));
-                    remaining.push(entry);
+                    remaining.push(original);
                 }
             }
         }
         next = next.with_pending_cleanup(remaining);
-        let live = next.owned && !next.record_id.is_empty();
+        let live = !next.record_id.is_empty();
         let keep = live || next.pending_cleanup.is_some() || next.refresh_pending;
         let mut result = keep.then_some(next);
         if !errors.is_empty() {
@@ -1159,6 +1166,13 @@ impl DnsService {
                 state.updated_at = Some(chrono::Utc::now());
             }
             return (result, Some(message));
+        }
+        if retried {
+            if let Some(state) = result.as_mut() {
+                state.status = "ok".to_string();
+                state.error.clear();
+                state.updated_at = Some(chrono::Utc::now());
+            }
         }
         (result, None)
     }
@@ -4611,6 +4625,206 @@ mod private_exposure_tests {
             .writes()
             .iter()
             .any(|w| w.starts_with("CREATE") || w.starts_with("UPDATE")));
+    }
+
+    #[tokio::test]
+    async fn retry_cleanup_preserves_an_adopted_live_record() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        fixture.api.records.lock().unwrap().push((
+            "jellyfin.example.test".into(),
+            ZoneRecord {
+                id: "adopted".into(),
+                record_type: "A".into(),
+                target: "100.64.7.9".into(),
+            },
+        ));
+        let state = DnsState {
+            fqdn: "jellyfin.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "adopted".into(),
+            owned: false,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            updated_at: Some(chrono::Utc::now()),
+            ..DnsState::default()
+        };
+        let mut rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        rec.dns = Some(state.clone());
+        let (next, err) = fixture.service.retry_cleanup(&rec).await;
+        assert!(err.is_none());
+        assert_eq!(
+            next.as_ref(),
+            Some(&state),
+            "a locked cleanup retry must preserve the adopted identity and status"
+        );
+        assert!(fixture.api.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retry_cleanup_clears_stale_error_after_pending_cleanup_succeeds() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        fixture.api.records.lock().unwrap().extend([
+            (
+                "jellyfin.example.test".into(),
+                ZoneRecord {
+                    id: "live".into(),
+                    record_type: "A".into(),
+                    target: "100.64.7.9".into(),
+                },
+            ),
+            (
+                "old.example.test".into(),
+                ZoneRecord {
+                    id: "old".into(),
+                    record_type: "A".into(),
+                    target: "100.64.7.8".into(),
+                },
+            ),
+        ]);
+        let live = DnsState {
+            fqdn: "jellyfin.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "live".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        let pending = DnsState {
+            fqdn: "old.example.test".into(),
+            target: "100.64.7.8".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "old".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        let mut rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        rec.dns = Some(live.with_pending_cleanup(vec![pending]));
+        fixture.api.fail_delete.store(true, Ordering::SeqCst);
+        let (first, err) = fixture.service.retry_cleanup(&rec).await;
+        assert!(err.is_some());
+        let mut first = first.expect("live state kept on failed cleanup");
+        assert_eq!(first.status, "error");
+        assert!(first.error.contains("delete failed"), "{}", first.error);
+        assert_eq!(first.record_id, "live");
+        assert!(first.owned);
+        assert!(!first.refresh_pending);
+        assert_eq!(first.pending_cleanup_list().len(), 1);
+
+        let stale = chrono::Utc::now() - chrono::Duration::seconds(60);
+        first.updated_at = Some(stale);
+        rec.dns = Some(first);
+        fixture.api.fail_delete.store(false, Ordering::SeqCst);
+        let (second, err) = fixture.service.retry_cleanup(&rec).await;
+        assert!(err.is_none());
+        let second = second.expect("live state kept after cleanup");
+        assert_eq!(second.status, "ok");
+        assert!(second.error.is_empty());
+        assert_eq!(second.record_id, "live");
+        assert!(second.owned);
+        assert!(second.pending_cleanup.is_none());
+        assert!(second.updated_at.expect("cleanup timestamp") > stale);
+        assert!(fixture.api.writes().iter().any(|w| w == "DELETE old"));
+        assert!(fixture
+            .api
+            .snapshot()
+            .iter()
+            .any(|(fqdn, _, _)| fqdn == "jellyfin.example.test"));
+    }
+
+    #[tokio::test]
+    async fn locked_pending_refresh_failure_keeps_identity_for_unlock_reconcile() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let mut rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let live = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        let live_id = live.record_id.clone();
+        fixture.api.records.lock().unwrap().push((
+            "old.example.test".into(),
+            ZoneRecord {
+                id: "old".into(),
+                record_type: "A".into(),
+                target: "100.64.7.8".into(),
+            },
+        ));
+        let pending = DnsState {
+            fqdn: "old.example.test".into(),
+            target: "100.64.7.8".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "old".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        rec.dns = Some(live.with_pending_cleanup(vec![pending]));
+        fixture.api.fail_refresh.store(true, Ordering::SeqCst);
+
+        // The locked/connected gate only retries cleanup/refresh.
+        let (failed, err) = fixture.service.retry_cleanup(&rec).await;
+        assert!(err.is_some());
+        let failed = failed.expect("live state kept while locked");
+        assert_eq!(failed.status, "error");
+        let queued = failed.pending_cleanup_list();
+        assert_eq!(queued.len(), 1);
+        assert!(
+            queued[0].owned && queued[0].record_id == "old",
+            "pending cleanup must keep its saved identity after a refresh failure: {queued:?}"
+        );
+        assert!(!fixture
+            .api
+            .snapshot()
+            .iter()
+            .any(|(fqdn, _, _)| fqdn == "old.example.test"));
+        let refreshes_before = fixture
+            .api
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("REFRESH"))
+            .count();
+
+        // Unlocking runs the normal reconcile path, which must still retry the
+        // pending delete/refresh instead of dropping the queued entry.
+        fixture.api.fail_refresh.store(false, Ordering::SeqCst);
+        rec.dns = Some(failed);
+        let unlocked = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(unlocked.status, "ok");
+        assert_eq!(unlocked.record_id, live_id);
+        assert!(unlocked.pending_cleanup.is_none());
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.9".to_string()
+            )]
+        );
+        assert!(
+            fixture
+                .api
+                .writes()
+                .iter()
+                .filter(|w| w.starts_with("REFRESH"))
+                .count()
+                > refreshes_before,
+            "unlock must retry the pending refresh"
+        );
+        assert!(fixture.api.writes().iter().any(|w| w == "DELETE old"));
     }
 
     #[tokio::test]

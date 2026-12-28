@@ -772,9 +772,11 @@ and `apps::exposure_level_tests`; `scripts/audit.sh` has
   forwardAuth `authelia_url`; authenticated Private requires the managed
   domain to be in the SSO domain list. Validation/render failures withdraw the
   existing routes; locked/unknown-dataset withdrawal withdraws the route only
-  (lock check first) but still deletes/queues an owned Private A when no
-  record is desired (disconnect/disable/no managed domain) and retries
-  pending cleanup/refresh without publishing while connected; host conflict
+  (lock check first). Once remote-access state has been observed (`known`),
+  it still deletes/queues an owned Private A when no record is desired
+  (disconnect/disable/no managed domain) and retries pending cleanup/refresh
+  without publishing while connected; before the first observation
+  (`!known`) DNS is left untouched even though the route is withdrawn; host conflict
   withdraws the route and deletes/queues the Private A record and validation
   failure withholds Private DNS; the extra
   route is removed when hosts collapse or the app leaves Private. The

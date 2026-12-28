@@ -3326,40 +3326,47 @@ impl Manager {
                 None => Some(vec!["unknown (agent unavailable)".to_string()]),
             };
             if let Some(locked) = locked {
-                self.withhold_locked_route(rec, &locked).await?;
+                let route_err = self.withhold_locked_route(rec, &locked).await.err();
+                let mut errors = Vec::new();
+                if let Some(e) = route_err {
+                    errors.push(e);
+                }
                 // Route-only withholding still needs DNS cleanup/retry: if no
                 // Private A is desired (disconnected/disabled/no managed
                 // domain) delete/queue the owned record; while connected only
                 // retry pending cleanup/refresh and never publish.
                 let ctx = self.remote_exposure();
-                if !ctx.known {
+                if ctx.known {
+                    let fresh = self.store.get(&rec.name).unwrap_or_else(|_| rec.clone());
+                    let subdomain = fresh.exposure.subdomain.trim();
+                    let managed = ctx
+                        .managed_domain
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let ip_ok = ctx.connected
+                        && ctx
+                            .netbird_ip
+                            .as_deref()
+                            .and_then(|value| value.trim().parse::<std::net::Ipv4Addr>().ok())
+                            .is_some();
+                    let desired = !subdomain.is_empty() && managed.is_some() && ip_ok;
+                    if desired {
+                        if let Err(e) = self.retry_private_dns_cleanup(&fresh).await {
+                            tracing::warn!(
+                                "app {:?}: retrying withheld Private cleanup: {e}",
+                                fresh.name
+                            );
+                            errors.push(format!("retrying withheld Private cleanup: {e}"));
+                        }
+                    } else {
+                        self.reconcile_app_dns(&fresh).await;
+                    }
+                }
+                if errors.is_empty() {
                     return Ok(());
                 }
-                let fresh = self.store.get(&rec.name).unwrap_or_else(|_| rec.clone());
-                let subdomain = fresh.exposure.subdomain.trim();
-                let managed = ctx
-                    .managed_domain
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let ip_ok = ctx.connected
-                    && ctx
-                        .netbird_ip
-                        .as_deref()
-                        .and_then(|value| value.trim().parse::<std::net::Ipv4Addr>().ok())
-                        .is_some();
-                let desired = !subdomain.is_empty() && managed.is_some() && ip_ok;
-                if desired {
-                    if let Err(e) = self.retry_private_dns_cleanup(&fresh).await {
-                        tracing::warn!(
-                            "app {:?}: retrying withheld Private cleanup: {e}",
-                            fresh.name
-                        );
-                    }
-                } else {
-                    self.reconcile_app_dns(&fresh).await;
-                }
-                return Ok(());
+                return Err(errors.join("; "));
             }
         }
         if let Some((host, owner)) = self.host_conflict_for_record(rec) {
@@ -9259,27 +9266,41 @@ mod route_lock_tests {
             Some(registry_with("/var/mnt/tank/media")),
             Some(dns.clone() as Arc<dyn AppDns>),
         );
-        // Connected + locked: no publish, only retry cleanup/refresh.
-        mgr.apply_remote_exposure(RemoteExposure {
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
             known: true,
             connected: true,
             netbird_ip: Some("100.64.7.9".into()),
             managed_domain: Some("example.test".into()),
-        })
-        .await;
+        };
+        let datasets = vec![locked_dataset()];
+        let rec = mgr.store.get("plex").unwrap();
+        assert_eq!(
+            mgr.lock_state_for(&rec, Some(&datasets)),
+            Some(vec!["tank/media".to_string()]),
+            "the test must drive the real locked-dataset branch, not unknown"
+        );
+
+        // Connected + locked: no publish, only retry cleanup/refresh.
+        mgr.reconcile_private_exposure_gated(&rec, "", Some(&datasets))
+            .await
+            .unwrap();
         assert!(dns.reconciles.lock().unwrap().is_empty());
         assert_eq!(dns.retries.lock().unwrap().as_slice(), ["plex"]);
         assert!(mgr.store.get("plex").unwrap().dns.is_some());
         assert!(router.deletes.lock().unwrap().contains(&"plex".to_string()));
+        assert!(mgr.withheld_apps.lock().unwrap().contains("plex"));
 
         // Disconnect while locked: delete/queue the owned A record, route stays withheld.
-        mgr.apply_remote_exposure(RemoteExposure {
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
             known: true,
             connected: false,
             netbird_ip: None,
             managed_domain: Some("example.test".into()),
-        })
-        .await;
+        };
+        let rec = mgr.store.get("plex").unwrap();
+        mgr.reconcile_private_exposure_gated(&rec, "", Some(&datasets))
+            .await
+            .unwrap();
         assert_eq!(dns.reconciles.lock().unwrap().as_slice(), ["plex"]);
         assert!(mgr.store.get("plex").unwrap().dns.is_none());
         assert!(router.applies.lock().unwrap().is_empty());
@@ -9288,24 +9309,141 @@ mod route_lock_tests {
         mgr.store
             .update("plex", |r| r.dns = Some(owned.clone()))
             .unwrap();
-        dns.reconciles.lock().unwrap().clear();
-        dns.retries.lock().unwrap().clear();
-        mgr.apply_remote_exposure(RemoteExposure {
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
             known: true,
             connected: true,
             netbird_ip: Some("100.64.7.9".into()),
             managed_domain: Some("example.test".into()),
-        })
-        .await;
-        mgr.apply_remote_exposure(RemoteExposure {
+        };
+        let rec = mgr.store.get("plex").unwrap();
+        mgr.reconcile_private_exposure_gated(&rec, "", Some(&datasets))
+            .await
+            .unwrap();
+        assert_eq!(dns.retries.lock().unwrap().as_slice(), ["plex", "plex"]);
+        assert!(mgr.store.get("plex").unwrap().dns.is_some());
+        dns.reconciles.lock().unwrap().clear();
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
             known: true,
             connected: true,
             netbird_ip: Some("100.64.7.9".into()),
             managed_domain: None,
-        })
-        .await;
+        };
+        let rec = mgr.store.get("plex").unwrap();
+        mgr.reconcile_private_exposure_gated(&rec, "", Some(&datasets))
+            .await
+            .unwrap();
         assert_eq!(dns.reconciles.lock().unwrap().as_slice(), ["plex"]);
         assert!(mgr.store.get("plex").unwrap().dns.is_none());
+    }
+
+    #[tokio::test]
+    async fn locked_private_app_cleans_dns_when_route_withdrawal_fails() {
+        struct FailingDeleteRouter {
+            deletes: std::sync::Mutex<Vec<String>>,
+            applies: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl Router for FailingDeleteRouter {
+            async fn apply(
+                &self,
+                rec: &Record,
+                _namespace: &str,
+                _base_domain: &str,
+                _sso_domains: &[String],
+            ) -> Result<(), String> {
+                self.applies.lock().unwrap().push(rec.name.clone());
+                Ok(())
+            }
+            async fn delete(&self, _namespace: &str, name: &str) -> Result<(), String> {
+                self.deletes.lock().unwrap().push(name.to_string());
+                Err("route delete failed".into())
+            }
+        }
+        struct CleanupDns {
+            reconciles: std::sync::Mutex<Vec<String>>,
+            retries: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl AppDns for CleanupDns {
+            async fn reconcile(&self, rec: &Record, _base_domain: &str) -> Option<DnsState> {
+                self.reconciles.lock().unwrap().push(rec.name.clone());
+                None
+            }
+            async fn remove(&self, _rec: &Record) -> Result<(), String> {
+                Ok(())
+            }
+            async fn retry_cleanup(&self, rec: &Record) -> (Option<DnsState>, Option<String>) {
+                self.retries.lock().unwrap().push(rec.name.clone());
+                (rec.dns.clone(), None)
+            }
+        }
+        let router = Arc::new(FailingDeleteRouter {
+            deletes: std::sync::Mutex::new(Vec::new()),
+            applies: std::sync::Mutex::new(Vec::new()),
+        });
+        let dns = Arc::new(CleanupDns {
+            reconciles: std::sync::Mutex::new(Vec::new()),
+            retries: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut private = record_with_dataset();
+        private.exposure = Exposure {
+            subdomain: "plex".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        };
+        private.base_domain = "apps.example.test".into();
+        private.dns = Some(DnsState {
+            fqdn: "plex.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "existing".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.json");
+        let mgr = test_manager_with_dns(
+            &path.display().to_string(),
+            vec![private],
+            Some(router.clone() as Arc<dyn Router>),
+            Some(registry_with("/var/mnt/tank/media")),
+            Some(dns.clone() as Arc<dyn AppDns>),
+        );
+        // The route was already withheld on an earlier tick; now a disconnect
+        // arrives while router.delete fails transiently.
+        mgr.withheld_apps.lock().unwrap().insert("plex".into());
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
+            known: true,
+            connected: false,
+            netbird_ip: None,
+            managed_domain: Some("example.test".into()),
+        };
+        let rec = mgr.store.get("plex").unwrap();
+        let datasets = vec![locked_dataset()];
+        let err = mgr
+            .reconcile_private_exposure_gated(&rec, "", Some(&datasets))
+            .await
+            .expect_err("the route withdrawal error must still be reported");
+        assert!(err.contains("withdrawing the route"), "{err}");
+        assert!(err.contains("route delete failed"), "{err}");
+        assert_eq!(router.deletes.lock().unwrap().as_slice(), ["plex"]);
+        assert!(router.applies.lock().unwrap().is_empty());
+        assert_eq!(
+            dns.reconciles.lock().unwrap().as_slice(),
+            ["plex"],
+            "DNS cleanup must run even when route withdrawal fails"
+        );
+        assert!(dns.retries.lock().unwrap().is_empty());
+        assert!(
+            mgr.store.get("plex").unwrap().dns.is_none(),
+            "the owned Private A state must be deleted despite the route error"
+        );
+        assert!(mgr.withheld_apps.lock().unwrap().contains("plex"));
     }
 
     #[tokio::test]

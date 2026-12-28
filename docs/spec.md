@@ -4869,16 +4869,22 @@ Home/Apps (E5) compose those APIs without changing them.
   Secret/store/import failure) MUST re-reconcile the affected app records with
   the old credentials so no owned record is left deleted (a domain-store
   delete failure restores the in-memory entry first; domain-delete cert/store
-  aborts re-apply the current stored Certificate/Issuer while still under the
-  reconcile lock, never from a stale snapshot or after the domain is gone).
+  aborts re-apply the current stored Certificate/Issuer and every rollback
+  restores app DNS while still under the reconcile lock, never from a stale
+  snapshot or after the domain is gone, dropping the lock only before
+  `reconcile_now`; domain DELETE also decides the post-delete SSO sync from
+  the under-lock re-read `sso` value, not the pre-lock snapshot).
   A live owned/management delete that removed the provider record but failed
   the zone refresh keeps a retryable `refreshPending` state on that state
   (`reconcile_no_record`/`delete_management_record`/`clear_owned`/
   `remove_owned_records_for_domain`) that retries only the refresh (no second
   delete) and clears on success; same-name pre-delete failure states and
-  `pendingCleanup` entries keep their identity and re-attempt the idempotent
-  delete (tolerating an already-removed record) before refresh, and a
-  domain rotation/removal MUST retry a refresh-pending state (aborting on
+  `pendingCleanup` entries keep their saved identity, including after a
+  delete that succeeded but whose zone refresh failed, so every reconcile
+  path re-attempts the idempotent delete (tolerating an already-removed
+  record) before refreshing; a successful cleanup retry clears the stale
+  error status/timestamp on a kept live state, and a domain
+  rotation/removal MUST retry a refresh-pending state (aborting on
   failure) before changing credentials. `POST /api/apps/{name}/dns/reconcile`
   MUST gate Private apps through the same host-conflict/route-validation/lock/
   withheld flow as automatic reconciliation. A successful rotation MUST re-create Private A
@@ -4914,7 +4920,12 @@ Home/Apps (E5) compose those APIs without changing them.
   `private_level_adopts_matching_a_and_surfaces_conflicts_without_overwriting`,
   `level_changes_reconcile_records_and_clean_up_the_old_owned_identity`,
   `private_to_public_cleanup_failure_is_queued_or_preserved_on_collision`,
-  `private_reconcile_before_first_observation_preserves_the_record`;
+  `private_reconcile_before_first_observation_preserves_the_record`,
+  `retry_cleanup_preserves_an_adopted_live_record`,
+  `retry_cleanup_clears_stale_error_after_pending_cleanup_succeeds`,
+  `locked_pending_refresh_failure_keeps_identity_for_unlock_reconcile`,
+  `domain_delete_reapplies_the_current_domain_after_a_concurrent_upsert`,
+  `domain_delete_store_abort_reapplies_the_current_domain_after_a_concurrent_upsert`;
   `scripts/audit.sh` `check_private_exposure_no_public_record`)*
 - **FR-NB-15** — A Private app route MUST keep the existing local hostname and
   add the Traefik route for `<subdomain>.<selected-managed-domain>` (or one
@@ -4943,7 +4954,8 @@ Home/Apps (E5) compose those APIs without changing them.
   the app as withheld so repeated key-state ticks are no-ops; while withheld it
   MUST still delete/queue an owned Private A when no record is desired
   (disconnect/disable/no managed domain, leaving `!known` untouched) and retry
-  pendingCleanup/refreshPending without publishing when connected. A host
+  pendingCleanup/refreshPending without publishing when connected, even when
+  the route-withdrawal call errors (reporting the combined error). A host
   conflict MUST withdraw the conflicting route and delete/queue the stale
   owned Private A record using its saved identity (surfacing the conflict on
   the app) rather than leaving old route/DNS live, and a validation failure
@@ -4970,6 +4982,8 @@ Home/Apps (E5) compose those APIs without changing them.
   `validation_failure_withdraws_existing_routes`,
   `conflict_withholds_route_and_clears_private_dns`,
   `locked_dataset_withdrawal_precedes_host_conflict`,
+  `locked_private_app_cleans_owned_dns_on_disconnect_and_managed_domain_removal`,
+  `locked_private_app_cleans_dns_when_route_withdrawal_fails`,
   `private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret`)*
 - **FR-NB-16** — The remote-access connect/disconnect/NetBird-IP/selected-domain
   reconcile hooks MUST update the shared exposure snapshot and reconcile all
