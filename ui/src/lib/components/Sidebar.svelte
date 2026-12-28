@@ -66,7 +66,8 @@
       label: 'Networking',
       items: [
         { name: 'Domains', path: '/domains', icon: 'globe' },
-        { name: 'Dynamic DNS', path: '/dns', icon: 'earth' }
+        { name: 'Dynamic DNS', path: '/dns', icon: 'earth' },
+        { name: 'Remote access', path: '/remote-access', icon: 'globe' }
       ]
     },
     {
@@ -81,8 +82,6 @@
   ];
 
   // Easy navigation (FR-EASY-04, D10): a short, flat set of household tasks.
-  // Remote access does not exist yet and links to `/dns` as a stand-in until
-  // package N5 lands its dedicated page; Home, Folders and Apps are live.
   // Easy mode only hides and composes UI; the API and RBAC are unchanged.
   const easyNavGroups: NavGroup[] = [
     {
@@ -91,7 +90,7 @@
         { name: 'Home', path: '/', icon: 'dashboard' },
         { name: 'Folders', path: '/folders', icon: 'folder' },
         { name: 'Apps', path: '/apps', icon: 'package' },
-        { name: 'Remote access', path: '/dns', icon: 'globe' },
+        { name: 'Remote access', path: '/remote-access', icon: 'globe' },
         { name: 'Backup', path: '/backups', icon: 'cloud' },
         { name: 'Users', path: '/users', icon: 'user' },
         { name: 'Settings', path: '/settings', icon: 'settings' }

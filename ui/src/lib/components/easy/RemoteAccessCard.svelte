@@ -71,7 +71,7 @@
   {tone}
   {statusLabel}
   {detail}
-  linkHref="/dns"
+  linkHref="/remote-access"
   linkLabel="Open remote access"
 >
   {#if rescue}

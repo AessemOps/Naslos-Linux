@@ -65,7 +65,7 @@ export const SETUP_STEPS: readonly SetupStep[] = [
   {
     id: 'remote',
     label: 'Remote access',
-    summary: 'Reach this NAS from outside your home (later)'
+    summary: 'Reach this NAS from outside your home with NetBird'
   },
   {
     id: 'backup',
