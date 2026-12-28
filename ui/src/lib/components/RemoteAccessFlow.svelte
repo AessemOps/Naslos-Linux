@@ -29,6 +29,7 @@
   let connecting = false;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let pollAttempts = 0;
+  let pollGeneration = 0;
   let pollStopped = false;
 
   function message(e: unknown, fallback: string): string {
@@ -37,7 +38,9 @@
 
   $: enabled = status?.enabled ?? false;
   $: connected = Boolean(status?.connected && status?.netbirdIp);
-  $: working = connecting || Boolean(status?.setupKeyPending && !connected);
+  // Pending UI follows an active poll, not setupKeyPending alone: a leftover
+  // key-cleanup pending flag on a disabled node must not trap the screen.
+  $: working = connecting;
   $: stateLabel = !status
     ? ''
     : working && !connected
@@ -81,49 +84,75 @@
     }
   }
 
-  function schedulePoll() {
+  function schedulePoll(generation: number) {
     clearPoll();
-    if (pollStopped) return;
+    if (pollStopped || generation !== pollGeneration) return;
     pollTimer = setTimeout(() => {
       pollTimer = null;
-      void pollStatus();
+      void pollStatus(generation);
     }, POLL_INTERVAL_MS);
   }
 
-  async function pollStatus() {
-    if (pollStopped) return;
+  function stopPolling() {
+    pollGeneration += 1;
+    connecting = false;
+    clearPoll();
+  }
+
+  function startPolling() {
+    pollGeneration += 1;
+    connecting = true;
+    pollAttempts = 0;
+    schedulePoll(pollGeneration);
+  }
+
+  async function pollStatus(generation: number) {
+    if (pollStopped || generation !== pollGeneration) return;
+    let next: RemoteAccessStatus;
     try {
-      const next = await fetchRemoteAccessStatus();
-      if (pollStopped) return;
-      status = next;
-      actionError = '';
-      if (next.connected && next.netbirdIp) {
-        connecting = false;
-        pollAttempts = 0;
-        clearPoll();
-        actionNotice = 'Remote access is connected.';
-        return;
-      }
-      if (!next.enabled && !next.setupKeyPending) {
-        connecting = false;
-        clearPoll();
-        return;
-      }
+      next = await fetchRemoteAccessStatus();
     } catch (e) {
-      if (pollStopped) return;
+      if (pollStopped || generation !== pollGeneration) return;
       actionError = message(e, 'Could not refresh remote access status while connecting.');
+      pollAttempts += 1;
+      if (pollAttempts >= MAX_POLLS) {
+        connecting = false;
+        clearPoll();
+        actionError =
+          'Still waiting for NetBird to connect. Check the status again in a moment.';
+        return;
+      }
+      schedulePoll(generation);
+      return;
+    }
+    if (pollStopped || generation !== pollGeneration) return;
+    status = next;
+    actionError = '';
+    if (next.connected && next.netbirdIp) {
+      connecting = false;
+      pollAttempts = 0;
+      clearPoll();
+      actionNotice = 'Remote access is connected.';
+      return;
+    }
+    if (!next.enabled) {
+      connecting = false;
+      clearPoll();
+      return;
     }
     pollAttempts += 1;
     if (pollAttempts >= MAX_POLLS) {
       connecting = false;
+      clearPoll();
       actionError =
         'Still waiting for NetBird to connect. Check the status again in a moment.';
       return;
     }
-    schedulePoll();
+    schedulePoll(generation);
   }
 
   async function loadStatus() {
+    stopPolling();
     loading = true;
     loadError = '';
     actionError = '';
@@ -131,11 +160,7 @@
       const next = await fetchRemoteAccessStatus();
       status = next;
       if (next.enabled && !next.connected && next.setupKeyPending) {
-        connecting = true;
-        pollAttempts = 0;
-        schedulePoll();
-      } else {
-        connecting = false;
+        startPolling();
       }
     } catch (e) {
       loadError = message(e, 'Could not check remote access. Check the API connection and try again.');
@@ -156,6 +181,7 @@
 
   onDestroy(() => {
     pollStopped = true;
+    pollGeneration += 1;
     clearPoll();
   });
 
@@ -204,18 +230,16 @@
     if (url && allowPrivateManagementUrl) request.allowPrivateManagementUrl = true;
 
     submitting = true;
-    pollAttempts = 0;
     try {
       const result = await connectRemoteAccess(request);
       status = result;
       managementUrl = '';
       allowPrivateManagementUrl = false;
       if (result.connected && result.netbirdIp) {
-        connecting = false;
+        stopPolling();
         actionNotice = 'Remote access is connected.';
       } else {
-        connecting = true;
-        schedulePoll();
+        startPolling();
       }
     } catch (e) {
       actionError = message(e, 'Could not connect remote access. Try again.');
@@ -237,8 +261,9 @@
     disconnecting = true;
     actionError = '';
     actionNotice = '';
-    connecting = false;
-    clearPoll();
+    // Invalidate any poll already in flight so its stale status cannot land
+    // after the DELETE result.
+    stopPolling();
     try {
       const result = await disconnectRemoteAccess();
       status = result ?? (await fetchRemoteAccessStatus());

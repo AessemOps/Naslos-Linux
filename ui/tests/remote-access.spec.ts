@@ -75,6 +75,7 @@ interface RemoteMockOptions {
   setup?: { completed: boolean; completedAt: string | null; steps: Record<string, string>; defaultMode: string };
   getStatuses?: any[];
   failGets?: number;
+  holdGet?: (getNumber: number) => Promise<void> | undefined;
   putResult?: any;
   putFailure?: { status: number; error: string };
   deleteResult?: any;
@@ -97,6 +98,7 @@ async function mockRemote(page: Page, options: RemoteMockOptions = {}) {
   const putBodies: any[] = [];
   const stepPuts: Array<{ step: string; status: string }> = [];
   let getCount = 0;
+  let getCompleted = 0;
   let deleteCalls = 0;
 
   await page.route('**/api/**', async (route: Route) => {
@@ -142,10 +144,16 @@ async function mockRemote(page: Page, options: RemoteMockOptions = {}) {
       if (method === 'GET') {
         getCount += 1;
         if (options.failGets && getCount <= options.failGets) {
-          return json({ error: 'Talos is unavailable' }, 503);
+          await json({ error: 'Talos is unavailable' }, 503);
+          getCompleted += 1;
+          return;
         }
         const status = getStatuses[Math.min(getCount - 1, getStatuses.length - 1)];
-        return json(status);
+        const hold = options.holdGet?.(getCount);
+        if (hold) await hold;
+        await json(status);
+        getCompleted += 1;
+        return;
       }
       if (method === 'PUT') {
         const body = request.postDataJSON() ?? {};
@@ -167,6 +175,7 @@ async function mockRemote(page: Page, options: RemoteMockOptions = {}) {
     putBodies,
     stepPuts,
     getCalls: () => getCount,
+    getCompleted: () => getCompleted,
     deleteCalls: () => deleteCalls
   };
 }
@@ -391,6 +400,94 @@ test('a load failure can be retried and a PUT failure is shown without echoing t
   await expect(keyInput).toHaveValue('');
   await expect(page.locator('body')).not.toContainText('nb-bad-key');
   expect(mock.putBodies).toEqual([{ setupKey: 'nb-bad-key' }]);
+});
+
+test('setupKeyPending without an active poll does not hide the Connect form', async ({
+  page
+}) => {
+  const pending = statusFixture({
+    enabled: true,
+    serviceState: 'running',
+    setupKeyPending: true
+  });
+  const cleanupPending = statusFixture({
+    enabled: false,
+    serviceState: 'absent',
+    setupKeyPending: true
+  });
+  const mock = await mockRemote(page, {
+    getStatuses: [cleanupPending, cleanupPending],
+    putResult: pending
+  });
+  await page.goto('/remote-access');
+
+  // Leftover setup-key cleanup on a disabled node must not render the
+  // pending "Connecting..." dead-end (or hide the Connect form).
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
+  await expect(page.getByTestId('remote-access-key-pending')).toBeVisible();
+  await expect(page.getByTestId('remote-access-form')).toBeVisible();
+  await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
+
+  // If a poll comes back disabled with setupKeyPending still set, polling
+  // stops and the Connect form returns instead of staying stuck.
+  await page.getByLabel('Setup key').fill('nb-cleanup-key');
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(page.getByTestId('remote-access-pending')).toBeVisible();
+  await expect.poll(() => mock.getCalls()).toBe(2);
+  await expect(page.getByTestId('remote-access-form')).toBeVisible({ timeout: 5000 });
+  await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
+  await expect(page.getByTestId('remote-access-key-pending')).toBeVisible();
+});
+
+test('a Disconnect result is not overwritten by an in-flight status poll', async ({ page }) => {
+  const pending = statusFixture({
+    enabled: true,
+    serviceState: 'running',
+    setupKeyPending: true
+  });
+  let signalStarted!: () => void;
+  const pollStarted = new Promise<void>((resolve) => {
+    signalStarted = resolve;
+  });
+  let releasePoll!: () => void;
+  const pollGate = new Promise<void>((resolve) => {
+    releasePoll = resolve;
+  });
+  const mock = await mockRemote(page, {
+    getStatuses: [statusFixture(), connectedManaged()],
+    holdGet: (getNumber) => {
+      if (getNumber === 2) {
+        signalStarted();
+        return pollGate;
+      }
+      return undefined;
+    },
+    putResult: pending
+  });
+  await page.goto('/remote-access');
+  await page.getByLabel('Setup key').fill('nb-race-key');
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(page.getByTestId('remote-access-pending')).toBeVisible();
+  await pollStarted;
+
+  await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Disconnect', exact: true }).click();
+  await expect.poll(() => mock.deleteCalls()).toBe(1);
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
+  await expect(page.getByTestId('remote-access-notice')).toContainText(
+    'Remote access is disconnected'
+  );
+
+  releasePoll();
+  await expect.poll(() => mock.getCompleted()).toBe(2);
+  await page.waitForTimeout(50);
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
+  await expect(page.getByTestId('remote-access-notice')).toContainText(
+    'Remote access is disconnected'
+  );
+  await expect(page.getByTestId('remote-access-connect')).toBeVisible();
+  await expect(page.getByTestId('remote-access-dashboard')).toHaveCount(0);
 });
 
 test('Disconnect asks for confirmation and returns to not set up', async ({ page }) => {
