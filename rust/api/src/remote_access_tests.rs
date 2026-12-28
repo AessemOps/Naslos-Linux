@@ -4529,12 +4529,34 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
     use crate::apps::{AppDns, DnsState, Exposure, ExposureLevel, Record};
     use std::sync::Arc;
 
+    struct SelectiveRouter;
+
+    #[async_trait::async_trait]
+    impl crate::apps::Router for SelectiveRouter {
+        async fn apply(
+            &self,
+            rec: &Record,
+            _namespace: &str,
+            _base_domain: &str,
+            _sso_domains: &[String],
+        ) -> Result<(), String> {
+            if rec.name == "invalid-private" {
+                return Err("managed domain is not an SSO domain".to_string());
+            }
+            Ok(())
+        }
+        async fn delete(&self, _namespace: &str, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     struct RecordingDns {
         secret_file: std::path::PathBuf,
         seen: Arc<StdMutex<String>>,
         calls: Arc<AtomicUsize>,
         reconciles: Arc<AtomicUsize>,
         reconcile_secret: Arc<StdMutex<String>>,
+        reconciled_names: Arc<StdMutex<Vec<String>>>,
         fail: Arc<AtomicBool>,
     }
 
@@ -4542,9 +4564,10 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
     impl AppDns for RecordingDns {
         async fn reconcile(&self, rec: &Record, _base_domain: &str) -> Option<DnsState> {
             self.reconciles.fetch_add(1, Ordering::SeqCst);
+            self.reconciled_names.lock().unwrap().push(rec.name.clone());
             *self.reconcile_secret.lock().unwrap() =
                 std::fs::read_to_string(&self.secret_file).unwrap_or_default();
-            if rec.dns.is_some() {
+            if rec.dns.is_some() || rec.exposure.effective_level() != ExposureLevel::Private {
                 return rec.dns.clone();
             }
             Some(DnsState {
@@ -4590,6 +4613,7 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
     let calls = Arc::new(AtomicUsize::new(0));
     let reconciles = Arc::new(AtomicUsize::new(0));
     let reconcile_secret = Arc::new(StdMutex::new(String::new()));
+    let reconciled_names = Arc::new(StdMutex::new(Vec::new()));
     let fail = Arc::new(AtomicBool::new(true));
     let dns = Arc::new(RecordingDns {
         secret_file: secret_file.clone(),
@@ -4597,6 +4621,7 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
         calls: calls.clone(),
         reconciles: reconciles.clone(),
         reconcile_secret: reconcile_secret.clone(),
+        reconciled_names: reconciled_names.clone(),
         fail: fail.clone(),
     });
     let record = Record {
@@ -4623,13 +4648,55 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
         }),
         ..Record::default()
     };
+    let conflict_private = Record {
+        name: "conflict-private".into(),
+        base_domain: "apps.example.test".into(),
+        exposure: Exposure {
+            subdomain: "conflict".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        },
+        ..Record::default()
+    };
+    let conflict_public = Record {
+        name: "conflict-public".into(),
+        base_domain: "example.test".into(),
+        exposure: Exposure {
+            subdomain: "conflict".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Public,
+            ..Exposure::default()
+        },
+        ..Record::default()
+    };
+    let invalid_private = Record {
+        name: "invalid-private".into(),
+        base_domain: "apps.example.test".into(),
+        exposure: Exposure {
+            subdomain: "invalid".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        },
+        ..Record::default()
+    };
     let app_store = dir.path().join("apps.json");
     let mgr = Arc::new(crate::apps::test_manager_with_dns(
         &app_store.display().to_string(),
-        vec![record],
-        None,
+        vec![record, conflict_private, conflict_public, invalid_private],
+        Some(Arc::new(SelectiveRouter) as Arc<dyn crate::apps::Router>),
         Some(dns.clone() as Arc<dyn AppDns>),
     ));
+    *mgr.remote_exposure_handle().write().unwrap() = crate::apps::RemoteExposure {
+        known: true,
+        connected: true,
+        netbird_ip: Some("100.64.7.9".into()),
+        managed_domain: Some("example.test".into()),
+    };
 
     let mut state = AppState::for_test("test-secret");
     state.node_settings = Arc::new(SettingsStore::new(""));
@@ -4721,6 +4788,23 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
     assert!(restored.owned);
     assert_eq!(restored.fqdn, "jellyfin.example.test");
     assert_eq!(restored.record_id, "recreated");
+    let conflict_rec = mgr.view("conflict-private").await.unwrap().record;
+    assert!(
+        conflict_rec.dns.is_none(),
+        "a conflicting Private app stays withheld after abort restore"
+    );
+    assert!(conflict_rec.last_error.contains("conflict.example.test"));
+    let invalid_rec = mgr.view("invalid-private").await.unwrap().record;
+    assert!(
+        invalid_rec.dns.is_none(),
+        "a validation-failing Private app stays withheld after abort restore"
+    );
+    assert!(!invalid_rec.last_error.is_empty());
+    {
+        let names = reconciled_names.lock().unwrap();
+        assert!(!names.contains(&"conflict-private".to_string()));
+        assert!(!names.contains(&"invalid-private".to_string()));
+    }
 
     // Success: cleanup sees the OLD Secret (before apply writes the rotated
     // one), the Secret rotates, and reconcile_dns_for_domain re-creates the
@@ -4767,4 +4851,19 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
         recreated.credentials_secret,
         "naslos-domain-example-test-creds"
     );
+    let conflict_rec = mgr.view("conflict-private").await.unwrap().record;
+    assert!(
+        conflict_rec.dns.is_none(),
+        "a conflicting Private app is not republished on rotation"
+    );
+    assert!(conflict_rec.last_error.contains("conflict.example.test"));
+    let invalid_rec = mgr.view("invalid-private").await.unwrap().record;
+    assert!(
+        invalid_rec.dns.is_none(),
+        "a validation-failing Private app is not republished on rotation"
+    );
+    assert!(!invalid_rec.last_error.is_empty());
+    let names = reconciled_names.lock().unwrap();
+    assert!(!names.contains(&"conflict-private".to_string()));
+    assert!(!names.contains(&"invalid-private".to_string()));
 }

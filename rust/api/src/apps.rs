@@ -2929,35 +2929,14 @@ impl Manager {
                 continue;
             }
             if current.exposure.effective_level() == ExposureLevel::Private {
-                if let Some((host, owner)) = self.host_conflict_for_record(&current) {
-                    let message = host_conflict_message(&host, &owner);
-                    let _ = self
-                        .store
-                        .update(&current.name, |r| r.last_error = message.clone());
-                    if let Err(e) = self.withhold_private_record(&current).await {
-                        tracing::warn!(
-                            "app {:?}: withholding conflicting Private exposure: {e}",
-                            current.name
-                        );
-                    }
+                if let Err(e) = self
+                    .reconcile_private_exposure_gated(&current, "", datasets.as_deref())
+                    .await
+                {
                     tracing::warn!(
-                        "app {:?}: {message}; withheld Private DNS and route",
+                        "app {:?}: reconciling Private exposure after a remote-access change: {e}",
                         current.name
                     );
-                    continue;
-                }
-                self.reconcile_app_dns(&current).await;
-                if let Err(e) = self.apply_route(&current, "", datasets.as_deref()).await {
-                    tracing::warn!(
-                        "app {:?}: applying the route after a remote-access change: {e}",
-                        current.name
-                    );
-                    if let Err(we) = self.withhold_private_record(&current).await {
-                        tracing::warn!(
-                            "app {:?}: withholding Private exposure after route error: {we}",
-                            current.name
-                        );
-                    }
                 }
             } else if current.dns.is_some() {
                 self.reconcile_app_dns(&current).await;
@@ -2981,6 +2960,11 @@ impl Manager {
         if self.app_dns.is_none() {
             return;
         }
+        let datasets = if self.router.is_some() {
+            self.datasets_snapshot().await
+        } else {
+            None
+        };
         for rec in self.store.list() {
             if rec.orphaned {
                 continue;
@@ -3006,10 +2990,23 @@ impl Manager {
             let private_managed_matches = rec.exposure.effective_level() == ExposureLevel::Private
                 && !managed.is_empty()
                 && managed.eq_ignore_ascii_case(base_domain);
-            if app_base.eq_ignore_ascii_case(base_domain)
+            if !(app_base.eq_ignore_ascii_case(base_domain)
                 || state_matches
-                || private_managed_matches
+                || private_managed_matches)
             {
+                continue;
+            }
+            if rec.exposure.effective_level() == ExposureLevel::Private {
+                if let Err(e) = self
+                    .reconcile_private_exposure_gated(&rec, &app_base, datasets.as_deref())
+                    .await
+                {
+                    tracing::warn!(
+                        "app {:?}: Private exposure withheld while reconciling {base_domain}: {e}",
+                        rec.name
+                    );
+                }
+            } else {
                 self.reconcile_app_dns(&rec).await;
             }
         }
@@ -3079,22 +3076,35 @@ impl Manager {
         if self.app_dns.is_none() {
             return;
         }
+        let datasets = if self.router.is_some() {
+            self.datasets_snapshot().await
+        } else {
+            None
+        };
         for rec in self.store.list() {
             let retry = rec.dns.as_ref().map(dns_state_needs_retry).unwrap_or(false);
-            if retry {
-                if let Some((host, owner)) = self.host_conflict_for_record(&rec) {
-                    let message = host_conflict_message(&host, &owner);
-                    let _ = self.store.update(&rec.name, |r| r.last_error = message);
-                    if let Err(e) = self.withhold_private_dns(&rec).await {
-                        tracing::warn!(
-                            "app {:?}: withholding conflicting Private DNS: {e}",
-                            rec.name
-                        );
-                    }
-                    continue;
-                }
-                self.reconcile_app_dns(&rec).await;
+            if !retry {
+                continue;
             }
+            if rec.exposure.effective_level() == ExposureLevel::Private {
+                let app_base = self.dns_base_domain(&rec);
+                if let Err(e) = self
+                    .reconcile_private_exposure_gated(&rec, &app_base, datasets.as_deref())
+                    .await
+                {
+                    tracing::warn!(
+                        "app {:?}: Private exposure stays withheld on DNS retry: {e}",
+                        rec.name
+                    );
+                }
+                continue;
+            }
+            if let Some((host, owner)) = self.host_conflict_for_record(&rec) {
+                let message = host_conflict_message(&host, &owner);
+                let _ = self.store.update(&rec.name, |r| r.last_error = message);
+                continue;
+            }
+            self.reconcile_app_dns(&rec).await;
         }
     }
 
@@ -3114,6 +3124,11 @@ impl Manager {
         if self.app_dns.is_some() {
             for rec in self.store.list() {
                 if rec.orphaned {
+                    continue;
+                }
+                // Private DNS is reconciled by the gated route flow below so a
+                // host conflict or route validation failure never publishes A.
+                if rec.exposure.effective_level() == ExposureLevel::Private {
                     continue;
                 }
                 if let Some((host, owner)) = self.host_conflict_for_record(&rec) {
@@ -3138,15 +3153,16 @@ impl Manager {
             if rec.orphaned {
                 continue;
             }
-            if let Err(e) = self.apply_route(&rec, "", datasets.as_deref()).await {
-                if rec.exposure.effective_level() == ExposureLevel::Private {
-                    if let Err(we) = self.withhold_private_record(&rec).await {
-                        errs.push(format!(
-                            "app {:?}: withholding Private exposure: {we}",
-                            rec.name
-                        ));
-                    }
+            if rec.exposure.effective_level() == ExposureLevel::Private {
+                if let Err(e) = self
+                    .reconcile_private_exposure_gated(&rec, "", datasets.as_deref())
+                    .await
+                {
+                    errs.push(format!("app {:?}: {e}", rec.name));
                 }
+                continue;
+            }
+            if let Err(e) = self.apply_route(&rec, "", datasets.as_deref()).await {
                 errs.push(format!("app {:?}: {e}", rec.name));
             }
         }
@@ -3177,15 +3193,17 @@ impl Manager {
     }
 
     /// Delete/queue the Private app's owned DNS record using its saved
-    /// identity while withholding the host (finding 3).
+    /// identity while withholding the host. Always re-reads the persisted
+    /// record so a stale caller snapshot cannot write back an old identity.
     async fn withhold_private_dns(&self, rec: &Record) -> Result<(), String> {
-        if rec.exposure.effective_level() != ExposureLevel::Private {
+        let fresh = self.store.get(&rec.name).unwrap_or_else(|_| rec.clone());
+        if fresh.exposure.effective_level() != ExposureLevel::Private {
             return Ok(());
         }
         let Some(dns) = &self.app_dns else {
             return Ok(());
         };
-        let (next, error) = dns.clear_owned(rec).await;
+        let (next, error) = dns.clear_owned(&fresh).await;
         let mut errors = Vec::new();
         if let Err(e) = self.store.update(&rec.name, |r| r.dns = next) {
             errors.push(format!("saving the withheld DNS state: {e}"));
@@ -3200,13 +3218,15 @@ impl Manager {
         }
     }
 
-    /// Withdraw the route and delete/queue the owned Private A record.
+    /// Withdraw the route and delete/queue the owned Private A record, using
+    /// the freshest persisted record state.
     async fn withhold_private_record(&self, rec: &Record) -> Result<(), String> {
+        let fresh = self.store.get(&rec.name).unwrap_or_else(|_| rec.clone());
         let mut errors = Vec::new();
-        if let Err(e) = self.withdraw_route(rec).await {
+        if let Err(e) = self.withdraw_route(&fresh).await {
             errors.push(format!("withdrawing the route: {e}"));
         }
-        if let Err(e) = self.withhold_private_dns(rec).await {
+        if let Err(e) = self.withhold_private_dns(&fresh).await {
             errors.push(format!("withholding Private DNS: {e}"));
         }
         if errors.is_empty() {
@@ -3214,6 +3234,37 @@ impl Manager {
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    /// The single gated flow for Private exposure: host-conflict and route
+    /// validation/apply run before DNS is published; failures withdraw the
+    /// route and clear/queue the owned A record.
+    async fn reconcile_private_exposure_gated(
+        &self,
+        rec: &Record,
+        base_domain: &str,
+        datasets: Option<&[crate::agent::Dataset]>,
+    ) -> Result<(), String> {
+        if let Some((host, owner)) = self.host_conflict_for_record(rec) {
+            let message = host_conflict_message(&host, &owner);
+            let _ = self
+                .store
+                .update(&rec.name, |r| r.last_error = message.clone());
+            let mut errors = vec![message];
+            if let Err(e) = self.withhold_private_record(rec).await {
+                errors.push(format!("withholding Private exposure: {e}"));
+            }
+            return Err(errors.join("; "));
+        }
+        if let Err(e) = self.apply_route(rec, base_domain, datasets).await {
+            let mut errors = vec![e];
+            if let Err(we) = self.withhold_private_record(rec).await {
+                errors.push(format!("withholding Private exposure: {we}"));
+            }
+            return Err(errors.join("; "));
+        }
+        self.reconcile_app_dns(rec).await;
+        Ok(())
     }
 
     /// Apply the exposure layer for `rec`, honouring the encrypted-dataset lock
@@ -3271,9 +3322,8 @@ impl Manager {
             if let Err(e) = router.delete(&namespace, &rec.name).await {
                 errors.push(format!("withdrawing the conflicting route: {e}"));
             }
-            if let Err(e) = self.withhold_private_dns(rec).await {
-                errors.push(format!("withholding Private DNS: {e}"));
-            }
+            // Callers withhold Private DNS in one layer (using the fresh
+            // persisted state) so a second stale clear cannot undo it.
             return Err(errors.join("; "));
         }
         let base = if base_domain.is_empty() {
@@ -3297,11 +3347,8 @@ impl Manager {
             }
             Err(e) => {
                 let _ = self.store.update(&rec.name, |r| r.last_error = e.clone());
-                let mut errors = vec![e];
-                if let Err(de) = self.withhold_private_dns(rec).await {
-                    errors.push(format!("withholding Private DNS: {de}"));
-                }
-                Err(errors.join("; "))
+                // Callers withhold Private DNS in one layer.
+                Err(e)
             }
         }
     }
@@ -3340,15 +3387,13 @@ impl Manager {
             if should_withhold == is_withheld {
                 continue;
             }
-            if let Err(e) = self.apply_route(&rec, "", datasets).await {
-                if rec.exposure.effective_level() == ExposureLevel::Private {
-                    if let Err(we) = self.withhold_private_record(&rec).await {
-                        errs.push(format!(
-                            "app {:?}: withholding Private exposure: {we}",
-                            rec.name
-                        ));
-                    }
-                }
+            let result = if rec.exposure.effective_level() == ExposureLevel::Private {
+                self.reconcile_private_exposure_gated(&rec, "", datasets)
+                    .await
+            } else {
+                self.apply_route(&rec, "", datasets).await
+            };
+            if let Err(e) = result {
                 errs.push(format!("app {:?}: {e}", rec.name));
             }
         }
@@ -8584,10 +8629,24 @@ mod route_lock_tests {
             async fn remove(&self, _rec: &Record) -> Result<(), String> {
                 Ok(())
             }
-            async fn clear_owned(&self, _rec: &Record) -> (Option<DnsState>, Option<String>) {
-                self.cleared
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                (None, None)
+            async fn clear_owned(&self, rec: &Record) -> (Option<DnsState>, Option<String>) {
+                let call = self
+                    .cleared
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if call == 1 {
+                    (None, None)
+                } else {
+                    // A second (stale-snapshot) clear would write back the old
+                    // identity with an error, undoing the first clear.
+                    let stale = rec.dns.clone().unwrap_or(DnsState {
+                        record_id: "stale".into(),
+                        owned: true,
+                        status: "error".into(),
+                        ..DnsState::default()
+                    });
+                    (Some(stale), Some("refresh failed".into()))
+                }
             }
         }
         #[derive(Default)]

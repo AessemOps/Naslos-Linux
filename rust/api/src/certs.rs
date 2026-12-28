@@ -379,10 +379,16 @@ impl Store {
     pub fn delete(&self, name: &str) -> Result<(), String> {
         self.require_loaded()?;
         let mut guard = self.domains.lock().unwrap();
-        if guard.remove(name).is_none() {
+        let Some(removed) = guard.remove(name) else {
             return Err(format!("domain {name:?} not found"));
+        };
+        if let Err(e) = self.save_locked(&guard) {
+            // Keep the in-memory store consistent when persistence fails so a
+            // caller can roll back Secret/domain changes safely.
+            guard.insert(name.to_string(), removed);
+            return Err(e);
         }
-        self.save_locked(&guard)
+        Ok(())
     }
 
     pub fn update(&self, name: &str, mutate: impl FnOnce(&mut Domain)) -> Result<Domain, String> {

@@ -377,6 +377,17 @@ pub async fn domain_detail_delete(
         {
             drop(_reconcile);
             restore_app_dns(&state, &name).await;
+            // If the provider delete succeeded but refresh/pending cleanup
+            // failed, the management A is gone; re-reconcile it while the
+            // domain is still present. When the live record still exists (a
+            // plain delete failure), keep the surfaced error state untouched.
+            let management_gone = match state.remote_access.dns_state() {
+                Some(state) => !state.owned || state.record_id.is_empty(),
+                None => true,
+            };
+            if management_gone {
+                crate::remote_access::reconcile_now(&state).await;
+            }
             return json(
                 StatusCode::BAD_GATEWAY,
                 serde_json::json!({
@@ -396,9 +407,14 @@ pub async fn domain_detail_delete(
         }
         if let Err(e) = state.domains.delete(&name) {
             drop(_reconcile);
+            // Store::delete restores the entry on a persistence failure, so the
+            // domain is still available for restoring app/management records.
             restore_app_dns(&state, &name).await;
             crate::remote_access::reconcile_now(&state).await;
-            return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            );
         }
     }
     if domain.sso || name == state.base_domain {
