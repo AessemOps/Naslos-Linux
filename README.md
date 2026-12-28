@@ -241,8 +241,9 @@ extensions). Nothing is forked.
   people (household accounts), alerts (email or ntfy with test-send), a
   guided remote-access setup sharing the `/remote-access` flow, backup
   guidance, starter-pack apps filtered against the live catalog, and a finish
-  progress step. Steps after storage can
-  be skipped and the wizard resumes at the first incomplete step; every
+  progress step. The optional steps after storage (folders, people, alerts,
+  remote access, backup, apps) can be skipped and finish is the terminal
+  complete step; the wizard resumes at the first incomplete step, and every
   storage-submitting step is re-planned on a 409. Setup state and the server
   display name/timezone live in API-owned node settings and are included in the
   config export; Easy mode only hides and composes UI, leaving the API and RBAC

@@ -119,9 +119,11 @@ Configuration comes back first; data comes back from the ZFS side:
 - If the pools survived (the disks moved with the node), import/attach them in
   Pools, then re-apply shares so Samba/NFS serve the restored paths
   (`POST /api/shares/apply` — the import never pushes share config for you).
-- If the pools must be restored from backup, use the **cloud restore** (dataset
-  restore into a **new** dataset; never in place) or the **Buddy restore** from
-  a peer, then import the pool.
+- If the pools must be recreated, create or import a pool first (**Storage**/
+  **Pools**), then restore from the **cloud restore** (into a **new** dataset;
+  never in place) or the **Buddy restore** (into an existing destination
+  dataset) in that pool, then register the recovered dataset and point the
+  share at it. Both restores need a pool/parent dataset already present.
 
 ### 5. Cloud restore (data)
 

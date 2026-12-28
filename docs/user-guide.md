@@ -66,8 +66,12 @@ document.
    [`identity-sso.md`](identity-sso.md#tls)).
 
 Every user can change their own password and reach the 2FA registration page
-from **Account** (`/account`) in the sidebar. Usernames/passwords are shared
-between the web interface and SMB shares, so one account works everywhere.
+from **Account** (`/account`). Account is in the **Advanced** sidebar (Overview
+→ Account); Easy mode has no Account entry and Settings does not link to it, so
+in Easy mode open `/account` directly in the browser. Usernames/passwords are
+shared between the web interface and SMB shares, so one account works
+everywhere. While setup is incomplete, non-admins see the setup-in-progress
+page on every route until the administrator finishes or skips setup.
 
 ### The first-time setup wizard
 
@@ -78,9 +82,11 @@ The wizard has ten steps: **Welcome**, **Server basics**, **Storage**,
 
 Only one administrator completes the wizard. Other users who sign in while it
 is incomplete see a **Setup in progress** page instead of the normal UI. The
-wizard is resumable: every step after **Storage** can be skipped, progress is
-stored by the API, and reloading the page opens the first step that is neither
-done nor skipped.
+wizard is resumable: every optional step after **Storage** (**Folders**,
+**People**, **Alerts**, **Remote access**, **Backup** and **Apps**) can be
+skipped; **Finish** is the terminal Complete step and has no Skip action.
+Progress is stored by the API, and reloading the page opens the first step that
+is neither done nor skipped.
 
 #### 1. Welcome
 
@@ -98,9 +104,11 @@ failed. Choose **Get started** to continue.
 #### 2. Server basics
 
 Give the server a display name and set its display timezone (an IANA name such
-as `Europe/Berlin` or `UTC`). The timezone seeds the default run time for new
-schedules and the wizard preview. Normal timestamps stay in the browser's local
-time, and Talos and stored schedules stay on UTC.
+as `Europe/Berlin` or `UTC`). The timezone seeds the default run time in the
+pool schedule form and the wizard preview; Buddy, cloud, disaster-recovery and
+SMART self-test schedules keep their own UTC defaults. Normal timestamps stay
+in the browser's local time, the display name is stored for future use, and
+Talos and stored schedules stay on UTC.
 
 #### 3. Storage
 
@@ -205,15 +213,20 @@ install).
 
 #### Skipping, resuming and running setup again
 
-- **Skip a step:** every step after Storage has **Skip this step**. A skipped
-  step is remembered like a completed one.
-- **Resume later:** reload `/setup` or reopen it from Settings; the wizard opens
-  the first step that is still pending.
+- **Skip a step:** the optional steps after Storage (**Folders**, **People**,
+  **Alerts**, **Remote access**, **Backup**, **Apps**) have **Skip this step**;
+  **Finish** has no Skip action and is completed with **Finish setup**. A
+  skipped step is remembered like a completed one.
+- **Resume later:** reload `/setup` (any admin page while setup is incomplete
+  redirects there); the wizard opens the first step that is still pending.
+  Settings' **Run setup again** does not resume — it restarts the wizard from
+  Welcome and clears step progress, as described below.
 - **Skip the whole wizard:** **Skip setup** in the `/setup` header marks setup
   complete and returns to the dashboard. You can still configure storage,
   folders and the other settings from the normal pages, or run setup again.
 - **Run it again:** Settings → **First-time setup** → **Run setup again**
-  (admin only) resets the step progress and sends you back to `/setup`. The
+  (admin only) calls `POST /api/setup/rerun`, resets completion and clears the
+  step progress, then sends you back to `/setup` at **Welcome**. The
   `defaultMode` (Easy or Advanced) is kept. On a node that already has a pool,
   the Storage step stays in its "already set up" mode: existing pools are never
   modified unless you explicitly choose **Start fresh instead** and type the
@@ -264,13 +277,15 @@ a link to the page that resolves it:
 Non-admin users still see their readable storage/health issues, but the backup
 jobs, updates and alert settings are marked **Admin only** rather than failing.
 On a degraded pool, a locked dataset, a UPS event or a pending update, the card
-tells you what to do and links to the owning page.
+names the problem and links to the page that resolves it (UPS issues link to
+Notifications).
 
 Advanced mode keeps the full dashboard: node/system information and live CPU
 detail (model, per-core load and frequency, load averages, temperature when
 exposed), ZFS pools, the locked-dataset banner, UPS card when configured,
-historical reporting for 24 h / 7 d / 30 d, and the app-update state. There is
-no bundled Prometheus or Grafana; see [`monitoring.md`](monitoring.md) and
+historical reporting for 24 h / 7 d / 30 d, and System Information. App update
+counts appear as a badge on the sidebar's Apps item and on the Apps page. There
+is no bundled Prometheus or Grafana; see [`monitoring.md`](monitoring.md) and
 [`reporting.md`](reporting.md).
 
 ### Apps
@@ -289,11 +304,18 @@ defaults, the folders available for its data and the domain defaults.
   does not need one.
 - **Who can use this app?** Choose **Only at home** (Local, LAN only),
   **Home + my devices** (Private, LAN plus your NetBird devices) or **Anyone on
-  the Internet** (Public). **Home + my devices** requires Remote access to be
-  connected, a managed domain to exist and TLS to be on; it is disabled with
-  guidance otherwise. Choosing Public for an app with TLS or login off shows
-  the unsafe-exposure warning and requires explicit confirmation; an app with
-  both TLS and login off stays **Only at home**.
+  the Internet** (Public). In the **Easy** install dialog, **Home + my
+  devices** is enabled whenever the API reports the `levels` capability (the
+  shipped API does); it is disabled only when the capability is absent or both
+  TLS and login are off. The Easy dialog does not check live Remote access
+  status, a managed domain or TLS alone — the API enforces its own preflight
+  (for example, Private requires TLS) and rejects an invalid install. The
+  **Advanced** install/configure form additionally disables **Home + my
+  devices** with guidance unless Remote access is connected, a managed domain
+  exists and TLS is on, and falls back to Only at home when TLS is turned off.
+  Choosing Public for an app with TLS or login off shows the unsafe-exposure
+  warning and requires explicit confirmation; an app with both TLS and login
+  off stays **Only at home**.
 - **Install** uses the catalog defaults and a background job; progress is
   tracked by the app-jobs drawer. A privileged app requires the explicit
   privileged confirmation. Install errors stay inline in the dialog.
@@ -370,17 +392,18 @@ cannot sign in. The **Groups** page manages groups and their members.
 Two groups matter in day-to-day use:
 
 - **`naslos_users`** — the baseline group for household accounts; every user
-  can read the dashboard/health, open **Account**, and change their own
-  password.
+  can read the dashboard/health, open **Account** (Advanced → Overview) or
+  `/account` directly, and change their own password.
 - **`naslos_admins`** — full administrator access (users, pools, shares, apps,
   settings) and mandatory 2FA.
 
 The API enforces roles per request; Phase 2 keeps every owner route admin-only
 (operator and read-only groups are not yet admitted by Authelia). Every user
-changes their own password from **Account** (the current password is verified,
-failed attempts are rate-limited, and the change updates both LDAP and the
-Samba password) and reaches the Authelia portal there to register or manage
-TOTP/WebAuthn. With the SMTP alert channel configured, Authelia's one-time
+changes their own password from **Account** (`/account`; in Easy mode open the
+URL directly, since the Easy sidebar and Settings do not link to it) — the
+current password is verified, failed attempts are rate-limited, and the change
+updates both LDAP and the Samba password — and reaches the Authelia portal
+there to register or manage TOTP/WebAuthn. With the SMTP alert channel configured, Authelia's one-time
 elevated-session code is emailed; otherwise it is written to the fallback file
 described in [`identity-sso.md`](identity-sso.md#2fa--sessions). Full detail:
 [`identity-sso.md`](identity-sso.md) and
@@ -399,22 +422,24 @@ families:
   touching ZFS. **Restore** pulls a chain from a Buddy URL, source name and
   chain into a destination dataset (confirm the destination by typing it).
   **Receive settings** chooses the unencrypted dataset this node receives into
-  (validated through the agent) and lists authorized peers and stored backups.
-  The **Disaster recovery** card configures scheduled sealed copies of the
-  config export and lets you restore them.
+  (validated through the agent). The separate **This buddy receives** card
+  lists authorized peers and stored backups. The **Disaster recovery** card
+  configures scheduled sealed copies of the config export and lets you restore
+  them.
 - **Cloud backup** (**Cloud backup**, `/backups/cloud`) — send encrypted ZFS
   chunks plus a signed manifest to Backblaze B2, Amazon S3, Cloudflare R2 or
   MinIO. Add a **Destination** (name, endpoint, region, bucket, prefix,
   access/secret key), **Test** it, then **Send now** or add a **Schedule**
   (dataset, destinations, cadence, run time UTC, **Keep lineages**). **Stored
   backups** lists chains and offers **Restore** into a new dataset (the parent
-  must exist; the target must not exist yet) and **Verify backups** with a
-  one-pass preflight and content check. Private/LAN endpoints need the
-  documented allowlist.
+  must exist; the target must not exist yet) and **Verify backups**. Structure
+  verification (the default) checks listings, signed manifests and DEK unwrap
+  without downloading chunks; choose content mode to download, decrypt and hash
+  every chunk. Private/LAN endpoints need the documented allowlist.
 
-The bucket or buddy never holds plaintext or the dataset key; keep the
-**Buddy identity**, the **KEK Secret**, encrypted dataset keys and any
-passphrases somewhere off this node. Full detail:
+The bucket or buddy never holds plaintext or the dataset key; keep the **Buddy
+identity** file, the **KEK Secret**, the dataset-key Secrets in `naslos-keys`
+and any passphrases somewhere off this node. Full detail:
 [`buddy-backup.md`](buddy-backup.md), [`cloud-backup.md`](cloud-backup.md) and
 [`disaster-recovery.md`](disaster-recovery.md).
 
@@ -441,10 +466,10 @@ and [`installer-contract.md`](installer-contract.md#7-web-upgrades-fr-upd).
 **Notifications** (`/notifications`) configures the four alert channels: ntfy
 push, generic JSON webhook, SMTP email and RFC 5424 syslog. Each channel routes
 events and has its own severity floor; credentials are write-only and never
-returned. Capacity/quota/scrub alerts use persisted thresholds and fire once per
-crossing; disk health, SMART self-test failures, pool health, job failures,
-UPS events and remote-access lost/restored/cleanup-failed each raise their
-documented events. The Easy **Alerts** card summarises what needs attention and
+returned. Capacity and quota alerts use persisted thresholds and fire once per
+crossing; scrub errors fire once per distinct error report; disk health, SMART
+self-test failures, pool health, job failures, UPS events and remote-access
+lost/restored/cleanup-failed each raise their documented events. The Easy **Alerts** card summarises what needs attention and
 which channels are configured. Full detail:
 [`notifications.md`](notifications.md).
 
@@ -479,8 +504,9 @@ Open **Pools → \<pool\>** (`/pools/<pool>`) and read the health summary:
 - **State** — `ONLINE`, `DEGRADED`, `FAULTED`, `UNAVAIL`, `REMOVED`, etc.
 - **Scan Status** — the last scrub/resilver result.
 - **Errors** — any known data errors.
-- **Device Configuration** — the vdev tree (mirror/RAIDZ/data, plus separate
-  special/log groups) with each disk's state and read/write/cksum counters.
+- **Device Configuration** — the data vdev tree (mirror/RAIDZ/data) with each
+  disk's state and read/write/cksum counters. Special and log vdevs have their
+  own **Special (metadata) vdev** and **Separate log (SLOG)** cards.
 - A **Resilver in progress** / **Scrub in progress** card shows percent, rate
   and remaining time.
 
@@ -488,7 +514,7 @@ Open **Pools → \<pool\>** (`/pools/<pool>`) and read the health summary:
 serial, pool/vdev, ZFS state, SMART verdict, temperature, hours, wear and the
 last short/long self-test. SMART health is read-only and standby-safe; a
 virtio/USB/RAID disk may report SMART unavailable while its ZFS state still
-show.
+shows.
 
 Match the model and serial printed in Disk Health to the physical label to
 identify the failed disk before removing anything. A failed pool member shows
@@ -504,7 +530,7 @@ The pool page offers the action valid for each vdev state:
 
 | Vdev state / location | Actions |
 | --- | --- |
-| `FAULTED`, `UNAVAIL`, `REMOVED`, `DEGRADED`, `OFFLINE` leaf (data, log or special) | **Replace disk** |
+| `FAULTED`, `UNAVAIL`, `REMOVED`, `DEGRADED`, `OFFLINE` leaf (data or special), or a member of a mirrored log | **Replace disk** |
 | `ONLINE` member with a redundant sibling | **Offline** |
 | `OFFLINE` member | **Online** |
 | Member of a top-level mirror, or the mirror itself | **Detach** (on a leg) and **Attach disk** (on the mirror) |
@@ -649,7 +675,7 @@ mountpoint:
   install/upgrade/edit. A locked app's route is withdrawn and the app carries a
   locked status; unlocking re-applies the route. In Easy Apps, a locked folder
   is disabled in the picker with **Locked — unlock this dataset first**.
-- The dashboard banner, Easy Home cards and Disk/Share/App badges all come
+- The dashboard banner, Easy Home cards and Dataset/Share/App badges all come
   from the same lock-state detection; a home/read failure does not let a share
   or app be served with unknown key state.
 
@@ -659,9 +685,9 @@ mountpoint:
   `naslos-dataset-key-*` in the dedicated `naslos-keys` namespace. That
   namespace is kept across Helm uninstall (`helm.sh/resource-policy: keep`) and
   also holds cloud/DDNS/NetBird credentials. The system config export **never**
-  contains these Secrets and reports `fullRestore:false`; back the Secrets up
-  off-node with the rest of your cluster Secrets (including the Buddy
-  identity/KEK). Losing a raw-key Secret loses the data.
+  contains these Secrets and reports `fullRestore:false`; keep off-node copies
+  of the dataset-key Secrets in `naslos-keys`, the KEK Secret, and the Buddy
+  identity file. Losing a raw-key Secret loses the data.
 - **Passphrase-keyed datasets** store no key; the passphrase is supplied once
   at creation and re-entered after each reboot. Losing it loses the data.
 - `POST /api/datasets/change-key` rotates an encryption root's wrapping key
@@ -920,17 +946,24 @@ existing admin `talosconfig`, without a reinstall:
 - **Buddy:** **Backups → Restore** asks for the **Source name**, **Buddy URL**,
   **Destination dataset**, optional **Chain** (newest by default) and a typed
   **Confirm destination** matching the destination dataset. The receiver must
-  authorize your instance's public key for that source. Verify a chain without
-  writing first with **Verify** in the schedules table; restore is
-  byte-identical and checks manifest/envelope integrity (a tampered chunk
-  fails). Keep the backup identity and KEK off-node or you cannot decrypt.
+  authorize your instance's public key for that source; the Backup page only
+  lists authorized peers under **This buddy receives** and has no browser
+  control to authorize a new key. Authorize it with the enrollment flow in
+  [`buddy-backup.md`](buddy-backup.md#51-receiver-a-naslos-instance)
+  (`buddyctl enroll --token …`, or an admin `POST /api/buddy/peers`). Verify a
+  chain without writing first with **Verify** in the schedules table; restore
+  is byte-identical and checks manifest/envelope integrity (a tampered chunk
+  fails). Keep the backup identity file and KEK off-node or you cannot
+  decrypt.
 - **Cloud:** **Cloud backup → Stored backups** selects a destination and source,
   lists chains and offers **Restore** into a **New dataset** (must not exist
-  yet; its parent must exist). A verify-only run and a full restore both do a
-  one-pass preflight and content check; cloud sends of an encrypted dataset are
-  raw and restore needs the dataset key (from the local Secret, or the
-  write-only `Dataset key (hex)` on a fresh NAS). Restore never overwrites in
-  place.
+  yet; its parent must exist). A restore does a LIST-only preflight (no object
+  download) and then a single streaming receive that verifies the signed
+  manifest and authenticates every chunk; run **Verify backups** in content
+  mode beforehand if you want every chunk hashed before writing. Cloud sends of
+  an encrypted dataset are raw and restore needs the dataset key (from the
+  local Secret, or the write-only `Dataset key (hex)` on a fresh NAS). Restore
+  never overwrites in place.
 - After restoring data, re-create/import the dataset registry entry and point
   the share at the restored path.
 
@@ -950,13 +983,14 @@ On a replacement node (or the scratch DR drill), follow the ordered runbook in
    off-node copies; records needing credentials are listed in
    `requiresCredentials`, and apps must be reinstalled from the catalog.
 4. **Pools and data:** if the disks survived, import the pools in **Pools**
-   and re-apply shares (config import never pushes share config for you). If the
-   data must come from backup, restore from **Cloud backup** or **Buddy** into a
-   new dataset first, then import/register the pool.
+   and re-apply shares (config import never pushes share config for you). If
+   the pools must be recreated, create or import a pool first (**Storage**/
+   **Pools**), then restore from **Cloud backup** or **Buddy** into a dataset in
+   that pool, then register the recovered dataset and point the share at it.
 5. **Secrets and encryption:** restore the offline copies of the Buddy
-   identity/KEK, dataset key Secrets (`naslos-keys`), passphrases and provider
-   credentials; unlock encrypted datasets after boot (see
-   [Unlocking after a reboot](#unlocking-after-a-reboot)).
+   identity file, the KEK Secret, the dataset-key Secrets in `naslos-keys`,
+   passphrases and provider credentials; unlock encrypted datasets after boot
+   (see [Unlocking after a reboot](#unlocking-after-a-reboot)).
 6. **Reconnect remote access** if needed: the NetBird setup key is single-use
    and is removed after enrolment, so it is never in the config export;
    disconnect/enrol with a fresh key and the same policy.
