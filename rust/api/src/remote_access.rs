@@ -18,6 +18,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::apps::DnsState;
+use crate::dnsrecords::ManagementDns;
 use crate::network::config::MachineConfig;
 use crate::node_settings::{
     RemoteAccessSettings, DEFAULT_NETBIRD_MANAGEMENT_URL as DEFAULT_MANAGEMENT_URL,
@@ -51,6 +53,11 @@ const MAX_SETUP_KEY_LEN: usize = 256;
 const CLEANUP_MAX_ATTEMPTS: u32 = 8;
 const CLEANUP_MAX_BACKOFF_SECONDS: i64 = 120;
 const CLEANUP_ERROR_MAX_CHARS: usize = 300;
+/// Re-query the DNS provider for out-of-band edits/deletes on a bounded
+/// cadence (FR-NB-09; 6 polls at the default 10 s is one minute).
+const DNS_VERIFY_INTERVAL_POLLS: u64 = 6;
+/// Re-read `machine.certSANs` on the same bounded cadence (review finding 7).
+const CERT_SAN_VERIFY_INTERVAL_POLLS: u64 = 6;
 
 /// A guarded remote-access API error, mapped to an HTTP status by the handler.
 #[derive(Debug, Clone)]
@@ -312,6 +319,10 @@ struct ChangeRecord {
     /// pre-existing `NB_SETUP_KEY` is stripped before persisting this.
     previous_config: String,
     previous_cert_sans: Vec<String>,
+    /// The managed certSAN ownership state before this guarded apply, so a
+    /// rollback restores whether we owned the previous SAN.
+    #[serde(default)]
+    previous_managed_cert_san: Option<String>,
     applied_at: DateTime<Utc>,
     deadline: DateTime<Utc>,
     /// Earliest time the post-replacement settle window may complete. Kept
@@ -337,6 +348,20 @@ struct ChangeRecord {
 struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<ChangeRecord>,
+    /// Ownership state for the managed `nas.<domain>` A record (FR-NB-09).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dns: Option<DnsState>,
+    /// The `nas.<domain>` certSAN we added to `machine.certSANs` (FR-NB-07/09).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert_san: Option<String>,
+    /// Raw-IP Authelia sync state, persisted so a pending removal/retry
+    /// survives a restart (pass-3 finding 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_sso_desired: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_sso_applied: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_sso_error: Option<String>,
 }
 
 struct Runtime {
@@ -346,6 +371,27 @@ struct Runtime {
     /// Bumps whenever pending state changes, so a status read that started
     /// before a settle completion cannot observe a stale sample afterwards.
     epoch: u64,
+    /// Managed DNS record ownership state, persisted with the pending record.
+    dns: Option<DnsState>,
+    /// The managed `nas.<domain>` certSAN we added, persisted.
+    managed_cert_san: Option<String>,
+    /// Last certSAN reconcile error, surfaced in status.
+    cert_san_error: Option<String>,
+    /// Last desired/verified certSAN value and whether verification succeeded.
+    cert_san_seen: Option<String>,
+    cert_san_verified: bool,
+    cert_san_verify_count: u64,
+    /// Desired exact raw NetBird IP for Authelia fragments, plus the last
+    /// successfully applied host and the last sync error (review finding 5).
+    raw_sso_desired: Option<String>,
+    raw_sso_applied: Option<String>,
+    raw_sso_error: Option<String>,
+    /// Poll counter for bounded out-of-band DNS verification.
+    dns_verify_count: u64,
+    /// Signature of the dashboard routes last applied successfully.
+    route_key: Option<String>,
+    /// Last dashboard-route reconcile error, surfaced in status.
+    route_error: Option<String>,
 }
 
 /// Owns the pending guarded change and the periodic status/alert state.
@@ -354,6 +400,12 @@ pub struct Manager {
     keys: Arc<dyn KeyStore>,
     path: String,
     runtime: Mutex<Runtime>,
+    /// The managed-DNS provider (OVH/Cloudflare) for `nas.<domain>`.
+    management_dns: Mutex<Option<Arc<dyn ManagementDns>>>,
+    /// Serializes every DNS/route/Authelia/certSAN reconcile and every domain
+    /// change or DELETE cleanup so an overlapping read/poll cannot create a
+    /// duplicate record after cleanup (review finding 2).
+    reconcile_lock: tokio::sync::Mutex<()>,
     /// Shared with the FR-NET manager: serializes every full-machine-config
     /// mutation (remote PUT/DELETE/watchdog and network start/tick/revert).
     config_lock: Arc<tokio::sync::Mutex<()>>,
@@ -379,7 +431,21 @@ impl Manager {
                 last_poll: None,
                 last_connected: None,
                 epoch: 0,
+                dns: None,
+                managed_cert_san: None,
+                cert_san_error: None,
+                cert_san_seen: None,
+                cert_san_verified: false,
+                cert_san_verify_count: 0,
+                raw_sso_desired: None,
+                raw_sso_applied: None,
+                raw_sso_error: None,
+                dns_verify_count: 0,
+                route_key: None,
+                route_error: None,
             }),
+            management_dns: Mutex::new(None),
+            reconcile_lock: tokio::sync::Mutex::new(()),
             config_lock,
         };
         manager.load();
@@ -424,17 +490,17 @@ impl Manager {
         };
         match serde_json::from_slice::<Stored>(&data) {
             Ok(mut stored) => {
-                let mut generated = false;
+                let mut changed = false;
                 if let Some(record) = stored.pending.as_mut() {
                     if record.id.is_empty() {
                         record.id = new_id();
-                        generated = true;
+                        changed = true;
                     }
                     match strip_setup_key_from_config(&record.previous_config) {
                         Ok(snapshot) => {
                             if snapshot != record.previous_config {
                                 record.previous_config = snapshot;
-                                generated = true;
+                                changed = true;
                             }
                         }
                         Err(e) => {
@@ -452,26 +518,46 @@ impl Manager {
                                 "refused a machine-config snapshot that could not be sanitized"
                                     .to_string(),
                             );
-                            generated = true;
+                            changed = true;
                         }
                     }
                 }
-                self.runtime.lock().unwrap().pending = stored.pending;
-                if generated {
-                    let pending = self.pending_record();
-                    self.persist(&pending);
+                if let Some(dns) = stored.dns.as_mut() {
+                    let before = dns.provider_config.clone();
+                    dns.sanitize();
+                    if dns.provider_config != before {
+                        changed = true;
+                    }
+                }
+                {
+                    let mut runtime = self.runtime.lock().unwrap();
+                    runtime.pending = stored.pending;
+                    runtime.dns = stored.dns;
+                    runtime.managed_cert_san = stored.cert_san;
+                    runtime.raw_sso_desired = stored.raw_sso_desired;
+                    runtime.raw_sso_applied = stored.raw_sso_applied;
+                    runtime.raw_sso_error = stored.raw_sso_error;
+                }
+                if changed {
+                    let runtime = self.runtime.lock().unwrap();
+                    self.persist_runtime(&runtime);
                 }
             }
             Err(e) => tracing::warn!("could not parse the remote access state store: {e}"),
         }
     }
 
-    fn persist(&self, pending: &Option<ChangeRecord>) {
+    fn persist_runtime(&self, runtime: &Runtime) {
         if self.path.is_empty() {
             return;
         }
         let stored = Stored {
-            pending: pending.clone(),
+            pending: runtime.pending.clone(),
+            dns: runtime.dns.clone(),
+            cert_san: runtime.managed_cert_san.clone(),
+            raw_sso_desired: runtime.raw_sso_desired.clone(),
+            raw_sso_applied: runtime.raw_sso_applied.clone(),
+            raw_sso_error: runtime.raw_sso_error.clone(),
         };
         let data = match serde_json::to_vec_pretty(&stored) {
             Ok(data) => data,
@@ -483,6 +569,177 @@ impl Manager {
         if let Err(e) = crate::chartsrepo::write_atomic(&self.path, &data, 0o600, 0o750) {
             tracing::warn!("could not save the remote access state store: {e}");
         }
+    }
+
+    /// Install the managed-DNS provider used for `nas.<domain>`.
+    pub fn set_management_dns(&self, dns: Arc<dyn ManagementDns>) {
+        *self.management_dns.lock().unwrap() = Some(dns);
+    }
+
+    fn management_dns(&self) -> Option<Arc<dyn ManagementDns>> {
+        self.management_dns.lock().unwrap().clone()
+    }
+
+    /// The persisted management DNS record ownership state.
+    pub fn dns_state(&self) -> Option<DnsState> {
+        self.runtime.lock().unwrap().dns.clone()
+    }
+
+    fn set_dns_state(&self, dns: Option<DnsState>) {
+        let dns = dns.map(|mut dns| {
+            dns.sanitize();
+            dns
+        });
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.dns == dns {
+            return;
+        }
+        runtime.dns = dns;
+        self.persist_runtime(&runtime);
+    }
+
+    /// Serialize reconciles, domain changes and DELETE cleanup.
+    pub(crate) async fn lock_reconcile(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reconcile_lock.lock().await
+    }
+
+    /// Acquire the reconcile then config lock (always in this order).
+    async fn lock_operation(
+        &self,
+    ) -> (
+        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::MutexGuard<'_, ()>,
+    ) {
+        let reconcile = self.reconcile_lock.lock().await;
+        let config = self.config_lock.lock().await;
+        (reconcile, config)
+    }
+
+    fn managed_cert_san(&self) -> Option<String> {
+        self.runtime.lock().unwrap().managed_cert_san.clone()
+    }
+
+    fn set_managed_cert_san(&self, cert_san: Option<String>) {
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.managed_cert_san == cert_san {
+            return;
+        }
+        runtime.managed_cert_san = cert_san;
+        self.persist_runtime(&runtime);
+    }
+
+    fn cert_san_error(&self) -> Option<String> {
+        self.runtime.lock().unwrap().cert_san_error.clone()
+    }
+
+    fn set_cert_san_error(&self, error: Option<String>) {
+        self.runtime.lock().unwrap().cert_san_error = error.map(|e| truncate_error(&e));
+    }
+
+    /// The exact raw NetBird IP that Authelia fragments should include (the
+    /// desired target, even while a sync retry is pending).
+    pub fn raw_sso_host(&self) -> Option<String> {
+        self.runtime.lock().unwrap().raw_sso_desired.clone()
+    }
+
+    fn set_raw_sso_desired(&self, host: Option<String>) {
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.raw_sso_desired == host {
+            return;
+        }
+        runtime.raw_sso_desired = host;
+        self.persist_runtime(&runtime);
+    }
+
+    /// Whether the desired raw host has not been applied successfully yet
+    /// (changed host or a previous failure).
+    fn raw_sso_sync_pending(&self) -> bool {
+        let runtime = self.runtime.lock().unwrap();
+        runtime.raw_sso_error.is_some() || runtime.raw_sso_desired != runtime.raw_sso_applied
+    }
+
+    fn commit_raw_sso_applied(&self) {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.raw_sso_applied = runtime.raw_sso_desired.clone();
+        runtime.raw_sso_error = None;
+        self.persist_runtime(&runtime);
+    }
+
+    fn set_raw_sso_error(&self, error: Option<String>) {
+        let error = error.map(|e| truncate_error(&e));
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.raw_sso_error == error {
+            return;
+        }
+        runtime.raw_sso_error = error;
+        self.persist_runtime(&runtime);
+    }
+
+    fn raw_sso_error(&self) -> Option<String> {
+        self.runtime.lock().unwrap().raw_sso_error.clone()
+    }
+
+    /// Whether the last certSAN reconcile is settled for this desired value.
+    fn cert_san_consistent(&self, desired: Option<&str>) -> bool {
+        let runtime = self.runtime.lock().unwrap();
+        if !runtime.cert_san_verified || runtime.cert_san_seen.as_deref() != desired {
+            return false;
+        }
+        match desired {
+            Some(wanted) => runtime
+                .managed_cert_san
+                .as_deref()
+                .is_none_or(|managed| managed.eq_ignore_ascii_case(wanted)),
+            None => runtime.managed_cert_san.is_none(),
+        }
+    }
+
+    fn cert_san_verify_due(&self) -> bool {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.cert_san_verify_count = runtime.cert_san_verify_count.wrapping_add(1);
+        runtime
+            .cert_san_verify_count
+            .is_multiple_of(CERT_SAN_VERIFY_INTERVAL_POLLS)
+    }
+
+    fn mark_cert_san_reconciled(&self, desired: Option<String>, managed: Option<String>) {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.cert_san_verified = true;
+        runtime.cert_san_seen = desired;
+        if runtime.managed_cert_san != managed {
+            runtime.managed_cert_san = managed;
+            self.persist_runtime(&runtime);
+        }
+    }
+
+    /// Whether this poll should re-query the provider for out-of-band changes.
+    fn dns_verify_due(&self) -> bool {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.dns_verify_count = runtime.dns_verify_count.wrapping_add(1);
+        runtime
+            .dns_verify_count
+            .is_multiple_of(DNS_VERIFY_INTERVAL_POLLS)
+    }
+
+    /// Whether a successful route apply with this signature is already active.
+    fn route_key(&self) -> Option<String> {
+        self.runtime.lock().unwrap().route_key.clone()
+    }
+
+    fn route_error(&self) -> Option<String> {
+        self.runtime.lock().unwrap().route_error.clone()
+    }
+
+    fn record_route_success(&self, key: String) {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.route_key = Some(key);
+        runtime.route_error = None;
+    }
+
+    fn record_route_error(&self, error: String) {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.route_key = None;
+        runtime.route_error = Some(truncate_error(&error));
     }
 
     fn pending_record(&self) -> Option<ChangeRecord> {
@@ -505,7 +762,7 @@ impl Manager {
         let mut runtime = self.runtime.lock().unwrap();
         runtime.pending = record;
         runtime.epoch = runtime.epoch.wrapping_add(1);
-        self.persist(&runtime.pending);
+        self.persist_runtime(&runtime);
     }
 
     /// Change the phase/deadline of the pending record only when its id still
@@ -537,7 +794,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending);
+            self.persist_runtime(&runtime);
         }
         updated
     }
@@ -580,7 +837,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending);
+            self.persist_runtime(&runtime);
         }
         updated
     }
@@ -609,7 +866,7 @@ impl Manager {
         };
         if result.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending);
+            self.persist_runtime(&runtime);
         }
         result
     }
@@ -632,7 +889,7 @@ impl Manager {
         };
         if updated.is_some() {
             runtime.epoch = runtime.epoch.wrapping_add(1);
-            self.persist(&runtime.pending);
+            self.persist_runtime(&runtime);
         }
         updated
     }
@@ -654,7 +911,7 @@ impl Manager {
             // existing baseline and emit no alert.
             None => None,
         };
-        self.persist(&runtime.pending);
+        self.persist_runtime(&runtime);
         transition
     }
 
@@ -745,6 +1002,23 @@ pub struct StatusView {
     pub last_apply: Option<DateTime<Utc>>,
     pub last_poll: Option<DateTime<Utc>>,
     pub setup_key_pending: bool,
+    /// The managed DNS domain selected for `nas.<domain>`, when one exists.
+    pub managed_domain: Option<String>,
+    /// `nas.<managed-domain>` when a managed DNS domain exists.
+    pub management_hostname: Option<String>,
+    /// The primary dashboard URL: `https://nas.<domain>` when a managed domain
+    /// exists, otherwise the raw NetBird IP rescue URL.
+    pub dashboard_url: Option<String>,
+    /// `https://<netbird-ip>` for rescue access without a managed domain.
+    pub rescue_dashboard_url: Option<String>,
+    /// Ownership/state of the managed `nas.<domain>` A record.
+    pub management_dns: Option<DnsState>,
+    /// Last error reconciling the dashboard routes, if any.
+    pub management_route_error: Option<String>,
+    /// Last error reconciling the Talos API certSAN list, if any.
+    pub management_cert_san_error: Option<String>,
+    /// Last error syncing the raw-IP exact host into Authelia, if any.
+    pub management_authelia_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1234,24 +1508,653 @@ pub fn delete_document() -> Result<String, String> {
     join_docs(&[delete_extension_doc()])
 }
 
-/// The managed NAS dashboard hostname for remote access, when a managed
-/// domain exists (`nas.<domain>`). No managed domain means rescue-by-IP only
-/// (D8), so no certSAN is added.
-pub fn managed_nas_domain(state: &AppState) -> Option<String> {
+/// The managed DNS-supporting domain chosen for `nas.<domain>` (OVH or
+/// Cloudflare providers only). CertSAN, status, DNS and routes all derive from
+/// this one selection (review finding 9).
+pub fn managed_dns_domain(state: &AppState) -> Option<crate::certs::Domain> {
     let domains = state.domains.list();
-    let chosen = domains
+    let usable = |d: &&crate::certs::Domain| {
+        crate::dnsrecords::provider_supported(&d.dns_provider) && !d.base_domain.trim().is_empty()
+    };
+    domains
         .iter()
+        .filter(usable)
         .find(|d| d.primary && d.sso)
-        .or_else(|| domains.iter().find(|d| d.sso))
-        .or_else(|| domains.iter().find(|d| d.primary))
-        .or_else(|| domains.first())?;
-    if chosen.base_domain.trim().is_empty() {
-        return None;
+        .or_else(|| domains.iter().filter(usable).find(|d| d.sso))
+        .or_else(|| domains.iter().filter(usable).find(|d| d.primary))
+        .or_else(|| domains.iter().find(usable))
+        .cloned()
+}
+
+/// The managed NAS dashboard hostname for remote access (`nas.<domain>`), or
+/// `None` without a managed DNS domain (D8 rescue-by-IP only). CertSAN, status,
+/// DNS and routes all use this same selected domain.
+pub fn managed_nas_domain(state: &AppState) -> Option<String> {
+    managed_dns_domain(state).map(|domain| management_hostname(&domain).1)
+}
+
+/// The management hostname (`nas.<domain>`) for a managed domain.
+pub fn management_hostname(domain: &crate::certs::Domain) -> (String, String) {
+    let base = domain.base_domain.trim().to_ascii_lowercase();
+    let host = format!("nas.{base}");
+    (base, host)
+}
+
+fn valid_netbird_ipv4(raw: Option<&str>) -> Option<String> {
+    raw.and_then(|value| value.trim().parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.to_string())
+}
+
+/// Reconcile the managed `nas.<domain>` A record with the live remote-access
+/// state. Public entry point that serializes on the reconcile lock.
+pub async fn reconcile_managed_dns(
+    state: &AppState,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) -> Option<DnsState> {
+    let _guard = state.remote_access.lock_reconcile().await;
+    reconcile_managed_dns_locked(state, enabled, connected, netbird_ip).await
+}
+
+/// Only published while enabled and connected with a managed DNS domain;
+/// removed on disconnect/disable or when no managed domain remains. The fast
+/// path is re-verified against the provider on a bounded cadence so an
+/// out-of-band delete/edit/conflict is detected.
+async fn reconcile_managed_dns_locked(
+    state: &AppState,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) -> Option<DnsState> {
+    let manager = &state.remote_access;
+    let previous = manager.dns_state();
+    let desired = enabled && connected;
+    let domain = if desired {
+        managed_dns_domain(state)
+    } else {
+        None
+    };
+    let ip = if desired {
+        valid_netbird_ipv4(netbird_ip)
+    } else {
+        None
+    };
+    if let (Some(domain), Some(ip)) = (domain, ip) {
+        let (base, host) = management_hostname(&domain);
+        let unchanged = previous.as_ref().is_some_and(|prev| {
+            prev.status == "ok"
+                && prev.fqdn == host
+                && prev.target == ip
+                && prev.provider == domain.dns_provider
+                && prev.base_domain == base
+                && !prev.record_id.is_empty()
+                && prev.pending_cleanup.is_none()
+        });
+        if unchanged && !manager.dns_verify_due() {
+            return previous;
+        }
+        let Some(dns) = manager.management_dns() else {
+            return previous;
+        };
+        let next = dns
+            .reconcile_management_record(&base, &host, &ip, previous.as_ref())
+            .await;
+        if next.status != "ok" {
+            tracing::warn!(
+                "management DNS record for {host} failed: {}",
+                crate::logsafe::field(&next.error)
+            );
+        }
+        if Some(&next) != previous.as_ref() {
+            manager.set_dns_state(Some(next.clone()));
+        }
+        return Some(next);
     }
-    Some(format!(
-        "nas.{}",
-        chosen.base_domain.trim().to_ascii_lowercase()
-    ))
+    if let Err(e) = remove_managed_dns_records_locked(state).await {
+        tracing::warn!("removing the management DNS record failed: {e}");
+    }
+    manager.dns_state()
+}
+
+/// Delete an owned `nas.<domain>` A record (adopted records are never
+/// deleted). Public entry point that serializes on the reconcile lock.
+pub async fn remove_managed_dns_records(state: &AppState) -> Result<(), String> {
+    let _guard = state.remote_access.lock_reconcile().await;
+    remove_managed_dns_records_locked(state).await
+}
+
+/// Lock-held variant. Persists an error state on failure so the next reconcile
+/// retries and status reports it.
+async fn remove_managed_dns_records_locked(state: &AppState) -> Result<(), String> {
+    let manager = &state.remote_access;
+    let Some(mut previous) = manager.dns_state() else {
+        return Ok(());
+    };
+    let has_main = previous.owned && !previous.record_id.is_empty();
+    if !has_main && previous.pending_cleanup.is_none() {
+        manager.set_dns_state(None);
+        return Ok(());
+    }
+    let Some(dns) = manager.management_dns() else {
+        return Err("the managed DNS provider is unavailable".to_string());
+    };
+    match dns.delete_management_record(&mut previous).await {
+        Ok(()) => {
+            manager.set_dns_state(None);
+            Ok(())
+        }
+        Err(error) if error.starts_with("provider mismatch:") => {
+            // Legacy state from before identity snapshots: the old provider
+            // client can no longer be reconstructed, so release the state
+            // rather than permanently blocking domain DELETE / update.
+            tracing::warn!(
+                "clearing legacy management DNS state after a provider mismatch: {error}"
+            );
+            manager.set_dns_state(None);
+            Ok(())
+        }
+        Err(error) => {
+            let mut failed = previous;
+            failed.status = "error".to_string();
+            failed.error = error.clone();
+            failed.updated_at = Some(Utc::now());
+            manager.set_dns_state(Some(failed));
+            Err(error)
+        }
+    }
+}
+
+/// Remove the management record when its domain is deleted or its provider /
+/// credentials change (before the credentials Secret and domain record go
+/// away). Public entry point that serializes on the reconcile lock.
+pub async fn remove_managed_dns_for_domain(
+    state: &AppState,
+    base_domain: &str,
+) -> Result<(), String> {
+    let _guard = state.remote_access.lock_reconcile().await;
+    remove_managed_dns_for_domain_locked(state, base_domain).await
+}
+
+/// Lock-held variant: returns the provider error so a domain DELETE/PUT can
+/// abort with 502 before touching cert-manager or the domain store.
+pub(crate) async fn remove_managed_dns_for_domain_locked(
+    state: &AppState,
+    base_domain: &str,
+) -> Result<(), String> {
+    let wanted = base_domain.trim().to_ascii_lowercase();
+    let manager = &state.remote_access;
+    let Some(previous) = manager.dns_state() else {
+        return Ok(());
+    };
+    let live_matches = previous.base_domain.eq_ignore_ascii_case(&wanted);
+    let pending = previous.pending_cleanup_list();
+    let matching = pending
+        .iter()
+        .filter(|record| record.base_domain.eq_ignore_ascii_case(&wanted))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !live_matches && matching.is_empty() {
+        return Ok(());
+    }
+    if live_matches {
+        return remove_managed_dns_records_locked(state).await;
+    }
+    let Some(dns) = manager.management_dns() else {
+        return Err("the managed DNS provider is unavailable".to_string());
+    };
+    let mut selected = DnsState::default().with_pending_cleanup(matching);
+    let result = dns.delete_management_record(&mut selected).await;
+    let failed_matching = selected.pending_cleanup_list();
+    let mut remaining = failed_matching;
+    remaining.extend(
+        pending
+            .into_iter()
+            .filter(|record| !record.base_domain.eq_ignore_ascii_case(&wanted)),
+    );
+    let mut updated = previous.with_pending_cleanup(remaining);
+    match result {
+        Ok(()) => {
+            manager.set_dns_state(Some(updated));
+            Ok(())
+        }
+        Err(error) => {
+            updated.status = "error".to_string();
+            updated.error = error.clone();
+            updated.updated_at = Some(Utc::now());
+            manager.set_dns_state(Some(updated));
+            Err(error)
+        }
+    }
+}
+
+/// Options for the API-rendered remote dashboard routes.
+#[derive(Debug, Clone)]
+struct RemoteRouteConfig {
+    route_namespace: String,
+    platform_namespace: String,
+    ui_service: String,
+    ui_port: i64,
+    api_service: String,
+    api_port: i64,
+    authelia_service: String,
+    authelia_port: i64,
+    authelia_namespace: String,
+    lan_cidrs: Vec<String>,
+    netbird_cidrs: Vec<String>,
+}
+
+fn env_port(name: &str, default: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(default)
+}
+
+fn remote_route_config() -> RemoteRouteConfig {
+    let platform_namespace =
+        std::env::var("NASLOS_NAMESPACE").unwrap_or_else(|_| "naslos".to_string());
+    let lan_raw = std::env::var("REMOTE_ACCESS_LAN_CIDRS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("EXPOSURE_LOCAL_ONLY_CIDR").ok())
+        .unwrap_or_default();
+    let netbird_raw = std::env::var("REMOTE_ACCESS_NETBIRD_CIDRS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "100.64.0.0/10".to_string());
+    RemoteRouteConfig {
+        route_namespace: std::env::var("APPS_NAMESPACE")
+            .unwrap_or_else(|_| "naslos-apps".to_string()),
+        platform_namespace: platform_namespace.clone(),
+        ui_service: std::env::var("REMOTE_ACCESS_UI_SERVICE")
+            .unwrap_or_else(|_| "naslos-ui".to_string()),
+        ui_port: env_port("REMOTE_ACCESS_UI_PORT", 80),
+        api_service: std::env::var("REMOTE_ACCESS_API_SERVICE")
+            .unwrap_or_else(|_| "naslos-api".to_string()),
+        api_port: env_port("REMOTE_ACCESS_API_PORT", 8080),
+        authelia_service: std::env::var("AUTHELIA_SERVICE")
+            .unwrap_or_else(|_| "naslos-authelia".to_string()),
+        authelia_port: env_port("AUTHELIA_PORT", 80),
+        authelia_namespace: std::env::var("AUTHELIA_NAMESPACE").unwrap_or(platform_namespace),
+        lan_cidrs: crate::routing::split_cidrs(&lan_raw),
+        netbird_cidrs: crate::routing::split_cidrs(&netbird_raw),
+    }
+}
+
+fn dashboard_spec(
+    config: &RemoteRouteConfig,
+    prefix: &str,
+    host: &str,
+    base_domain: &str,
+    tls_secret: &str,
+    allow_cidrs: Vec<String>,
+) -> crate::routing::RemoteDashboardSpec {
+    crate::routing::RemoteDashboardSpec {
+        name_prefix: prefix.to_string(),
+        host: host.to_string(),
+        base_domain: base_domain.to_string(),
+        route_namespace: config.route_namespace.clone(),
+        platform_namespace: config.platform_namespace.clone(),
+        tls_secret: tls_secret.to_string(),
+        ui_service: config.ui_service.clone(),
+        ui_port: config.ui_port,
+        api_service: config.api_service.clone(),
+        api_port: config.api_port,
+        authelia_service: config.authelia_service.clone(),
+        authelia_port: config.authelia_port,
+        authelia_namespace: config.authelia_namespace.clone(),
+        allow_cidrs,
+        proxy_identity_middleware: crate::routing::PLATFORM_PROXY_IDENTITY_NAME.to_string(),
+    }
+}
+
+async fn apply_route_objects(
+    kube: &crate::kube::Client,
+    objects: &[serde_json::Value],
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for object in objects {
+        let kind = object
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("object");
+        let name = object
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Err(e) = kube.apply(object).await {
+            errs.push(format!("applying {kind}/{name}: {e}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+async fn delete_route_objects(
+    kube: &crate::kube::Client,
+    namespace: &str,
+    prefix: &str,
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for name in crate::routing::remote_dashboard_route_names(prefix) {
+        if let Err(e) = kube.delete("ingressroute", &name, namespace).await {
+            errs.push(format!("deleting ingressroute/{name}: {e}"));
+        }
+    }
+    for name in crate::routing::remote_dashboard_middleware_names(prefix) {
+        if let Err(e) = kube.delete("middleware", &name, namespace).await {
+            errs.push(format!("deleting middleware/{name}: {e}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+/// Reconcile the `nas.<domain>` (managed) and raw-IP rescue dashboard routes.
+async fn sync_remote_dashboard_routes(
+    state: &AppState,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) -> Result<(), String> {
+    let manager = &state.remote_access;
+    let config = remote_route_config();
+    let domain = if enabled {
+        managed_dns_domain(state)
+    } else {
+        None
+    };
+    let ip = if enabled && connected {
+        valid_netbird_ipv4(netbird_ip)
+    } else {
+        None
+    };
+
+    let managed_spec = domain.as_ref().map(|domain| {
+        let (base, host) = management_hostname(domain);
+        let mut allow = config.lan_cidrs.clone();
+        for cidr in &config.netbird_cidrs {
+            if !allow.iter().any(|seen| seen == cidr) {
+                allow.push(cidr.clone());
+            }
+        }
+        dashboard_spec(
+            &config,
+            crate::routing::REMOTE_DASHBOARD_NAME_PREFIX,
+            &host,
+            &base,
+            &domain.secret_name(),
+            allow,
+        )
+    });
+    let raw_spec = ip.as_ref().map(|ip| {
+        dashboard_spec(
+            &config,
+            crate::routing::REMOTE_DASHBOARD_IP_NAME_PREFIX,
+            ip,
+            ip,
+            "",
+            config.netbird_cidrs.clone(),
+        )
+    });
+    let key = serde_json::json!({
+        "managed": managed_spec.as_ref().map(|spec| serde_json::json!({
+            "host": spec.host, "base": spec.base_domain, "tls": spec.tls_secret,
+            "allow": spec.allow_cidrs,
+        })),
+        "raw": raw_spec.as_ref().map(|spec| serde_json::json!({
+            "host": spec.host, "allow": spec.allow_cidrs,
+        })),
+        "layout": {
+            "routeNamespace": config.route_namespace,
+            "platformNamespace": config.platform_namespace,
+            "ui": [config.ui_service, config.ui_port],
+            "api": [config.api_service, config.api_port],
+            "authelia": [config.authelia_service, config.authelia_port, config.authelia_namespace],
+        }
+    })
+    .to_string();
+    if manager.route_key().as_deref() == Some(key.as_str()) && manager.route_error().is_none() {
+        return Ok(());
+    }
+    let Some(kube) = state.kube.as_ref() else {
+        return Ok(());
+    };
+    let mut errs = Vec::new();
+    match &managed_spec {
+        Some(spec) => match crate::routing::render_remote_dashboard(spec) {
+            Ok(objects) => {
+                if let Err(e) = apply_route_objects(kube.as_ref(), &objects).await {
+                    errs.push(e);
+                }
+            }
+            Err(e) => errs.push(format!("rendering the managed dashboard route: {e}")),
+        },
+        None => {
+            if let Err(e) = delete_route_objects(
+                kube.as_ref(),
+                &config.route_namespace,
+                crate::routing::REMOTE_DASHBOARD_NAME_PREFIX,
+            )
+            .await
+            {
+                errs.push(e);
+            }
+        }
+    }
+    match &raw_spec {
+        Some(spec) => match crate::routing::render_remote_dashboard(spec) {
+            Ok(objects) => {
+                if let Err(e) = apply_route_objects(kube.as_ref(), &objects).await {
+                    errs.push(e);
+                }
+            }
+            Err(e) => errs.push(format!("rendering the raw-IP dashboard route: {e}")),
+        },
+        None => {
+            if let Err(e) = delete_route_objects(
+                kube.as_ref(),
+                &config.route_namespace,
+                crate::routing::REMOTE_DASHBOARD_IP_NAME_PREFIX,
+            )
+            .await
+            {
+                errs.push(e);
+            }
+        }
+    }
+    if errs.is_empty() {
+        manager.record_route_success(key);
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+/// Reconcile certSAN in `machine.certSANs` for the selected managed domain
+/// (same selection as DNS/status; FR-NB-07/09). Returns an error on patch
+/// failure and leaves `managed_cert_san` unchanged so the next poll retries.
+async fn reconcile_managed_cert_san(state: &AppState) -> Result<(), String> {
+    let _config = state.remote_access.config_lock.lock().await;
+    reconcile_managed_cert_san_locked(state).await
+}
+
+/// Lock-held (config lock) certSAN reconcile with a revert snapshot on patch
+/// failure. Only a SAN this API actually added is claimed/removed; a
+/// pre-existing SAN is observed but never taken over (review finding 6).
+async fn reconcile_managed_cert_san_locked(state: &AppState) -> Result<(), String> {
+    let manager = &state.remote_access;
+    if !manager.node.configured() {
+        return Ok(());
+    }
+    let enabled = state.node_settings.remote_access().enabled;
+    let desired = if enabled {
+        managed_nas_domain(state)
+    } else {
+        None
+    };
+    let current_managed = manager.managed_cert_san();
+    let consistent = manager.cert_san_consistent(desired.as_deref());
+    if consistent && manager.cert_san_error().is_none() && !manager.cert_san_verify_due() {
+        return Ok(());
+    }
+    let raw = manager
+        .node
+        .machine_config()
+        .await
+        .map_err(|e| format!("reading the machine config for certSAN: {e}"))?;
+    let cfg = MachineConfig::parse(&raw)
+        .map_err(|e| format!("parsing the machine config for certSAN: {e}"))?;
+    let running_hostname = manager.node.hostname().await;
+    let previous_sans = cfg.cert_sans.clone();
+    let mut sans = previous_sans.clone();
+    let mut changed = false;
+    if let Some(old) = current_managed.as_deref() {
+        if desired.as_deref() != Some(old) {
+            let before = sans.len();
+            sans.retain(|san| !san.eq_ignore_ascii_case(old));
+            if sans.len() != before {
+                changed = true;
+            }
+        }
+    }
+    let mut new_managed = match (&current_managed, &desired) {
+        (Some(old), Some(wanted)) if old.eq_ignore_ascii_case(wanted) => Some(old.clone()),
+        _ => None,
+    };
+    if let Some(wanted) = desired.as_deref() {
+        let covered = sans.iter().any(|san| san.eq_ignore_ascii_case(wanted))
+            || cfg
+                .hostname
+                .as_ref()
+                .is_some_and(|h| h.value.eq_ignore_ascii_case(wanted))
+            || running_hostname
+                .as_deref()
+                .is_some_and(|h| h.trim().eq_ignore_ascii_case(wanted));
+        if !covered {
+            sans.push(wanted.to_string());
+            changed = true;
+            new_managed = Some(wanted.to_string());
+        }
+    } else {
+        new_managed = None;
+    }
+    if changed {
+        let patch = serde_json::to_string(&json!({ "machine": { "certSANs": sans } }))
+            .map_err(|e| format!("encoding the certSAN patch: {e}"))?;
+        if let Err(e) = manager.node.patch(&patch, MODE_LIVE).await {
+            if let Ok(revert) =
+                serde_json::to_string(&json!({ "machine": { "certSANs": previous_sans } }))
+            {
+                let _ = manager.node.patch(&revert, MODE_LIVE).await;
+            }
+            return Err(format!("patching the machine certSANs: {e}"));
+        }
+    }
+    manager.mark_cert_san_reconciled(desired, new_managed);
+    Ok(())
+}
+
+/// Sync the raw-IP exact host into Authelia, retrying on every reconcile until
+/// a sync succeeds and surfacing failures in status (review finding 5).
+async fn sync_raw_sso_host(state: &AppState) {
+    let manager = &state.remote_access;
+    if !manager.raw_sso_sync_pending() {
+        return;
+    }
+    match crate::server::domains::sync_sso_state(state).await {
+        Ok(()) => manager.commit_raw_sso_applied(),
+        Err(e) => {
+            tracing::warn!("syncing the raw-IP Authelia host failed: {e}");
+            manager.set_raw_sso_error(Some(e));
+        }
+    }
+}
+
+/// Reconcile DNS, dashboard routes, Authelia raw-IP host and certSAN.
+async fn reconcile_remote_services_inner(
+    state: &Arc<AppState>,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) {
+    reconcile_managed_dns_locked(state.as_ref(), enabled, connected, netbird_ip).await;
+    if let Err(e) =
+        sync_remote_dashboard_routes(state.as_ref(), enabled, connected, netbird_ip).await
+    {
+        tracing::warn!("remote access route reconcile failed: {e}");
+        state.remote_access.record_route_error(e);
+    }
+    // D8 rescue dashboard: give the current NetBird IP an exact Authelia
+    // cookie/rule (IP host cookies and rules are supported) while connected.
+    let raw_host = if enabled && connected {
+        valid_netbird_ipv4(netbird_ip)
+    } else {
+        None
+    };
+    state.remote_access.set_raw_sso_desired(raw_host);
+    sync_raw_sso_host(state.as_ref()).await;
+    if let Err(e) = reconcile_managed_cert_san(state.as_ref()).await {
+        tracing::warn!("remote access certSAN reconcile failed: {e}");
+        state.remote_access.set_cert_san_error(Some(e));
+    } else {
+        state.remote_access.set_cert_san_error(None);
+    }
+}
+
+/// Serialize every reconcile (poll, domain hook) under the reconcile lock and
+/// re-read `settings.enabled` under that lock before writing anything.
+async fn reconcile_remote_services(
+    state: &Arc<AppState>,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) {
+    let _guard = state.remote_access.lock_reconcile().await;
+    let enabled = state.node_settings.remote_access().enabled;
+    reconcile_remote_services_inner(state, enabled, connected, netbird_ip).await;
+}
+
+/// Cleanup after DELETE (reconcile + config locks already held): remove the
+/// owned DNS record, routes, raw-IP Authelia host and managed certSAN.
+async fn cleanup_remote_services_after_disable(state: &Arc<AppState>) {
+    let manager = &state.remote_access;
+    if let Err(e) = remove_managed_dns_records_locked(state.as_ref()).await {
+        tracing::warn!("removing NetBird DNS records failed: {e}");
+    }
+    if let Err(e) = sync_remote_dashboard_routes(state.as_ref(), false, false, None).await {
+        tracing::warn!("removing NetBird dashboard routes failed: {e}");
+        manager.record_route_error(e);
+    }
+    manager.set_raw_sso_desired(None);
+    sync_raw_sso_host(state.as_ref()).await;
+    if let Err(e) = reconcile_managed_cert_san_locked(state.as_ref()).await {
+        tracing::warn!("removing the managed certSAN failed: {e}");
+        manager.set_cert_san_error(Some(e));
+    } else {
+        manager.set_cert_san_error(None);
+    }
+}
+
+/// Reconcile DNS/routes/certSAN after a domain change (called by the domain
+/// handlers after releasing their own reconcile lock).
+pub async fn reconcile_now(state: &Arc<AppState>) {
+    let manager = &state.remote_access;
+    if !manager.node.configured() {
+        return;
+    }
+    let Ok(live) = read_live(manager.node.as_ref()).await else {
+        return;
+    };
+    reconcile_remote_services(state, live.connected, live.netbird_ip.as_deref()).await;
 }
 
 /// The certSAN union pre-patch for `nas_domain`, unless the name is already in
@@ -1385,6 +2288,24 @@ pub async fn status(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         }
     }
     let setup_key_pending = manager.keys.pending().await;
+    let managed = managed_dns_domain(state);
+    let managed_domain = managed
+        .as_ref()
+        .map(|d| d.base_domain.trim().to_ascii_lowercase());
+    let management_hostname = managed.as_ref().map(|d| management_hostname(d).1);
+    let rescue_dashboard_url = if settings.enabled && live.connected {
+        live.netbird_ip.as_ref().map(|ip| format!("https://{ip}"))
+    } else {
+        None
+    };
+    let dashboard_url = if settings.enabled && live.connected {
+        management_hostname
+            .as_ref()
+            .map(|host| format!("https://{host}"))
+            .or_else(|| rescue_dashboard_url.clone())
+    } else {
+        None
+    };
     Ok(StatusView {
         enabled: settings.enabled,
         management_url: settings.management_url,
@@ -1394,6 +2315,14 @@ pub async fn status(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         last_apply: settings.last_apply,
         last_poll: manager.last_poll(),
         setup_key_pending,
+        managed_domain,
+        management_hostname,
+        dashboard_url,
+        rescue_dashboard_url,
+        management_dns: manager.dns_state(),
+        management_route_error: manager.route_error(),
+        management_cert_san_error: manager.cert_san_error(),
+        management_authelia_error: manager.raw_sso_error(),
     })
 }
 
@@ -1443,6 +2372,7 @@ async fn revert_to_previous(state: &Arc<AppState>, record: &ChangeRecord) -> Res
         }
     }
     if errors.is_empty() && record.replace_done && record.purge_done && record.settings_done {
+        manager.set_managed_cert_san(record.previous_managed_cert_san.clone());
         manager.set_pending(None);
         Ok(())
     } else {
@@ -1563,7 +2493,7 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
         None => DEFAULT_MANAGEMENT_URL.to_string(),
     };
     let manager = state.remote_access.clone();
-    let _operation = manager.config_lock.lock().await;
+    let _operation = manager.lock_operation().await;
     if !manager.node.configured() {
         return Err(ApiError::unavailable(
             "Talos is not configured on this instance",
@@ -1598,8 +2528,11 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
     let snapshot = strip_setup_key_from_config(&raw).map_err(ApiError::backend)?;
     let existing = has_netbird_extension(&raw);
     let running_hostname = manager.node.hostname().await;
-    let cert_patch = managed_nas_domain(state)
-        .and_then(|domain| cert_san_patch(&cfg, running_hostname.as_deref(), &domain));
+    let managed_hostname = managed_nas_domain(state);
+    let cert_patch = managed_hostname
+        .as_deref()
+        .and_then(|domain| cert_san_patch(&cfg, running_hostname.as_deref(), domain));
+    let previous_managed_cert_san = manager.managed_cert_san();
 
     let previous_settings = state.node_settings.remote_access();
     let now = Utc::now();
@@ -1610,6 +2543,7 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
         previous_settings: previous_settings.clone(),
         previous_config: snapshot,
         previous_cert_sans: cfg.cert_sans.clone(),
+        previous_managed_cert_san,
         applied_at: now,
         deadline: now + chrono::Duration::seconds(VERIFY_WINDOW_SECONDS),
         settle_ready_at: None,
@@ -1643,6 +2577,9 @@ pub async fn put(state: &Arc<AppState>, request: PutRequest) -> Result<StatusVie
             return Err(ApiError::backend(format!(
                 "applying the certificate SAN update: {message}"
             )));
+        }
+        if let Some(host) = managed_hostname.clone() {
+            manager.set_managed_cert_san(Some(host));
         }
     }
     let apply_result = manager.node.patch(&apply_patch, MODE_TRY).await;
@@ -1728,6 +2665,7 @@ async fn delete_rollback_failure(
                         previous_settings,
                         previous_config: snapshot.to_string(),
                         previous_cert_sans: Vec::new(),
+                        previous_managed_cert_san: manager.managed_cert_san(),
                         applied_at: now,
                         deadline: now,
                         settle_ready_at: None,
@@ -1763,7 +2701,7 @@ pub async fn delete(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         .require_loaded()
         .map_err(ApiError::internal)?;
     let manager = state.remote_access.clone();
-    let _operation = manager.config_lock.lock().await;
+    let _operation = manager.lock_operation().await;
     if !manager.node.configured() {
         return Err(ApiError::unavailable(
             "Talos is not configured on this instance",
@@ -1831,19 +2769,9 @@ pub async fn delete(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         .await);
     }
     manager.set_pending(None);
-    if let Err(e) = remove_managed_dns_records(state).await {
-        tracing::warn!("removing NetBird DNS records failed: {e}");
-    }
     manager.observe(false, false);
+    cleanup_remote_services_after_disable(state).await;
     status(state).await
-}
-
-/// DNS cleanup hook kept for the N3 API contract. N2 creates no DNS records,
-/// so this is intentionally a no-op until N3 owns `nas.<domain>` records.
-pub async fn remove_managed_dns_records(_state: &AppState) -> Result<(), String> {
-    // TODO(N3): remove the managed `nas.<domain>` A record if this module
-    // created it, following the FR-DNS-09 ownership rules.
-    Ok(())
 }
 
 /// Retry or complete a pending guarded apply. Called by the watchdog loop and
@@ -1855,7 +2783,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
     };
     match snapshot.phase {
         Phase::Applying => {
-            let _guard = manager.config_lock.lock().await;
+            let _guards = manager.lock_operation().await;
             let Some(current) = manager.pending_record() else {
                 return;
             };
@@ -1873,7 +2801,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
                 .and_then(|values| netbird_ip(&values))
                 .is_some();
             if on_wire {
-                let _guard = manager.config_lock.lock().await;
+                let _guards = manager.lock_operation().await;
                 let Some(current) = manager.pending_record() else {
                     return;
                 };
@@ -1901,7 +2829,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
                     }
                 }
             } else if Utc::now() >= snapshot.deadline {
-                let _guard = manager.config_lock.lock().await;
+                let _guards = manager.lock_operation().await;
                 let Some(current) = manager.pending_record() else {
                     return;
                 };
@@ -1912,7 +2840,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
             }
         }
         Phase::Finalizing => {
-            let _guard = manager.config_lock.lock().await;
+            let _guards = manager.lock_operation().await;
             let Some(current) = manager.pending_record() else {
                 return;
             };
@@ -1932,7 +2860,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
             let connected_after_min = now >= ready_at && observed_connected == Some(true);
             let expired = now >= snapshot.deadline;
             if connected_after_min || expired {
-                let _guard = manager.config_lock.lock().await;
+                let _guards = manager.lock_operation().await;
                 let Some(current) = manager.pending_record() else {
                     return;
                 };
@@ -1944,7 +2872,7 @@ pub async fn advance_pending(state: &Arc<AppState>) {
             }
         }
         Phase::Reverting => {
-            let _guard = manager.config_lock.lock().await;
+            let _guards = manager.lock_operation().await;
             let Some(current) = manager.pending_record() else {
                 return;
             };
@@ -1978,6 +2906,7 @@ async fn poll_once(state: &Arc<AppState>) {
                 spawn_alert(state, transition);
             }
         }
+        reconcile_remote_services(state, live.connected, live.netbird_ip.as_deref()).await;
     }
 }
 
@@ -1998,11 +2927,13 @@ pub async fn run(state: Arc<AppState>) {
     loop {
         advance_pending(&state).await;
         let due = last_poll.is_none_or(|at| at.elapsed() >= poll_every);
-        if due && state.node_settings.remote_access().enabled {
-            poll_once(&state).await;
-            last_poll = Some(tokio::time::Instant::now());
-        } else if !state.node_settings.remote_access().enabled && !state.remote_access.pending() {
-            state.remote_access.observe(false, false);
+        if due {
+            if state.node_settings.remote_access().enabled {
+                poll_once(&state).await;
+            } else if !state.remote_access.pending() {
+                state.remote_access.observe(false, false);
+                reconcile_remote_services(&state, false, None).await;
+            }
             last_poll = Some(tokio::time::Instant::now());
         }
         tokio::time::sleep(WATCHDOG_TICK).await;

@@ -616,6 +616,11 @@ check_talos_patch() {
   grep -q 'forwardKubeDNSToHost: false' "$p" || return 1
   grep -q 'kind: KubeInlineManifestConfig' "$p" || return 1
   grep -q 'name: cilium' "$p" || return 1
+  # FR-NB-12: etcd must not advertise/listen on the NetBird wt0 overlay.
+  grep -q 'advertisedSubnets:' "$p" || return 1
+  grep -q 'listenSubnets:' "$p" || return 1
+  grep -q 'advertisedSubnets:' "$root/bootstrap/installer/naslos-installer.yaml.tmpl" || return 1
+  grep -q 'listenSubnets:' "$root/bootstrap/installer/naslos-installer.yaml.tmpl" || return 1
   # The spliced block must be exactly current with the checked-in manifest.
   "$root/scripts/render-cilium.sh" --check >/dev/null 2>&1 || return 1
   return 0
@@ -745,6 +750,25 @@ assert "naslos-privileged.svc" in api_env.get("AGENT_BASE_URL", ""), \
 # PF-H4: the API must receive the LAN CIDR it uses as the default share client
 # restriction, so shares are never exported to the world by omission.
 assert "NASLOS_LAN_CIDR" in api_env, "the API deployment must set NASLOS_LAN_CIDR (PF-H4)"
+# FR-NB-10: the API renders the nas.<domain>/raw-IP routes from these env vars.
+assert api_env.get("REMOTE_ACCESS_NETBIRD_CIDRS") == "100.64.0.0/10", \
+    f"REMOTE_ACCESS_NETBIRD_CIDRS is wrong: {api_env.get('REMOTE_ACCESS_NETBIRD_CIDRS')!r}"
+assert api_env.get("REMOTE_ACCESS_LAN_CIDRS") == "192.168.1.0/24", \
+    f"REMOTE_ACCESS_LAN_CIDRS is wrong: {api_env.get('REMOTE_ACCESS_LAN_CIDRS')!r}"
+assert api_env.get("REMOTE_ACCESS_API_PORT") == "8080", "missing REMOTE_ACCESS_API_PORT"
+assert api_env.get("REMOTE_ACCESS_UI_PORT") == "80", "missing REMOTE_ACCESS_UI_PORT"
+
+# FR-NB-10: Traefik's NetworkPolicy admits the NetBird overlay range even on
+# a LAN-only profile; the route allowlist and Authelia still apply.
+traefik = nps.get("naslos-traefik-ingress")
+assert traefik is not None, "missing naslos-traefik-ingress"
+traefik_cidrs = {
+    p.get("ipBlock", {}).get("cidr")
+    for r in traefik["spec"].get("ingress", [])
+    for p in r.get("from", [])
+}
+assert "192.168.1.0/24" in traefik_cidrs, f"LAN CIDR missing from Traefik policy: {traefik_cidrs}"
+assert "100.64.0.0/10" in traefik_cidrs, f"NetBird CIDR missing from Traefik policy: {traefik_cidrs}"
 
 # The exec Role/RoleBinding must sit where the terminal pod does, with the API
 # (in the release namespace) as the subject.

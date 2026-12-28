@@ -49,7 +49,9 @@ pub fn rebuild(current: &Value) -> Result<Value, String> {
     }
     let mut network = Map::new();
     for key in ["nodeCIDR", "ingressPluginsCIDR", "nfsClientCIDR"] {
-        if let Some(v) = get(current, &format!("networkPolicy.{key}")).filter(|v| v.is_string()) {
+        if let Some(v) =
+            get(current, &format!("networkPolicy.{key}")).filter(|v| v.is_string() || v.is_array())
+        {
             network.insert(key.into(), v.clone());
         }
     }
@@ -101,6 +103,28 @@ mod tests {
         assert!(out["shares"].get("smb").is_none());
         assert!(out["api"].get("image").is_none());
         assert!(out["networkPolicy"].get("gitEgress").is_none());
+    }
+
+    #[test]
+    fn cidr_overrides_keep_scalar_and_list_values() {
+        let values = json!({
+            "domain": "example.test",
+            "networkPolicy": {
+                "nodeCIDR": ["192.168.1.0/24", "100.64.0.0/10"],
+                "ingressPluginsCIDR": "192.168.1.0/24",
+                "nfsClientCIDR": ["10.0.0.0/8", "100.64.0.0/10"]
+            }
+        });
+        let out = rebuild(&values).unwrap();
+        assert_eq!(
+            out["networkPolicy"]["nodeCIDR"],
+            json!(["192.168.1.0/24", "100.64.0.0/10"])
+        );
+        assert_eq!(out["networkPolicy"]["ingressPluginsCIDR"], "192.168.1.0/24");
+        assert_eq!(
+            out["networkPolicy"]["nfsClientCIDR"],
+            json!(["10.0.0.0/8", "100.64.0.0/10"])
+        );
     }
 
     #[test]

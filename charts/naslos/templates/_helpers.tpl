@@ -94,3 +94,23 @@ Usage: {{ include "naslos.image" .Values.api.image }}
 {{- printf "%s:%s" .repository (.tag | default "0.1.0") -}}
 {{- end -}}
 {{- end -}}
+
+
+{{/*
+Normalise a scalar-or-list CIDR value (networkPolicy.nodeCIDR,
+networkPolicy.ingressPluginsCIDR, publicIngressCIDR, nfsClientCIDR,
+netbirdCIDR, apps.localOnlyCIDR) to a JSON array. A string stays a one-element list and an empty value yields [] so
+existing scalar values keep working (FR-NB-10).
+*/}}
+{{- define "naslos.cidrList" -}}
+{{- if kindIs "slice" . -}}
+{{- . | toJson -}}
+{{- else if kindIs "string" . -}}
+{{- if trim . -}}{{ list (trim .) | toJson }}{{- else -}}[]{{- end -}}
+{{- else -}}[]{{- end -}}
+{{- end -}}
+
+{{/* The same CIDR value as a comma-separated string for API env vars. */}}
+{{- define "naslos.cidrCsv" -}}
+{{- join "," (include "naslos.cidrList" . | fromJsonArray) -}}
+{{- end -}}

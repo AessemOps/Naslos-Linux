@@ -179,13 +179,16 @@ extensions). Nothing is forked.
   per-app CNAMEs pointing at a DDNS hostname (see
   [docs/app-catalog.md](docs/app-catalog.md) and
   [docs/dynamic-dns.md](docs/dynamic-dns.md)).
-- **Remote access enrolment API.** API-owned NetBird settings with
-  admin-only, audited `GET`/`PUT`/`DELETE /api/remote-access/netbird`
-  endpoints: one-off setup key kept only in a key-custody Secret and a private
-  0600 patch file, guarded `--mode=try` apply with revert, a document
-  replacement that drops the key after `wt0` appears, `ext-netbird`/`wt0`
-  status and lost/restored alerts (the UI page lands in N5; see
-  [docs/netbird.md](docs/netbird.md)).
+- **Remote access (NetBird).** API-owned NetBird settings with admin-only,
+  audited `GET`/`PUT`/`DELETE /api/remote-access/netbird` endpoints: one-off
+  setup key kept only in a key-custody Secret and a private 0600 patch file,
+  guarded `--mode=try` apply with revert, a document replacement that drops
+  the key after `wt0` appears, `ext-netbird`/`wt0` status and lost/restored
+  alerts. With a managed domain the API publishes `nas.<domain>` A → NetBird
+  IP through the existing OVH/Cloudflare providers and serves a
+  LAN+NetBird-CIDR-restricted dashboard route; without one it offers raw-IP
+  rescue access. The full UI page lands in N5; see
+  [docs/netbird.md](docs/netbird.md).
 - **Virtual machines.** A first-party QEMU/KVM supervisor (`rust/vmd`): VM
   datasets under `<pool>/vms/<name>` with quota equal to the declared disk,
   UEFI/BIOS with optional Secure Boot and an optional TPM 2.0 (`swtpm`; the
@@ -233,9 +236,10 @@ extensions). Nothing is forked.
   and deletes only after typing the folder name through the existing
   share/dataset guards (see [docs/easy-mode.md](docs/easy-mode.md)).
   Easy **Home** shows plain-language health cards for storage health
-  and capacity, the latest Buddy/cloud/replication backup, remote access (not
-  set up until NetBird remote access lands), software updates and an alerts
-  summary, each with loading/error/empty states and a link to the right page.
+  and capacity, the latest Buddy/cloud/replication backup, remote access
+  (including the raw-IP rescue explanation when no managed domain exists),
+  software updates and an alerts summary, each with loading/error/empty states
+  and a link to the right page.
   Easy **Apps** is a curated catalog grid with one-step install, a folder
   picker built from datasets that have an SMB share, and exposure in plain
   words — Only at home, Home + my devices (enabled once Remote access is
@@ -372,7 +376,7 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |
 | [vm-lan-bridge](docs/vm-lan-bridge.md) | VM LAN bridge design spike (FR-VMT-04) |
-| [netbird](docs/netbird.md) | NetBird remote access: spike findings, N1 Talos extension, N2 enrolment API, policy, drill plan |
+| [netbird](docs/netbird.md) | NetBird remote access: spike findings, N1 Talos extension, N2 enrolment API, N3 dashboard/DNS/routes, policy, drill plan |
 | [buddy-backup](docs/buddy-backup.md) | Owner-to-owner encrypted backup: enrollment, verify, restore |
 | [cloud-backup](docs/cloud-backup.md) | S3-compatible encrypted ZFS backup: providers, setup, DR |
 | [disaster-recovery](docs/disaster-recovery.md) | Fresh install → config import → pool import → cloud restore, and secret recovery |

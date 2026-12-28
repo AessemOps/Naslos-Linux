@@ -185,7 +185,7 @@ fn is_zero(n: &i64) -> bool {
 }
 
 /// The CNAME this platform maintains for an exposed app (FR-DNS-09).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DnsState {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fqdn: String,
@@ -215,6 +215,93 @@ pub struct DnsState {
         skip_serializing_if = "String::is_empty"
     )]
     pub base_domain: String,
+    /// The credentials Secret and provider config identity used to create the
+    /// record, so cleanup can still use the OLD provider client after the
+    /// domain record changes provider/credentials (FR-NB-09).
+    #[serde(
+        rename = "credentialsSecret",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub credentials_secret: String,
+    #[serde(
+        rename = "providerConfig",
+        default,
+        skip_serializing_if = "std::collections::HashMap::is_empty",
+        serialize_with = "serialize_safe_provider_config"
+    )]
+    pub provider_config: std::collections::HashMap<String, String>,
+    /// A create/update succeeded but the provider zone refresh failed; the
+    /// next reconcile must retry the refresh while keeping the record owned.
+    #[serde(rename = "refreshPending", default, skip_serializing_if = "is_false")]
+    pub refresh_pending: bool,
+    /// A previous owned record whose cleanup failed after this record was
+    /// created/adopted; retried on the next reconcile and on deletion.
+    #[serde(
+        rename = "pendingCleanup",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_cleanup: Option<Box<DnsState>>,
+}
+
+fn serialize_safe_provider_config<S>(
+    value: &std::collections::HashMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serde::Serialize::serialize(
+        &crate::server::config_export::safe_provider_config_values(value),
+        serializer,
+    )
+}
+
+impl DnsState {
+    /// Drop any legacy/credential-looking providerConfig values before
+    /// persisting or returning the state.
+    pub(crate) fn sanitize(&mut self) {
+        self.provider_config =
+            crate::server::config_export::safe_provider_config_values(&self.provider_config);
+        if let Some(pending) = self.pending_cleanup.as_mut() {
+            pending.sanitize();
+        }
+    }
+
+    pub(crate) fn without_pending_cleanup(&self) -> Self {
+        let mut copy = self.clone();
+        copy.pending_cleanup = None;
+        copy
+    }
+
+    pub(crate) fn pending_cleanup_list(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        let mut cursor = self.pending_cleanup.as_deref();
+        while let Some(pending) = cursor {
+            out.push(pending.without_pending_cleanup());
+            cursor = pending.pending_cleanup.as_deref();
+        }
+        out
+    }
+
+    pub(crate) fn with_pending_cleanup(mut self, pending: Vec<Self>) -> Self {
+        let mut chain: Option<Box<Self>> = None;
+        for entry in pending.into_iter().rev() {
+            let mut node = entry.without_pending_cleanup();
+            node.pending_cleanup = chain;
+            chain = Some(Box::new(node));
+        }
+        self.pending_cleanup = chain;
+        self
+    }
+
+    pub(crate) fn same_record_identity(&self, other: &Self) -> bool {
+        self.record_id == other.record_id
+            && self.zone == other.zone
+            && self.provider == other.provider
+            && self.fqdn == other.fqdn
+    }
 }
 
 /// A partial exposure update. Omitted fields keep their stored value instead

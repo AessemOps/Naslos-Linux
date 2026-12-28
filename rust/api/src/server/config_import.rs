@@ -2680,7 +2680,35 @@ async fn apply_domains(
         }
         let base_domain = value.base_domain.clone();
         let previous = plan.existing.clone();
-        if let Err(e) = state.domains.upsert(value.clone()) {
+        let cleanup_managed_dns = previous.as_ref().is_some_and(|prev| {
+            prev.dns_provider != value.dns_provider
+                || prev.provider_config != value.provider_config
+                || prev.credentials_secret != value.credentials_secret
+        });
+        let upsert_result = {
+            // Serialize the cleanup-before-overwrite window with remote-access
+            // reconciliation, exactly like PUT /api/domains (finding 1a).
+            let _reconcile = state.remote_access.lock_reconcile().await;
+            if cleanup_managed_dns {
+                if let Err(e) =
+                    crate::remote_access::remove_managed_dns_for_domain_locked(state, &base_domain)
+                        .await
+                {
+                    plan.outcome = Outcome::Failed(format!(
+                        "removing the managed remote-access DNS record before changing the imported domain: {e}"
+                    ));
+                    continue;
+                }
+            }
+            state.domains.upsert(value.clone())
+        };
+        if let Err(e) = upsert_result {
+            if let Some(previous) = &previous {
+                let _ = state.domains.upsert(previous.clone());
+            } else {
+                let _ = state.domains.delete(&base_domain);
+            }
+            crate::remote_access::reconcile_now(state).await;
             plan.outcome = Outcome::Failed(format!("saving the domain: {e}"));
             continue;
         }
@@ -2711,6 +2739,7 @@ async fn apply_domains(
                     Some(previous) => state.domains.upsert(previous.clone()),
                     None => state.domains.delete(&base_domain),
                 };
+                crate::remote_access::reconcile_now(state).await;
                 plan.outcome = match rollback {
                     Ok(()) => Outcome::Failed(format!(
                         "saving the domain: the imported sso value was rejected: {detail}"
@@ -2746,6 +2775,7 @@ async fn apply_domains(
         if let Some(manager) = &state.app_manager {
             manager.reconcile_dns_for_domain(&base_domain).await;
         }
+        crate::remote_access::reconcile_now(state).await;
         plan.outcome = match &plan.existing {
             None => Outcome::Created(None),
             Some(_) => Outcome::Updated(None, changes),

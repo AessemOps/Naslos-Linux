@@ -77,6 +77,7 @@ interface HomeData {
   webhook: any;
   smtp: any;
   syslog: any;
+  remoteAccess: any;
 }
 
 function defaultData(): HomeData {
@@ -97,7 +98,25 @@ function defaultData(): HomeData {
     notifications: { enabled: false },
     webhook: { enabled: false },
     smtp: { enabled: false, hasPassword: false },
-    syslog: { enabled: false }
+    syslog: { enabled: false },
+    remoteAccess: {
+      enabled: false,
+      managementUrl: 'https://api.netbird.io:443',
+      serviceState: 'absent',
+      netbirdIp: null,
+      connected: false,
+      lastApply: null,
+      lastPoll: null,
+      setupKeyPending: false,
+      managedDomain: null,
+      managementHostname: null,
+      dashboardUrl: null,
+      rescueDashboardUrl: null,
+      managementDns: null,
+      managementRouteError: null,
+      managementCertSanError: null,
+      managementAutheliaError: null
+    }
   };
 }
 
@@ -158,6 +177,7 @@ async function mockHome(page: Page, options: MockOptions = {}) {
     if (path === '/api/notifications/webhook') return json(data.webhook);
     if (path === '/api/notifications/smtp') return json(data.smtp);
     if (path === '/api/notifications/syslog') return json(data.syslog);
+    if (path === '/api/remote-access/netbird') return json(data.remoteAccess);
     if (path === '/api/apps/updates') return json({ count: 0, apps: [] });
     if (path === '/api/reports') {
       return json({ enabled: false, available: false, ranges: [], series: [] });
@@ -473,6 +493,7 @@ test('a non-admin Easy Home degrades admin-only cards without requesting admin e
     '/api/notifications/webhook',
     '/api/notifications/smtp',
     '/api/notifications/syslog',
+    '/api/remote-access/netbird',
     '/api/apps/updates'
   ];
   const failures = Object.fromEntries(adminPaths.map((path) => [path, 403]));
@@ -483,7 +504,7 @@ test('a non-admin Easy Home degrades admin-only cards without requesting admin e
   await expect(card(page, 'storage').getByText('Storage is healthy')).toBeVisible();
   await expect(card(page, 'backup').getByText('Admin only')).toBeVisible();
   await expect(card(page, 'updates').getByText('Admin only')).toBeVisible();
-  await expect(card(page, 'remote-access').getByText('Not set up', { exact: true })).toBeVisible();
+  await expect(card(page, 'remote-access').getByText('Admin only', { exact: true })).toBeVisible();
   await expect(card(page, 'alerts').getByText('No active alerts')).toBeVisible();
   await expect(card(page, 'alerts').getByText(/Nothing needs attention right now/)).toBeVisible();
   await expect(card(page, 'alerts').getByText(/Alert settings are admin only/)).toBeVisible();
@@ -552,6 +573,43 @@ test('Alerts notes a partial notification-channel failure instead of claiming no
   await expect(alerts.getByText(/Alerts go to ntfy/)).toBeVisible();
   await expect(alerts.getByText(/Some alert settings could not be checked/)).toBeVisible();
   await expect(alerts.getByText(/No alert channel is set up yet/)).toHaveCount(0);
+});
+
+test('remote access without a managed domain explains the limitation and offers raw-IP rescue', async ({
+  page
+}) => {
+  await mockHome(page, {
+    data: {
+      remoteAccess: {
+        enabled: true,
+        managementUrl: 'https://api.netbird.io:443',
+        serviceState: 'running',
+        netbirdIp: '100.64.7.9',
+        connected: true,
+        lastApply: '2026-12-18T09:00:00Z',
+        lastPoll: '2026-12-18T10:00:00Z',
+        setupKeyPending: false,
+        managedDomain: null,
+        managementHostname: null,
+        dashboardUrl: 'https://100.64.7.9',
+        rescueDashboardUrl: 'https://100.64.7.9',
+        managementDns: null,
+        managementRouteError: null,
+        managementCertSanError: null,
+        managementAutheliaError: null
+      }
+    }
+  });
+  await page.goto('/');
+
+  const remote = card(page, 'remote-access');
+  await expect(remote.getByText('Connected', { exact: true })).toBeVisible();
+  await expect(remote.getByText(/no DNS name can be published/)).toBeVisible();
+  await expect(remote.getByRole('link', { name: 'https://100.64.7.9' })).toHaveAttribute(
+    'href',
+    'https://100.64.7.9'
+  );
+  await expect(remote.getByText('100.64.7.9:50000')).toBeVisible();
 });
 
 test('Advanced mode keeps the dashboard and its navigation', async ({ page }) => {

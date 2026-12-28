@@ -323,7 +323,7 @@ spec:
             # exported to the world by omission. Explicit "*" in a share's
             # allowedHosts is the only way to widen it.
             - name: NASLOS_LAN_CIDR
-              value: {{ .Values.networkPolicy.nfsClientCIDR | default "" | quote }}
+              value: {{ include "naslos.cidrCsv" .Values.networkPolicy.nfsClientCIDR | default "" | quote }}
             {{- if .Values.api.sharesConfig.enabled }}
             # Where share definitions are persisted (see api/internal/shares).
             - name: SHARES_CONFIG
@@ -498,7 +498,24 @@ spec:
             - name: AUTHELIA_NAMESPACE
               value: {{ .Release.Namespace | quote }}
             - name: EXPOSURE_LOCAL_ONLY_CIDR
-              value: {{ .Values.apps.localOnlyCIDR | default .Values.networkPolicy.nfsClientCIDR | default "" | quote }}
+              value: {{ include "naslos.cidrCsv" (.Values.apps.localOnlyCIDR | default .Values.networkPolicy.nfsClientCIDR) | quote }}
+            # N3: the API renders the `nas.<domain>` and raw-IP dashboard
+            # routes in the platform apps namespace (cross-namespace to the
+            # UI/API/Authelia Services). The managed-host allowlist is the LAN
+            # (ingressPluginsCIDR) plus the NetBird overlay range; the raw-IP
+            # rescue route allows the NetBird range only.
+            - name: REMOTE_ACCESS_LAN_CIDRS
+              value: {{ include "naslos.cidrCsv" (.Values.networkPolicy.ingressPluginsCIDR | default "192.168.1.0/24") | quote }}
+            - name: REMOTE_ACCESS_NETBIRD_CIDRS
+              value: {{ include "naslos.cidrCsv" (.Values.networkPolicy.netbirdCIDR | default "100.64.0.0/10") | quote }}
+            - name: REMOTE_ACCESS_UI_SERVICE
+              value: "naslos-ui"
+            - name: REMOTE_ACCESS_UI_PORT
+              value: {{ .Values.ui.service.port | default 80 | quote }}
+            - name: REMOTE_ACCESS_API_SERVICE
+              value: "naslos-api"
+            - name: REMOTE_ACCESS_API_PORT
+              value: {{ .Values.api.service.port | default 8080 | quote }}
             {{- if .Values.apps.officialSource.url }}
             - name: SOURCES_OFFICIAL_URL
               value: {{ .Values.apps.officialSource.url | quote }}

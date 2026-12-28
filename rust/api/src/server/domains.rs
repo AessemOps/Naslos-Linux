@@ -132,11 +132,27 @@ fn apps_using_auth(state: &AppState, base_domain: &str) -> Vec<String> {
     names
 }
 
-async fn sync_sso_state(state: &AppState) -> Result<(), String> {
+/// Exact non-domain hosts Authelia must also protect: the current NetBird IP
+/// for the D8 raw-IP rescue dashboard (FR-NB-11).
+pub fn effective_sso_raw_hosts(state: &AppState) -> Vec<String> {
+    state
+        .remote_access
+        .raw_sso_host()
+        .filter(|host| !host.trim().is_empty())
+        .into_iter()
+        .collect()
+}
+
+/// Re-render the Authelia cookies/rules fragments (domain or raw-host change).
+pub(crate) async fn sync_sso_state(state: &AppState) -> Result<(), String> {
     let Some(sso) = &state.sso else {
         return Ok(());
     };
-    sso.sync(&effective_sso_domains(state)).await
+    sso.sync(
+        &effective_sso_domains(state),
+        &effective_sso_raw_hosts(state),
+    )
+    .await
 }
 
 /// Redact credential-bearing values from a runtime error before it is stored
@@ -337,17 +353,34 @@ pub async fn domain_detail_delete(
         Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
     };
     // Remove owned app records before the domain (and its credentials) goes
-    // away, so the provider API is still reachable.
+    // away, so the provider API is still reachable. Serialize the whole
+    // window with remote-access reconciliation so a poll cannot recreate the
+    // management record after cleanup and before the domain disappears.
     if let Some(manager) = &state.app_manager {
         manager.remove_dns_for_domain(&name).await;
     }
-    if let Some(certs) = &state.certs {
-        if let Err(e) = certs.delete(&domain).await {
-            return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
+    {
+        let _reconcile = state.remote_access.lock_reconcile().await;
+        if let Err(e) =
+            crate::remote_access::remove_managed_dns_for_domain_locked(&state, &name).await
+        {
+            return json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": format!(
+                        "removing the managed remote-access DNS record for {name} failed: {e}"
+                    )
+                }),
+            );
         }
-    }
-    if let Err(e) = state.domains.delete(&name) {
-        return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
+        if let Some(certs) = &state.certs {
+            if let Err(e) = certs.delete(&domain).await {
+                return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
+            }
+        }
+        if let Err(e) = state.domains.delete(&name) {
+            return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
+        }
     }
     if domain.sso || name == state.base_domain {
         if let Err(e) = sync_sso_state(&state).await {
@@ -357,6 +390,7 @@ pub async fn domain_detail_delete(
             );
         }
     }
+    crate::remote_access::reconcile_now(&state).await;
     json(
         StatusCode::OK,
         serde_json::json!({ "status": "domain removed", "name": name }),
@@ -412,6 +446,7 @@ pub async fn domain_sso_post(
     if let Err(e) = sync_sso_state(&state).await {
         tracing::warn!("Authelia SSO sync failed: {e}");
     }
+    crate::remote_access::reconcile_now(&state).await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -583,7 +618,10 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
     let submitted_fields = fields.unwrap_or_default();
     let enforce_credentials =
         !supplied_credentials_only && (existing.is_none() || provider_changed);
-    if let Err(e) = apply_domain_fields(
+    // Resolve and validate EVERYTHING before taking the reconcile lock or
+    // deleting any live managed DNS record: a rejected update must be
+    // non-destructive (review findings 3/4).
+    let resolved = match resolve_domain_fields(
         state,
         &mut domain,
         &submitted_fields,
@@ -591,12 +629,56 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         enforce_credentials,
         provider_changed,
         supplied_credentials_only,
-    )
-    .await
-    {
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => return bad_request(&e),
+    };
+    if let Err(e) = domain.validate() {
         return bad_request(&e);
     }
-    if let Err(e) = domain.validate() {
+    let cleanup_managed_dns = existing.is_some() && resolved.changes_secret_or_config;
+    let secret_will_change =
+        !resolved.secret_values.is_empty() || !resolved.removed_secret_keys.is_empty();
+    // Hold the reconcile lock across cleanup, credential Secret writes,
+    // cert-manager apply and the store upsert so poll/status cannot race a
+    // provider/credential switch with the old or new credentials.
+    let reconcile_guard = state.remote_access.lock_reconcile().await;
+    let secret_snapshot = if secret_will_change {
+        match snapshot_domain_secret(state, &resolved.secret_name).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "error": format!("snapshotting the credentials before writing: {e}")
+                    }),
+                );
+            }
+        }
+    } else {
+        SecretSnapshot::empty()
+    };
+    if cleanup_managed_dns {
+        if let Err(e) =
+            crate::remote_access::remove_managed_dns_for_domain_locked(state, &domain.base_domain)
+                .await
+        {
+            return json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": format!(
+                        "removing the managed remote-access DNS record before changing the domain failed: {e}"
+                    )
+                }),
+            );
+        }
+    }
+    if let Err(e) = write_resolved_domain_fields(state, &mut domain, &resolved).await {
+        restore_domain_secret(state, &secret_snapshot).await;
+        drop(reconcile_guard);
+        if cleanup_managed_dns {
+            crate::remote_access::reconcile_now(state).await;
+        }
         return bad_request(&e);
     }
     let now = chrono::Utc::now();
@@ -615,14 +697,36 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         None => domain.last_error = "cert-manager is not installed".to_string(),
     }
     if let Err(e) = state.domains.upsert(domain.clone()) {
+        restore_domain_secret(state, &secret_snapshot).await;
+        if let Some(certs) = &state.certs {
+            match &existing {
+                Some(previous) => {
+                    let _ = certs.apply(previous).await;
+                }
+                None => {
+                    if let Err(delete_err) = certs.delete(&domain).await {
+                        tracing::warn!(
+                            "could not roll back cert-manager resources for domain {}: {delete_err}",
+                            crate::logsafe::field(&domain.base_domain)
+                        );
+                    }
+                }
+            }
+        }
+        drop(reconcile_guard);
+        if cleanup_managed_dns {
+            crate::remote_access::reconcile_now(state).await;
+        }
         return json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": e }),
         );
     }
+    drop(reconcile_guard);
     if let Some(manager) = &state.app_manager {
         manager.reconcile_dns_for_domain(&domain.base_domain).await;
     }
+    crate::remote_access::reconcile_now(state).await;
     let mut value = domain_view(&domain);
     value["appRecordsSupported"] =
         serde_json::json!(crate::dnsrecords::provider_supported(&domain.dns_provider));
@@ -662,12 +766,19 @@ fn provider_change_requires_fields(provider: &crate::providers::Provider) -> boo
     provider.fields_for("cert").iter().any(|field| field.secret)
 }
 
-/// Split a submitted field map into the non-secret providerConfig and a
-/// credential Secret. The resolver runs on every write for cert-manager
-/// providers; `create_or_changed` enforces the provider's required secret
-/// fields when there is no stored credential model to fall back on.
-#[allow(clippy::too_many_arguments)]
-async fn apply_domain_fields(
+/// Resolved provider fields/config before any Secret write or DNS cleanup.
+struct ResolvedDomainFields {
+    secret_name: String,
+    secret_values: HashMap<String, String>,
+    removed_secret_keys: Vec<String>,
+    changes_secret_or_config: bool,
+}
+
+/// Resolve and validate the provider, providerConfig, solver and credential
+/// Secret name WITHOUT writing the Secret, certs, DNS or the domain store.
+/// Callers must run this and `domain.validate()` before taking the reconcile
+/// lock or deleting any existing managed DNS record (review findings 3/4).
+fn resolve_domain_fields(
     state: &Arc<AppState>,
     domain: &mut Domain,
     fields: &HashMap<String, String>,
@@ -675,7 +786,12 @@ async fn apply_domain_fields(
     create_or_changed: bool,
     provider_changed: bool,
     supplied_credentials_only: bool,
-) -> Result<(), String> {
+) -> Result<ResolvedDomainFields, String> {
+    let previous_config = existing.map(|d| d.provider_config.clone());
+    let previous_credentials = existing
+        .map(|d| d.credentials_secret.clone())
+        .unwrap_or_default();
+    let previous_provider = existing.map(|d| d.dns_provider.clone()).unwrap_or_default();
     let p = state
         .providers
         .get(&domain.dns_provider)
@@ -691,7 +807,18 @@ async fn apply_domain_fields(
             // The raw solver replaces any provider-rendered credential config.
             domain.provider_config.clear();
         }
-        return Ok(());
+        let config_changed = previous_config
+            .as_ref()
+            .is_some_and(|prev| *prev != domain.provider_config);
+        return Ok(ResolvedDomainFields {
+            secret_name: String::new(),
+            secret_values: HashMap::new(),
+            removed_secret_keys: Vec::new(),
+            changes_secret_or_config: provider_changed
+                || previous_provider != domain.dns_provider
+                || previous_credentials != domain.credentials_secret
+                || config_changed,
+        });
     }
     // An operator-supplied Secret name must stay inside the Naslos convention
     // (SEC-2026-D12). Validate it before resolving fields or writing a Secret,
@@ -708,8 +835,13 @@ async fn apply_domain_fields(
     } else if provider_changed {
         None
     } else {
-        existing.map(|d| d.provider_config.clone())
+        previous_config.clone()
     };
+    let secret_fields_submitted = fields.keys().any(|key| {
+        p.fields_for("cert")
+            .iter()
+            .any(|field| field.secret && &field.key == key)
+    });
     let resolved = p.resolve_fields(
         "cert",
         fields,
@@ -718,13 +850,145 @@ async fn apply_domain_fields(
         create_or_changed,
     )?;
     domain.provider_config = resolved.config.clone();
-
     let secret_name = if domain.credentials_secret.is_empty() {
         format!("naslos-domain-{}-creds", sanitize_name(&domain.base_domain))
     } else {
         domain.credentials_secret.clone()
     };
     p.validate_solver(&secret_name, &resolved.config)?;
+    if !resolved.secret_values.is_empty() {
+        domain.credentials_secret = secret_name.clone();
+    }
+    if (!resolved.secret_values.is_empty() || !resolved.removed_secret_keys.is_empty())
+        && state.kube.is_none()
+    {
+        return Err("cannot reach the Kubernetes API to store credentials".to_string());
+    }
+    let config_changed = previous_config
+        .as_ref()
+        .is_some_and(|prev| *prev != domain.provider_config);
+    Ok(ResolvedDomainFields {
+        secret_name,
+        secret_values: resolved.secret_values,
+        removed_secret_keys: resolved.removed_secret_keys,
+        changes_secret_or_config: provider_changed
+            || previous_provider != domain.dns_provider
+            || previous_credentials != domain.credentials_secret
+            || config_changed
+            || secret_fields_submitted,
+    })
+}
+
+#[derive(Default)]
+struct SecretSnapshot {
+    name: String,
+    object: Option<serde_json::Value>,
+    wrote_possible: bool,
+}
+
+impl SecretSnapshot {
+    fn empty() -> Self {
+        Self::default()
+    }
+}
+
+/// Strip server-managed metadata from a fetched Secret before storing the
+/// rollback snapshot. Re-applying a raw fetched object would replay its old
+/// `resourceVersion`/`uid`/`creationTimestamp`/`managedFields` and conflict
+/// with the write it is meant to undo.
+fn snapshot_secret_object(object: &serde_json::Value) -> serde_json::Value {
+    let mut clean = serde_json::Map::new();
+    clean.insert(
+        "apiVersion".to_string(),
+        object
+            .get("apiVersion")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!("v1")),
+    );
+    clean.insert(
+        "kind".to_string(),
+        object
+            .get("kind")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!("Secret")),
+    );
+    let mut metadata = serde_json::Map::new();
+    if let Some(source) = object.get("metadata") {
+        for key in ["name", "namespace", "labels", "annotations"] {
+            if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+                metadata.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    clean.insert("metadata".to_string(), serde_json::Value::Object(metadata));
+    if let Some(kind) = object.get("type") {
+        clean.insert("type".to_string(), kind.clone());
+    }
+    clean.insert(
+        "data".to_string(),
+        object
+            .get("data")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+    );
+    serde_json::Value::Object(clean)
+}
+
+async fn snapshot_domain_secret(
+    state: &Arc<AppState>,
+    name: &str,
+) -> Result<SecretSnapshot, String> {
+    let Some(kube) = &state.kube else {
+        return Err("cannot reach the Kubernetes API to snapshot credentials".to_string());
+    };
+    let object = kube
+        .get_json("secret", name, &state.apps_namespace)
+        .await?
+        .map(|object| snapshot_secret_object(&object));
+    Ok(SecretSnapshot {
+        name: name.to_string(),
+        object,
+        wrote_possible: true,
+    })
+}
+
+async fn restore_domain_secret(state: &Arc<AppState>, snapshot: &SecretSnapshot) {
+    if snapshot.name.is_empty() || !snapshot.wrote_possible {
+        return;
+    }
+    let Some(kube) = &state.kube else {
+        return;
+    };
+    match &snapshot.object {
+        Some(object) => {
+            if let Err(e) = kube.apply(object).await {
+                tracing::warn!(
+                    "restoring the previous credentials Secret {} failed: {e}",
+                    crate::logsafe::field(&snapshot.name)
+                );
+            }
+        }
+        None => {
+            if let Err(e) = kube
+                .delete("secret", &snapshot.name, &state.apps_namespace)
+                .await
+            {
+                tracing::warn!(
+                    "removing a newly written credentials Secret {} failed: {e}",
+                    crate::logsafe::field(&snapshot.name)
+                );
+            }
+        }
+    }
+}
+
+/// Write the resolved credential Secret keys AFTER validation and AFTER any
+/// old owned management DNS record has been deleted.
+async fn write_resolved_domain_fields(
+    state: &Arc<AppState>,
+    domain: &mut Domain,
+    resolved: &ResolvedDomainFields,
+) -> Result<(), String> {
     if resolved.secret_values.is_empty() && resolved.removed_secret_keys.is_empty() {
         return Ok(());
     }
@@ -732,16 +996,20 @@ async fn apply_domain_fields(
         return Err("cannot reach the Kubernetes API to store credentials".to_string());
     };
     if !resolved.secret_values.is_empty() {
-        kube.write_secret(&state.apps_namespace, &secret_name, &resolved.secret_values)
-            .await
-            .map_err(|e| format!("storing credentials: {e}"))?;
-        domain.credentials_secret = secret_name.clone();
+        kube.write_secret(
+            &state.apps_namespace,
+            &resolved.secret_name,
+            &resolved.secret_values,
+        )
+        .await
+        .map_err(|e| format!("storing credentials: {e}"))?;
+        domain.credentials_secret = resolved.secret_name.clone();
     }
     if !resolved.removed_secret_keys.is_empty() {
         crate::ddns::remove_secret_keys(
             kube,
             &state.apps_namespace,
-            &secret_name,
+            &resolved.secret_name,
             &resolved.removed_secret_keys,
         )
         .await
@@ -788,6 +1056,110 @@ mod tests {
         assert_eq!(value["solverConfigured"], true);
         assert_eq!(value["providerConfig"]["endpoint"], "ovh-eu");
         assert!(value.get("solver").is_none(), "{text}");
+    }
+
+    #[test]
+    fn provider_change_decision_tracks_resolved_credentials_and_config() {
+        // Guard that a same-provider credential rotation or non-secret config
+        // change (e.g. endpoint) is treated as a change, while an unchanged
+        // omission is not.
+        let mut state = AppState::for_test("test-secret");
+        state.kube = Some(Arc::new(crate::kube::Client::with_binary(
+            "true",
+            "naslos-apps",
+        )));
+        let state = Arc::new(state);
+        let prev = Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "ovh".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let mut same = prev.clone();
+        let resolved_same = resolve_domain_fields(
+            &state,
+            &mut same,
+            &std::collections::HashMap::new(),
+            Some(&prev),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!resolved_same.changes_secret_or_config);
+
+        let mut rotated = prev.clone();
+        let fields = std::collections::HashMap::from([
+            ("applicationKey".to_string(), "new-key".to_string()),
+            ("applicationSecret".to_string(), "new-secret".to_string()),
+            ("consumerKey".to_string(), "new-consumer".to_string()),
+        ]);
+        let resolved_rotation = resolve_domain_fields(
+            &state,
+            &mut rotated,
+            &fields,
+            Some(&prev),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(resolved_rotation.changes_secret_or_config);
+
+        let mut endpoint = prev.clone();
+        let endpoint_fields =
+            std::collections::HashMap::from([("endpoint".to_string(), "ovh-ca".to_string())]);
+        let resolved_endpoint = resolve_domain_fields(
+            &state,
+            &mut endpoint,
+            &endpoint_fields,
+            Some(&prev),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(resolved_endpoint.changes_secret_or_config);
+    }
+
+    #[test]
+    fn secret_snapshot_strips_server_managed_metadata() {
+        let fetched = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": "naslos-domain-example-test-creds",
+                "namespace": "naslos-apps",
+                "uid": "abc-123",
+                "resourceVersion": "42",
+                "creationTimestamp": "2026-12-27T00:00:00Z",
+                "managedFields": [{ "manager": "kubectl" }],
+                "labels": { "app": "naslos" },
+                "annotations": { "naslos.io/keep": "yes" }
+            },
+            "type": "Opaque",
+            "data": { "applicationKey": "b2xkLWtleQ==" }
+        });
+        let clean = snapshot_secret_object(&fetched);
+        let metadata = clean["metadata"].as_object().unwrap();
+        assert_eq!(metadata["name"], "naslos-domain-example-test-creds");
+        assert_eq!(metadata["namespace"], "naslos-apps");
+        assert_eq!(metadata["labels"]["app"], "naslos");
+        assert_eq!(metadata["annotations"]["naslos.io/keep"], "yes");
+        for server_managed in [
+            "uid",
+            "resourceVersion",
+            "creationTimestamp",
+            "managedFields",
+        ] {
+            assert!(!metadata.contains_key(server_managed), "{clean}");
+        }
+        assert_eq!(clean["data"]["applicationKey"], "b2xkLWtleQ==");
+        assert_eq!(clean["type"], "Opaque");
     }
 
     #[test]
@@ -858,6 +1230,69 @@ mod tests {
         async fn status(&self, _d: &Domain) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({}))
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingReconciler {
+        applied: std::sync::Mutex<Vec<String>>,
+        deleted: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::certs::Reconciler for RecordingReconciler {
+        async fn apply(&self, d: &Domain) -> Result<(), String> {
+            self.applied.lock().unwrap().push(d.base_domain.clone());
+            Ok(())
+        }
+
+        async fn delete(&self, d: &Domain) -> Result<(), String> {
+            self.deleted.lock().unwrap().push(d.base_domain.clone());
+            Ok(())
+        }
+
+        async fn status(&self, _d: &Domain) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_failure_for_a_new_domain_deletes_its_certificate_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let domains_path = dir.path().join("domains.json").display().to_string();
+        let domains = Arc::new(crate::certs::Store::new(&domains_path));
+        domains.load().unwrap();
+        // Force the store's save (after cert-manager apply) to fail.
+        std::fs::create_dir(&domains_path).unwrap();
+        let recorder = Arc::new(RecordingReconciler::default());
+        let mut state = AppState::for_test("test-secret");
+        state.domains = domains;
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+        let req = DomainRequest {
+            domain: Domain {
+                base_domain: "new.example.test".into(),
+                dns_provider: "passthrough".into(),
+                solver: Some(serde_json::json!({"webhook": {"token": "token"}})),
+                environment: "staging".into(),
+                ..Default::default()
+            },
+            fields: None,
+            solver_submitted: true,
+            environment_submitted: true,
+            ..Default::default()
+        };
+        let response = upsert_domain(&state, req, StatusCode::CREATED).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.domains.get("new.example.test").is_err());
+        assert_eq!(
+            *recorder.applied.lock().unwrap(),
+            vec!["new.example.test".to_string()]
+        );
+        assert_eq!(
+            *recorder.deleted.lock().unwrap(),
+            vec!["new.example.test".to_string()],
+            "a failed new-domain upsert must remove its Certificate/Issuer"
+        );
     }
 
     #[tokio::test]

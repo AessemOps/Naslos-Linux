@@ -317,7 +317,7 @@ parent-domain SSO cookie.
 | `subdomain` | `Host(<subdomain>.<baseDomain>)`; empty ⇒ no route (cluster-internal only) |
 | `tls` | on ⇒ `websecure` + TLS Secret; off ⇒ `web` (plain HTTP), no redirect |
 | `auth` | on ⇒ Authelia forwardAuth middleware; only offered when the selected `baseDomain` is in the effective SSO list |
-| `localOnly` | on ⇒ `IPAllowList` limited to `EXPOSURE_LOCAL_ONLY_CIDR` |
+| `localOnly` | on ⇒ `IPAllowList.sourceRange` rendered from the comma-separated `EXPOSURE_LOCAL_ONLY_CIDR` list |
 | `internet` | on (default) ⇒ additive `<app>-internet` `NetworkPolicy` allowing public egress (never the cluster, LAN or metadata ranges); off ⇒ only the base DNS + app-to-app policy |
 
 The opt-out is enforced only for a baseline app with a dedicated namespace

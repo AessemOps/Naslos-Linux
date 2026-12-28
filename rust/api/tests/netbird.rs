@@ -124,7 +124,13 @@ fn kubectl_stub(path: &std::path::Path, state: &std::path::Path) {
          all=\" $* \"\n\
          printf '%s\\n' \"$*\" >> \"$state/kubectl.argv.log\"\n\
          case \"$all\" in\n\
-           *\" apply \"*) cat > \"$state/secret.json\"; echo '{{}}'; exit 0 ;;\n\
+           *\" apply \"*)\n\
+             payload=$(cat)\n\
+             case \"$payload\" in\n\
+               *'\"kind\":\"Secret\"'*) printf '%s' \"$payload\" > \"$state/secret.json\" ;;\n\
+               *) printf '%s\\n' \"$payload\" >> \"$state/applied-objects.jsonl\" ;;\n\
+             esac\n\
+             echo '{{}}'; exit 0 ;;\n\
            *\" delete secret \"*) rm -f \"$state/secret.json\"; printf '%s\\n' \"$*\" >> \"$state/kubectl.deleted.log\"; echo '{{}}'; exit 0 ;;\n\
            *\" get secret \"*) if [ -f \"$state/secret.json\" ]; then cat \"$state/secret.json\"; exit 0; else echo 'Error from server (NotFound): secrets \"naslos-netbird-setup\" not found' >&2; exit 1; fi ;;\n\
          esac\n\
@@ -340,6 +346,18 @@ async fn netbird_route_keeps_the_key_out_of_argv_audit_and_responses() {
     );
     let deleted = std::fs::read_to_string(state_dir.join("kubectl.deleted.log")).unwrap();
     assert!(deleted.contains("naslos-netbird-setup"));
+    // N3: the connected status with no managed domain rendered the raw-IP
+    // dashboard rescue route, applied in the platform apps namespace.
+    let applied =
+        std::fs::read_to_string(state_dir.join("applied-objects.jsonl")).unwrap_or_default();
+    assert!(
+        applied.contains("naslos-remote-dashboard-ip"),
+        "expected the raw-IP dashboard route to be applied: {applied}"
+    );
+    assert!(
+        applied.contains("100.64.7.9"),
+        "expected the raw-IP route Host to use the NetBird IP"
+    );
 
     let response = app
         .clone()

@@ -46,7 +46,12 @@
         "refreshTTL": { "type": "string" },
         "imageCheckTTL": { "type": "string" },
         "tlsSecret": { "type": "string" },
-        "localOnlyCIDR": { "type": "string" },
+        "localOnlyCIDR": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
         "officialSource": {
           "type": "object",
           "additionalProperties": true,
@@ -263,12 +268,39 @@
       "additionalProperties": true,
       "properties": {
         "enabled": { "type": "boolean" },
-        "nodeCIDR": { "type": "string" },
+        "nodeCIDR": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
         "serviceCIDR": { "type": "string" },
-        "ingressPluginsCIDR": { "type": "string" },
+        "ingressPluginsCIDR": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "publicIngressCIDR": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "netbirdCIDR": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
         "probeCIDR": { "type": "string" },
         "dnsCIDR": { "type": "string" },
-        "nfsClientCIDR": { "type": "string" },
+        "nfsClientCIDR": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
         "extraEgressCIDRs": {
           "type": "array",
           "items": { "type": "string" }

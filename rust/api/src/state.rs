@@ -283,6 +283,15 @@ impl AppState {
             kube.clone(),
             node_config_lock.clone(),
         );
+        if let Some(kube_client) = &kube {
+            let management_dns = Arc::new(crate::dnsrecords::DnsService::new(
+                Some(kube_client.clone()),
+                &apps_namespace,
+                domains_store.clone(),
+                ddns.as_ref().map(|manager| manager.store_arc()),
+            )) as Arc<dyn crate::dnsrecords::ManagementDns>;
+            remote_access.set_management_dns(management_dns);
+        }
         let remote_pending = {
             let remote = remote_access.clone();
             Arc::new(move || remote.pending())

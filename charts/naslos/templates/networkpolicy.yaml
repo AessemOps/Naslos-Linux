@@ -27,11 +27,13 @@ Enabled by default. Set networkPolicy.enabled=false to skip rendering entirely.
 {{- $ns := .Release.Namespace }}
 {{- $wns := include "naslos.workloadNamespace" . }}
 {{- $split := ne $wns $ns }}
-{{- $ingressCIDR := .Values.networkPolicy.ingressPluginsCIDR | default "10.244.0.0/16" }}
-{{- $publicIngressCIDR := .Values.networkPolicy.publicIngressCIDR | default "" }}
+{{- $ingressCIDRs := include "naslos.cidrList" (.Values.networkPolicy.ingressPluginsCIDR | default "10.244.0.0/16") | fromJsonArray }}
+{{- $publicIngressCIDRs := include "naslos.cidrList" (.Values.networkPolicy.publicIngressCIDR | default "") | fromJsonArray }}
+{{- $netbirdCIDRs := include "naslos.cidrList" (.Values.networkPolicy.netbirdCIDR | default "100.64.0.0/10") | fromJsonArray }}
+{{- $nfsClientCIDRs := include "naslos.cidrList" (.Values.networkPolicy.nfsClientCIDR | default "") | fromJsonArray }}
 {{- $probeCIDR := .Values.networkPolicy.probeCIDR | default "" }}
 {{- $dnsCIDR := .Values.networkPolicy.dnsCIDR | default "169.254.0.0/16" }}
-{{- $nodeCIDR := .Values.networkPolicy.nodeCIDR | default "" }}
+{{- $nodeCIDRs := include "naslos.cidrList" (.Values.networkPolicy.nodeCIDR | default "") | fromJsonArray }}
 {{- $serviceCIDR := .Values.networkPolicy.serviceCIDR | default "10.96.0.0/12" }}
 ---
 # Default deny for every pod in the namespace. Every rule below is an additive
@@ -158,9 +160,18 @@ spec:
     - Ingress
   ingress:
     - from:
+        {{- range $ingressCIDRs }}
         - ipBlock:
-            cidr: {{ $ingressCIDR | quote }}
-        {{- with $publicIngressCIDR }}
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- range $netbirdCIDRs }}
+        # NetBird overlay peers (RFC 6598 CGNAT, not public) reach Traefik
+        # hostPort 443 for the dashboard routes; the route ipAllowList and
+        # Authelia still apply.
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- range $publicIngressCIDRs }}
         # Public exposure: an internet-facing node sets
         # networkPolicy.publicIngressCIDR=0.0.0.0/0. The proxy still enforces
         # Authelia and the per-app exposure rules behind this allow.
@@ -384,7 +395,7 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: naslos-api
-        {{- with .Values.networkPolicy.nfsClientCIDR }}
+        {{- range $nfsClientCIDRs }}
         - ipBlock:
             cidr: {{ . | quote }}
         {{- end }}
@@ -469,7 +480,7 @@ spec:
     {{- end }}
     # Host/node addresses: hostNetwork services (agent :9090, samba/nfs, the
     # Talos API :50000) live at the node IP, outside the pod and service CIDRs.
-    {{- with $nodeCIDR }}
+    {{- range $nodeCIDRs }}
     - to:
         - ipBlock:
             cidr: {{ . | quote }}
@@ -736,7 +747,7 @@ spec:
         - ipBlock:
             cidr: {{ . | quote }}
     {{- end }}
-    {{- with $nodeCIDR }}
+    {{- range $nodeCIDRs }}
     - to:
         - ipBlock:
             cidr: {{ . | quote }}
@@ -979,10 +990,22 @@ spec:
             - port: "6443"
               protocol: TCP
     {{- end }}
+    # NetBird overlay peers reach the dashboard (443) and, when the NetBird
+    # access policy grants admins TCP 50000, the Talos API rescue path.
+    {{- range $netbirdCIDRs }}
+    - fromCIDR:
+        - {{ . | quote }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "50000"
+              protocol: TCP
+    {{- end }}
     # LAN clients and the node's own services: SMB, NFS, and the hostPort
     # entry points (Traefik 80/443). Taken from values so a different LAN
     # needs no template edit.
-    {{- with .Values.networkPolicy.nodeCIDR }}
+    {{- range $nodeCIDRs }}
     - fromCIDR:
         - {{ . | quote }}
       toPorts:
@@ -1002,7 +1025,7 @@ spec:
     # installer (or the operator) sets networkPolicy.publicIngressCIDR.
     # Without this the host firewall would drop public 80/443 the moment it is
     # enabled, even though Traefik is meant to serve it.
-    {{- with $publicIngressCIDR }}
+    {{- range $publicIngressCIDRs }}
     - fromCIDR:
         - {{ . | quote }}
       toPorts:
