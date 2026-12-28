@@ -236,7 +236,7 @@ test('Easy Home shows five plain-language health cards with what-to-do links', a
   await expect(card(page, 'remote-access').getByText('Not set up', { exact: true })).toBeVisible();
   await expect(
     card(page, 'remote-access').getByRole('link', { name: 'Open remote access' })
-  ).toHaveAttribute('href', '/dns');
+  ).toHaveAttribute('href', '/remote-access');
 
   await expect(card(page, 'updates').getByText('Up to date')).toBeVisible();
   await expect(card(page, 'updates').getByText(/Naslos 0\.7\.89/)).toBeVisible();
@@ -362,7 +362,7 @@ test('each card shows its empty state with a link to the right page', async ({ p
   await expect(card(page, 'remote-access').getByText('Not set up', { exact: true })).toBeVisible();
   await expect(
     card(page, 'remote-access').getByRole('link', { name: 'Open remote access' })
-  ).toHaveAttribute('href', '/dns');
+  ).toHaveAttribute('href', '/remote-access');
 
   await expect(card(page, 'updates').getByText('Up to date')).toBeVisible();
   await expect(card(page, 'updates').getByRole('link', { name: 'Open system' })).toHaveAttribute(

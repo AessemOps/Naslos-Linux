@@ -433,6 +433,7 @@ function catalogDetail(name: string, displayName: string) {
 
 interface WizardMockOptions {
   completed?: boolean;
+  remoteAccess?: any;
   steps?: Record<string, string>;
   plans?: any[];
   applySequence?: Array<{ status: number; body: any }>;
@@ -769,6 +770,28 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
     if (path === '/api/shares') return json([]);
     if (path === '/api/datasets/registry') return json([]);
     if (path === '/api/domains') return json({ baseDomain: 'home.test', ssoDomains: ['home.test'] });
+    if (path === '/api/remote-access/netbird') {
+      return json(
+        options.remoteAccess ?? {
+          enabled: false,
+          managementUrl: 'https://api.netbird.io:443',
+          serviceState: 'absent',
+          netbirdIp: null,
+          connected: false,
+          lastApply: null,
+          lastPoll: null,
+          setupKeyPending: false,
+          managedDomain: null,
+          managementHostname: null,
+          dashboardUrl: null,
+          rescueDashboardUrl: null,
+          managementDns: null,
+          managementRouteError: null,
+          managementCertSanError: null,
+          managementAutheliaError: null
+        }
+      );
+    }
     if (path === '/api/buddy/jobs') return json({ jobs: [] });
     if (path === '/api/cloud/jobs') return json({ jobs: [] });
     if (path === '/api/replication/jobs') return json({ jobs: [] });
@@ -1033,7 +1056,7 @@ test('resumes at the first incomplete step when setup state is partially done', 
   await expect(serverCrumb).toHaveAttribute('aria-current', 'step');
 });
 
-test('skip persists the skipped status and advances; remote access is a skippable placeholder', async ({
+test('skip persists the skipped status and advances; remote access shares the guided flow', async ({
   page
 }) => {
   const mock = await mockWizard(page, {
@@ -1044,7 +1067,8 @@ test('skip persists the skipped status and advances; remote access is a skippabl
 
   await page.getByRole('button', { name: 'Skip this step' }).click();
   await expect(page.getByRole('heading', { name: 'Remote access', exact: true })).toBeVisible();
-  await expect(page.getByText('Set up later in Remote access')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Create a free NetBird account' })).toBeVisible();
+  await expect(page.getByLabel('Setup key')).toBeVisible();
   expect(mock.stepPuts).toEqual([{ step: 'alerts', status: 'skipped' }]);
 
   await page.getByRole('button', { name: 'Skip this step' }).click();
@@ -1805,7 +1829,7 @@ for (const theme of ['dark', 'light'] as const) {
 
     await page.getByRole('button', { name: /7\. Remote access/ }).click();
     await expect(page.getByRole('heading', { name: 'Remote access', exact: true })).toBeVisible();
-    await expect(page.getByText('Set up later in Remote access')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Create a free NetBird account' })).toBeVisible();
     await expectAxeClean(page, `setup remote access (${theme} theme)`);
 
     await page.getByRole('button', { name: /8\. Backup/ }).click();
