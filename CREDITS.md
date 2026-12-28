@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-12-27.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2026-12-28.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -90,14 +90,14 @@ adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
 | tar | 0.4 | MIT OR Apache-2.0 | https://github.com/alexcrichton/tar-rs |
 | libc | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | reqwest | 0.12 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest |
-| rmcp | =3.16.0 (the Rust MCP SDK: Streamable HTTP server transport, `ServerHandler`) | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk |
-| jsonschema | 0.65 | MIT | https://github.com/Stranger6667/jsonschema |
+| rmcp | =3.17.0 (the Rust MCP SDK: Streamable HTTP server transport, `ServerHandler`) | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk |
+| jsonschema | 0.67 | MIT | https://github.com/Stranger6667/jsonschema |
 | rustls | 0.23 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
 | rustls-pemfile | 2 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/pemfile |
 | serde / serde_json | 1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_yaml | 0.9 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-yaml |
 | sha1 / sha2 | 0.11 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
-| ssh-key | 0.7.0 stable (pinned; ed25519-dalek 3) | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH |
+| ssh-key | 0.7.1 stable (pinned; ed25519-dalek 3) | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH |
 | subtle | 2 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
 | tempfile | 3 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | thiserror | 2 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
@@ -139,8 +139,8 @@ produce the shipped static assets):
 | @axe-core/playwright | 4.14.1 (dev-only; powers `ui/tests/a11y.spec.ts`, never shipped) | MPL-2.0 | https://github.com/dequelabs/axe-core-npm |
 | @playwright/test | ^1.66.1 | Apache-2.0 | https://github.com/microsoft/playwright |
 | @sveltejs/kit | ^3.5.3 | MIT | https://github.com/sveltejs/kit |
-| @sveltejs/adapter-static | ^4.0.1 | MIT | https://github.com/sveltejs/kit |
-| @sveltejs/vite-plugin-svelte | ^7.3.3 | MIT | https://github.com/sveltejs/vite-plugin-svelte |
+| @sveltejs/adapter-static | ^4.0.2 | MIT | https://github.com/sveltejs/kit |
+| @sveltejs/vite-plugin-svelte | ^7.4.0 | MIT | https://github.com/sveltejs/vite-plugin-svelte |
 | @tailwindcss/vite | ^4.3.5 | MIT | https://github.com/tailwindlabs/tailwindcss |
 | @types/node | ^26.6.12 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | svelte | ^5.61.1 | MIT | https://github.com/sveltejs/svelte |
@@ -301,7 +301,7 @@ AGPL, no QEMU code is linked or modified).
   AGPL-3.0-only under their own `LICENSE` files. `siderolabs/netbird` bundles
   only the BSD-3-Clause NetBird client; the AGPLv3 server components are not
   redistributed by Naslos.
-- `rmcp`: crate metadata for both 3.12 and 3.16 declares Apache-2.0 after an
+- `rmcp`: crate metadata for 3.12, 3.16 and 3.17 declares Apache-2.0 after an
   upstream MIT→Apache-2.0 transition; the earlier MIT entry in this index was
   stale.
 - CI: the `.github/workflows/` workflows use the pinned Actions listed under
