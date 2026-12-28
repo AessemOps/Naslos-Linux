@@ -1,8 +1,8 @@
 # Buddy key fixtures (test-only)
 
 Throwaway Ed25519 keys used by `tests/buddy_interop.rs` to prove that the
-`ssh-key` 0.7 release candidate (pinned for RUSTSEC-2026-0620; see
-`docs/buddy-backup.md` §2.2) still reads and writes the identities the 0.6 line
+`ssh-key` 0.7 stable pin (pinned for RUSTSEC-2026-0620; see
+`docs/buddy-backup.md` §2) still reads and writes the identities the 0.6 line
 produced. **They protect nothing and must never be used for a real instance.**
 Both are listed as exact-path allowlists in `.gitleaks.toml` and
 `.gitleaks-history.toml`.
