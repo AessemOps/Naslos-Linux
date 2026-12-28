@@ -35,7 +35,9 @@ extensions). Nothing is forked.
 - **Boring to operate.** A desktop installer, resumable install state, config
   export/import, web upgrades with rollback, and documented recovery paths,
   including [recovering a locked-out administrator](docs/operations.md#account-recovery-administrator-lockout)
-  from the installer recovery ZIP.
+  from the installer recovery ZIP. The [user manual](docs/user-guide.md) walks
+  through install, first setup, everyday use, disk replacement, encryption
+  unlock, remote access and recovery.
 
 ## What you get
 
@@ -192,14 +194,19 @@ extensions). Nothing is forked.
   OVH/Cloudflare providers and serves LAN+NetBird-CIDR-restricted dashboard
   and Private app routes; without one it offers raw-IP rescue access. The
   shared Remote access page (`/remote-access`, also the setup wizard's step 7)
-  guides account creation, a one-off setup key with the recommended `naslos`
-  policy, Connect with a pending poll, status and rescue details, errors,
-  confirmed Disconnect (or Clear cleanup for a stuck failed cleanup), and
-  add-device steps; it is admin-only and never echoes or logs the key. The
-  Advanced install and exposure forms use the same plain-language levels and
-  gate Home + my devices on the capability and a connected Remote access with
-  a managed domain, falling back to Only at home when TLS is turned off. See
-  [docs/netbird.md](docs/netbird.md).
+  guides account creation, a one-off setup key auto-assigned to the `naslos`
+  group, and the recommended access policy (dedicated `naslos` group, never
+  the built-in `All` group; TCP 443 from trusted devices to `naslos`, optional
+  TCP 50000 for admin devices only), Connect with a pending poll, status and
+  rescue details, errors, confirmed Disconnect (or Clear cleanup for a stuck
+  failed cleanup), and add-device steps; it is admin-only and never echoes or
+  logs the key. Without a managed domain it offers raw-IP dashboard and
+  `<netbird-ip>:50000` Talos API rescue access; Private apps never get a
+  public record. The Advanced install and exposure forms use the same
+  plain-language levels and gate Home + my devices on the capability and a
+  connected Remote access with a managed domain, falling back to Only at home
+  when TLS is turned off. See [docs/netbird.md](docs/netbird.md) and the
+  [remote access chapter](docs/user-guide.md#remote-access-netbird).
 - **Virtual machines.** A first-party QEMU/KVM supervisor (`rust/vmd`): VM
   datasets under `<pool>/vms/<name>` with quota equal to the declared disk,
   UEFI/BIOS with optional Secure Boot and an optional TPM 2.0 (`swtpm`; the
@@ -231,11 +238,12 @@ extensions). Nothing is forked.
   planner choose Most space / Balanced / Most protection, with an "Almost done"
   summary, a separate erase checkbox named by model and serial per data disk,
   a keep box, and an exact typed `start fresh` confirmation), folders (presets),
-  people (household accounts), alerts (email or ntfy with test-send), an
+  people (household accounts), alerts (email or ntfy with test-send), a
   guided remote-access setup sharing the `/remote-access` flow, backup
   guidance, starter-pack apps filtered against the live catalog, and a finish
-  progress step. Steps after storage can
-  be skipped and the wizard resumes at the first incomplete step; every
+  progress step. The optional steps after storage (folders, people, alerts,
+  remote access, backup, apps) can be skipped and finish is the terminal
+  complete step; the wizard resumes at the first incomplete step, and every
   storage-submitting step is re-planned on a 409. Setup state and the server
   display name/timezone live in API-owned node settings and are included in the
   config export; Easy mode only hides and composes UI, leaving the API and RBAC
@@ -256,7 +264,8 @@ extensions). Nothing is forked.
   picker built from datasets that have an SMB share, and exposure in plain
   words — Only at home, Home + my devices (enabled when the API reports the
   exposure `levels` capability; the N4 API does) and Anyone on the Internet —
-  mapped onto the exposure level model (see [docs/easy-mode.md](docs/easy-mode.md)).
+  mapped onto the exposure level model (see [docs/easy-mode.md](docs/easy-mode.md)
+  and the [first setup chapter](docs/user-guide.md#the-first-time-setup-wizard)).
 
 ### Operations and automation
 
@@ -329,9 +338,13 @@ Naslos stays in charge of the workloads.
 Download the installer for your platform from
 [Naslos-Installer releases](https://github.com/AessemOps/Naslos-Installer/releases).
 Boot the target machine from the Talos ISO built from the Naslos schematic,
-point the wizard at the node, and it provisions the cluster end to end: storage,
-certificate stack, Helm release, first admin, and a TOTP handoff, then writes a
-recovery ZIP. The headless engine is in the same repo if you prefer a CLI.
+point the wizard at the node, and it provisions the cluster end to end —
+Cilium and local-path storage, the certificate stack, the Helm release, the
+first admin, and a TOTP handoff — then writes a recovery ZIP. It creates no
+ZFS pool: the first login opens the `/setup` wizard, which plans or imports
+storage and walks through folders, people, alerts, remote access, backup and
+starter apps. The headless engine is in the same repo if you prefer a CLI. See
+the [user manual](docs/user-guide.md#getting-started) for the walkthrough.
 
 ### On the Naslos node
 
@@ -367,11 +380,14 @@ kubectl port-forward -n naslos svc/naslos-ui 8080:80
 
 ## Documentation
 
-The full set lives in [`docs/`](docs/README.md). Start with the
-[normative spec](docs/spec.md), then pick a topic:
+The full set lives in [`docs/`](docs/README.md). If you are setting up or
+running a node, start with the [user manual](docs/user-guide.md); for the
+engineering view, start with the [normative spec](docs/spec.md), then pick a
+topic:
 
 | Doc | Topic |
 | --- | --- |
+| [user-guide](docs/user-guide.md) | User manual: getting started, first setup, everyday use, replacing a disk, unlocking encrypted datasets, remote access, recovery |
 | [architecture](docs/architecture.md) | Design principles, system/deployment/component diagrams, data flows |
 | [spec](docs/spec.md) | Normative requirements (FR/SEC/NFR IDs) and contracts |
 | [api](docs/api.md) | HTTP API reference for `naslos-api` and `naslos-agent` |

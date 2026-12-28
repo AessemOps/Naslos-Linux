@@ -126,6 +126,17 @@ The LAN CIDR override values (`networkPolicy.nodeCIDR`,
 strings; the chart renders both forms (FR-NB-10). `networkPolicy.netbirdCIDR`
 (default `100.64.0.0/10`) is pack-owned and not an installer override.
 
+**First-run storage and remote access are API-owned, not installer overrides.**
+The engine creates no ZFS pool: after the first admin signs in, the `/setup`
+wizard plans or imports storage through the guided storage setup API and can
+compose folders (FR-EASY/FR-SETUP). NetBird remote access is likewise owned by
+the API: `PUT /api/remote-access/netbird` writes the guarded
+`ExtensionServiceConfig` from `remoteAccess` node settings, and the one-off
+setup key lives only in the `naslos-netbird-setup` Secret in `naslos-keys`
+until enrolment purges it (FR-NB-02/05). The install pack ships the
+`siderolabs/netbird` extension in its schematic; the engine must not pass any
+remote-access key or Secret.
+
 The chart generates `naslos-openldap`/`naslos-openldap-tls` itself (no
 out-of-band step). The internal LDAP suffix (`openldap.baseDN`) is fixed at
 `dc=naslos,dc=local` and must not follow the public domain: it is baked into the
@@ -135,7 +146,8 @@ mdb database on first boot.
 
 Namespaces: `naslos` (authenticated services), `naslos-privileged` (agent,
 samba, nfs, **terminal**), `naslos-apps`, `naslos-apps-priv`, and `naslos-keys`
-(dataset encryption key Secrets, FR-ENC-03; kept across uninstall).
+(dataset encryption and key-custody Secrets, FR-ENC-03/FR-NB-02; kept across
+uninstall).
 
 | Object | Namespace | Used for |
 | --- | --- | --- |
@@ -143,6 +155,7 @@ samba, nfs, **terminal**), `naslos-apps`, `naslos-apps-priv`, and `naslos-keys`
 | `statefulset/naslos-authelia`, pod `naslos-authelia-0` | `naslos` | deterministic exec target for TOTP generation |
 | `secret/naslos-proxy` (key `secret`) | `naslos` | `X-Naslos-Proxy-Secret` value |
 | `secret/naslos-tls` (`tls.crt`/`tls.key`) | `naslos` | optional OS trust-store import |
+| `secret/naslos-netbird-setup` (key `setupKey`) | `naslos-keys` | one-off NetBird enrolment key while connecting; purged once `wt0` appears (FR-NB-02/05); never in the recovery ZIP or config export |
 | `secret/naslos-openldap` (`admin-password`, `service-password`, `authelia-password`) | `naslos` | chart-generated LDAP credentials; `service-password` is the API write bind, `authelia-password` the read-only Authelia bind (FR-IDN-17) |
 | `secret/naslos-openldap-tls` (`ca.crt`, `ldap.crt`, `ldap.key`) | `naslos` | chart-generated LDAP TLS |
 | `deploy/naslos-api`, `secret/naslos-talosconfig` | `naslos` | health + node management |
@@ -185,7 +198,10 @@ domains, DDNS entries, app records and dataset registry entries. It deliberately
 contains no PKI, kubeconfig, Secret value or credential. A config export cannot
 provision a node, and a recovery ZIP cannot restore application records; back
 up both. Import matches records by natural key, ignores exported IDs and never
-imports apps or credentials, so it does not replace the installer either.
+imports apps or credentials, so it does not replace the installer either. It
+also contains no remote-access setup key or peer credentials: the key is
+single-use, exists only in the `naslos-netbird-setup` Secret and is purged
+after enrolment (FR-NB-05), so a replacement node enrols with a fresh key.
 
 ## 3. First admin (`FR-INSTALL-06`)
 
@@ -419,8 +435,10 @@ fixture; keep this list and `helm.Overrides` identical. The three
 
 **Keys outside this list are API-owned, not installer-owned.** A web upgrade
 renders `values.yaml` + `values-installer.yaml` from the new pack, so any
-runtime toggle stored in Helm (Buddy receive today; UPS, DR and system settings
-later) is reset to the pack's default. Such toggles MUST live in the API's
+runtime toggle stored in Helm is reset to the pack's default (Buddy receive,
+UPS, disaster-recovery config backup, scheduled SMART self-tests, first-run
+setup state, server basics and remote access are API-owned). Such toggles MUST
+live in the API's
 versioned node-settings store on the state volume (`/var/lib/naslos/node-settings.json`,
 `GET|PUT /api/system/settings`) and the chart MUST always render the capability.
 A node-settings file survives the upgrade untouched; the API seeds it from the

@@ -10,7 +10,8 @@ Easy/Advanced toggle lives in the sidebar footer and is stored server-side
 Package E1 provides the shell, setup state and toggle; package E3 owns the
 **`/setup` first-run wizard** (FR-EASY-10…15); package E4 owns Folders; package
 E5 owns **Easy Home and Easy Apps** (FR-EASY-20…22); packages N2/N5 add Remote
-access (NetBird). Each package documents its own sections below.
+access (NetBird); E6 adds the step-by-step [user manual](user-guide.md#getting-started).
+Each package documents its own sections below.
 
 ## Folders
 
@@ -339,14 +340,16 @@ and the `$lib/easy/remoteAccess.ts` seam:
 
 ## Setup wizard (`/setup`)
 
-The first-run wizard replaces the E1 placeholder and lives at
+The first-run wizard lives at
 `ui/src/routes/setup/+page.svelte` with one component per step in
 `ui/src/lib/components/setup/`. It is admin-only in practice because the shell
 redirects an admin there while setup is incomplete and shows non-admins the
-setup-in-progress notice instead (FR-EASY-04). The wizard is resumable: every
-step after **Storage** can be skipped, and both `done` and `skipped` are
-persisted through `PUT /api/setup/steps/{step}`. A reload opens the first step
-that is neither done nor skipped (or **Finish** when all are done/skipped). The
+setup-in-progress notice instead (FR-EASY-04). The wizard is resumable: the
+optional steps after **Storage** (Folders, People, Alerts, Remote access,
+Backup, Apps) can be skipped; **Finish** is the terminal complete step with no
+Skip action. Both `done` and `skipped` are persisted through
+`PUT /api/setup/steps/{step}`. A reload opens the first step that is neither
+done nor skipped (or **Finish** when all are done/skipped). The
 stepper is keyboard-operable with `aria-current="step"`, moving to a step moves
 focus to its heading, and step and job progress are announced through
 `aria-live` regions. Settings keeps the E1 **Run setup again** entry.
@@ -359,7 +362,7 @@ focus to its heading, and step and job progress are announced through
 | Folders | Presets **Documents**, **Photos**, **Media**, **Backups** and **Time Machine** created through `POST /api/folders` in the chosen pool. Existing folders are shown as already created. |
 | People | Adds household accounts through the existing users API with the standard `naslos_users` group. |
 | Alerts | Reuses the existing SMTP and ntfy settings components (including their test-send buttons) and points to Notifications after setup for more channels. |
-| Remote access | Reuses the same guided `RemoteAccessFlow` as `/remote-access` (account links, setup-key instructions and policy, Connect with a pending poll, status, Disconnect, add-device steps). Admin-only; skippable and resumable like every step after Storage. |
+| Remote access | Reuses the same guided `RemoteAccessFlow` as `/remote-access` (account links, setup-key instructions and policy, Connect with a pending poll, status, Disconnect, add-device steps). Admin-only; skippable and resumable like every optional step after Storage. |
 | Backup | Describes Buddy and cloud backup; open them from Backup after setup; skippable. |
 | Apps | Starter packs filtered against the live `GET /api/catalog` snapshot. Each pack lists only charts that exist right now; an app absent from the catalog is omitted and a pack with none is hidden. Install opens the existing Easy install dialog with its catalog defaults. |
 | Finish | Shows per-step progress and calls `POST /api/setup/complete`, then opens the dashboard. |

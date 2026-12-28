@@ -5,7 +5,8 @@ This page is the end-to-end recovery story: from a **fresh install** to a
 config export deliberately does **not** contain (secrets) and how each secret is
 recovered. Normative requirements are FR-CFG-08 in
 [`spec.md`](spec.md#315-system-config-exportimport-fr-cfg); routes are in
-[`api.md`](api.md).
+[`api.md`](api.md). For the plain-language walkthrough see
+[user-guide.md](user-guide.md#recovery-and-disaster-recovery).
 
 ## What a config backup is, and is not
 
@@ -95,12 +96,14 @@ before step 3 so the new API is the one you import into.
 
 ### 3. Config import
 
-Two equivalent routes, both admin-only and audited:
+Two routes, both admin-only and audited:
 
-- **From a downloaded file**: Settings → System → config import, upload the last
-  export, review the dry-run report, then apply. API form:
-  `POST /api/system/config/import?apply=true&confirm=apply`.
-- **From a scheduled backup**: Settings → Backups → Disaster recovery →
+- **From a downloaded export (API)**: download with
+  `GET /api/system/config/export`, then submit it to
+  `POST /api/system/config/import` (dry run by default; add
+  `?apply=true&confirm=apply` to write). There is no file-upload control in the
+  UI for a downloaded export; the route is admin-only and audited.
+- **From a scheduled backup (UI)**: Settings → Backups → Disaster recovery →
   **Restore** → choose a remote backup → **Dry run**, review, then **Restore**.
 
 The import is declarative: it creates/updates records, never deletes one absent
@@ -116,9 +119,12 @@ Configuration comes back first; data comes back from the ZFS side:
 - If the pools survived (the disks moved with the node), import/attach them in
   Pools, then re-apply shares so Samba/NFS serve the restored paths
   (`POST /api/shares/apply` — the import never pushes share config for you).
-- If the pools must be restored from backup, use the **cloud restore** (dataset
-  restore into a **new** dataset; never in place) or the **Buddy restore** from
-  a peer, then import the pool.
+- If the pools must be recreated, create or import a pool first (**Storage**/
+  **Pools**), then restore from the **cloud restore** (into a **new** dataset;
+  never in place) or the **Buddy restore** (into a new or existing dataset; an
+  existing destination is snapshotted and overwritten) in that pool, then
+  register the recovered dataset and point the share at it. Both restores need
+  a pool/parent dataset already present.
 
 ### 5. Cloud restore (data)
 

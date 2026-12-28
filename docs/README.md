@@ -12,6 +12,7 @@ order for the full picture, or jump to the topic you need.
 
 | If you want to... | Read |
 | --- | --- |
+| Set up or run a NAS (no terminal) | [user-guide.md](user-guide.md) |
 | Know what Naslos must do | [spec.md](spec.md) |
 | Understand how the pieces fit | [architecture.md](architecture.md) |
 | Call the API | [api.md](api.md) |
@@ -22,6 +23,7 @@ order for the full picture, or jump to the topic you need.
 
 | Document | Covers | Status |
 | --- | --- | --- |
+| [user-guide.md](user-guide.md) | **User manual**: desktop-installer getting started, first browser login, the `/setup` wizard (Easy vs Advanced, skipping/resuming/re-running), everyday Home/Apps/Folders/shares/users/backups/updates/alerts/monitoring, replacing a disk, unlocking encrypted datasets after a reboot, NetBird remote access (policy, rescue path, phones/laptops) and recovery/DR | New |
 | [spec.md](spec.md) | **Normative system specification**: requirements (FR/SEC/NFR IDs), API and data contracts, acceptance criteria, conformance | Authoritative |
 | [architecture.md](architecture.md) | Design principles, system-context / deployment / component diagrams, data flows, trust map | Rebuilt |
 | [api.md](api.md) | HTTP API surface of `naslos-api` and `naslos-agent`, env vars, error format | New |
@@ -34,7 +36,7 @@ order for the full picture, or jump to the topic you need.
 | [external-directory.md](external-directory.md) | Optional external LDAP source (FR-EXT): phase-1 configuration, TLS, search bases, uid/gid mapping, AD/Kerberos roadmap | New |
 | [rbac-audit.md](rbac-audit.md) | Read-only/operator/admin role model, route classification, append-only hash-chained audit log (FR-RBAC/FR-AUD) | Phase 2 + audit v1 implemented; delegation/auth/UI phases open |
 | [shares.md](shares.md) | SMB / NFS / Time-Machine share model, generated configs | New |
-| [easy-mode.md](easy-mode.md) | Easy mode: setup shell, Easy Home health cards, Easy Apps curated grid, folder picker and plain-language exposure, composed Folders (dataset/share/ACL/schedule, transactional create, typed-confirmation delete), and the shared Remote access page / wizard step 7 (FR-EASY, N5) | E4 Folders + E5 Home/Apps + N5 Remote access implemented |
+| [easy-mode.md](easy-mode.md) | Easy mode: setup state/shell and redirect, the `/setup` first-run wizard and storage consent, Easy Home health cards, Easy Apps curated grid, folder picker and plain-language exposure, composed Folders (dataset/share/ACL/schedule, transactional create, typed-confirmation delete), and the shared Remote access page / wizard step 7 (FR-EASY, FR-SETUP, N5); the walkthrough is in [user-guide.md](user-guide.md) | E1–E5 implemented |
 | [nfsv3.md](nfsv3.md) | Why NFSv3 is not served, and what would be required | Current |
 | [acl.md](acl.md) | Dataset/share ACL decision spike: POSIX presets vs NFSv4 + Samba mapping, migration fallout, recommendation | New |
 | [terminal.md](terminal.md) | Web terminal: exec scoping, RBAC, terminal namespace | New |
@@ -46,7 +48,7 @@ order for the full picture, or jump to the topic you need.
 | [virtual-machines.md](virtual-machines.md) | QEMU/KVM supervisor: VM datasets, firmware, NAT port forwards, noVNC console, cloud-init, ISO library, snapshots | New |
 | [vm-lan-bridge.md](vm-lan-bridge.md) | VM LAN bridge design spike (`FR-VMT-04`): Talos `BridgeConfig`, tap attach, lockout-safe rollout, installer/UI surface, isolation | Spike (`[OPEN]`) |
 | [gpu.md](gpu.md) | GPU support spike: Talos extensions and the schematic id, device plugins vs `hostPath`, PSA, API/UI design, security, phased rollout, `[OPEN]` `FR-GPU` proposals | Spike (`[OPEN]`) |
-| [netbird.md](netbird.md) | NetBird remote access (D6–D8): `siderolabs/netbird` Talos extension and schematic id (N1), `ExtensionServiceConfig` restart/replacement semantics, enrolment API/key custody/status/alerts (N2), managed dashboard/DNS/routes (N3), Private app exposure (N4), shared Remote access UI + wizard step 7 (N5), policy and scratch-VM drill plan | N1–N5 implemented |
+| [netbird.md](netbird.md) | NetBird remote access (D6–D8): `siderolabs/netbird` Talos extension and schematic id (N1), `ExtensionServiceConfig` restart/replacement semantics, enrolment API/key custody/status/alerts (N2), managed dashboard/DNS/routes (N3), Private app exposure (N4), shared Remote access UI + wizard step 7 (N5), policy, rescue path, docs/spec reconciliation (N6) and scratch-VM drill plan | N1–N6 implemented |
 | [dynamic-dns.md](dynamic-dns.md) | Dynamic DNS and declarative DNS providers: provider YAML, entries, credential Secrets, drivers, egress | New |
 | [mcp.md](mcp.md) | MCP server: Streamable HTTP endpoint, scoped tokens, destructive-tool guard, audit | New |
 | [monitoring.md](monitoring.md) | Live metrics API and dashboard; node/workload measurement without Prometheus | New |
@@ -67,6 +69,9 @@ The detailed working documents behind the earlier reports are archived under
 live in [`plans/`](plans/).
 
 ## Reading order
+
+For setting up and running a node, start with the
+[user manual](user-guide.md). The list below is the engineering reading order:
 
 1. **[spec.md](spec.md)**: the normative requirements and contracts everything
    else implements.

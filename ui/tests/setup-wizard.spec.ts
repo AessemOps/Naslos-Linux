@@ -1784,6 +1784,8 @@ test('finish shows progress, calls POST /api/setup/complete and returns to the d
     'aria-valuenow',
     '9'
   );
+  await expect(page.getByRole('button', { name: 'Finish setup' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Skip this step' })).toHaveCount(0);
   await page.getByRole('button', { name: 'Finish setup' }).click();
   await page.waitForURL((url) => url.pathname === '/');
   expect(mock.completeCalls).toBe(1);
