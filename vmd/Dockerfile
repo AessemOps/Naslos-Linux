@@ -40,7 +40,7 @@ RUN touch vmd/src/main.rs vmd/src/lib.rs \
     && cargo build --release --locked --package naslos-vmd \
     && strip target/release/naslos-vmd
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # qemu-system-x86: the hypervisor (QMP, VNC, slirp NAT with port forwards).
 # qemu-utils: qemu-img for blank/cloud-image disks and disk import/export.
