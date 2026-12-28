@@ -51,6 +51,22 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.7.90` (2026-12-28) — **Easy mode, NetBird remote access and the 1.0
+    docs (E1–E6, N1–N5; #387–#419).** Easy mode: per-user Easy/Advanced
+    toggle, the `/setup` first-run wizard with the storage planner (consent
+    token, per-serial erase consent, import), composed Folders, Easy Home
+    health cards and the curated Easy Apps grid with plain-language exposure.
+    NetBird: `siderolabs/netbird` Talos extension with the Talos **v1.14.8**
+    bump and new schematic (`e9b08940…0c21`, lockstep installer pins), admin
+    enrolment API with setup-key Secret custody and guarded apply, managed
+    `nas.<domain>` dashboard DNS/routes plus the raw-IP rescue path, Private
+    app exposure (`local|private|public`; Private is never published
+    publicly), and the shared `/remote-access` UI (also wizard step 7) with
+    the `cleanupFailed` status field. Also the fresh-install OpenLDAP TLS fix
+    (#387), the dependency refresh (#418: base images, `rmcp 3.17.0`,
+    `ssh-key 0.7.1`, `jsonschema 0.67`, UI minor/patch), and the E6/N6 docs
+    with the new 1.0 user manual (`docs/user-guide.md`, #419). Not yet
+    installed.
   - `0.7.89` (2026-12-13) — **Snapshot holds fix (#378).** On 0.7.88,
     `GET /api/datasets/{name}/snapshots` returned 500 for every dataset with
     snapshots: the agent ran `zfs holds -r <filesystem>` (OpenZFS accepts
@@ -181,12 +197,12 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release:** `v0.7.89` (2026-12-13), the snapshot holds fix,
-  **installed** on the node: Helm revision 96 (2026-12-14 08:02Z), every image
-  on the pinned 0.7.89 digest (api `c1fa02ac…`, ui `301d59bb…`, agent
-  `a02d01a7…`, vmd `de9af7ce…`, samba `076cfb95…`, nfs `6359aaa4…`, terminal
-  `e1489ddb…`, openldap `75053b0b…`). Revision 95 ran 0.7.88 and revision 94
-  ran 0.7.87. Earlier fix releases: `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
+- **Latest release:** `v0.7.90` (2026-12-28), Easy mode, NetBird remote access
+  and the 1.0 docs; **not yet installed**. The node runs `v0.7.89` (Helm
+  revision 96, 2026-12-14 08:02Z, every image on the pinned 0.7.89 digest:
+  api `c1fa02ac…`, ui `301d59bb…`, agent `a02d01a7…`, vmd `de9af7ce…`,
+  samba `076cfb95…`, nfs `6359aaa4…`, terminal `e1489ddb…`, openldap
+  `75053b0b…`). Revision 95 ran 0.7.88 and revision 94 ran 0.7.87. Earlier fix releases: `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
   (0.7.86) and SMART scheduler state tracking (0.7.87). Packs are attached for
   each tag and the node overlay digests are pinned. `v0.7.82` (2026-12-10) was
   the 1.0 P0-wave release; `0.7.83` was abandoned (a stale overlay digest was
@@ -274,9 +290,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-openldap-ca`) and the install resumed. **Owed:** a patch release
   carrying the fix plus a lockstep `naslos-vX.Y.Z` installer, then a clean
   re-install of the scratch VM from that pack (the fresh-install exit drill).
-- **Merged on `master` since 0.7.89, not yet released or deployed
-  (updated 2026-12-28):** everything below is on `master` only; the node still runs
-  0.7.89 and the soak continues.
+- **Released in 0.7.90 (merged on `master` since 0.7.89), not yet deployed
+  (updated 2026-12-28):** everything below is on `master` and in the 0.7.90
+  release; the node still runs 0.7.89 and the soak continues.
   - #391 — api/terminal images on alpine 3.25.1, kubectl v1.37.4, helm
     v4.3.3; `.trivyignore.yaml` keeps only path-scoped Go-toolchain/x-net
     ignores for the vendored CLIs (expire 2027-01-31; the talosctl Go-stdlib
