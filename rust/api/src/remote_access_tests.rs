@@ -2643,7 +2643,7 @@ if [ "$cmd" = get ] && [ "$2" = secret ]; then
   if [ -f "$SECRET" ]; then cat "$SECRET"; exit 0; else echo NotFound >&2; exit 1; fi
 fi
 if [ "$cmd" = apply ]; then
-  if [ -f "$FAIL" ]; then echo 'injected apply failure' >&2; exit 1; fi
+  if [ -f "$FAIL" ]; then rm -f "$FAIL"; echo 'injected apply failure' >&2; exit 1; fi
   case "$body" in
     *'"resourceVersion":'*|*'"uid":'*|*'"creationTimestamp":'*|*'"managedFields":'*)
       echo 'the object has been modified; please apply your changes to the latest version' >&2
@@ -4025,7 +4025,7 @@ fn load_persists_sanitized_legacy_dns_provider_config() {
 #[tokio::test]
 async fn secret_write_failure_after_cleanup_restores_secret_and_recreates_record() {
     let dir = tempfile::tempdir().unwrap();
-    let (kube, _log, secret_file, fail_apply) = install_secret_kubectl(dir.path());
+    let (kube, log, secret_file, fail_apply) = install_secret_kubectl(dir.path());
     std::fs::write(&secret_file, OLD_SECRET_FIXTURE).unwrap();
     let node = FakeNode::new(MACHINE_CONFIG);
     let keys = FakeKeys::new();
@@ -4072,9 +4072,27 @@ async fn secret_write_failure_after_cleanup_restores_secret_and_recreates_record
     assert_eq!(recreated.status, "ok");
     assert_eq!(recreated.target, "100.64.7.9");
     assert_eq!(fake.counts().0, 2);
+    // The failed write is followed by a successful restore apply (the failure
+    // marker is one-shot); the restored Secret contains the old credentials
+    // and no server-managed metadata.
+    let bodies = secret_apply_bodies(&log);
+    assert!(bodies.len() >= 2, "{bodies:?}");
+    assert!(
+        bodies
+            .first()
+            .is_some_and(|body| body.contains("rotated-key")),
+        "{bodies:?}"
+    );
+    let restore = bodies.last().expect("restore apply").clone();
+    assert!(restore.contains(OLD_KEY_BASE64), "{restore}");
+    assert!(!restore.contains("rotated-key"), "{restore}");
+    let saved = std::fs::read_to_string(&secret_file).unwrap();
+    assert!(!saved.contains("resourceVersion"), "{saved}");
+    assert!(!saved.contains("rotated-key"), "{saved}");
     assert_eq!(
         secret_data_key(&secret_file).as_deref(),
-        Some(OLD_KEY_BASE64)
+        Some(OLD_KEY_BASE64),
+        "the restore apply must succeed and rewrite the Secret"
     );
 }
 
