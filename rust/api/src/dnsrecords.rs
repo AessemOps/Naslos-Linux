@@ -1269,7 +1269,10 @@ impl ManagementDns for DnsService {
         }
         if !state.record_id.is_empty() {
             if let Some(prev) = previous {
-                if prev.owned && !prev.record_id.is_empty() && prev.record_id != state.record_id {
+                if prev.owned
+                    && !prev.record_id.is_empty()
+                    && !Self::same_cleanup_record(prev, &state)
+                {
                     let candidate = Self::record_without_pending(prev);
                     if !pending
                         .iter()
@@ -2214,8 +2217,9 @@ mod tests {
             .with_state(mock)
     }
 
-    #[tokio::test]
-    async fn domain_move_cleanup_failure_preserves_new_owned_record_and_retries() {
+    async fn create_move_fixture(
+        mock: Arc<CreateMock>,
+    ) -> (tempfile::TempDir, DnsService, DnsState) {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("kubectl");
         std::fs::write(
@@ -2244,10 +2248,6 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let mock = Arc::new(CreateMock {
-            next_id: Mutex::new(20),
-            ..Default::default()
-        });
         let base = spawn(create_mock(mock.clone())).await;
         let service = DnsService::new(Some(kube), "naslos-apps", domains, None)
             .with_endpoints(Some(base), None);
@@ -2267,6 +2267,16 @@ mod tests {
             refresh_pending: false,
             pending_cleanup: None,
         };
+        (dir, service, previous)
+    }
+
+    #[tokio::test]
+    async fn domain_move_cleanup_failure_preserves_new_owned_record_and_retries() {
+        let mock = Arc::new(CreateMock {
+            next_id: Mutex::new(20),
+            ..Default::default()
+        });
+        let (_dir, service, previous) = create_move_fixture(mock.clone()).await;
         mock.fail_delete_old
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -2336,6 +2346,44 @@ mod tests {
         );
         assert!(
             captured.contains(&"REFRESH new.example.test".to_string()),
+            "{captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_move_reusing_record_id_in_another_zone_cleans_previous_record() {
+        let mock = Arc::new(CreateMock {
+            next_id: Mutex::new(41),
+            ..Default::default()
+        });
+        let (_dir, service, previous) = create_move_fixture(mock.clone()).await;
+        assert_eq!(previous.record_id, "42");
+        assert_eq!(previous.zone, "old.example.test");
+        mock.fail_delete_old
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let moved = service
+            .reconcile_management_record(
+                "new.example.test",
+                "nas.new.example.test",
+                "100.64.7.9",
+                Some(&previous),
+            )
+            .await;
+        assert_eq!(moved.status, "ok");
+        assert!(moved.owned);
+        assert_eq!(moved.record_id, "42", "new zone reuses the old record id");
+        assert_eq!(moved.zone, "new.example.test");
+        assert!(
+            moved.pending_cleanup.is_none(),
+            "previous owned record must be cleaned even when the new zone reuses its id"
+        );
+        let captured = mock.captured.lock().unwrap().clone();
+        assert!(
+            captured.contains(&"DELETE old.example.test/42".to_string()),
+            "{captured:?}"
+        );
+        assert!(
+            captured.contains(&"REFRESH old.example.test".to_string()),
             "{captured:?}"
         );
     }
