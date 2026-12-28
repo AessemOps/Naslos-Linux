@@ -837,19 +837,26 @@ Mocked coverage: `ui/tests/remote-access.spec.ts`, plus the updated
   `lastApply`/`lastPoll`, the managed `https://nas.<domain>` dashboard URL, or
   the raw-IP rescue URL plus Talos API `<netbird-ip>:50000` with the D8
   certificate-warning caveat when no managed domain exists. Management DNS,
-  route, certSAN and Authelia errors and `setupKeyPending` are surfaced.
-  Disconnect (`DELETE`) requires confirmation and states that server-side peer
-  removal needs a NetBird API token, which Naslos does not store; the notes
-  explain that the key is removed after enrolment and is requested again only
-  if the peer/login is invalidated.
+  route, certSAN and Authelia errors, `setupKeyPending` and `cleanupFailed`
+  are surfaced. Connected state and live fields require `enabled` (stale
+  `connected`/`netbirdIp` during DELETE teardown renders Not set up with the
+  Connect form); a connected node with `setupKeyPending` keeps its bounded
+  poll until the banner clears. Disconnect (`DELETE`) requires confirmation
+  and states that server-side peer removal needs a NetBird API token, which
+  Naslos does not store; a disabled node with `setupKeyPending`/`cleanupFailed`
+  exposes **Clear cleanup**, which confirms and calls the idempotent DELETE to
+  clear a terminal Failed cleanup record (the documented 409 escape). The
+  notes explain that the key is removed after enrolment and is requested again
+  only if the peer/login is invalidated.
 - **Devices and exposure:** connected status shows "Add a phone or laptop"
   with the official client download link and the raw-IP/rescue caveat for
   nodes without a managed domain. The Advanced install/configure exposure
   selector uses the Easy labels ("Only at home", "Home + my devices", "Anyone
   on the Internet"), is gated by the catalog/app `levels` capability, and
   disables Private with clear guidance when Remote access is not connected, no
-  managed domain exists, or TLS is off; the Easy D9 picker keeps its existing
-  API-level mapping.
+  managed domain exists, or TLS is off; turning TLS off with Private selected
+  falls back to Only at home (Local) so no invalid Private-without-TLS payload
+  is submitted. The Easy D9 picker keeps its existing API-level mapping.
 
 ### Recommended NetBird access policy
 

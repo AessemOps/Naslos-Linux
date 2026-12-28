@@ -456,7 +456,8 @@ Remote access is configured from the API or the admin-only guided UI at
   and attempt budget, which the failed rollback consumes); DELETE force-clears
   only a terminal `failed` record after surfacing the error, leaving retryable
   `Finalizing`/`Reverting` records for the watchdog, and is the escape hatch
-  once a Failed record exists. It does **not** delete the peer on the NetBird management server —
+  once a Failed record exists (the UI exposes **Clear cleanup** for a disabled
+  node with `setupKeyPending` or `cleanupFailed` and calls DELETE). It does **not** delete the peer on the NetBird management server —
   Naslos stores no NetBird API token (D8), so the peer stays listed offline
   until you remove it in the NetBird dashboard. A later Connect needs a fresh
   setup key. An FR-NET network change and a remote-access change

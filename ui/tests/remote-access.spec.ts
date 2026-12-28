@@ -33,6 +33,7 @@ function statusFixture(overrides: Record<string, any> = {}) {
     lastApply: null,
     lastPoll: null,
     setupKeyPending: false,
+    cleanupFailed: false,
     managedDomain: null,
     managementHostname: null,
     dashboardUrl: null,
@@ -283,7 +284,7 @@ test('not set up guides account, setup key and policy, then polls pending to a m
   );
 });
 
-test('a self-hosted management URL is https-only and sends the private-network opt-in only when checked', async ({
+test('a self-hosted management URL is https-only and sends the private-network opt-in when checked', async ({
   page
 }) => {
   const connected = connectedManaged({ managementUrl: 'https://netbird.example.com' });
@@ -427,6 +428,7 @@ test('setupKeyPending without an active poll does not hide the Connect form', as
   await expect(page.getByTestId('remote-access-key-pending')).toBeVisible();
   await expect(page.getByTestId('remote-access-form')).toBeVisible();
   await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Clear cleanup', exact: true })).toBeVisible();
 
   // If a poll comes back disabled with setupKeyPending still set, polling
   // stops and the Connect form returns instead of staying stuck.
@@ -438,6 +440,7 @@ test('setupKeyPending without an active poll does not hide the Connect form', as
   await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
   await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
   await expect(page.getByTestId('remote-access-key-pending')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Clear cleanup', exact: true })).toBeVisible();
 });
 
 test('a Disconnect result is not overwritten by an in-flight status poll', async ({ page }) => {
@@ -490,10 +493,166 @@ test('a Disconnect result is not overwritten by an in-flight status poll', async
   await expect(page.getByTestId('remote-access-dashboard')).toHaveCount(0);
 });
 
+test('disabled status with stale live fields renders Not set up and keeps Connect visible', async ({
+  page
+}) => {
+  const stale = statusFixture({
+    enabled: false,
+    serviceState: 'running',
+    connected: true,
+    netbirdIp: '100.64.0.10',
+    lastPoll: '2026-12-28T10:00:00Z',
+    managedDomain: 'example.com',
+    managementHostname: 'nas.example.com',
+    dashboardUrl: 'https://nas.example.com',
+    rescueDashboardUrl: 'https://100.64.0.10'
+  });
+  await mockRemote(page, { getStatuses: [stale] });
+  await page.goto('/remote-access');
+
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
+  await expect(page.getByTestId('remote-access-connect')).toBeVisible();
+  await expect(page.getByTestId('remote-access-dashboard')).toHaveCount(0);
+  await expect(page.getByTestId('remote-access-devices')).toHaveCount(0);
+  await expect(page.getByTestId('remote-access-ip')).toHaveText('Not assigned yet');
+  await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toHaveCount(0);
+});
+
+test('enabled but disconnected status shows Disconnected with the reconnect form', async ({
+  page
+}) => {
+  const disconnected = statusFixture({
+    enabled: true,
+    serviceState: 'stopped',
+    connected: false,
+    netbirdIp: null,
+    lastApply: '2026-12-28T09:00:00Z',
+    lastPoll: '2026-12-28T10:00:00Z'
+  });
+  await mockRemote(page, { getStatuses: [disconnected] });
+  await page.goto('/remote-access');
+
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Disconnected');
+  await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toBeVisible();
+  await expect(page.getByTestId('remote-access-connect')).toBeVisible();
+  await expect(page.getByTestId('remote-access-connect')).toContainText(
+    'Paste a fresh setup key'
+  );
+  await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
+});
+
+test('disabled failed cleanup exposes Clear cleanup, surfaces the PUT 409 and recovers on DELETE', async ({
+  page
+}) => {
+  const failed = statusFixture({
+    enabled: false,
+    serviceState: 'absent',
+    setupKeyPending: true,
+    cleanupFailed: true
+  });
+  const mock = await mockRemote(page, {
+    getStatuses: [failed],
+    putFailure: {
+      status: 409,
+      error: 'a previous remote access cleanup failed; DELETE /api/remote-access/netbird clears it'
+    },
+    deleteResult: statusFixture()
+  });
+  await page.goto('/remote-access');
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
+  await expect(page.getByTestId('remote-access-cleanup-failed')).toContainText(
+    'previous remote access cleanup failed'
+  );
+  await expect(page.getByTestId('remote-access-key-pending')).toContainText('Clear cleanup');
+  const clear = page.getByRole('button', { name: 'Clear cleanup', exact: true });
+  await expect(clear).toBeVisible();
+
+  await page.getByLabel('Setup key').fill('nb-stuck-key');
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(page.getByTestId('remote-access-error')).toContainText(
+    'previous remote access cleanup failed'
+  );
+  expect(mock.putBodies).toEqual([{ setupKey: 'nb-stuck-key' }]);
+
+  await clear.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'Clear remote access cleanup?' })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Clear cleanup', exact: true }).click();
+  await expect.poll(() => mock.deleteCalls()).toBe(1);
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
+  await expect(page.getByTestId('remote-access-notice')).toContainText(
+    'Remote access cleanup cleared'
+  );
+  await expect(page.getByTestId('remote-access-cleanup-failed')).toHaveCount(0);
+  await expect(page.getByTestId('remote-access-key-pending')).toHaveCount(0);
+  await expect(page.getByTestId('remote-access-connect')).toBeVisible();
+});
+
+test('connected setupKeyPending keeps a bounded poll until the key banner clears', async ({
+  page
+}) => {
+  const connectedPending = connectedManaged({ setupKeyPending: true });
+  const cleared = connectedManaged({ setupKeyPending: false });
+
+  let mock = await mockRemote(page, { getStatuses: [connectedPending, cleared] });
+  await page.goto('/remote-access');
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Connected');
+  await expect(page.getByTestId('remote-access-dashboard-url')).toBeVisible();
+  await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
+  await expect(page.getByTestId('remote-access-key-pending')).toBeVisible();
+  await expect(page.getByTestId('remote-access-key-pending')).toHaveCount(0, { timeout: 6000 });
+  expect(mock.getCalls()).toBe(2);
+
+  await page.unrouteAll();
+  mock = await mockRemote(page, {
+    getStatuses: [statusFixture(), connectedPending, cleared],
+    putResult: connectedPending
+  });
+  await page.goto('/remote-access');
+  await page.getByLabel('Setup key').fill('nb-connected-key');
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(page.getByTestId('remote-access-state')).toHaveText('Connected');
+  await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
+  await expect(page.getByTestId('remote-access-key-pending')).toBeVisible();
+  await expect(page.getByTestId('remote-access-key-pending')).toHaveCount(0, { timeout: 8000 });
+  expect(mock.getCalls()).toBe(3);
+});
+
+test('a valid self-hosted management URL omits the private-network opt-in when unchecked', async ({
+  page
+}) => {
+  const connected = connectedManaged({ managementUrl: 'https://netbird.example.com' });
+  const mock = await mockRemote(page, {
+    getStatuses: [statusFixture()],
+    putResult: connected
+  });
+  await page.goto('/remote-access');
+  await page.getByLabel('Setup key').fill('nb-unchecked-key');
+  await page.getByLabel('Management URL (optional)').fill('https://netbird.example.com');
+  await expect(page.getByTestId('remote-access-allow-private')).not.toBeChecked();
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect.poll(() => mock.putBodies.length).toBe(1);
+  expect(mock.putBodies[0]).toEqual({
+    setupKey: 'nb-unchecked-key',
+    managementUrl: 'https://netbird.example.com'
+  });
+  expect('allowPrivateManagementUrl' in mock.putBodies[0]).toBe(false);
+});
+
 test('Disconnect asks for confirmation and returns to not set up', async ({ page }) => {
+  const teardown = statusFixture({
+    enabled: false,
+    serviceState: 'running',
+    connected: true,
+    netbirdIp: '100.64.0.10',
+    managedDomain: 'example.com',
+    managementHostname: 'nas.example.com',
+    dashboardUrl: 'https://nas.example.com',
+    rescueDashboardUrl: 'https://100.64.0.10'
+  });
   const mock = await mockRemote(page, {
     getStatuses: [connectedManaged()],
-    deleteResult: statusFixture()
+    deleteResult: teardown
   });
   await page.goto('/remote-access');
   await expect(page.getByTestId('remote-access-state')).toHaveText('Connected');
@@ -514,6 +673,8 @@ test('Disconnect asks for confirmation and returns to not set up', async ({ page
     'Remote access is disconnected'
   );
   await expect(page.getByTestId('remote-access-connect')).toBeVisible();
+  await expect(page.getByTestId('remote-access-dashboard')).toHaveCount(0);
+  await expect(page.getByTestId('remote-access-devices')).toHaveCount(0);
 });
 
 test('a non-admin sees an admin-only message and no action calls the API', async ({ page }) => {
@@ -656,6 +817,7 @@ async function mockAdvancedApps(page: Page, options: AppMockOptions = {}) {
   };
   const remoteStatus = options.remoteStatus ?? connectedManaged();
   const exposurePuts: any[] = [];
+  const appPosts: any[] = [];
 
   await page.route('**/api/**', async (route: Route) => {
     const request = route.request();
@@ -696,6 +858,7 @@ async function mockAdvancedApps(page: Page, options: AppMockOptions = {}) {
     if (path === '/api/remote-access/netbird' && method === 'GET') return json(remoteStatus);
     if (path === '/api/apps' && method === 'GET') return json([installedApp(installedExposure)]);
     if (path === '/api/apps' && method === 'POST') {
+      appPosts.push(request.postDataJSON());
       return json({ jobId: 'job-1', state: 'running' }, 202);
     }
     if (path === '/api/apps/usage') {
@@ -742,7 +905,7 @@ async function mockAdvancedApps(page: Page, options: AppMockOptions = {}) {
     return json({});
   });
 
-  return { exposurePuts };
+  return { exposurePuts, appPosts };
 }
 
 async function openAdvancedInstallExposure(page: Page) {
@@ -870,6 +1033,72 @@ test('Advanced configure exposure gates Private by Remote access state and saves
     localOnly: false
   });
   await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+test('Advanced install exposure falls back from Private to Only at home when TLS is turned off', async ({
+  page
+}) => {
+  const mock = await mockAdvancedApps(page, {
+    catalogExposure: { levels: ['local', 'private', 'public'] },
+    remoteStatus: connectedManaged()
+  });
+  const dialog = await openAdvancedInstallExposure(page);
+  const select = dialog.locator('#exposure-level');
+  await select.selectOption('private');
+  await expect(dialog.getByTestId('exposure-private-guidance')).toContainText(
+    'jellyfin.example.com'
+  );
+
+  await dialog.getByRole('checkbox', { name: /^TLS/ }).uncheck();
+  await expect(select.locator('option[value="private"]')).toBeDisabled();
+  await expect(dialog.getByTestId('exposure-private-guidance')).toContainText('requires TLS');
+  await expect(select).toHaveValue('local');
+  await expect(dialog.getByRole('checkbox', { name: /Local network only/ })).toBeChecked();
+
+  await dialog.getByRole('button', { name: 'Review →', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Confirm →', exact: true }).click();
+  await dialog
+    .getByRole('checkbox', { name: /I have reviewed the source and confirm this install/ })
+    .check();
+  await dialog.getByRole('checkbox', { name: /reachable without encryption/ }).check();
+  await dialog.getByRole('button', { name: 'Install', exact: true }).click();
+  await expect.poll(() => mock.appPosts.length).toBe(1);
+  expect(mock.appPosts[0].exposure).toMatchObject({
+    level: 'local',
+    tls: false,
+    localOnly: true
+  });
+  expect(mock.appPosts[0].exposure.level).not.toBe('private');
+});
+
+test('Advanced configure exposure falls back from Private to Only at home when TLS is turned off', async ({
+  page
+}) => {
+  const mock = await mockAdvancedApps(page, {
+    installedExposure: { levels: ['local', 'private', 'public'], level: 'local', localOnly: true },
+    remoteStatus: connectedManaged()
+  });
+  const dialog = await openAdvancedConfigureExposure(page);
+  const select = dialog.locator('#exposure-level');
+  await select.selectOption('private');
+  await expect(dialog.getByTestId('exposure-private-guidance')).toContainText(
+    'jellyfin.example.com'
+  );
+
+  await dialog.getByRole('checkbox', { name: /^TLS/ }).uncheck();
+  await expect(select.locator('option[value="private"]')).toBeDisabled();
+  await expect(dialog.getByTestId('exposure-private-guidance')).toContainText('requires TLS');
+  await expect(select).toHaveValue('local');
+  await expect(dialog.getByRole('checkbox', { name: /Local network only/ })).toBeChecked();
+  await dialog.getByRole('checkbox', { name: /reachable without encryption/ }).check();
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect.poll(() => mock.exposurePuts.length).toBe(1);
+  expect(mock.exposurePuts[0].exposure).toMatchObject({
+    level: 'local',
+    tls: false,
+    localOnly: true
+  });
+  expect(mock.exposurePuts[0].exposure.level).not.toBe('private');
 });
 
 for (const theme of ['dark', 'light'] as const) {

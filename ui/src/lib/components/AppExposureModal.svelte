@@ -66,6 +66,9 @@
       }
       const data = await res.json();
       exposure = data.exposure;
+      if (!exposure.tls && exposure.level === 'private') {
+        exposure = { ...exposure, level: 'local', localOnly: true };
+      }
       privateSupported =
         privateExposureSupported(data.exposure) ||
         (Array.isArray(data.levels) && data.levels.includes('private'));

@@ -37,10 +37,16 @@
   }
 
   $: enabled = status?.enabled ?? false;
-  $: connected = Boolean(status?.connected && status?.netbirdIp);
+  // A disabled node is not connected even while stale wt0/service fields are
+  // still being torn down (DELETE returns before wt0 disappears).
+  $: connected = Boolean(status?.enabled && status?.connected && status?.netbirdIp);
   // Pending UI follows an active poll, not setupKeyPending alone: a leftover
   // key-cleanup pending flag on a disabled node must not trap the screen.
   $: working = connecting;
+  $: cleanupFailed = Boolean(status?.cleanupFailed);
+  $: canClearCleanup = Boolean(
+    status && !status.enabled && (status.setupKeyPending || status.cleanupFailed)
+  );
   $: stateLabel = !status
     ? ''
     : working && !connected
@@ -60,7 +66,7 @@
           ? 'warn'
           : 'neutral';
 
-  $: netbirdIp = status?.netbirdIp ?? null;
+  $: netbirdIp = status?.enabled ? (status?.netbirdIp ?? null) : null;
   $: rescueUrl = netbirdIp ? status?.rescueDashboardUrl || `https://${netbirdIp}` : null;
   $: managedDashboardUrl = status?.managedDomain
     ? status.dashboardUrl ||
@@ -118,8 +124,9 @@
       if (pollAttempts >= MAX_POLLS) {
         connecting = false;
         clearPoll();
-        actionError =
-          'Still waiting for NetBird to connect. Check the status again in a moment.';
+        actionError = connected
+          ? 'The setup key is still pending removal. Check the status again in a moment.'
+          : 'Still waiting for NetBird to connect. Check the status again in a moment.';
         return;
       }
       schedulePoll(generation);
@@ -128,14 +135,18 @@
     if (pollStopped || generation !== pollGeneration) return;
     status = next;
     actionError = '';
-    if (next.connected && next.netbirdIp) {
-      connecting = false;
-      pollAttempts = 0;
-      clearPoll();
+    const liveConnected = Boolean(next.enabled && next.connected && next.netbirdIp);
+    if (liveConnected) {
       actionNotice = 'Remote access is connected.';
-      return;
-    }
-    if (!next.enabled) {
+      if (!next.setupKeyPending) {
+        connecting = false;
+        pollAttempts = 0;
+        clearPoll();
+        return;
+      }
+      // Connected while the bounded setup-key cleanup watchdog is still
+      // finishing: keep polling quietly until setupKeyPending clears.
+    } else if (!next.enabled) {
       connecting = false;
       clearPoll();
       return;
@@ -144,8 +155,9 @@
     if (pollAttempts >= MAX_POLLS) {
       connecting = false;
       clearPoll();
-      actionError =
-        'Still waiting for NetBird to connect. Check the status again in a moment.';
+      actionError = liveConnected
+        ? 'The setup key is still pending removal. Check the status again in a moment.'
+        : 'Still waiting for NetBird to connect. Check the status again in a moment.';
       return;
     }
     schedulePoll(generation);
@@ -159,7 +171,7 @@
     try {
       const next = await fetchRemoteAccessStatus();
       status = next;
-      if (next.enabled && !next.connected && next.setupKeyPending) {
+      if (next.enabled && next.setupKeyPending) {
         startPolling();
       }
     } catch (e) {
@@ -235,9 +247,10 @@
       status = result;
       managementUrl = '';
       allowPrivateManagementUrl = false;
-      if (result.connected && result.netbirdIp) {
-        stopPolling();
+      if (result.enabled && result.connected && result.netbirdIp) {
         actionNotice = 'Remote access is connected.';
+        if (result.setupKeyPending) startPolling();
+        else stopPolling();
       } else {
         startPolling();
       }
@@ -250,11 +263,13 @@
 
   async function disconnect() {
     if (disconnecting) return;
+    const clearing = !status?.enabled;
     const confirmed = await confirmAction({
-      title: 'Disconnect remote access?',
-      message:
-        'This stops the local NetBird client on this NAS and removes the dashboard and app DNS records. This NAS will no longer be reachable from outside your home.\n\nThe peer may stay listed in your NetBird account: removing it needs a NetBird API token, which Naslos does not store.',
-      confirmLabel: 'Disconnect',
+      title: clearing ? 'Clear remote access cleanup?' : 'Disconnect remote access?',
+      message: clearing
+        ? 'This clears the stuck remote access cleanup on this NAS and removes any local NetBird configuration or setup key that is left behind. The NAS is already disabled for remote access.\n\nThe peer may stay listed in your NetBird account: removing it needs a NetBird API token, which Naslos does not store.'
+        : 'This stops the local NetBird client on this NAS and removes the dashboard and app DNS records. This NAS will no longer be reachable from outside your home.\n\nThe peer may stay listed in your NetBird account: removing it needs a NetBird API token, which Naslos does not store.',
+      confirmLabel: clearing ? 'Clear cleanup' : 'Disconnect',
       tone: 'danger'
     });
     if (!confirmed) return;
@@ -267,9 +282,16 @@
     try {
       const result = await disconnectRemoteAccess();
       status = result ?? (await fetchRemoteAccessStatus());
-      actionNotice = 'Remote access is disconnected.';
+      actionNotice = clearing
+        ? 'Remote access cleanup cleared.'
+        : 'Remote access is disconnected.';
     } catch (e) {
-      actionError = message(e, 'Could not disconnect remote access. Try again.');
+      actionError = message(
+        e,
+        clearing
+          ? 'Could not clear remote access cleanup. Try again.'
+          : 'Could not disconnect remote access. Try again.'
+      );
     } finally {
       disconnecting = false;
     }
@@ -312,7 +334,7 @@
             {/if}
           </p>
         </div>
-        {#if status?.enabled}
+        {#if status?.enabled || canClearCleanup}
           <Button
             variant="danger"
             size="sm"
@@ -320,7 +342,7 @@
             disabled={disconnecting}
             on:click={disconnect}
           >
-            Disconnect
+            {canClearCleanup ? 'Clear cleanup' : 'Disconnect'}
           </Button>
         {/if}
       </div>
@@ -338,8 +360,19 @@
 
       {#if status?.setupKeyPending}
         <p role="status" class="callout callout-warn mt-4 mb-0" data-testid="remote-access-key-pending">
-          Finishing setup: the setup key is still being removed from this NAS. This usually
-          finishes automatically.
+          Finishing setup: the setup key is still being removed from this NAS.
+          {#if status.cleanupFailed || !status.enabled}
+            If cleanup is stuck, use Clear cleanup above to run DELETE and clear it.
+          {:else}
+            This usually finishes automatically.
+          {/if}
+        </p>
+      {/if}
+
+      {#if cleanupFailed}
+        <p role="alert" class="callout callout-bad mt-4 mb-0" data-testid="remote-access-cleanup-failed">
+          A previous remote access cleanup failed and is blocking new connections. Use Clear
+          cleanup to clear the stuck state before connecting again.
         </p>
       {/if}
 
@@ -600,8 +633,8 @@
             Sign in to the same NetBird account and connect the device.
           </li>
           <li>
-            Put the device in a group allowed by your policy above (TCP 443 to
-            <span class="font-mono">naslos</span>; TCP 50000 only for admin devices).
+            Put the device in a group allowed by your access policy: TCP 443 from trusted
+            devices to <span class="font-mono">naslos</span>; TCP 50000 only for admin devices.
           </li>
           <li>
             Open the dashboard URL above. {#if !status?.managedDomain}

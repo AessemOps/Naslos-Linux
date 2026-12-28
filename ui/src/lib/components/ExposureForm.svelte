@@ -83,6 +83,10 @@
 
   $: exposureLevel = exposure.level ?? (exposure.localOnly ? 'local' : 'public');
 
+  function currentLevel(): ExposureLevel {
+    return exposure.level ?? (exposure.localOnly ? 'local' : 'public');
+  }
+
   // Private is usable only when the API reports the levels capability, TLS is
   // on, Remote access is connected, and a managed domain can publish its A
   // record. Otherwise it stays disabled with clear guidance (FR-NB-13/14).
@@ -104,6 +108,18 @@
   function chooseLevel(value: ExposureLevel) {
     if (value === 'private' && !privateUsable) return;
     exposure = { ...exposure, level: value, localOnly: value === 'local' };
+    changed();
+  }
+
+  // Private requires TLS (the API rejects Private without TLS). Turning TLS off
+  // with Private selected falls back to Local so Save/Install never sends an
+  // invalid level; the option stays disabled with TLS guidance.
+  function setTls(value: boolean) {
+    if (!value && currentLevel() === 'private') {
+      exposure = { ...exposure, tls: false, level: 'local', localOnly: true };
+    } else {
+      exposure = { ...exposure, tls: value };
+    }
     changed();
   }
 
@@ -214,7 +230,7 @@
       type="checkbox"
       class="mt-1"
       checked={exposure.tls}
-      on:change={(e) => set('tls', (e.currentTarget as HTMLInputElement).checked)}
+      on:change={(e) => setTls((e.currentTarget as HTMLInputElement).checked)}
     />
     <span>
       <span class="font-medium">TLS</span>

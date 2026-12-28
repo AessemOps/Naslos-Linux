@@ -205,8 +205,8 @@
           scheme: app.services?.[0]?.scheme || 'http'
         };
         // A catalog entry with neither auth nor TLS should not be published
-        // beyond the LAN by default.
-        if (!exposure.tls && !exposure.auth) {
+        // beyond the LAN by default. Private is invalid without TLS.
+        if ((!exposure.tls && !exposure.auth) || (!exposure.tls && exposure.level === 'private')) {
           exposure.localOnly = true;
           exposure.level = 'local';
         }

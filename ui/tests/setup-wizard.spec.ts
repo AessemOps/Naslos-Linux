@@ -781,6 +781,7 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
           lastApply: null,
           lastPoll: null,
           setupKeyPending: false,
+          cleanupFailed: false,
           managedDomain: null,
           managementHostname: null,
           dashboardUrl: null,

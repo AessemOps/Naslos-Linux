@@ -241,6 +241,7 @@ async fn netbird_route_keeps_the_key_out_of_argv_audit_and_responses() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(value["enabled"], true);
     assert_eq!(value["setupKeyPending"], true);
+    assert_eq!(value["cleanupFailed"], false);
     assert_eq!(value["serviceState"], "absent");
     assert_eq!(value["connected"], false);
     assert_eq!(value["managementUrl"], "https://api.netbird.io:443");
@@ -375,6 +376,7 @@ async fn netbird_route_keeps_the_key_out_of_argv_audit_and_responses() {
     assert_eq!(value["netbirdIp"], "100.64.7.9");
     assert_eq!(value["connected"], true);
     assert_eq!(value["setupKeyPending"], false);
+    assert_eq!(value["cleanupFailed"], false);
     assert!(!text.contains(KEY));
 
     // Simulate the applied document and service the stopping scenario.
@@ -401,6 +403,7 @@ async fn netbird_route_keeps_the_key_out_of_argv_audit_and_responses() {
     let (status, text, value) = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(value["enabled"], false);
+    assert_eq!(value["cleanupFailed"], false);
     assert_eq!(value["serviceState"], "absent");
     assert!(!text.contains(KEY));
 

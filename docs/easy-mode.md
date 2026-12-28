@@ -311,15 +311,20 @@ and the `$lib/easy/remoteAccess.ts` seam:
 - **Immediate connect and status:** Connect is a service restart, not a reboot.
   While `ext-netbird` starts the page shows a pending state and polls `GET`
   until `connected`/`netbirdIp` appears. Status shows connected/disconnected/not
-  set up, the NetBird IP, service state, `lastApply`/`lastPoll`, the
-  `https://nas.<domain>` dashboard URL when a managed domain exists, the raw-IP
-  rescue URL and `<netbird-ip>:50000` Talos API address with the D8
-  certificate-warning caveat when no managed domain exists, management DNS /
-  route / certSAN / Authelia errors and `setupKeyPending`. **Disconnect**
-  (`DELETE`) requires confirmation and explains that server-side peer removal
-  needs a NetBird API token, which Naslos does not store. Notes explain that
-  the setup key is removed after enrolment and is only requested again if the
-  peer or login is invalidated.
+  set up (Connected requires `enabled`, so stale live fields during DELETE
+  teardown render Not set up with the Connect form), the NetBird IP, service
+  state, `lastApply`/`lastPoll`, the `https://nas.<domain>` dashboard URL when
+  a managed domain exists, the raw-IP rescue URL and `<netbird-ip>:50000` Talos
+  API address with the D8 certificate-warning caveat when no managed domain
+  exists, management DNS / route / certSAN / Authelia errors, `setupKeyPending`
+  and `cleanupFailed`. A connected node with `setupKeyPending` keeps its
+  bounded poll until the banner clears. **Disconnect** (`DELETE`) requires
+  confirmation and explains that server-side peer removal needs a NetBird API
+  token, which Naslos does not store; a disabled node with
+  `setupKeyPending`/`cleanupFailed` shows **Clear cleanup** (confirmed
+  DELETE) to clear a stuck cleanup record. Notes explain that the setup key is
+  removed after enrolment and is only requested again if the peer or login is
+  invalidated.
 - **Add a phone or laptop:** connected status lists official NetBird client
   download steps (`https://netbird.io/download`) and repeats the managed-domain
   or raw-IP rescue caveat.
@@ -328,7 +333,8 @@ and the `$lib/easy/remoteAccess.ts` seam:
   devices, Anyone on the Internet), gated by the catalog/app `levels`
   capability. Home + my devices is disabled with clear guidance when Remote
   access is not connected, when there is no managed domain, or when TLS is
-  off.
+  off; turning TLS off with Home + my devices selected falls back to Only at
+  home so no invalid Private-without-TLS payload is submitted.
 
 ## Setup wizard (`/setup`)
 
@@ -461,12 +467,16 @@ Remote access (package N5):
 
 - Mocked Playwright: `ui/tests/remote-access.spec.ts` (not-set-up → key entry →
   pending → connected with a managed domain; password field and key-clearing /
-  no-echo assertions; self-hosted URL validation and explicit private-network
-  opt-in; connected rescue without a managed domain; management errors and
-  `setupKeyPending`; load retry and PUT error without echoing the key;
-  confirmed Disconnect; non-admin admin-only message with no API call; wizard
-  step 7 sharing the flow and remaining resumable/skippable; Advanced install
-  and configure exposure gating by capability, connection, managed domain and
-  TLS; axe-clean page in both themes; preview-reachability skip guard).
+  no-echo assertions; self-hosted URL validation with unchecked and checked
+  private-network opt-in payloads; connected rescue without a managed domain;
+  management errors and `setupKeyPending`; disabled stale-live-fields Not set
+  up and Disconnected reconnect form; load retry and PUT error without echoing
+  the key; confirmed Disconnect; failed/disabled cleanup Clear cleanup with a
+  PUT 409 and DELETE recovery; connected `setupKeyPending` polling until
+  cleared; non-admin admin-only message with no API call; wizard step 7
+  sharing the flow and remaining resumable/skippable; Advanced install and
+  configure exposure gating by capability, connection, managed domain and TLS
+  plus TLS-off fallback to Local payloads; axe-clean page in both themes;
+  preview-reachability skip guard).
   `ui/tests/setup-wizard.spec.ts` and `ui/tests/easy-home.spec.ts` were updated
   for the shared flow and `/remote-access` link.

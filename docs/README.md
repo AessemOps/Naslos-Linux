@@ -34,7 +34,7 @@ order for the full picture, or jump to the topic you need.
 | [external-directory.md](external-directory.md) | Optional external LDAP source (FR-EXT): phase-1 configuration, TLS, search bases, uid/gid mapping, AD/Kerberos roadmap | New |
 | [rbac-audit.md](rbac-audit.md) | Read-only/operator/admin role model, route classification, append-only hash-chained audit log (FR-RBAC/FR-AUD) | Phase 2 + audit v1 implemented; delegation/auth/UI phases open |
 | [shares.md](shares.md) | SMB / NFS / Time-Machine share model, generated configs | New |
-| [easy-mode.md](easy-mode.md) | Easy mode: setup shell, Easy Home health cards, Easy Apps curated grid, folder picker and plain-language exposure, and composed Folders (dataset/share/ACL/schedule, transactional create, typed-confirmation delete) (FR-EASY) | E4 Folders + E5 Home/Apps implemented |
+| [easy-mode.md](easy-mode.md) | Easy mode: setup shell, Easy Home health cards, Easy Apps curated grid, folder picker and plain-language exposure, composed Folders (dataset/share/ACL/schedule, transactional create, typed-confirmation delete), and the shared Remote access page / wizard step 7 (FR-EASY, N5) | E4 Folders + E5 Home/Apps + N5 Remote access implemented |
 | [nfsv3.md](nfsv3.md) | Why NFSv3 is not served, and what would be required | Current |
 | [acl.md](acl.md) | Dataset/share ACL decision spike: POSIX presets vs NFSv4 + Samba mapping, migration fallout, recommendation | New |
 | [terminal.md](terminal.md) | Web terminal: exec scoping, RBAC, terminal namespace | New |
@@ -46,7 +46,7 @@ order for the full picture, or jump to the topic you need.
 | [virtual-machines.md](virtual-machines.md) | QEMU/KVM supervisor: VM datasets, firmware, NAT port forwards, noVNC console, cloud-init, ISO library, snapshots | New |
 | [vm-lan-bridge.md](vm-lan-bridge.md) | VM LAN bridge design spike (`FR-VMT-04`): Talos `BridgeConfig`, tap attach, lockout-safe rollout, installer/UI surface, isolation | Spike (`[OPEN]`) |
 | [gpu.md](gpu.md) | GPU support spike: Talos extensions and the schematic id, device plugins vs `hostPath`, PSA, API/UI design, security, phased rollout, `[OPEN]` `FR-GPU` proposals | Spike (`[OPEN]`) |
-| [netbird.md](netbird.md) | NetBird remote access (D6–D8): `siderolabs/netbird` Talos extension and schematic id (N1), `ExtensionServiceConfig` restart/replacement semantics, N2 enrolment API/key custody/status/alerts implemented, N3–N5 implications and scratch-VM drill plan | N2 implemented; N3–N5 `[OPEN]` |
+| [netbird.md](netbird.md) | NetBird remote access (D6–D8): `siderolabs/netbird` Talos extension and schematic id (N1), `ExtensionServiceConfig` restart/replacement semantics, enrolment API/key custody/status/alerts (N2), managed dashboard/DNS/routes (N3), Private app exposure (N4), shared Remote access UI + wizard step 7 (N5), policy and scratch-VM drill plan | N1–N5 implemented |
 | [dynamic-dns.md](dynamic-dns.md) | Dynamic DNS and declarative DNS providers: provider YAML, entries, credential Secrets, drivers, egress | New |
 | [mcp.md](mcp.md) | MCP server: Streamable HTTP endpoint, scoped tokens, destructive-tool guard, audit | New |
 | [monitoring.md](monitoring.md) | Live metrics API and dashboard; node/workload measurement without Prometheus | New |

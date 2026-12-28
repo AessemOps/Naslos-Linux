@@ -697,6 +697,7 @@ async fn put_applies_guardedly_and_replacement_drops_the_key() {
     assert!(view.last_apply.is_some());
     assert!(view.last_poll.is_some());
     assert!(view.setup_key_pending);
+    assert!(!view.cleanup_failed);
     let view_json = serde_json::to_string(&view).unwrap();
     assert!(
         !view_json.contains(KEY),
@@ -759,6 +760,7 @@ async fn put_applies_guardedly_and_replacement_drops_the_key() {
     assert_eq!(status.netbird_ip.as_deref(), Some("100.64.7.9"));
     assert!(status.connected);
     assert!(!status.setup_key_pending);
+    assert!(!status.cleanup_failed);
     assert_eq!(
         state.node_settings.remote_access().last_apply,
         Some(applied),
@@ -1719,6 +1721,10 @@ async fn persistent_purge_failure_reaches_failed_unblocks_network_and_delete_cle
         !state.remote_access.pending(),
         "a terminal Failed record must stop blocking FR-NET"
     );
+    assert!(
+        super::status(&state).await.unwrap().cleanup_failed,
+        "the status document must expose the terminal failed cleanup state"
+    );
     assert!(keys.pending().await);
     let change = probe_network
         .start(crate::network::validate::ChangeRequest {
@@ -1743,6 +1749,7 @@ async fn persistent_purge_failure_reaches_failed_unblocks_network_and_delete_cle
     keys.set_fail_purge(false);
     let view = delete(&state).await.unwrap();
     assert!(!view.enabled);
+    assert!(!view.cleanup_failed);
     assert!(state.remote_access.pending_record().is_none());
     assert_eq!(keys.key(), None);
     node.set_live(Vec::new(), Vec::new());
