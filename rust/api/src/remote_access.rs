@@ -1002,6 +1002,8 @@ pub struct StatusView {
     pub last_apply: Option<DateTime<Utc>>,
     pub last_poll: Option<DateTime<Utc>>,
     pub setup_key_pending: bool,
+    /// A terminal cleanup record awaits DELETE to clear the stuck state.
+    pub cleanup_failed: bool,
     /// The managed DNS domain selected for `nas.<domain>`, when one exists.
     pub managed_domain: Option<String>,
     /// `nas.<managed-domain>` when a managed DNS domain exists.
@@ -2332,6 +2334,9 @@ pub async fn status(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         }
     }
     let setup_key_pending = manager.keys.pending().await;
+    let cleanup_failed = manager
+        .pending_record()
+        .is_some_and(|record| record.phase == Phase::Failed);
     let managed = managed_dns_domain(state);
     let managed_domain = managed
         .as_ref()
@@ -2359,6 +2364,7 @@ pub async fn status(state: &Arc<AppState>) -> Result<StatusView, ApiError> {
         last_apply: settings.last_apply,
         last_poll: manager.last_poll(),
         setup_key_pending,
+        cleanup_failed,
         managed_domain,
         management_hostname,
         dashboard_url,

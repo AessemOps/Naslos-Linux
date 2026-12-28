@@ -185,7 +185,7 @@ empty state, so one failing source never blanks the page.
 | --- | --- | --- | --- |
 | **Storage** | `GET /api/dashboard` (`zfs.pools` health/capacity and `zfs.lockedDatasets`) | `/pools` | Loading; error + Retry; "No storage yet"; healthy; degraded/faulted pool; locked dataset; ≥ 90 % / ≥ 95 % capacity warning |
 | **Last backup** | `GET /api/buddy/jobs`, `GET /api/cloud/jobs` (send jobs only), `GET /api/replication/jobs` | `/backups` | Loading; error + Retry when every source fails; "No backups yet" when empty or a source answers `503` (feature not configured); latest job across the three sources (running/succeeded/failed/cancelled) |
-| **Remote access** | `GET /api/remote-access/netbird` (N2 status + N3 managed-domain/rescue fields), admin-only | `/dns` (the Easy navigation's Remote access target until N5 ships the page) | Non-admins see Admin only with no request; admins see Not set up / Disconnected / Connected; when connected without a managed domain it explains that no DNS name can be published and offers the raw NetBird IP dashboard URL (certificate warning accepted; Authelia gets an exact-host cookie/rule) and Talos API endpoint `<netbird-ip>:50000` as rescue access |
+| **Remote access** | `GET /api/remote-access/netbird` (N2 status + N3 managed-domain/rescue fields), admin-only | `/remote-access` | Non-admins see Admin only with no request; admins see Not set up / Disconnected / Connected; when connected without a managed domain it explains that no DNS name can be published and offers the raw NetBird IP dashboard URL (certificate warning accepted; Authelia gets an exact-host cookie/rule) and Talos API endpoint `<netbird-ip>:50000` as rescue access |
 | **Updates** | `GET /api/system/updates` (existing web-upgrader state) | `/system` | Loading; error + Retry; update checks off; neutral "No update check has run yet" when `checkedAt` is empty or `blocked` says no check has run; warn "Update blocked" with the API's reason for any other non-empty `blocked` (other than `no newer release`); up to date only when no newer release exists; update available (ready or blocked with the API's reason) |
 | **Alerts** | `GET /api/dashboard` (unhealthy pools, locked datasets), `GET /api/system/ups/status` (on battery, low battery, shutdown), plus the admin-readable notification channel settings (`/api/notifications`, `…/webhook`, `…/smtp`, `…/syslog`) for the delivery summary | `/notifications` | Loading; error + Retry when the baseline health reads fail; "No active alerts" when nothing needs attention; "N items need attention" listing each issue; admin-only channel summary (or "No alert channel is set up yet", and a partial-check note when only some channel settings fail); baseline users see "Alert settings are admin only." and still get their health issues |
 
@@ -287,6 +287,56 @@ unchanged. Easy mode replaces the page with a curated catalog grid:
   the local-only payload cannot disagree. Authelia rules are unchanged at
   every level.
 
+## Remote access (`/remote-access` in Easy and Advanced)
+
+The **Remote access** page (`ui/src/routes/remote-access/+page.svelte`) is the
+single household and admin surface for NetBird, linked from both the Easy and
+Advanced sidebar and from the Easy Home card (`RemoteAccessCard` links to
+`/remote-access`). It is admin-only: a non-admin sees an **Admin only**
+message, every action is disabled and no NetBird API request is made.
+
+The page and setup wizard step 7 share `ui/src/lib/components/RemoteAccessFlow.svelte`
+and the `$lib/easy/remoteAccess.ts` seam:
+
+- **Guided flow:** create a free NetBird account (`https://app.netbird.io` /
+  `https://netbird.io`); create a one-off or limited-use setup key
+  auto-assigned to the `naslos` group with the recommended policy (never use
+  the built-in `All` group; TCP 443 from trusted groups to `naslos`; optional
+  TCP 50000 for admin devices only); paste the key and choose **Connect**.
+- **Key safety and management URL:** the key field is `type="password"`, is
+  never echoed, logged or placed in URLs, and is cleared from component state
+  on submit. An optional self-hosted management URL must be `https://`; the
+  private-network SSRF opt-in is sent only when the operator explicitly checks
+  it. NetBird Cloud is the default.
+- **Immediate connect and status:** Connect is a service restart, not a reboot.
+  While `ext-netbird` starts the page shows a pending state and polls `GET`
+  until `connected`/`netbirdIp` appears. Status shows connected/disconnected/not
+  set up (Connected requires `enabled`, so stale live fields during DELETE
+  teardown render Not set up with the Connect form), the NetBird IP, service
+  state, `lastApply`/`lastPoll`, the `https://nas.<domain>` dashboard URL when
+  a managed domain exists, the raw-IP rescue URL and `<netbird-ip>:50000` Talos
+  API address with the D8 certificate-warning caveat when no managed domain
+  exists, management DNS / route / certSAN / Authelia errors, `setupKeyPending`
+  and `cleanupFailed`. A connected node with `setupKeyPending` keeps its
+  bounded poll until the banner clears. **Disconnect** (`DELETE`) requires
+  confirmation and explains that server-side peer removal needs a NetBird API
+  token, which Naslos does not store. Any node with `cleanupFailed` (enabled
+  or disabled) or a disabled node with `setupKeyPending` shows **Clear cleanup**
+  (confirmed DELETE) to clear a stuck cleanup record; a terminal
+  `cleanupFailed` state does not auto-poll or claim to be Connecting…. Notes
+  explain that the setup key is removed after enrolment and is only requested
+  again if the peer or login is invalidated.
+- **Add a phone or laptop:** connected status lists official NetBird client
+  download steps (`https://netbird.io/download`) and repeats the managed-domain
+  or raw-IP rescue caveat.
+- **Advanced exposure selector:** install and configure exposure forms use the
+  same three plain-language labels as Easy mode (Only at home, Home + my
+  devices, Anyone on the Internet), gated by the catalog/app `levels`
+  capability. Home + my devices is disabled with clear guidance when Remote
+  access is not connected, when there is no managed domain, or when TLS is
+  off; turning TLS off with Home + my devices selected falls back to Only at
+  home so no invalid Private-without-TLS payload is submitted.
+
 ## Setup wizard (`/setup`)
 
 The first-run wizard replaces the E1 placeholder and lives at
@@ -309,7 +359,7 @@ focus to its heading, and step and job progress are announced through
 | Folders | Presets **Documents**, **Photos**, **Media**, **Backups** and **Time Machine** created through `POST /api/folders` in the chosen pool. Existing folders are shown as already created. |
 | People | Adds household accounts through the existing users API with the standard `naslos_users` group. |
 | Alerts | Reuses the existing SMTP and ntfy settings components (including their test-send buttons) and points to Notifications after setup for more channels. |
-| Remote access | A skippable placeholder that says **Set up later in Remote access**. It sits behind `$lib/easy/remoteAccess.ts`, calls no NetBird API, and N5 will fill it in. |
+| Remote access | Reuses the same guided `RemoteAccessFlow` as `/remote-access` (account links, setup-key instructions and policy, Connect with a pending poll, status, Disconnect, add-device steps). Admin-only; skippable and resumable like every step after Storage. |
 | Backup | Describes Buddy and cloud backup; open them from Backup after setup; skippable. |
 | Apps | Starter packs filtered against the live `GET /api/catalog` snapshot. Each pack lists only charts that exist right now; an app absent from the catalog is omitted and a pack with none is hidden. Install opens the existing Easy install dialog with its catalog defaults. |
 | Finish | Shows per-step progress and calls `POST /api/setup/complete`, then opens the dashboard. |
@@ -413,3 +463,21 @@ run against a local `vite preview` build with no node or session (see
   'private'` N4 seams plus a `level: 'public'` fixture that still defaults to
   Local, privileged confirmation, install error handling, and axe scans of the
   grid and open dialog in both themes.
+
+Remote access (package N5):
+
+- Mocked Playwright: `ui/tests/remote-access.spec.ts` (not-set-up → key entry →
+  pending → connected with a managed domain; password field and key-clearing /
+  no-echo assertions; self-hosted URL validation with unchecked and checked
+  private-network opt-in payloads; connected rescue without a managed domain;
+  management errors and `setupKeyPending`; disabled stale-live-fields Not set
+  up and Disconnected reconnect form; load retry and PUT error without echoing
+  the key; confirmed Disconnect; disabled cleanup and enabled/disabled failed cleanup Clear cleanup with a
+  PUT 409 and DELETE recovery and no auto-poll; connected `setupKeyPending` polling until
+  cleared; non-admin admin-only message with no API call; wizard step 7
+  sharing the flow and remaining resumable/skippable; Advanced install and
+  configure exposure gating by capability, connection, managed domain and TLS
+  plus TLS-off fallback to Local payloads; axe-clean page in both themes;
+  preview-reachability skip guard).
+  `ui/tests/setup-wizard.spec.ts` and `ui/tests/easy-home.spec.ts` were updated
+  for the shared flow and `/remote-access` link.

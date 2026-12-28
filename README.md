@@ -191,7 +191,15 @@ extensions). Nothing is forked.
   IP and Private app hosts A → NetBird IP through the existing
   OVH/Cloudflare providers and serves LAN+NetBird-CIDR-restricted dashboard
   and Private app routes; without one it offers raw-IP rescue access. The
-  full UI page lands in N5; see [docs/netbird.md](docs/netbird.md).
+  shared Remote access page (`/remote-access`, also the setup wizard's step 7)
+  guides account creation, a one-off setup key with the recommended `naslos`
+  policy, Connect with a pending poll, status and rescue details, errors,
+  confirmed Disconnect (or Clear cleanup for a stuck failed cleanup), and
+  add-device steps; it is admin-only and never echoes or logs the key. The
+  Advanced install and exposure forms use the same plain-language levels and
+  gate Home + my devices on the capability and a connected Remote access with
+  a managed domain, falling back to Only at home when TLS is turned off. See
+  [docs/netbird.md](docs/netbird.md).
 - **Virtual machines.** A first-party QEMU/KVM supervisor (`rust/vmd`): VM
   datasets under `<pool>/vms/<name>` with quota equal to the declared disk,
   UEFI/BIOS with optional Secure Boot and an optional TPM 2.0 (`swtpm`; the
@@ -224,8 +232,9 @@ extensions). Nothing is forked.
   summary, a separate erase checkbox named by model and serial per data disk,
   a keep box, and an exact typed `start fresh` confirmation), folders (presets),
   people (household accounts), alerts (email or ntfy with test-send), an
-  optional remote-access placeholder, backup guidance, starter-pack apps filtered
-  against the live catalog, and a finish progress step. Steps after storage can
+  guided remote-access setup sharing the `/remote-access` flow, backup
+  guidance, starter-pack apps filtered against the live catalog, and a finish
+  progress step. Steps after storage can
   be skipped and the wizard resumes at the first incomplete step; every
   storage-submitting step is re-planned on a 409. Setup state and the server
   display name/timezone live in API-owned node settings and are included in the
@@ -374,12 +383,12 @@ The full set lives in [`docs/`](docs/README.md). Start with the
 | [external-directory](docs/external-directory.md) | Optional external LDAP source (FR-EXT) |
 | [rbac-audit](docs/rbac-audit.md) | Role model and append-only audit log |
 | [shares](docs/shares.md) / [acl](docs/acl.md) | SMB, NFS, Time Machine, and ACL decisions |
-| [easy-mode](docs/easy-mode.md) | Easy mode, the `/setup` first-run wizard, and composed Folders (transactional create, typed-confirmation delete) |
+| [easy-mode](docs/easy-mode.md) | Easy mode, the `/setup` first-run wizard, the shared Remote access page / wizard step 7, and composed Folders (transactional create, typed-confirmation delete) |
 | [app-catalog](docs/app-catalog.md) | Catalog, schema forms, Helm lifecycle, exposure |
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |
 | [vm-lan-bridge](docs/vm-lan-bridge.md) | VM LAN bridge design spike (FR-VMT-04) |
-| [netbird](docs/netbird.md) | NetBird remote access: spike findings, N1 Talos extension, N2 enrolment API, N3 dashboard/DNS/routes, policy, drill plan |
+| [netbird](docs/netbird.md) | NetBird remote access: spike findings, N1 Talos extension, N2 enrolment API, N3 dashboard/DNS/routes, N4 Private exposure, N5 shared Remote access UI + wizard step, policy, drill plan |
 | [buddy-backup](docs/buddy-backup.md) | Owner-to-owner encrypted backup: enrollment, verify, restore |
 | [cloud-backup](docs/cloud-backup.md) | S3-compatible encrypted ZFS backup: providers, setup, DR |
 | [disaster-recovery](docs/disaster-recovery.md) | Fresh install → config import → pool import → cloud restore, and secret recovery |

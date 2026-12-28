@@ -4089,9 +4089,9 @@ Home/Apps (E5) compose those APIs without changing them.
   placeholder MUST offer **Skip setup**, which marks setup complete and returns
   to the dashboard; Settings MUST offer **Run setup again** (admin-only, hidden
   from non-admins) and route back to `/setup`. Easy navigation MUST contain
-  Home, Folders, Apps, Remote access, Backup, Users and Settings (pages not yet
-  built link to the closest existing page until E4/E5/N5 land); Advanced MUST
-  keep the current grouped sidebar unchanged. A visible Easy/Advanced toggle
+  Home, Folders, Apps, Remote access (`/remote-access`), Backup, Users and
+  Settings; Advanced MUST keep the grouped sidebar with Remote access in
+  Networking. A visible Easy/Advanced toggle
   MUST sit in the sidebar footer, be gated on the loaded shell state (no
   pressed button before the preference resolves), use no colour transition
   that can drop contrast mid-switch, and persist through
@@ -4280,13 +4280,14 @@ Home/Apps (E5) compose those APIs without changing them.
   list MUST expose `aria-current="step"`, step and job progress MUST use
   `aria-live`/`progressbar`, Settings MUST keep the E1 re-run entry, no step
   may use `{@html}` with API data, and the wizard MUST be axe-clean in both
-  themes. The Remote access step MUST be a skippable placeholder with the copy
-  "Set up later in Remote access" behind the `$lib/easy/remoteAccess.ts` seam
-  and MUST NOT call a NetBird API (N2/N5 land later). *(tests:
-  `ui/tests/setup-wizard.spec.ts` — welcome cards and partial-failure retry,
-  focus moves to each step heading, `aria-current="step"`, keyboard stepper
-  activation, resume, skip, remote access placeholder, and axe-clean scans of
-  every distinct step layout in both themes)*
+  themes. The Remote access step MUST reuse the shared guided
+  `RemoteAccessFlow` (FR-NB-17) behind the `$lib/easy/remoteAccess.ts` seam
+  while remaining skippable and resumable. *(tests:
+  `ui/tests/setup-wizard.spec.ts` and `ui/tests/remote-access.spec.ts` —
+  welcome cards and partial-failure retry, focus moves to each step heading,
+  `aria-current="step"`, keyboard stepper activation, resume, skip, the shared
+  remote-access flow in step 7, and axe-clean scans of every distinct step
+  layout in both themes)*
 - **FR-EASY-11** — Server basics MUST edit the server display name and display
   timezone through `PUT /api/system/settings` in a `server` section of
   node-settings.json (schema v7, additive and defaulted; a v5 document MUST
@@ -4364,8 +4365,8 @@ Home/Apps (E5) compose those APIs without changing them.
   last backup (Buddy/cloud/replication, whichever exist), the remote-access
   state, updates (the existing web-upgrader state) and an alerts summary; each
   card MUST show a plain-language status and a "what to do" link to the page
-  that resolves it (`/pools`, `/backups`, the Remote access target `/dns`
-  until N5, `/system`, `/notifications`). The cards MUST compose EXISTING
+  that resolves it (`/pools`, `/backups`, `/remote-access`, `/system`,
+  `/notifications`). The cards MUST compose EXISTING
   read-only endpoints without adding an API or changing RBAC (D10):
   storage/alerts from `GET /api/dashboard` (pool health/capacity, locked
   datasets), the last backup from `GET /api/buddy/jobs`,
@@ -4377,9 +4378,10 @@ Home/Apps (E5) compose those APIs without changing them.
   and a warn "Update blocked" state showing the reason when a completed check
   returns a non-empty `blocked` other than `no newer release`, never claiming
   "Up to date"). A partial notification-channel failure MUST be noted rather
-  than reported as no channel being set up. Until packages N2/N5 land, the Remote
-  access card MUST show "Not set up"
-  with the Remote access link and MUST NOT invent a NetBird API. Every card
+  than reported as no channel being set up. The Remote access card MUST
+  request `GET /api/remote-access/netbird` only for admins (non-admins see
+  "Admin only" with no request), show Not set up / Disconnected / Connected,
+  and link to `/remote-access`. Every card
   MUST handle loading, error (with Retry) and empty states independently
   without breaking the page. For a baseline user, the backup jobs and updates
   MUST show an "Admin only" status rather than an error, the Alerts card MUST
@@ -4599,7 +4601,8 @@ Home/Apps (E5) compose those APIs without changing them.
   `absent` from `TalosClient::services()`), the `wt0` NetBird IP (from
   `addresses()`/`addresses_by_link()`), `connected` (service running AND a
   `wt0` address), `lastApply` (the post-patch timestamp), `lastPoll`,
-  `setupKeyPending`, the selected `managedDomain` and `managementHostname`
+  `setupKeyPending`, `cleanupFailed` (true while a terminal Failed cleanup
+  record awaits DELETE to clear it), the selected `managedDomain` and `managementHostname`
   (`nas.<domain>` when a managed DNS domain exists), the primary
   `dashboardUrl` (managed hostname when present, else the raw NetBird IP),
   `rescueDashboardUrl` (`https://<netbird-ip>` when connected),
@@ -4997,7 +5000,50 @@ Home/Apps (E5) compose those APIs without changing them.
   `remote_exposure_changes_reconcile_private_apps_on_change_only`,
   `reconcile_private_apps` matrix tests in `dnsrecords::private_exposure_tests`)*
 
----
+- **FR-NB-17** — The UI MUST provide the shared guided Remote access flow at
+  `/remote-access` (linked from the Easy and Advanced navigation and the Easy
+  Home card) and as setup wizard step 7, working in both Easy and Advanced
+  modes. It MUST be admin-only: a non-admin MUST see a clear admin-only message
+  with no NetBird API request and no actions. The flow MUST: link to NetBird
+  account creation (`https://app.netbird.io` / `https://netbird.io`); instruct
+  a one-off or limited-use setup key auto-assigned to the `naslos` group with
+  the recommended policy (never use the built-in `All` group; TCP 443 to
+  `naslos`; optional TCP 50000 for admin devices only); accept an optional
+  `https://` management URL with the private-network SSRF opt-in
+  (`allowPrivateManagementUrl: true`) sent only when explicitly checked; keep
+  the setup key input `type="password"`, never echo/log/place it in URLs, and
+  clear it from component state on submit; show a pending state while
+  `ext-netbird` starts and poll `GET` until `connected`/`netbirdIp` appears,
+  never telling the user a reboot is required; show status
+  (connected/disconnected/not set up, NetBird IP, service state,
+  `lastApply`/`lastPoll`, managed `https://nas.<domain>` dashboard URL, or the
+  raw-IP rescue URL plus `<netbird-ip>:50000` Talos API address with the D8
+  certificate-warning caveat when no managed domain exists), and surface
+  `managementDns.error`, `managementRouteError`, `managementCertSanError`,
+  `managementAutheliaError`, `setupKeyPending` and `cleanupFailed`; require
+  confirmation for Disconnect (`DELETE`) and state that server-side peer
+  removal needs a NetBird API token which Naslos does not store; explain that
+  the key is removed after enrolment and requested again only if the
+  peer/login is invalidated; and show "Add a phone or laptop" steps with
+  official client links and the managed-domain/rescue caveat. Connected UI and
+  live fields MUST be gated on `enabled` (stale `connected`/`netbirdIp` during
+  DELETE teardown MUST render Not set up with the Connect form). While
+  `setupKeyPending` remains set after connectivity, the bounded poll MUST keep
+  refreshing until it clears. Any node with `cleanupFailed` (whether `enabled`
+  is true or false) or a disabled node with `setupKeyPending` MUST expose a
+  Clear cleanup action that confirms and calls the idempotent DELETE; a
+  terminal `cleanupFailed` status MUST stop/avoid polling and MUST NOT render
+  the Connecting… state. The Advanced install and configure exposure forms
+  MUST use the Easy plain-language labels ("Only at home", "Home + my
+  devices", "Anyone on the Internet"), gate Home + my devices on the
+  catalog/app `levels` capability, disable it with clear guidance when Remote
+  access is not connected, no managed domain exists, or TLS is off, and turn
+  TLS off with Private selected MUST fall back to Only at home so no invalid
+  Private-without-TLS payload is submitted; the Easy D9 picker MUST keep its
+  existing API-level mapping. The wizard step MUST remain skippable and
+  resumable. The page and flow MUST be axe-clean in both themes.
+  *(tests: `ui/tests/remote-access.spec.ts`, `ui/tests/setup-wizard.spec.ts`,
+  `ui/tests/easy-home.spec.ts`)*
 
 ## 4. API contracts (normative)
 
@@ -5106,7 +5152,7 @@ Home/Apps (E5) compose those APIs without changing them.
 | `/api/network/changes` | POST | Start a guarded network change (`202`; `409` while pending or during an upgrade) |
 | `/api/network/changes/{id}` | GET | Change phase, target address, deadline and error |
 | `/api/network/changes/{id}/revert` | POST | Apply the saved previous config now (`202`) |
-| `/api/remote-access/netbird` | GET | Read-only NetBird status: enabled, management URL, `ext-netbird` service state, `wt0` NetBird IP, connected, last apply/poll, `setupKeyPending`, `managedDomain`, `managementHostname`, `dashboardUrl`, `rescueDashboardUrl`, `managementDns`, `managementRouteError`, `managementCertSanError`, `managementAutheliaError`; never the key (FR-NB-06/09/11) |
+| `/api/remote-access/netbird` | GET | Read-only NetBird status: enabled, management URL, `ext-netbird` service state, `wt0` NetBird IP, connected, last apply/poll, `setupKeyPending`, `cleanupFailed`, `managedDomain`, `managementHostname`, `dashboardUrl`, `rescueDashboardUrl`, `managementDns`, `managementRouteError`, `managementCertSanError`, `managementAutheliaError`; never the key (FR-NB-06/09/11) |
 | `/api/remote-access/netbird` | PUT | Enrol NetBird with a one-off `{setupKey, managementUrl?, allowPrivateManagementUrl?}` (admin, audited, key never echoed); validates URL/SSRF and applies the guarded `ExtensionServiceConfig` (FR-NB-02…05) |
 | `/api/remote-access/netbird` | DELETE | Remove the `ExtensionServiceConfig` document, purge the setup-key Secret, clear settings, remove the owned `nas.<domain>` A record and dashboard routes; no server-side peer deletion claim (FR-NB-01/04/09/10) |
 | `/api/buddy/v1/status` `/backups` | GET | Receiver report to a peer: free space, stored bytes, quota, sources, last backup (§3.8) |
@@ -5260,6 +5306,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, no-update-check neutral state, blocked-reason warn state with "Up to date" absent, backup source composition with all `503` sources treated as not configured and no partial note, partial notification-channel failure note, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
 | `setup-wizard.spec.ts` — first-run setup wizard (mocked) | FR-EASY-10/11/12/13/14/15 (welcome health cards and partial-failure retry, focus moves to step headings, `aria-current="step"`, keyboard stepper, server basics/timezone helpers, resume and skip, per-serial erase consent and prototype-named serial safety with no unticked serial sent, zero-data plan without eraseConsent, 409 re-plan, running-job 409, expired-token refresh, exact start-fresh confirmation, import with keep box and selection reconciliation, job progress polling/transient error recovery/404 stop, folder presets and load-error retry, people and partial-failure refresh, alerts SMTP save/test-send, starter-pack filtering against the catalog and Easy install defaults, installed-list retry, finish/complete/dashboard, axe-clean every distinct step layout in both themes; every API mocked, preview skip guard) |
 | `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, domain loading/failure+Retry/no-base-domain states, app-detail empty state for an empty body and a 404, enabled/browseable exact-mountpoint SMB folder rule including subfolder/disabled/non-browseable/NFS exclusion mixed-case and supplementary-character code-point tie-break, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, Public and Private disabled when auth and TLS are both off even with N4 support and posted `localOnly: true` with no `level`, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams plus `level: 'public'` still defaulting to Local, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
+| `remote-access.spec.ts` — shared Remote access flow and exposure (mocked) | FR-NB-17, FR-EASY-10/20 (Easy/Advanced navigation reachability, account/policy instructions, password key cleared and never echoed, optional https management URL with unchecked and checked private-network opt-in payloads, pending poll to managed dashboard, disabled stale-live-fields Not set up, Disconnected reconnect form, raw-IP rescue caveat and Talos address, management errors and setupKeyPending, load retry and PUT error, confirmed Disconnect with no server-side deletion claim, disabled cleanup and enabled/disabled failed cleanup Clear cleanup with PUT 409 and DELETE recovery without auto-polling, connected setupKeyPending poll clearing, non-admin admin-only with no API call, wizard step 7 shared flow with reload/skip, Advanced install/configure exposure capability and Remote-access-state gating plus saved `level: private` and TLS-off fallback to Local, axe-clean in both themes; every API mocked with preview skip guard) |
 
 Share serving, the account mirror and group access involve the node, so they
 are additionally verified against the live VM (not by Playwright):

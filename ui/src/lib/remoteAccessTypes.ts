@@ -27,6 +27,8 @@ export interface RemoteAccessStatus {
   lastApply: string | null;
   lastPoll: string | null;
   setupKeyPending: boolean;
+  /** True when a terminal cleanup failure awaits DELETE to clear it (FR-NB-17). */
+  cleanupFailed: boolean;
   managedDomain: string | null;
   managementHostname: string | null;
   dashboardUrl: string | null;

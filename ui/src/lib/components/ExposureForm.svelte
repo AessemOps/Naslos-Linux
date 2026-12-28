@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { createEventDispatcher } from 'svelte';
+  import { createEventDispatcher, onMount } from 'svelte';
+  import { fetchRemoteAccessStatus } from '$lib/easy/remoteAccess';
+  import Button from './Button.svelte';
   import FormField from './FormField.svelte';
 
   type ExposureLevel = 'local' | 'private' | 'public';
@@ -27,12 +29,43 @@
   export let selectableDomains: string[] = [];
   export let ssoDomains: string[] = [];
   export let services: ServiceOption[] = [];
+  /** Whether the catalog/app exposure payload reports the D9 `levels` capability. */
+  export let privateSupported = false;
 
   const dispatch = createEventDispatcher();
 
   // Set when changing the domain silently removes Authelia protection, so the
   // operator sees why the checkbox just cleared instead of finding out later.
   let domainAuthWarning = '';
+
+  let remoteLoading = true;
+  let remoteError = '';
+  let remoteEnabled = false;
+  let remoteConnected = false;
+  let remoteManagedDomain: string | null = null;
+
+  async function loadRemoteAccess() {
+    remoteLoading = true;
+    remoteError = '';
+    try {
+      const status = await fetchRemoteAccessStatus();
+      remoteEnabled = Boolean(status?.enabled);
+      remoteConnected = Boolean(status?.connected);
+      remoteManagedDomain = status?.managedDomain || null;
+    } catch (e) {
+      remoteEnabled = false;
+      remoteConnected = false;
+      remoteManagedDomain = null;
+      remoteError =
+        e instanceof Error && e.message ? e.message : 'Could not check Remote access status.';
+    } finally {
+      remoteLoading = false;
+    }
+  }
+
+  onMount(() => {
+    void loadRemoteAccess();
+  });
 
   function changed() {
     dispatch('change');
@@ -50,8 +83,43 @@
 
   $: exposureLevel = exposure.level ?? (exposure.localOnly ? 'local' : 'public');
 
+  function currentLevel(): ExposureLevel {
+    return exposure.level ?? (exposure.localOnly ? 'local' : 'public');
+  }
+
+  // Private is usable only when the API reports the levels capability, TLS is
+  // on, Remote access is connected, and a managed domain can publish its A
+  // record. Otherwise it stays disabled with clear guidance (FR-NB-13/14).
+  $: privateGuidance = !privateSupported
+    ? 'not-supported'
+    : !exposure.tls
+      ? 'tls'
+      : remoteLoading
+        ? 'loading'
+        : remoteError
+          ? 'error'
+          : !remoteEnabled || !remoteConnected
+            ? 'not-connected'
+            : !remoteManagedDomain
+              ? 'no-managed-domain'
+              : 'ready';
+  $: privateUsable = privateGuidance === 'ready';
+
   function chooseLevel(value: ExposureLevel) {
+    if (value === 'private' && !privateUsable) return;
     exposure = { ...exposure, level: value, localOnly: value === 'local' };
+    changed();
+  }
+
+  // Private requires TLS (the API rejects Private without TLS). Turning TLS off
+  // with Private selected falls back to Local so Save/Install never sends an
+  // invalid level; the option stays disabled with TLS guidance.
+  function setTls(value: boolean) {
+    if (!value && currentLevel() === 'private') {
+      exposure = { ...exposure, tls: false, level: 'local', localOnly: true };
+    } else {
+      exposure = { ...exposure, tls: value };
+    }
     changed();
   }
 
@@ -162,7 +230,7 @@
       type="checkbox"
       class="mt-1"
       checked={exposure.tls}
-      on:change={(e) => set('tls', (e.currentTarget as HTMLInputElement).checked)}
+      on:change={(e) => setTls((e.currentTarget as HTMLInputElement).checked)}
     />
     <span>
       <span class="font-medium">TLS</span>
@@ -196,17 +264,50 @@
       id="exposure-level"
       class="input"
       value={exposureLevel}
+      aria-describedby="exposure-level-guidance"
       on:change={(e) => chooseLevel((e.currentTarget as HTMLSelectElement).value as ExposureLevel)}
     >
-      <option value="local">Only at home (local network)</option>
-      <option value="private">Home + my devices (LAN and NetBird)</option>
+      <option value="local">Only at home</option>
+      <option value="private" disabled={!privateUsable}>Home + my devices</option>
       <option value="public">Anyone on the Internet</option>
     </select>
-    <p class="text-xs text-gray-500 mt-1">
-      Private publishes <span class="font-mono">{exposure.subdomain || 'app'}.&lt;managed-domain&gt;</span> to
-      the NetBird address only and allows the LAN and NetBird ranges. Local allows only
-      the LAN CIDR; Public uses the existing public route and DNS record.
-    </p>
+    <div id="exposure-level-guidance" class="mt-1 space-y-1 text-xs">
+      {#if privateGuidance === 'not-supported'}
+        <p class="text-amber-300" data-testid="exposure-private-guidance">
+          Needs Remote access: Home + my devices is not available on this server.
+        </p>
+      {:else if privateGuidance === 'tls'}
+        <p class="text-amber-300" data-testid="exposure-private-guidance">
+          Home + my devices requires TLS. Turn on TLS above to use it.
+        </p>
+      {:else if privateGuidance === 'loading'}
+        <p class="text-gray-500" role="status" data-testid="exposure-private-guidance">
+          Checking Remote access…
+        </p>
+      {:else if privateGuidance === 'error'}
+        <p class="text-amber-300" data-testid="exposure-private-guidance">
+          Could not check Remote access status, so Home + my devices is unavailable right now.
+        </p>
+        <Button variant="ghost" size="sm" on:click={loadRemoteAccess}>Retry</Button>
+      {:else if privateGuidance === 'not-connected'}
+        <p class="text-amber-300" data-testid="exposure-private-guidance">
+          Remote access is not connected. <a class="text-naslos-link underline" href="/remote-access">Open Remote access</a>
+          to connect it before using Home + my devices.
+        </p>
+      {:else if privateGuidance === 'no-managed-domain'}
+        <p class="text-amber-300" data-testid="exposure-private-guidance">
+          No managed domain is configured, so Home + my devices cannot publish a remote address.
+          <a class="text-naslos-link underline" href="/domains">Add a managed domain</a>
+          to use it.
+        </p>
+      {:else}
+        <p class="text-gray-500" data-testid="exposure-private-guidance">
+          Private publishes <span class="font-mono">{exposure.subdomain || 'app'}.{remoteManagedDomain}</span>
+          to the NetBird address only and allows the LAN and NetBird ranges. Local allows only
+          the LAN CIDR; Public uses the public route and DNS record.
+        </p>
+      {/if}
+    </div>
   </div>
 
   <label class="flex items-start gap-3 cursor-pointer">
