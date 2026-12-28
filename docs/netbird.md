@@ -18,6 +18,11 @@ evidence below was gathered at `v1.14.7` with the earlier ZFS-only schematic
 `4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c`; those
 references are **historical** and kept as the spike record.
 
+**User guide:** the step-by-step household walkthrough (create account, setup
+key and group, recommended policy, connect/status/disconnect, phones and
+laptops, Private app exposure, raw-IP rescue and removal) is in
+[user-guide.md](user-guide.md#remote-access-netbird).
+
 Upstream pins used for evidence (historical, N0):
 
 - Talos `v1.14.7` (the pack pin, `scripts/build-install-pack.sh:55`; web-upgrader
@@ -506,7 +511,7 @@ credentials.
 **Scratch-VM drill 7** records the actual JSON shapes/IDs so N2 can pin tests
 to them.
 
-## Implications for N1–N5
+## Implications for N1–N6
 
 ### N1 — schematic and installer lockstep
 
@@ -549,8 +554,9 @@ no `ExtensionServiceConfig`, Talos's `startAllServices` boot task waits for
 every 15 s (cosmetic; the node and cluster are up). Once `wt0` exists, Talos
 includes it in `NodeAddresses` and a single-node etcd advertises its peer URL
 on the overlay address; removing NetBird made etcd re-select the LAN IP and the
-cluster stayed `Ready`, but N3/N4 should pin the etcd/kubelet address subnets
-so the control plane does not depend on NetBird staying up.
+cluster stayed `Ready`; N3 later pinned the etcd/kubelet address subnets to
+the LAN subnet (FR-NB-12), so the control plane does not depend on NetBird
+staying up.
 
 ### N2 — enrolment API, key custody, status
 
@@ -713,8 +719,10 @@ once N2 applies a config.
   IP is also wired into Authelia's exact-host session cookie and rules (no
   wildcard), so raw-IP login works (FR-NB-11).
 - Keep the Talos `<nas-domain>` certSAN patch (the overlay IP is auto-SAN;
-  verify on scratch) and the firewall notes from finding 5 in the N3/N6
-  checklist.
+  verify on scratch) and the firewall notes from finding 5: the optional
+  Cilium host firewall admits the NetBird CIDR on 443/50000, and a future
+  Talos ingress firewall needs a matching `NetworkRuleConfig` (also noted in
+  [user-guide.md](user-guide.md#remote-access-netbird)).
 
 ### N4 — Private app exposure
 
@@ -859,6 +867,26 @@ Mocked coverage: `ui/tests/remote-access.spec.ts`, plus the updated
   managed domain exists, or TLS is off; turning TLS off with Private selected
   falls back to Only at home (Local) so no invalid Private-without-TLS payload
   is submitted. The Easy D9 picker keeps its existing API-level mapping.
+
+### N6 — docs and spec
+
+**Status: implemented.** The roadmap's N6 documentation and specification
+reconciliation:
+
+- **Spec requirements** — key custody and no plaintext echo across API, argv,
+  env, logs/audit/errors/settings and UI (FR-NB-02/03/05/17), DNS
+  ownership rules (FR-NB-09 with FR-DNS-09), Private never published publicly
+  (FR-NB-14 plus the audit guard) and the raw-IP/Talos API rescue path
+  (FR-NB-11). Their tests are named in the §7 acceptance matrix.
+- **Policy** — the recommended dedicated-`naslos`-group policy (never `All`;
+  TCP 443 to `naslos`, optional TCP 50000 admin-only) is recorded below and in
+  the [user manual](user-guide.md#remote-access-netbird).
+- **Installer contract** — §1.2/§2/§7.6 record that the schematic and
+  `networkPolicy.netbirdCIDR` are pack-owned, while remote-access settings are
+  API-owned `nodeSettings` and the one-off setup key lives in the
+  `naslos-netbird-setup` Secret in `naslos-keys` until enrolment purges it.
+- **README, docs index and user manual** — indexed and updated with the N1–N6
+  behaviour (including the D8 raw-IP rescue warning and key-removal note).
 
 ### Recommended NetBird access policy
 
@@ -1777,8 +1805,9 @@ key and the key-bearing files were deleted after the drill.
   the `ExtensionServiceConfig` brought `wt0` down in about 4 s; etcd
   re-selected the LAN peer URL and the cluster stayed `Ready`. Re-adding a
   key-free config document reconnected from the persisted `/var` state in about
-  4 s with the same overlay IP. N3/N4 should still pin etcd/kubelet address
-  subnets if they want the control plane independent of NetBird.
+  4 s with the same overlay IP. N3 later pinned the etcd/kubelet address
+  subnets to the LAN subnet (FR-NB-12), so the control plane is independent of
+  NetBird.
 - **Drill 5 (Talos API listener on the overlay IP, node-local):**
   `openssl s_client` to `100.89.77.123:50000` presented the Talos API
   certificate (`CN=talos-la0-44b`, TLS 1.3) and then `alert certificate

@@ -1,5 +1,8 @@
 # Deployment
 
+For the end-user install, first-setup and recovery walkthrough, see the
+[user manual](user-guide.md).
+
 ## Prerequisites
 
 | Tool | Version |
@@ -837,6 +840,15 @@ default) or a list of CIDRs; the chart's `networkPolicy.netbirdCIDR`
 The bootstrap patches also pin etcd `advertisedSubnets`/`listenSubnets`
 (FR-NB-12) so the NetBird `wt0` address is never advertised by the control
 plane.
+
+The installer creates **no** ZFS pool: after first login the `/setup` wizard
+plans or imports storage through the guided setup API (see
+[user-guide.md](user-guide.md#getting-started)). NetBird remote access is
+likewise API-owned after install: the pack only ships the extension in the
+schematic, `PUT /api/remote-access/netbird` manages `remoteAccess` node
+settings, and the one-off setup key exists only in the
+`naslos-netbird-setup` Secret in `naslos-keys` until enrolment purges it
+(FR-NB-02/05). There is no installer override for remote access.
 
 ## Uninstall
 

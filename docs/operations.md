@@ -1,6 +1,7 @@
 # Operations
 
-Day-2 topics: backups, restore, common failures.
+Day-2 topics: backups, restore, common failures. For the household-facing
+walkthrough, see the [user manual](user-guide.md).
 
 ## OpenLDAP backup
 
