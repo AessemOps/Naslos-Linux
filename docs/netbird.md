@@ -751,9 +751,12 @@ and `apps::exposure_level_tests`; `scripts/audit.sh` has
   same-name type change deletes the old owned record first. Domain-scoped
   cleanup removes only records on that domain (preserving a live record or
   adopted identity on another domain) and runs before a domain's
-  provider/credential rotation overwrites the Secret; cleanup/managed/cert/DELETE
-  failures abort 502/500, a credentials write fails 400, and config import
-  marks the domain failed in its HTTP 200 report. Every abort/rollback
+  provider/credential rotation overwrites the Secret; owned-cleanup,
+  managed-record, domain-DELETE `certs.delete` and store-delete failures
+  abort 502/500 (domain-delete cert/store aborts re-apply the
+  Certificate/Issuer), a credentials write fails 400, a PUT certificate-apply
+  failure is stored in `lastError` (request succeeds), config import appends a
+  warning and marks a failed domain in its HTTP 200 report. Every abort/rollback
   re-reconciles the removed app records with the old credentials, while a
   successful rotation re-creates Private A records including apps whose base
   domain differs from the managed domain, gated through the same conflict and
@@ -776,7 +779,7 @@ and `apps::exposure_level_tests`; `scripts/audit.sh` has
   is revalidated on managed domain changes); the `.private` separator cannot
   be a release name, so an app named `<name>-private` is never touched (a
   pre-label legacy `<name>-private` route, never released, is removed
-  manually with `kubectl delete ingressroute <name>-private -n <namespace>`). Every Private route (catch-all and protected paths)
+  manually with `kubectl delete ingressroute <name>-private -n naslos-apps`). Every Private route (catch-all and protected paths)
   carries the allowlist; it refuses to render without LAN and NetBird CIDRs
   or TLS. Local keeps LAN-only; Public keeps the existing un-allowlisted
   route and CNAME path.

@@ -4858,14 +4858,22 @@ Home/Apps (E5) compose those APIs without changing them.
   `pendingCleanup` entries without touching a live record on another domain,
   and MUST run before a domain's provider/credentials Secret is overwritten
   (upsert and config import). On failure: an owned-app DNS cleanup failure,
-  managed-record failure, cert-manager failure, or domain-store delete
-  persistence failure aborts domain DELETE/PUT with 502/500 as appropriate; a
-  credentials Secret write failure returns 400; config import marks that
-  domain `Outcome::Failed` in its HTTP 200 report. Every abort/rollback path
-  (cleanup failure, managed-record or cert-manager failure, Secret/store/import
-  failure) MUST re-reconcile the affected app records with the old credentials
-  so no owned record is left deleted (a domain-store delete failure restores
-  the in-memory entry first). A successful rotation MUST re-create Private A
+  managed-record failure, a domain-DELETE `certs.delete` failure, or a
+  domain-store delete persistence failure aborts domain DELETE/PUT with
+  502/500 as appropriate (domain-delete cert/store aborts also re-apply the
+  Certificate/Issuer); a credentials Secret write failure returns 400; a PUT
+  certificate-apply failure is recorded in `lastError` while the request
+  succeeds, and config import records it as a per-domain warning; config
+  import marks a failed domain `Outcome::Failed` in its HTTP 200 report. Every
+  abort/rollback path (cleanup failure, managed-record or cert failure,
+  Secret/store/import failure) MUST re-reconcile the affected app records with
+  the old credentials so no owned record is left deleted (a domain-store
+  delete failure restores the in-memory entry first). A delete that removed
+  the provider record but failed the zone refresh keeps a retryable
+  `refreshPending` state that retries only the refresh (no second delete)
+  before clearing, and `POST /api/apps/{name}/dns/reconcile` MUST gate Private
+  apps through the same host-conflict/route-validation/lock/withheld flow as
+  automatic reconciliation. A successful rotation MUST re-create Private A
   records (including apps whose base domain differs from the managed domain)
   via `reconcile_dns_for_domain`, which MUST also select Private apps whose
   selected managed domain matches AND gate them through the same host-conflict
@@ -4923,11 +4931,12 @@ Home/Apps (E5) compose those APIs without changing them.
   managed domain goes away, and ANY validation/render failure MUST withdraw
   the app's existing routes so a stale managed-host route never keeps
   serving. The encrypted-dataset lock/unknown withdrawal MUST run before the
-  host-conflict check and withdraws the route only; a host conflict MUST
-  withdraw the conflicting route and delete/queue the stale owned Private A
-  record using its saved identity (surfacing the conflict on the app) rather
-  than leaving old route/DNS live, and a validation failure withdraws the
-  routes and withholds Private DNS.
+  host-conflict check, withdraw only the route (no DNS publish), and record
+  the app as withheld so repeated key-state ticks are no-ops; a host conflict
+  MUST withdraw the conflicting route and delete/queue the stale owned Private
+  A record using its saved identity (surfacing the conflict on the app)
+  rather than leaving old route/DNS live, and a validation failure withdraws
+  the routes and withholds Private DNS.
   Every Private route (catch-all and protected path) MUST carry the
   allowlist; it MUST NEVER render an un-allowlisted/public route or
   `0.0.0.0/0` and MUST refuse to render when the LAN or NetBird CIDR list is
