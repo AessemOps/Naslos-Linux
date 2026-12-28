@@ -23,6 +23,7 @@
   export let domainsLoaded = false;
   export let domainsError = '';
   export let retryDomains: () => void = () => {};
+  export let privateSupported = false;
 
   const dispatch = createEventDispatcher();
 
@@ -46,6 +47,7 @@
     bind:baseDomain
     {selectableDomains}
     {ssoDomains}
+    {privateSupported}
     on:change={() => dispatch('change')}
   />
   {#if exposure.subdomain && exposureLevel === 'public' && appRecordDomains.has(baseDomain)}

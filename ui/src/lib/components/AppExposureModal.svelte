@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, createEventDispatcher } from 'svelte';
+  import { privateExposureSupported } from '$lib/easy/exposure';
   import AsyncState from './AsyncState.svelte';
   import Button from './Button.svelte';
   import Modal from './Modal.svelte';
@@ -33,6 +34,7 @@
   let selectableDomains: string[] = [];
   let ssoDomains: string[] = [];
   let services: { name: string; port: number; scheme: string }[] = [];
+  let privateSupported = false;
   let loading = true;
   let loaded = false;
   let saving = false;
@@ -64,6 +66,9 @@
       }
       const data = await res.json();
       exposure = data.exposure;
+      privateSupported =
+        privateExposureSupported(data.exposure) ||
+        (Array.isArray(data.levels) && data.levels.includes('private'));
       baseDomain = data.baseDomain || '';
       selectableDomains = Array.isArray(data.selectableDomains) ? data.selectableDomains : [];
       ssoDomains = Array.isArray(data.ssoDomains) ? data.ssoDomains : [];
@@ -151,6 +156,7 @@
           {selectableDomains}
           {ssoDomains}
           {services}
+          {privateSupported}
           on:change={onExposureChange}
         />
         {#if unsafeExposure}

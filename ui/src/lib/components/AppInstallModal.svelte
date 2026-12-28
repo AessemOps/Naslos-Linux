@@ -10,6 +10,7 @@
   import AppIcon from './AppIcon.svelte';
   import type { EnvRow, ManagedDataset } from '$lib/appEnv';
   import { validateEnvRows } from '$lib/appEnv';
+  import { privateExposureSupported } from '$lib/easy/exposure';
   import { trackAppJob } from '$lib/stores/appJobs';
 
   interface Exposure {
@@ -46,6 +47,7 @@
   export let appName: string;
 
   let app: CatalogApp | null = null;
+  let privateSupported = false;
   let loading = true;
   let installing = false;
   let error = '';
@@ -188,6 +190,7 @@
       }
       app = await res.json();
       if (app) {
+        privateSupported = privateExposureSupported(app.exposure);
         values = { ...app.defaultValues };
         const localOnly = app.exposure?.localOnly ?? false;
         exposure = {
@@ -331,6 +334,7 @@
             {domainsLoaded}
             {domainsError}
             retryDomains={loadDomains}
+            {privateSupported}
             on:change={() => (unsafeConfirmed = false)}
           />
         {:else if activeStep === 'review'}
