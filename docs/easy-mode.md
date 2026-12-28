@@ -320,11 +320,12 @@ and the `$lib/easy/remoteAccess.ts` seam:
   and `cleanupFailed`. A connected node with `setupKeyPending` keeps its
   bounded poll until the banner clears. **Disconnect** (`DELETE`) requires
   confirmation and explains that server-side peer removal needs a NetBird API
-  token, which Naslos does not store; a disabled node with
-  `setupKeyPending`/`cleanupFailed` shows **Clear cleanup** (confirmed
-  DELETE) to clear a stuck cleanup record. Notes explain that the setup key is
-  removed after enrolment and is only requested again if the peer or login is
-  invalidated.
+  token, which Naslos does not store. Any node with `cleanupFailed` (enabled
+  or disabled) or a disabled node with `setupKeyPending` shows **Clear cleanup**
+  (confirmed DELETE) to clear a stuck cleanup record; a terminal
+  `cleanupFailed` state does not auto-poll or claim to be Connecting…. Notes
+  explain that the setup key is removed after enrolment and is only requested
+  again if the peer or login is invalidated.
 - **Add a phone or laptop:** connected status lists official NetBird client
   download steps (`https://netbird.io/download`) and repeats the managed-domain
   or raw-IP rescue caveat.
@@ -471,8 +472,8 @@ Remote access (package N5):
   private-network opt-in payloads; connected rescue without a managed domain;
   management errors and `setupKeyPending`; disabled stale-live-fields Not set
   up and Disconnected reconnect form; load retry and PUT error without echoing
-  the key; confirmed Disconnect; failed/disabled cleanup Clear cleanup with a
-  PUT 409 and DELETE recovery; connected `setupKeyPending` polling until
+  the key; confirmed Disconnect; disabled cleanup and enabled/disabled failed cleanup Clear cleanup with a
+  PUT 409 and DELETE recovery and no auto-poll; connected `setupKeyPending` polling until
   cleared; non-admin admin-only message with no API call; wizard step 7
   sharing the flow and remaining resumable/skippable; Advanced install and
   configure exposure gating by capability, connection, managed domain and TLS

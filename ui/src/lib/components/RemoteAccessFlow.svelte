@@ -45,7 +45,7 @@
   $: working = connecting;
   $: cleanupFailed = Boolean(status?.cleanupFailed);
   $: canClearCleanup = Boolean(
-    status && !status.enabled && (status.setupKeyPending || status.cleanupFailed)
+    status && (status.cleanupFailed || (!status.enabled && status.setupKeyPending))
   );
   $: stateLabel = !status
     ? ''
@@ -136,6 +136,14 @@
     status = next;
     actionError = '';
     const liveConnected = Boolean(next.enabled && next.connected && next.netbirdIp);
+    if (next.cleanupFailed) {
+      // A terminal Failed cleanup rejects PUT with 409 until DELETE runs; stop
+      // polling so the UI does not claim it is still connecting.
+      connecting = false;
+      clearPoll();
+      if (liveConnected) actionNotice = 'Remote access is connected.';
+      return;
+    }
     if (liveConnected) {
       actionNotice = 'Remote access is connected.';
       if (!next.setupKeyPending) {
@@ -171,7 +179,7 @@
     try {
       const next = await fetchRemoteAccessStatus();
       status = next;
-      if (next.enabled && next.setupKeyPending) {
+      if (next.enabled && next.setupKeyPending && !next.cleanupFailed) {
         startPolling();
       }
     } catch (e) {
@@ -247,7 +255,12 @@
       status = result;
       managementUrl = '';
       allowPrivateManagementUrl = false;
-      if (result.enabled && result.connected && result.netbirdIp) {
+      if (result.cleanupFailed) {
+        stopPolling();
+        if (result.enabled && result.connected && result.netbirdIp) {
+          actionNotice = 'Remote access is connected.';
+        }
+      } else if (result.enabled && result.connected && result.netbirdIp) {
         actionNotice = 'Remote access is connected.';
         if (result.setupKeyPending) startPolling();
         else stopPolling();
@@ -263,11 +276,11 @@
 
   async function disconnect() {
     if (disconnecting) return;
-    const clearing = !status?.enabled;
+    const clearing = canClearCleanup;
     const confirmed = await confirmAction({
       title: clearing ? 'Clear remote access cleanup?' : 'Disconnect remote access?',
       message: clearing
-        ? 'This clears the stuck remote access cleanup on this NAS and removes any local NetBird configuration or setup key that is left behind. The NAS is already disabled for remote access.\n\nThe peer may stay listed in your NetBird account: removing it needs a NetBird API token, which Naslos does not store.'
+        ? 'This stops the local NetBird client on this NAS, removes the dashboard and app DNS records, and clears the stuck remote access cleanup (including any local NetBird configuration or setup key that is left behind).\n\nThe peer may stay listed in your NetBird account: removing it needs a NetBird API token, which Naslos does not store.'
         : 'This stops the local NetBird client on this NAS and removes the dashboard and app DNS records. This NAS will no longer be reachable from outside your home.\n\nThe peer may stay listed in your NetBird account: removing it needs a NetBird API token, which Naslos does not store.',
       confirmLabel: clearing ? 'Clear cleanup' : 'Disconnect',
       tone: 'danger'

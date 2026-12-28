@@ -588,6 +588,81 @@ test('disabled failed cleanup exposes Clear cleanup, surfaces the PUT 409 and re
   await expect(page.getByTestId('remote-access-connect')).toBeVisible();
 });
 
+test('enabled failed cleanup shows Clear cleanup without polling for connected and disconnected states', async ({
+  page
+}) => {
+  for (const live of [true, false] as const) {
+    await page.unrouteAll();
+    const failed = statusFixture({
+      enabled: true,
+      serviceState: live ? 'running' : 'stopped',
+      connected: live,
+      netbirdIp: live ? '100.64.0.10' : null,
+      lastApply: '2026-12-28T09:00:00Z',
+      lastPoll: '2026-12-28T10:00:00Z',
+      setupKeyPending: true,
+      cleanupFailed: true,
+      managedDomain: live ? 'example.com' : null,
+      managementHostname: live ? 'nas.example.com' : null,
+      dashboardUrl: live ? 'https://nas.example.com' : null,
+      rescueDashboardUrl: live ? 'https://100.64.0.10' : null
+    });
+    const mock = await mockRemote(page, {
+      getStatuses: [failed],
+      putFailure: {
+        status: 409,
+        error:
+          'a previous remote access cleanup failed; DELETE /api/remote-access/netbird clears it'
+      },
+      deleteResult: statusFixture()
+    });
+    await page.goto('/remote-access');
+    await expect(page.getByTestId('remote-access-state')).toHaveText(
+      live ? 'Connected' : 'Disconnected'
+    );
+    await expect(page.getByTestId('remote-access-cleanup-failed')).toContainText(
+      'previous remote access cleanup failed'
+    );
+    await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
+    const clear = page.getByRole('button', { name: 'Clear cleanup', exact: true });
+    await expect(clear).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toHaveCount(0);
+
+    // Wait past one poll interval: a terminal failed cleanup must not show a
+    // "Connecting…" state or auto-poll.
+    await page.waitForTimeout(1700);
+    expect(mock.getCalls()).toBe(1);
+    await expect(page.getByTestId('remote-access-pending')).toHaveCount(0);
+
+    if (!live) {
+      // The disconnected state still shows the Connect form; PUT is refused
+      // with the cleanup 409 until DELETE clears the Failed record.
+      const key = 'nb-enabled-cleanup-key';
+      await page.getByLabel('Setup key').fill(key);
+      await page.getByRole('button', { name: 'Connect', exact: true }).click();
+      await expect(page.getByTestId('remote-access-error')).toContainText(
+        'previous remote access cleanup failed'
+      );
+      expect(mock.putBodies).toEqual([{ setupKey: key }]);
+    }
+
+    await clear.click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByRole('heading', { name: 'Clear remote access cleanup?' })).toBeVisible();
+    await expect(dialog).toContainText('stops the local NetBird client');
+    await expect(dialog).not.toContainText('already disabled');
+    await dialog.getByRole('button', { name: 'Clear cleanup', exact: true }).click();
+    await expect.poll(() => mock.deleteCalls()).toBe(1);
+    await expect(page.getByTestId('remote-access-state')).toHaveText('Not set up');
+    await expect(page.getByTestId('remote-access-cleanup-failed')).toHaveCount(0);
+    await expect(page.getByTestId('remote-access-key-pending')).toHaveCount(0);
+    await expect(page.getByTestId('remote-access-connect')).toBeVisible();
+    await expect(page.getByTestId('remote-access-notice')).toContainText(
+      'Remote access cleanup cleared'
+    );
+  }
+});
+
 test('connected setupKeyPending keeps a bounded poll until the key banner clears', async ({
   page
 }) => {

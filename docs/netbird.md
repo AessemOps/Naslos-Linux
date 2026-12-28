@@ -843,11 +843,13 @@ Mocked coverage: `ui/tests/remote-access.spec.ts`, plus the updated
   Connect form); a connected node with `setupKeyPending` keeps its bounded
   poll until the banner clears. Disconnect (`DELETE`) requires confirmation
   and states that server-side peer removal needs a NetBird API token, which
-  Naslos does not store; a disabled node with `setupKeyPending`/`cleanupFailed`
-  exposes **Clear cleanup**, which confirms and calls the idempotent DELETE to
-  clear a terminal Failed cleanup record (the documented 409 escape). The
-  notes explain that the key is removed after enrolment and is requested again
-  only if the peer/login is invalidated.
+  Naslos does not store; any node with `cleanupFailed` (enabled or disabled)
+  or a disabled node with `setupKeyPending` exposes **Clear cleanup**, which
+  confirms and calls the idempotent DELETE to clear a terminal Failed cleanup
+  record (the documented 409 escape). A terminal `cleanupFailed` status stops
+  or avoids polling and does not show the Connecting… state. The notes explain
+  that the key is removed after enrolment and is requested again only if the
+  peer/login is invalidated.
 - **Devices and exposure:** connected status shows "Add a phone or laptop"
   with the official client download link and the raw-IP/rescue caveat for
   nodes without a managed domain. The Advanced install/configure exposure
