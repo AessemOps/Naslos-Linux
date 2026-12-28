@@ -751,19 +751,26 @@ and `apps::exposure_level_tests`; `scripts/audit.sh` has
   same-name type change deletes the old owned record first. Domain-scoped
   cleanup removes only records on that domain (preserving a live record on
   another domain) and runs before a domain's provider/credential rotation
-  overwrites the Secret (502 on failure).
+  overwrites the Secret; a failed upsert aborts 502 (import marks the domain
+  failed) and every abort/rollback re-reconciles the removed app records with
+  the old credentials, while a successful rotation re-creates Private A
+  records including apps whose base domain differs from the managed domain.
 - The Private route keeps the existing local hostname for LAN clients and
   adds `<subdomain>.<selected-managed-domain>` (or one combined route when
   they are equal) whose `ipAllowList.sourceRange` is
   `[LAN CIDRs, NetBird CIDRs]` — N3's list-capable `EXPOSURE_LOCAL_ONLY_CIDR`
   and `networkPolicy.netbirdCIDR` (default `100.64.0.0/10`). Distinct hosts
-  are separate per-host IngressRoutes (`<name>` and `<name>-private`) each
+  are separate per-host IngressRoutes (`<name>` and `<name>.private`) each
   using the wildcard TLS Secret for that host's own domain and a per-domain
   forwardAuth `authelia_url`; authenticated Private requires the managed
-  domain to be in the SSO domain list, and the extra route is removed when
-  hosts collapse or the app leaves Private. The normalised Private host also
-  takes part in app host-uniqueness checks (and is revalidated on managed
-  domain changes). Every Private route (catch-all and protected paths)
+  domain to be in the SSO domain list. Validation/render failures withdraw the
+  existing routes, conflict or locked-dataset withdrawal withdraws the old
+  route/DNS (lock check first), and the extra route is removed when hosts
+  collapse or the app leaves Private. The normalised Private host also takes
+  part in app host-uniqueness checks (and is revalidated on managed domain
+  changes); the `.private` separator cannot be a release name, and legacy
+  `<name>-private` cleanup is label-guarded so an app named `<name>-private`
+  is never touched. Every Private route (catch-all and protected paths)
   carries the allowlist; it refuses to render without LAN and NetBird CIDRs
   or TLS. Local keeps LAN-only; Public keeps the existing un-allowlisted
   route and CNAME path.

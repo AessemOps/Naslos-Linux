@@ -4857,13 +4857,29 @@ Home/Apps (E5) compose those APIs without changing them.
   app base only for legacy empty states), MUST delete matching
   `pendingCleanup` entries without touching a live record on another domain,
   and MUST run before a domain's provider/credentials Secret is overwritten
-  (upsert and config import), aborting with 502 on failure. *(tests:
+  (upsert and config import). A failed cleanup/domain write aborts the upsert
+  with 502 and config import marks that domain `Outcome::Failed` in its HTTP
+  200 report; every abort/rollback path (cleanup failure, managed-record or
+  cert-manager failure, Secret/store/import failure) MUST re-reconcile the
+  affected app records with the old credentials so no owned record is left
+  deleted. A successful rotation MUST re-create Private A records (including
+  apps whose base domain differs from the managed domain) via
+  `reconcile_dns_for_domain`, which MUST also select Private apps whose
+  selected managed domain matches. When a new record's zone refresh fails
+  after create, the old owned identity MUST still be queued for deletion; an
+  old `recordId` MUST be used for ownership only when fqdn, zone and provider
+  all match (ids repeat across zones); and a domain-scoped removal that
+  deletes the last owned/pending entry MUST clear the state. *(tests:
   `private_rename_create_failure_preserves_old_record_and_deletes_it_after_success`,
   `same_name_pre_delete_failure_preserves_the_pending_cleanup_chain`,
   `catalog_retry_reconciles_error_refresh_pending_and_pending_cleanup_states`,
   `remove_domain_deletes_only_the_live_record_on_the_removed_domain`,
   `remove_domain_handles_pending_entries_without_touching_another_live_domain`,
   `remove_domain_falls_back_to_the_app_base_for_legacy_empty_state`,
+  `remove_domain_clears_state_when_only_a_pending_entry_was_removed`,
+  `clear_owned_deletes_the_live_record_and_keeps_failed_cleanup`,
+  `private_rename_refresh_failure_still_queues_old_record_for_deletion`,
+  `foreign_record_reusing_the_old_id_at_a_new_fqdn_is_never_updated`,
   `private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret`,
   `private_level_publishes_only_an_a_record_to_the_netbird_ip_never_a_cname`,
   `private_level_is_published_only_while_connected_with_ip_and_managed_domain`,
@@ -4880,27 +4896,35 @@ Home/Apps (E5) compose those APIs without changing them.
   `EXPOSURE_LOCAL_ONLY_CIDR`, NetBird from `networkPolicy.netbirdCIDR` /
   `REMOTE_ACCESS_NETBIRD_CIDRS`, default `100.64.0.0/10`), reaching the app's
   Service cross-namespace. Distinct hosts MUST be separate per-host
-  IngressRoutes (`<name>` for the base-domain host and `<name>-private` for
-  the managed-domain host), each with the wildcard TLS Secret resolved for
-  that host's domain (`tls_secret_for(base_domain)` vs
-  `tls_secret_for(managed_domain)`), and each host's forwardAuth
-  `authelia_url` MUST point at that host domain's Authelia portal (separate
-  middleware names for base vs managed). Because Authelia cookies/rules only
-  cover SSO domains, an authenticated Private host whose managed domain
-  differs from the base domain MUST require the managed domain to be in the
-  SSO domain list (reject the route otherwise). The extra route MUST be
-  deleted when the hosts collapse, the app leaves Private or the managed
-  domain goes away. Every Private route (catch-all and protected path) MUST
-  carry the allowlist; it MUST NEVER render an un-allowlisted/public route or
+  IngressRoutes: `<name>` for the base-domain host and `<name>.private` for
+  the managed-domain host (the `.` makes the name invalid as a release name,
+  so an app literally named `<name>-private` is never touched; routes carry
+  app/managed-by/role labels and any legacy `<name>-private` route is removed
+  only when its labels prove it is this app's Private route). Each route MUST
+  use the wildcard TLS Secret resolved for that host's domain
+  (`tls_secret_for(base_domain)` vs `tls_secret_for(managed_domain)`), and
+  each host's forwardAuth `authelia_url` MUST point at that host domain's
+  Authelia portal (separate middleware names for base vs managed). Because
+  Authelia cookies/rules only cover SSO domains, an authenticated Private host
+  whose managed domain differs from the base domain MUST require the managed
+  domain to be in the SSO domain list (reject the route otherwise). The extra
+  route MUST be deleted when the hosts collapse, the app leaves Private or the
+  managed domain goes away, and ANY validation/render failure MUST withdraw
+  the app's existing routes so a stale managed-host route never keeps
+  serving. The encrypted-dataset lock/unknown withdrawal MUST run before the
+  host-conflict check, and a conflict MUST withdraw the conflicting route and
+  delete/queue the stale owned Private A record using its saved identity
+  (surfacing the conflict on the app) rather than leaving old route/DNS live.
+  Every Private route (catch-all and protected path) MUST carry the
+  allowlist; it MUST NEVER render an un-allowlisted/public route or
   `0.0.0.0/0` and MUST refuse to render when the LAN or NetBird CIDR list is
   empty or TLS is off. The managed Private host MUST participate in app
   host-uniqueness checks alongside the local host (Store upsert/update,
   install and exposure edits) and be revalidated when the selected managed
-  domain changes (a collision withholds the route/DNS and surfaces the
-  conflict on the app). Local routes keep the LAN-only allowlist; Public keeps
-  the existing un-allowlisted route and CNAME path. Disconnecting remote
-  access removes the Private DNS record while LAN access remains on the local
-  name. *(tests:
+  domain changes. Local routes keep the LAN-only allowlist; Public keeps the
+  existing un-allowlisted route and CNAME path. Disconnecting remote access
+  removes the Private DNS record while LAN access remains on the local name.
+  *(tests:
   `private_route_allows_lan_and_netbird_cidrs_and_keeps_the_local_host`,
   `private_route_never_renders_a_public_allowlist_or_collapses_hosts_it_shares`,
   `private_route_requires_lan_and_netbird_cidrs`,
@@ -4908,7 +4932,11 @@ Home/Apps (E5) compose those APIs without changing them.
   `local_route_uses_only_the_lan_allowlist_and_public_has_none`,
   `legacy_local_only_spec_still_renders_the_lan_allowlist`,
   `private_managed_host_takes_part_in_host_uniqueness`,
-  `managed_domain_change_revalidates_private_host_collisions`)*
+  `managed_domain_change_revalidates_private_host_collisions`,
+  `private_route_name_never_collides_with_an_app_named_foo_private`,
+  `validation_failure_withdraws_existing_routes`,
+  `conflict_withholds_route_and_clears_private_dns`,
+  `locked_dataset_withdrawal_precedes_host_conflict`)*
 - **FR-NB-16** — The remote-access connect/disconnect/NetBird-IP/selected-domain
   reconcile hooks MUST update the shared exposure snapshot and reconcile all
   Private apps' DNS records and routes automatically; the same hook MUST be

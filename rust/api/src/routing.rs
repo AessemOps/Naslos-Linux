@@ -13,6 +13,17 @@ pub const FORWARD_AUTH_NAME: &str = "naslos-app-forwardauth-authelia";
 /// differs from the app base domain (its `authelia_url` points at the managed
 /// domain's portal so the cookie is scoped to that host).
 pub const FORWARD_AUTH_PRIVATE_NAME: &str = "naslos-app-forwardauth-authelia-managed";
+/// Label selecting the owner/role of an app IngressRoute. The `.private`
+/// separator cannot appear in a release name, so the extra Private route can
+/// never collide with another app's main route.
+pub const ROUTE_ROLE_LABEL: &str = "naslos.local/route-role";
+
+/// Name of the separate Private-host IngressRoute. Release names cannot
+/// contain `.`, so `{name}.private` cannot collide with an app named
+/// `{name}-private`.
+pub fn private_route_name(name: &str) -> String {
+    format!("{name}.private")
+}
 pub const SECURITY_HEADERS_NAME: &str = "naslos-app-security-headers";
 /// Deletes the parent-domain Authelia session cookie before the app backend
 /// sees it (R-003). The plugin is shipped by the chart as a Traefik local
@@ -164,7 +175,7 @@ pub fn render(spec: &Spec) -> Result<Vec<serde_json::Value>, String> {
             domain: managed_domain.clone(),
             tls_secret: spec.private_tls_secret.clone(),
             auth_name: FORWARD_AUTH_PRIVATE_NAME.to_string(),
-            route_name: format!("{}-private", spec.name),
+            route_name: private_route_name(&spec.name),
         });
     } else if !local_host.is_empty() {
         targets.push(HostTarget {
@@ -353,10 +364,23 @@ pub fn render(spec: &Spec) -> Result<Vec<serde_json::Value>, String> {
                 route_spec["tls"] = serde_json::json!({ "secretName": target.tls_secret });
             }
         }
+        let role = if target.route_name == spec.name {
+            "main"
+        } else {
+            "private"
+        };
         objects.push(serde_json::json!({
             "apiVersion": "traefik.io/v1alpha1",
             "kind": "IngressRoute",
-            "metadata": { "name": target.route_name, "namespace": route_ns },
+            "metadata": {
+                "name": target.route_name,
+                "namespace": route_ns,
+                "labels": {
+                    APP_LABEL: spec.name,
+                    MANAGED_BY_LABEL: MANAGED_BY_VALUE,
+                    ROUTE_ROLE_LABEL: role,
+                }
+            },
             "spec": route_spec,
         }));
     }
@@ -1041,6 +1065,11 @@ impl Router for KubeRouter {
         }
         if let Err(e) = validate_route_auth_domains(&spec, sso_domains) {
             errs.push(e);
+            // Fail closed: never leave a stale route (especially the managed
+            // Private host) serving after a validation failure.
+            if let Err(de) = self.delete_route(&spec, &rec.name).await {
+                errs.push(de);
+            }
         } else {
             match render(&spec) {
                 Ok(objects) if objects.is_empty() => {
@@ -1060,7 +1089,7 @@ impl Router for KubeRouter {
                     // Clean up the separate Private host route when the hosts
                     // collapsed, the app left Private, or the managed domain
                     // went away.
-                    let extra = format!("{}-private", rec.name);
+                    let extra = private_route_name(&rec.name);
                     let has_extra = objects.iter().any(|obj| {
                         obj["kind"] == "IngressRoute"
                             && obj["metadata"]["name"].as_str() == Some(extra.as_str())
@@ -1074,8 +1103,15 @@ impl Router for KubeRouter {
                             errs.push(e);
                         }
                     }
+                    self.cleanup_legacy_private_route(spec.route_namespace(), &rec.name)
+                        .await;
                 }
-                Err(e) => errs.push(e),
+                Err(e) => {
+                    errs.push(e);
+                    if let Err(de) = self.delete_route(&spec, &rec.name).await {
+                        errs.push(de);
+                    }
+                }
             }
         }
         if errs.is_empty() {
@@ -1127,11 +1163,36 @@ impl KubeRouter {
     async fn delete_route_in(&self, namespace: &str, name: &str) -> Result<(), String> {
         self.kube.delete("ingressroute", name, namespace).await?;
         self.kube
-            .delete("ingressroute", &format!("{name}-private"), namespace)
+            .delete("ingressroute", &private_route_name(name), namespace)
             .await?;
         self.kube
             .delete("middleware", &format!("{name}-ipallowlist"), namespace)
-            .await
+            .await?;
+        self.cleanup_legacy_private_route(namespace, name).await;
+        Ok(())
+    }
+
+    /// Remove a legacy `<name>-private` route only when its labels prove it
+    /// was this app's Private route; an app literally named `<name>-private`
+    /// owns that name as its main route and must never be deleted.
+    async fn cleanup_legacy_private_route(&self, namespace: &str, name: &str) {
+        let legacy = format!("{name}-private");
+        let Ok(Some(object)) = self.kube.get_json("ingressroute", &legacy, namespace).await else {
+            return;
+        };
+        let labels = &object["metadata"]["labels"];
+        if labels.get(APP_LABEL).and_then(serde_json::Value::as_str) == Some(name)
+            && labels
+                .get(MANAGED_BY_LABEL)
+                .and_then(serde_json::Value::as_str)
+                == Some(MANAGED_BY_VALUE)
+            && labels
+                .get(ROUTE_ROLE_LABEL)
+                .and_then(serde_json::Value::as_str)
+                == Some("private")
+        {
+            let _ = self.kube.delete("ingressroute", &legacy, namespace).await;
+        }
     }
 }
 
@@ -1922,7 +1983,7 @@ mod private_exposure_routing_tests {
             .unwrap();
         let remote = routes
             .iter()
-            .find(|r| r["metadata"]["name"] == "jellyfin-private")
+            .find(|r| r["metadata"]["name"] == "jellyfin.private")
             .unwrap();
         assert_eq!(
             local["spec"]["tls"]["secretName"],
@@ -2075,7 +2136,7 @@ mod private_exposure_routing_tests {
         assert_eq!(
             routes
                 .iter()
-                .find(|r| r["metadata"]["name"] == "jellyfin-private")
+                .find(|r| r["metadata"]["name"] == "jellyfin.private")
                 .unwrap()["spec"]["tls"]["secretName"],
             "naslos-example-test-tls"
         );
@@ -2114,5 +2175,157 @@ mod private_exposure_routing_tests {
         legacy.local_only = true;
         let objects = render(&legacy).unwrap();
         assert_eq!(allowlist(&objects), vec!["192.0.2.0/24".to_string()]);
+    }
+
+    fn fake_kube(dir: &std::path::Path) -> (Arc<crate::kube::Client>, std::path::PathBuf) {
+        let script = dir.join("kubectl");
+        let log = dir.join("kubectl.log");
+        let content = format!(
+            r#"#!/bin/sh
+echo "$@" >> '{}'
+if [ "$1" = apply ]; then cat >/dev/null; fi
+echo '{{}}'
+exit 0
+"#,
+            log.display()
+        );
+        std::fs::write(&script, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (
+            Arc::new(crate::kube::Client::with_binary(
+                script.to_string_lossy().to_string(),
+                "naslos-apps",
+            )),
+            log,
+        )
+    }
+
+    fn fake_router(dir: &std::path::Path) -> (KubeRouter, std::path::PathBuf) {
+        let (kube, log) = fake_kube(dir);
+        let shared = Arc::new(std::sync::RwLock::new(crate::apps::RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        }));
+        let router = KubeRouter::new(
+            kube,
+            Options {
+                namespace: "naslos-apps".into(),
+                tls_secret: "fallback-tls".into(),
+                authelia_service: "naslos-authelia".into(),
+                authelia_port: 80,
+                authelia_namespace: "naslos".into(),
+                local_only_cidr: "192.0.2.0/24".into(),
+                netbird_cidr: "100.64.0.0/10".into(),
+                remote_exposure: Some(shared),
+                tls_secret_for: Some(Arc::new(|domain: &str| {
+                    format!("naslos-{}-tls", domain.replace('.', "-"))
+                })),
+            },
+        );
+        (router, log)
+    }
+
+    fn private_record(name: &str) -> Record {
+        Record {
+            name: name.into(),
+            base_domain: "lan.example.test".into(),
+            exposure: crate::apps::Exposure {
+                subdomain: name.into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Private,
+                service: "app".into(),
+                port: 8080,
+                scheme: "http".into(),
+                ..crate::apps::Exposure::default()
+            },
+            ..Record::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn private_route_name_never_collides_with_an_app_named_foo_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, log) = fake_router(dir.path());
+        let _ = ingress_routes(&render(&spec(ExposureLevel::Private)).unwrap());
+        assert_ne!(private_route_name("foo"), "foo-private");
+        assert!(
+            crate::apps::validate_release_name("foo.private").is_err(),
+            "a release cannot be named foo.private"
+        );
+
+        // Removing app `foo` must not delete an app literally named
+        // `foo-private` (whose main IngressRoute has that name).
+        router.delete("naslos-app-1", "foo").await.unwrap();
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log_text
+                .lines()
+                .any(|line| line.contains("delete ingressroute foo.private")),
+            "{log_text}"
+        );
+        assert!(
+            !log_text
+                .lines()
+                .any(|line| line.contains("delete ingressroute foo-private ")),
+            "another app's main route must not be deleted: {log_text}"
+        );
+
+        // Applying a Private app `foo` (legacy-route cleanup runs) must also
+        // not delete `foo-private`.
+        let before = std::fs::read_to_string(&log).unwrap().lines().count();
+        router
+            .apply(
+                &private_record("foo"),
+                "naslos-app-1",
+                "lan.example.test",
+                &["lan.example.test".into(), "example.test".into()],
+            )
+            .await
+            .unwrap();
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        let new_lines: Vec<&str> = log_text.lines().skip(before).collect();
+        assert!(
+            !new_lines
+                .iter()
+                .any(|line| line.contains("delete ingressroute foo-private ")),
+            "{log_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_failure_withdraws_existing_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, log) = fake_router(dir.path());
+        let rec = private_record("jellyfin");
+        let err = router
+            .apply(
+                &rec,
+                "naslos-app-1",
+                "lan.example.test",
+                &["lan.example.test".to_string()],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("managed domain"), "{err}");
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log_text
+                .lines()
+                .any(|line| line.contains("delete ingressroute jellyfin.private")),
+            "{log_text}"
+        );
+        assert!(
+            log_text
+                .lines()
+                .any(|line| line.contains("delete ingressroute jellyfin ")),
+            "{log_text}"
+        );
     }
 }
