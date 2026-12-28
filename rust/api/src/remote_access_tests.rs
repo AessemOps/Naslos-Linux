@@ -4533,13 +4533,32 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
         secret_file: std::path::PathBuf,
         seen: Arc<StdMutex<String>>,
         calls: Arc<AtomicUsize>,
+        reconciles: Arc<AtomicUsize>,
+        reconcile_secret: Arc<StdMutex<String>>,
         fail: Arc<AtomicBool>,
     }
 
     #[async_trait::async_trait]
     impl AppDns for RecordingDns {
         async fn reconcile(&self, rec: &Record, _base_domain: &str) -> Option<DnsState> {
-            rec.dns.clone()
+            self.reconciles.fetch_add(1, Ordering::SeqCst);
+            *self.reconcile_secret.lock().unwrap() =
+                std::fs::read_to_string(&self.secret_file).unwrap_or_default();
+            if rec.dns.is_some() {
+                return rec.dns.clone();
+            }
+            Some(DnsState {
+                fqdn: format!("{}.example.test", rec.exposure.subdomain),
+                target: "100.64.7.9".into(),
+                provider: "ovh".into(),
+                zone: "example.test".into(),
+                record_id: "recreated".into(),
+                owned: true,
+                status: "ok".into(),
+                base_domain: "example.test".into(),
+                credentials_secret: "naslos-domain-example-test-creds".into(),
+                ..DnsState::default()
+            })
         }
         async fn remove(&self, _rec: &Record) -> Result<(), String> {
             Ok(())
@@ -4564,16 +4583,20 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let (kube, _log, secret_file, _fail) = install_secret_kubectl(dir.path());
+    let (kube, _log, secret_file, fail_apply) = install_secret_kubectl(dir.path());
     std::fs::write(&secret_file, OLD_SECRET_FIXTURE).unwrap();
     let initial_secret = std::fs::read_to_string(&secret_file).unwrap();
     let seen = Arc::new(StdMutex::new(String::new()));
     let calls = Arc::new(AtomicUsize::new(0));
+    let reconciles = Arc::new(AtomicUsize::new(0));
+    let reconcile_secret = Arc::new(StdMutex::new(String::new()));
     let fail = Arc::new(AtomicBool::new(true));
     let dns = Arc::new(RecordingDns {
         secret_file: secret_file.clone(),
         seen: seen.clone(),
         calls: calls.clone(),
+        reconciles: reconciles.clone(),
+        reconcile_secret: reconcile_secret.clone(),
         fail: fail.clone(),
     });
     let record = Record {
@@ -4601,17 +4624,18 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
         ..Record::default()
     };
     let app_store = dir.path().join("apps.json");
-    let mgr = crate::apps::test_manager_with_dns(
+    let mgr = Arc::new(crate::apps::test_manager_with_dns(
         &app_store.display().to_string(),
         vec![record],
+        None,
         Some(dns.clone() as Arc<dyn AppDns>),
-    );
+    ));
 
     let mut state = AppState::for_test("test-secret");
     state.node_settings = Arc::new(SettingsStore::new(""));
     state.remote_access = Manager::new(FakeNode::new(MACHINE_CONFIG), FakeKeys::new(), "");
     state.kube = Some(kube);
-    state.app_manager = Some(Arc::new(mgr));
+    state.app_manager = Some(mgr.clone());
     state
         .domains
         .upsert(Domain {
@@ -4656,21 +4680,91 @@ async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites
         "ovh"
     );
 
-    // Success: cleanup sees the OLD Secret (before apply writes the rotated
-    // one), then the Secret is rotated and the domain saved.
+    // An abort AFTER a successful cleanup (credential write failure) restores
+    // the old Secret and re-creates the owned Private A record with the old
+    // credentials.
     fail.store(false, Ordering::SeqCst);
+    std::fs::write(&fail_apply, "1").unwrap();
+    assert_eq!(
+        put_domain(&state, rotation.clone()).await,
+        axum::http::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let after_abort = std::fs::read_to_string(&secret_file).unwrap();
+    assert!(after_abort.contains(OLD_KEY_BASE64), "{after_abort}");
+    assert!(!after_abort.contains("rotated-key"), "{after_abort}");
+    assert_eq!(
+        secret_data_key(&secret_file).as_deref(),
+        Some(OLD_KEY_BASE64)
+    );
+    assert_ne!(
+        reconcile_secret.lock().unwrap().as_str(),
+        "",
+        "rollback must reconcile the cleared app record"
+    );
+    assert!(
+        reconcile_secret.lock().unwrap().contains(OLD_KEY_BASE64),
+        "rollback reconciliation uses the restored (old) credentials: {}",
+        reconcile_secret.lock().unwrap()
+    );
+    assert!(
+        !reconcile_secret.lock().unwrap().contains("rotated"),
+        "rollback must not see rotated credentials"
+    );
+    let restored = mgr
+        .view("jellyfin")
+        .await
+        .unwrap()
+        .record
+        .dns
+        .expect("Private A record state restored after abort");
+    assert!(restored.owned);
+    assert_eq!(restored.fqdn, "jellyfin.example.test");
+    assert_eq!(restored.record_id, "recreated");
+
+    // Success: cleanup sees the OLD Secret (before apply writes the rotated
+    // one), the Secret rotates, and reconcile_dns_for_domain re-creates the
+    // Private A record with the rotated credentials even though the app base
+    // domain differs from the managed domain.
+    let reconciles_before = reconciles.load(Ordering::SeqCst);
     assert_eq!(
         put_domain(&state, rotation).await,
         axum::http::StatusCode::OK
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        seen.lock().unwrap().as_str(),
-        initial_secret,
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(
+        seen.lock().unwrap().contains(OLD_KEY_BASE64),
+        "Private cleanup must see the old credentials: {}",
+        seen.lock().unwrap()
+    );
+    assert!(
+        !seen.lock().unwrap().contains("rotated"),
         "Private cleanup must run before the rotated credentials are written"
     );
     assert_ne!(
         std::fs::read_to_string(&secret_file).unwrap(),
         initial_secret
+    );
+    assert!(
+        reconciles.load(Ordering::SeqCst) > reconciles_before,
+        "the Private record must be re-created after the rotation"
+    );
+    assert!(
+        !reconcile_secret.lock().unwrap().contains(OLD_KEY_BASE64),
+        "re-creation runs after the rotated Secret is written: {}",
+        reconcile_secret.lock().unwrap()
+    );
+    let recreated = mgr
+        .view("jellyfin")
+        .await
+        .unwrap()
+        .record
+        .dns
+        .expect("Private A record state re-created after rotation");
+    assert!(recreated.owned);
+    assert_eq!(recreated.record_id, "recreated");
+    assert_eq!(
+        recreated.credentials_secret,
+        "naslos-domain-example-test-creds"
     );
 }

@@ -1058,9 +1058,12 @@ impl DnsService {
         let mut state = self
             .reconcile_host_with_api(api.as_ref(), &domain, &fqdn, &ip, previous_for_plan)
             .await;
-        if state.status == "ok" && !pre_handled {
+        if !pre_handled {
             if let Some(prev) = previous {
                 if prev.owned && !prev.record_id.is_empty() && !prev.same_record_identity(&state) {
+                    // Even when the new record's zone refresh failed, the new
+                    // identity exists; queue the old owned record so a failed
+                    // refresh cannot leak it.
                     let old = prev.without_pending_cleanup();
                     if !pending.iter().any(|entry| entry.same_record_identity(&old)) {
                         pending.push(old);
@@ -1133,7 +1136,7 @@ impl DnsService {
         }
         next = next.with_pending_cleanup(remaining);
         let live_present = next.owned && !next.record_id.is_empty();
-        let keep = !(live_matches && !live_present && next.pending_cleanup.is_none());
+        let keep = live_present || next.pending_cleanup.is_some();
         let mut result = keep.then_some(next);
         if !errors.is_empty() {
             let message = errors.join("; ");
@@ -1292,14 +1295,18 @@ impl DnsService {
         let owned = if pre_deleted_previous {
             None
         } else {
-            previous.filter(|state| state.owned)
+            previous.filter(|state| {
+                state.owned
+                    && state.fqdn.eq_ignore_ascii_case(&desired_fqdn)
+                    && state.base_domain.eq_ignore_ascii_case(&base)
+                    && state.provider == domain.dns_provider
+                    && state.zone.eq_ignore_ascii_case(&zone)
+            })
         };
         let owned_id = owned
             .map(|state| state.record_id.clone())
             .filter(|id| !id.is_empty());
-        let owned_same_name = owned
-            .map(|state| state.fqdn == desired_fqdn)
-            .unwrap_or(false);
+        let owned_same_name = owned.is_some();
 
         let write_error = |error: String| {
             Self::error_state(
@@ -1419,6 +1426,25 @@ impl AppDns for DnsService {
         self.remove_owned_records_for_domain(state, base_domain, app_base_domain)
             .await
     }
+
+    async fn clear_owned(&self, rec: &Record) -> (Option<DnsState>, Option<String>) {
+        let Some(state) = &rec.dns else {
+            return (None, None);
+        };
+        let mut next = state.clone();
+        let result = self.delete_management_record(&mut next).await;
+        let live_present = next.owned && !next.record_id.is_empty();
+        let keep = live_present || next.pending_cleanup.is_some();
+        match result {
+            Ok(()) => (keep.then_some(next), None),
+            Err(e) => {
+                next.status = "error".to_string();
+                next.error = e.clone();
+                next.updated_at = Some(chrono::Utc::now());
+                (Some(next), Some(e))
+            }
+        }
+    }
 }
 
 /// The management DNS provider operations used by NetBird remote access.
@@ -1465,11 +1491,20 @@ impl DnsService {
             Ok(records) => records,
             Err(e) => return fail(e),
         };
-        let owned = previous.filter(|state| state.owned);
+        // Record ids can repeat across zones (OVH uses per-zone numbers); only
+        // claim ownership of an id when the previous identity is the same
+        // fqdn/zone/provider. Otherwise it is kept solely for error-state
+        // preservation and a foreign record with the same id is never updated.
+        let owned = previous.filter(|state| {
+            state.owned
+                && state.fqdn.eq_ignore_ascii_case(fqdn)
+                && state.zone.eq_ignore_ascii_case(&zone)
+                && state.provider == provider
+        });
         let owned_id = owned
             .map(|state| state.record_id.clone())
             .filter(|id| !id.is_empty());
-        let owned_same_name = owned.map(|state| state.fqdn == fqdn).unwrap_or(false);
+        let owned_same_name = owned.is_some();
         let (record_id, changed, owned) =
             match plan_a_action(&existing, owned_id.as_deref(), owned_same_name, &ip, fqdn) {
                 Action::Keep { id, adopted } => (id, false, !adopted),
@@ -3114,6 +3149,7 @@ mod private_exposure_tests {
         writes: Mutex<Vec<String>>,
         fail_delete: AtomicBool,
         fail_create: AtomicBool,
+        fail_refresh: AtomicBool,
     }
 
     impl MatrixApi {
@@ -3262,6 +3298,9 @@ mod private_exposure_tests {
         }
         async fn refresh(&self, zone: &str) -> Result<(), String> {
             self.writes.lock().unwrap().push(format!("REFRESH {zone}"));
+            if self.fail_refresh.load(Ordering::SeqCst) {
+                return Err("refresh failed".into());
+            }
             Ok(())
         }
     }
@@ -4045,5 +4084,199 @@ mod private_exposure_tests {
         assert!(err.is_none());
         assert!(next.is_none());
         assert!(fixture.api.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn private_rename_refresh_failure_still_queues_old_record_for_deletion() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let old = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let old_state = fixture
+            .service
+            .reconcile(&old, "example.test")
+            .await
+            .unwrap();
+        let mut renamed = app(ExposureLevel::Private, "example.test", "media");
+        renamed.dns = Some(old_state);
+        fixture.api.fail_refresh.store(true, Ordering::SeqCst);
+        let state = fixture
+            .service
+            .reconcile(&renamed, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(state.status, "error");
+        assert!(state.refresh_pending);
+        assert_eq!(state.fqdn, "media.example.test");
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "media.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.9".to_string()
+            )],
+            "the new record replaces the old record at a different host"
+        );
+        let pending = state.pending_cleanup_list();
+        assert_eq!(pending.len(), 1, "old record is queued for retry");
+        assert_eq!(pending[0].fqdn, "jellyfin.example.test");
+
+        fixture.api.fail_refresh.store(false, Ordering::SeqCst);
+        renamed.dns = Some(state);
+        let retried = fixture
+            .service
+            .reconcile(&renamed, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(retried.status, "ok");
+        assert!(!retried.refresh_pending);
+        assert!(retried.pending_cleanup.is_none());
+        assert_eq!(fixture.api.snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn foreign_record_reusing_the_old_id_at_a_new_fqdn_is_never_updated() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        fixture.api.records.lock().unwrap().extend([
+            (
+                "jellyfin.example.test".into(),
+                ZoneRecord {
+                    id: "shared".into(),
+                    record_type: "A".into(),
+                    target: "100.64.7.9".into(),
+                },
+            ),
+            (
+                "media.example.test".into(),
+                ZoneRecord {
+                    id: "shared".into(),
+                    record_type: "A".into(),
+                    target: "100.64.7.99".into(),
+                },
+            ),
+        ]);
+        let previous = DnsState {
+            fqdn: "jellyfin.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "shared".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            ..DnsState::default()
+        };
+        let mut renamed = app(ExposureLevel::Private, "example.test", "media");
+        renamed.dns = Some(previous);
+        let state = fixture
+            .service
+            .reconcile(&renamed, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(state.status, "error");
+        assert!(
+            state.error.contains("different A record"),
+            "{}",
+            state.error
+        );
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![
+                (
+                    "jellyfin.example.test".to_string(),
+                    "A".to_string(),
+                    "100.64.7.9".to_string()
+                ),
+                (
+                    "media.example.test".to_string(),
+                    "A".to_string(),
+                    "100.64.7.99".to_string()
+                )
+            ],
+            "the foreign record with a repeated id is left untouched"
+        );
+        assert!(!fixture
+            .api
+            .writes()
+            .iter()
+            .any(|w| w.starts_with("UPDATE") || w.starts_with("DELETE")));
+    }
+
+    #[tokio::test]
+    async fn remove_domain_clears_state_when_only_a_pending_entry_was_removed() {
+        let fixture = make_fixture(
+            vec![
+                domain("example.test", None),
+                domain("apps.example.test", None),
+            ],
+            vec![],
+            active_context(),
+        );
+        fixture.api.records.lock().unwrap().push((
+            "old.apps.example.test".into(),
+            ZoneRecord {
+                id: "old".into(),
+                record_type: "A".into(),
+                target: "100.64.7.8".into(),
+            },
+        ));
+        let pending = DnsState {
+            fqdn: "old.apps.example.test".into(),
+            target: "100.64.7.8".into(),
+            provider: "ovh".into(),
+            zone: "apps.example.test".into(),
+            record_id: "old".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "apps.example.test".into(),
+            ..DnsState::default()
+        };
+        let state = DnsState {
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            pending_cleanup: Some(Box::new(pending)),
+            ..DnsState::default()
+        };
+        let mut rec = app(ExposureLevel::Private, "apps.example.test", "jellyfin");
+        rec.dns = Some(state);
+        let (next, err) = fixture
+            .service
+            .remove_domain(&rec, "apps.example.test", "apps.example.test")
+            .await;
+        assert!(err.is_none());
+        assert!(
+            next.is_none(),
+            "no live identity and no pending cleanup left clears the state"
+        );
+        assert!(fixture.api.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_owned_deletes_the_live_record_and_keeps_failed_cleanup() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let state = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        let mut with_state = rec.clone();
+        with_state.dns = Some(state);
+        let (next, err) = fixture.service.clear_owned(&with_state).await;
+        assert!(err.is_none());
+        assert!(next.is_none());
+        assert!(fixture.api.snapshot().is_empty());
+
+        let state = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        with_state.dns = Some(state);
+        fixture.api.fail_delete.store(true, Ordering::SeqCst);
+        let (next, err) = fixture.service.clear_owned(&with_state).await;
+        assert!(err.is_some());
+        let kept = next.expect("state preserved on failed delete");
+        assert_eq!(kept.status, "error");
+        assert!(kept.owned);
+        assert_eq!(fixture.api.snapshot().len(), 1);
     }
 }

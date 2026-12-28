@@ -360,6 +360,8 @@ pub async fn domain_detail_delete(
         // the management record after cleanup and before the domain disappears.
         if let Some(manager) = &state.app_manager {
             if let Err(e) = manager.remove_dns_for_domain(&name).await {
+                drop(_reconcile);
+                restore_app_dns(&state, &name).await;
                 return json(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({
@@ -373,6 +375,8 @@ pub async fn domain_detail_delete(
         if let Err(e) =
             crate::remote_access::remove_managed_dns_for_domain_locked(&state, &name).await
         {
+            drop(_reconcile);
+            restore_app_dns(&state, &name).await;
             return json(
                 StatusCode::BAD_GATEWAY,
                 serde_json::json!({
@@ -384,10 +388,16 @@ pub async fn domain_detail_delete(
         }
         if let Some(certs) = &state.certs {
             if let Err(e) = certs.delete(&domain).await {
+                drop(_reconcile);
+                restore_app_dns(&state, &name).await;
+                crate::remote_access::reconcile_now(&state).await;
                 return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
             }
         }
         if let Err(e) = state.domains.delete(&name) {
+            drop(_reconcile);
+            restore_app_dns(&state, &name).await;
+            crate::remote_access::reconcile_now(&state).await;
             return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
         }
     }
@@ -674,6 +684,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         if let Some(manager) = &state.app_manager {
             if let Err(e) = manager.remove_dns_for_domain(&domain.base_domain).await {
                 drop(reconcile_guard);
+                restore_app_dns(state, &domain.base_domain).await;
                 crate::remote_access::reconcile_now(state).await;
                 return json(
                     StatusCode::BAD_GATEWAY,
@@ -689,6 +700,9 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
             crate::remote_access::remove_managed_dns_for_domain_locked(state, &domain.base_domain)
                 .await
         {
+            drop(reconcile_guard);
+            restore_app_dns(state, &domain.base_domain).await;
+            crate::remote_access::reconcile_now(state).await;
             return json(
                 StatusCode::BAD_GATEWAY,
                 serde_json::json!({
@@ -703,6 +717,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         restore_domain_secret(state, &secret_snapshot).await;
         drop(reconcile_guard);
         if cleanup_managed_dns {
+            restore_app_dns(state, &domain.base_domain).await;
             crate::remote_access::reconcile_now(state).await;
         }
         return bad_request(&e);
@@ -741,6 +756,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         }
         drop(reconcile_guard);
         if cleanup_managed_dns {
+            restore_app_dns(state, &domain.base_domain).await;
             crate::remote_access::reconcile_now(state).await;
         }
         return json(
@@ -976,6 +992,14 @@ async fn snapshot_domain_secret(
         object,
         wrote_possible: true,
     })
+}
+
+/// Reconcile app DNS records after an aborted domain change restored the old
+/// domain/Secret, so records deleted by pre-overwrite cleanup come back.
+async fn restore_app_dns(state: &Arc<AppState>, base_domain: &str) {
+    if let Some(manager) = &state.app_manager {
+        manager.reconcile_dns_for_domain(base_domain).await;
+    }
 }
 
 async fn restore_domain_secret(state: &Arc<AppState>, snapshot: &SecretSnapshot) {

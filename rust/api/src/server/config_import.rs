@@ -2697,6 +2697,11 @@ async fn apply_domains(
                 // before the imported domain's credentials/config replace them.
                 if let Some(manager) = &state.app_manager {
                     if let Err(e) = manager.remove_dns_for_domain(&base_domain).await {
+                        drop(_reconcile);
+                        if let Some(manager) = &state.app_manager {
+                            manager.reconcile_dns_for_domain(&base_domain).await;
+                        }
+                        crate::remote_access::reconcile_now(state).await;
                         plan.outcome = Outcome::Failed(format!(
                             "removing the owned app DNS records before changing the imported domain: {e}"
                         ));
@@ -2707,6 +2712,11 @@ async fn apply_domains(
                     crate::remote_access::remove_managed_dns_for_domain_locked(state, &base_domain)
                         .await
                 {
+                    drop(_reconcile);
+                    if let Some(manager) = &state.app_manager {
+                        manager.reconcile_dns_for_domain(&base_domain).await;
+                    }
+                    crate::remote_access::reconcile_now(state).await;
                     plan.outcome = Outcome::Failed(format!(
                         "removing the managed remote-access DNS record before changing the imported domain: {e}"
                     ));
@@ -2720,6 +2730,11 @@ async fn apply_domains(
                 let _ = state.domains.upsert(previous.clone());
             } else {
                 let _ = state.domains.delete(&base_domain);
+            }
+            if cleanup_managed_dns {
+                if let Some(manager) = &state.app_manager {
+                    manager.reconcile_dns_for_domain(&base_domain).await;
+                }
             }
             crate::remote_access::reconcile_now(state).await;
             plan.outcome = Outcome::Failed(format!("saving the domain: {e}"));
@@ -2752,6 +2767,11 @@ async fn apply_domains(
                     Some(previous) => state.domains.upsert(previous.clone()),
                     None => state.domains.delete(&base_domain),
                 };
+                if cleanup_managed_dns {
+                    if let Some(manager) = &state.app_manager {
+                        manager.reconcile_dns_for_domain(&base_domain).await;
+                    }
+                }
                 crate::remote_access::reconcile_now(state).await;
                 plan.outcome = match rollback {
                     Ok(()) => Outcome::Failed(format!(
