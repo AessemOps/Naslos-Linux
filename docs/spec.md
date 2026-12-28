@@ -4273,9 +4273,11 @@ Home/Apps (E5) compose those APIs without changing them.
   and VM (KVM availability, RAM, cores) health cards from the existing
   `/api/system/version`, `/api/dashboard`, `/api/disks`, `/api/apps`,
   `/api/virt/capabilities` and `/api/virt/vms` endpoints with loading/error
-  states and a retry. Every step after Storage MUST be skippable; done/skipped
-  MUST persist through `PUT /api/setup/steps/{step}`, and a reload MUST resume
-  at the first step that is neither done nor skipped (Finish when all are).
+  states and a retry. Every optional step after Storage (Folders, People,
+  Alerts, Remote access, Backup and Apps) MUST be skippable, and Finish MUST
+  NOT offer a Skip action; done/skipped MUST persist through
+  `PUT /api/setup/steps/{step}`, and a reload MUST resume at the first step
+  that is neither done nor skipped (Finish when all are).
   Moving between steps MUST move keyboard focus to the step heading, the step
   list MUST expose `aria-current="step"`, step and job progress MUST use
   `aria-live`/`progressbar`, Settings MUST keep the E1 re-run entry, no step
@@ -4285,8 +4287,9 @@ Home/Apps (E5) compose those APIs without changing them.
   while remaining skippable and resumable. *(tests:
   `ui/tests/setup-wizard.spec.ts` and `ui/tests/remote-access.spec.ts` —
   welcome cards and partial-failure retry, focus moves to each step heading,
-  `aria-current="step"`, keyboard stepper activation, resume, skip, the shared
-  remote-access flow in step 7, and axe-clean scans of every distinct step
+  `aria-current="step"`, keyboard stepper activation, resume, skip (optional
+  steps only; Finish has no Skip action), the shared remote-access flow in
+  step 7, and axe-clean scans of every distinct step
   layout in both themes)*
 - **FR-EASY-11** — Server basics MUST edit the server display name and display
   timezone through `PUT /api/system/settings` in a `server` section of
@@ -4346,8 +4349,8 @@ Home/Apps (E5) compose those APIs without changing them.
   presets through `POST /api/folders`; People adds household users through
   `POST /api/users` with the `naslos_users` group; Alerts reuses the existing
   SMTP/ntfy notification settings components (including test-send); Backup
-  describes Buddy and cloud backup and points to Backup after setup. Each is
-  skippable per FR-EASY-10.
+  describes Buddy and cloud backup and points to Backup after setup. Each
+  optional step is skippable per FR-EASY-10.
   *(tests: `ui/tests/setup-wizard.spec.ts` — job progress and transient
   error/404 handling, folders presets and load-error retry, people and
   partial-failure refresh, alerts SMTP save/test-send, skip/backup copy)*
@@ -5304,7 +5307,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
 | `folders.spec.ts` — Easy Folders page (mocked) | FR-EASY-08 (Easy nav reaches `/folders`, folders and advanced datasets listed, wizard preset/permission/keep-versions request, pool retry, protocol from payload, API error only in top alert, rollback left-behind error shown, typed-confirmation delete, axe-clean in both themes; every API mocked, preview skip guard) |
 | `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, no-update-check neutral state, blocked-reason warn state with "Up to date" absent, backup source composition with all `503` sources treated as not configured and no partial note, partial notification-channel failure note, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
-| `setup-wizard.spec.ts` — first-run setup wizard (mocked) | FR-EASY-10/11/12/13/14/15 (welcome health cards and partial-failure retry, focus moves to step headings, `aria-current="step"`, keyboard stepper, server basics/timezone helpers, resume and skip, per-serial erase consent and prototype-named serial safety with no unticked serial sent, zero-data plan without eraseConsent, 409 re-plan, running-job 409, expired-token refresh, exact start-fresh confirmation, import with keep box and selection reconciliation, job progress polling/transient error recovery/404 stop, folder presets and load-error retry, people and partial-failure refresh, alerts SMTP save/test-send, starter-pack filtering against the catalog and Easy install defaults, installed-list retry, finish/complete/dashboard, axe-clean every distinct step layout in both themes; every API mocked, preview skip guard) |
+| `setup-wizard.spec.ts` — first-run setup wizard (mocked) | FR-EASY-10/11/12/13/14/15 (welcome health cards and partial-failure retry, focus moves to step headings, `aria-current="step"`, keyboard stepper, server basics/timezone helpers, resume and skip (optional steps only; Finish has no Skip button), per-serial erase consent and prototype-named serial safety with no unticked serial sent, zero-data plan without eraseConsent, 409 re-plan, running-job 409, expired-token refresh, exact start-fresh confirmation, import with keep box and selection reconciliation, job progress polling/transient error recovery/404 stop, folder presets and load-error retry, people and partial-failure refresh, alerts SMTP save/test-send, starter-pack filtering against the catalog and Easy install defaults, installed-list retry, finish/complete/dashboard, axe-clean every distinct step layout in both themes; every API mocked, preview skip guard) |
 | `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, domain loading/failure+Retry/no-base-domain states, app-detail empty state for an empty body and a 404, enabled/browseable exact-mountpoint SMB folder rule including subfolder/disabled/non-browseable/NFS exclusion mixed-case and supplementary-character code-point tie-break, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, Public and Private disabled when auth and TLS are both off even with N4 support and posted `localOnly: true` with no `level`, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams plus `level: 'public'` still defaulting to Local, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
 | `remote-access.spec.ts` — shared Remote access flow and exposure (mocked) | FR-NB-17, FR-EASY-10/20 (Easy/Advanced navigation reachability, account/policy instructions, password key cleared and never echoed, optional https management URL with unchecked and checked private-network opt-in payloads, pending poll to managed dashboard, disabled stale-live-fields Not set up, Disconnected reconnect form, raw-IP rescue caveat and Talos address, management errors and setupKeyPending, load retry and PUT error, confirmed Disconnect with no server-side deletion claim, disabled cleanup and enabled/disabled failed cleanup Clear cleanup with PUT 409 and DELETE recovery without auto-polling, connected setupKeyPending poll clearing, non-admin admin-only with no API call, wizard step 7 shared flow with reload/skip, Advanced install/configure exposure capability and Remote-access-state gating plus saved `level: private` and TLS-off fallback to Local, axe-clean in both themes; every API mocked with preview skip guard) |
 
