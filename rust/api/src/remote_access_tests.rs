@@ -2752,6 +2752,32 @@ fn set_fake_dns(state: &Arc<AppState>, fake: Arc<FakeManagementDns>) {
         .set_management_dns(fake as Arc<dyn crate::dnsrecords::ManagementDns>);
 }
 
+fn dns_state_fixture(
+    fqdn: &str,
+    zone: &str,
+    record_id: &str,
+    owned: bool,
+    base_domain: &str,
+    credentials_secret: &str,
+) -> DnsState {
+    DnsState {
+        fqdn: fqdn.to_string(),
+        target: "100.64.7.9".to_string(),
+        provider: "ovh".to_string(),
+        zone: zone.to_string(),
+        record_id: record_id.to_string(),
+        owned,
+        status: "ok".to_string(),
+        error: String::new(),
+        updated_at: Some(Utc::now()),
+        base_domain: base_domain.to_string(),
+        credentials_secret: credentials_secret.to_string(),
+        provider_config: Default::default(),
+        refresh_pending: false,
+        pending_cleanup: None,
+    }
+}
+
 async fn connect_and_tick(state: &Arc<AppState>, node: &Arc<FakeNode>) {
     put(state, put_request(KEY, None, false)).await.unwrap();
     node.set_live(runnable_services(), wt0_addresses());
@@ -3611,6 +3637,176 @@ async fn same_provider_credential_rotation_deletes_the_old_record_before_writing
             == "naslos-domain-example-test-creds"
     );
     assert!(state.remote_access.dns_state().is_some());
+}
+
+#[tokio::test]
+async fn domain_scoped_cleanup_deletes_the_matching_pending_record() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node, keys);
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    {
+        let mut inner = fake.inner.lock().unwrap();
+        inner.records.push(FakeDnsRecord {
+            id: "21".into(),
+            fqdn: "nas.new.example.test".into(),
+            target: "100.64.7.9".into(),
+            owned: true,
+            record_type: "A".into(),
+        });
+        inner.records.push(FakeDnsRecord {
+            id: "42".into(),
+            fqdn: "nas.example.test".into(),
+            target: "100.64.7.9".into(),
+            owned: true,
+            record_type: "A".into(),
+        });
+    }
+    let live = dns_state_fixture(
+        "nas.new.example.test",
+        "new.example.test",
+        "21",
+        true,
+        "new.example.test",
+        "new-creds",
+    );
+    let pending = dns_state_fixture(
+        "nas.example.test",
+        "example.test",
+        "42",
+        true,
+        "example.test",
+        "old-creds",
+    );
+    state
+        .remote_access
+        .set_dns_state(Some(live.with_pending_cleanup(vec![pending])));
+
+    crate::remote_access::remove_managed_dns_for_domain(&state, "example.test")
+        .await
+        .expect("pending cleanup succeeds");
+    let saved = state.remote_access.dns_state().expect("live state kept");
+    assert_eq!(saved.fqdn, "nas.new.example.test");
+    assert_eq!(saved.record_id, "21");
+    assert!(saved.pending_cleanup.is_none());
+    assert!(fake.target_for("nas.example.test").is_none());
+    assert_eq!(
+        fake.target_for("nas.new.example.test").as_deref(),
+        Some("100.64.7.9")
+    );
+    assert_eq!(fake.counts().2, 1, "only the pending record was deleted");
+}
+
+#[tokio::test]
+async fn pending_cleanup_failure_aborts_the_credential_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kube, log, secret_file, _fail) = install_secret_kubectl(dir.path());
+    std::fs::write(&secret_file, OLD_SECRET_FIXTURE).unwrap();
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with_kube(node, keys, kube);
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "ovh".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            sso: true,
+            primary: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    {
+        let mut inner = fake.inner.lock().unwrap();
+        inner.records.push(FakeDnsRecord {
+            id: "21".into(),
+            fqdn: "nas.new.example.test".into(),
+            target: "100.64.7.9".into(),
+            owned: true,
+            record_type: "A".into(),
+        });
+        inner.records.push(FakeDnsRecord {
+            id: "42".into(),
+            fqdn: "nas.example.test".into(),
+            target: "100.64.7.9".into(),
+            owned: true,
+            record_type: "A".into(),
+        });
+    }
+    let live = dns_state_fixture(
+        "nas.new.example.test",
+        "new.example.test",
+        "21",
+        true,
+        "new.example.test",
+        "new-creds",
+    );
+    let pending = dns_state_fixture(
+        "nas.example.test",
+        "example.test",
+        "42",
+        true,
+        "example.test",
+        "naslos-domain-example-test-creds",
+    );
+    state
+        .remote_access
+        .set_dns_state(Some(live.with_pending_cleanup(vec![pending])));
+    fake.fail_delete.store(true, Ordering::SeqCst);
+
+    let rotation = json!({
+        "baseDomain": "example.test",
+        "dnsProvider": "ovh",
+        "fields": {
+            "applicationKey": "rotated-key",
+            "applicationSecret": "rotated-secret",
+            "consumerKey": "rotated-consumer"
+        },
+        "environment": "staging"
+    });
+    assert_eq!(
+        put_domain(&state, rotation).await,
+        axum::http::StatusCode::BAD_GATEWAY
+    );
+    let domain = state.domains.get("example.test").unwrap();
+    assert_eq!(
+        domain.provider_config.get("endpoint").map(String::as_str),
+        Some("ovh-eu")
+    );
+    let saved = state.remote_access.dns_state().expect("state retained");
+    assert_eq!(saved.fqdn, "nas.new.example.test");
+    assert_eq!(saved.record_id, "21");
+    assert_eq!(saved.status, "error");
+    let remaining = saved.pending_cleanup_list();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].base_domain, "example.test");
+    assert_eq!(remaining[0].record_id, "42");
+    let written = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !written.contains("rotated-key"),
+        "pending cleanup failure must abort before the credential write: {written}"
+    );
+    assert_eq!(
+        secret_data_key(&secret_file).as_deref(),
+        Some(OLD_KEY_BASE64)
+    );
+
+    fake.fail_delete.store(false, Ordering::SeqCst);
+    crate::remote_access::remove_managed_dns_for_domain(&state, "example.test")
+        .await
+        .expect("pending cleanup succeeds on retry");
+    let saved = state.remote_access.dns_state().expect("live state kept");
+    assert_eq!(saved.fqdn, "nas.new.example.test");
+    assert_eq!(saved.record_id, "21");
+    assert!(saved.pending_cleanup.is_none());
+    assert!(fake.target_for("nas.example.test").is_none());
 }
 
 #[tokio::test]

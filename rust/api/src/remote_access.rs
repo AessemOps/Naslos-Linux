@@ -1683,14 +1683,49 @@ pub(crate) async fn remove_managed_dns_for_domain_locked(
     base_domain: &str,
 ) -> Result<(), String> {
     let wanted = base_domain.trim().to_ascii_lowercase();
-    let matches = state
-        .remote_access
-        .dns_state()
-        .is_some_and(|record| record.base_domain.eq_ignore_ascii_case(&wanted));
-    if !matches {
+    let manager = &state.remote_access;
+    let Some(previous) = manager.dns_state() else {
+        return Ok(());
+    };
+    let live_matches = previous.base_domain.eq_ignore_ascii_case(&wanted);
+    let pending = previous.pending_cleanup_list();
+    let matching = pending
+        .iter()
+        .filter(|record| record.base_domain.eq_ignore_ascii_case(&wanted))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !live_matches && matching.is_empty() {
         return Ok(());
     }
-    remove_managed_dns_records_locked(state).await
+    if live_matches {
+        return remove_managed_dns_records_locked(state).await;
+    }
+    let Some(dns) = manager.management_dns() else {
+        return Err("the managed DNS provider is unavailable".to_string());
+    };
+    let mut selected = DnsState::default().with_pending_cleanup(matching);
+    let result = dns.delete_management_record(&mut selected).await;
+    let failed_matching = selected.pending_cleanup_list();
+    let mut remaining = failed_matching;
+    remaining.extend(
+        pending
+            .into_iter()
+            .filter(|record| !record.base_domain.eq_ignore_ascii_case(&wanted)),
+    );
+    let mut updated = previous.with_pending_cleanup(remaining);
+    match result {
+        Ok(()) => {
+            manager.set_dns_state(Some(updated));
+            Ok(())
+        }
+        Err(error) => {
+            updated.status = "error".to_string();
+            updated.error = error.clone();
+            updated.updated_at = Some(Utc::now());
+            manager.set_dns_state(Some(updated));
+            Err(error)
+        }
+    }
 }
 
 /// Options for the API-rendered remote dashboard routes.
