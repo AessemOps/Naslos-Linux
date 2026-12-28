@@ -1641,7 +1641,7 @@ async fn remove_managed_dns_records_locked(state: &AppState) -> Result<(), Strin
         return Ok(());
     };
     let has_main = previous.owned && !previous.record_id.is_empty();
-    if !has_main && previous.pending_cleanup.is_none() {
+    if !has_main && previous.pending_cleanup.is_none() && !previous.refresh_pending {
         manager.set_dns_state(None);
         return Ok(());
     }

@@ -2424,7 +2424,8 @@ impl FakeManagementDns {
             .iter()
             .find(|record| record.fqdn == fqdn)
             .cloned();
-        let state = match existing {
+        let mut changed = false;
+        let mut state = match existing {
             Some(mut record) => {
                 if record.target == ip {
                     make(record.id.clone(), record.owned)
@@ -2443,6 +2444,7 @@ impl FakeManagementDns {
                             *slot = record;
                         }
                         inner.updates += 1;
+                        changed = true;
                         make(id, true)
                     } else {
                         return error_state(format!(
@@ -2463,6 +2465,7 @@ impl FakeManagementDns {
                 });
                 inner.creates += 1;
                 inner.events.push(format!("create:{fqdn}"));
+                changed = true;
                 make(id, true)
             }
         };
@@ -2481,6 +2484,22 @@ impl FakeManagementDns {
                     inner.deletes += 1;
                 }
             }
+        }
+        let pending_refresh = previous.is_some_and(|prev| {
+            prev.refresh_pending
+                && prev.owned
+                && !prev.record_id.is_empty()
+                && prev.record_id == state.record_id
+                && prev.fqdn.eq_ignore_ascii_case(&state.fqdn)
+                && prev.base_domain.eq_ignore_ascii_case(&state.base_domain)
+                && prev.provider == state.provider
+                && prev.zone.eq_ignore_ascii_case(&state.zone)
+        });
+        if (changed || pending_refresh) && self.fail_refresh.load(Ordering::SeqCst) {
+            state.status = "error".into();
+            state.error = "zone refresh failed".into();
+            state.refresh_pending = true;
+            state.updated_at = Some(Utc::now());
         }
         state
     }
@@ -2510,6 +2529,17 @@ impl crate::dnsrecords::ManagementDns for FakeManagementDns {
     async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String> {
         let mut errors = Vec::new();
         let live = state.clone();
+        if state.refresh_pending && !(state.owned && !state.record_id.is_empty()) {
+            if self.fail_refresh.load(Ordering::SeqCst) {
+                state.status = "error".into();
+                state.error = "zone refresh failed".into();
+                errors.push("zone refresh failed".to_string());
+            } else {
+                state.refresh_pending = false;
+                state.status = "ok".into();
+                state.error.clear();
+            }
+        }
         if state.owned && !state.record_id.is_empty() {
             match self.delete_record_entry(state) {
                 Ok(()) => {
@@ -3432,11 +3462,15 @@ async fn deleting_a_domain_recreates_management_dns_after_delete_refresh_failure
     );
     assert!(fake.target_for("nas.example.test").is_some());
     let restored = state.remote_access.dns_state().expect("recreated state");
-    assert_eq!(restored.status, "ok");
+    assert_eq!(restored.status, "error");
     assert!(restored.owned);
-    assert!(!restored.refresh_pending);
+    assert!(restored.refresh_pending);
 
     fake.fail_refresh.store(false, Ordering::SeqCst);
+    tick(&state).await;
+    let recovered = state.remote_access.dns_state().expect("recovered state");
+    assert_eq!(recovered.status, "ok");
+    assert!(!recovered.refresh_pending);
     let response = crate::server::domains::domain_detail_delete(
         axum::extract::State(state.clone()),
         axum::extract::Path("example.test".to_string()),
@@ -3444,6 +3478,45 @@ async fn deleting_a_domain_recreates_management_dns_after_delete_refresh_failure
     .await;
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     assert!(state.domains.get("example.test").is_err());
+}
+
+#[tokio::test]
+async fn management_dns_refresh_pending_cleanup_retries_on_poll() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    assert_eq!(fake.counts().0, 1, "initial management A created");
+
+    fake.fail_refresh.store(true, Ordering::SeqCst);
+    node.set_live(Vec::new(), Vec::new());
+    tick(&state).await;
+    let failed = state.remote_access.dns_state().expect("error state");
+    assert_eq!(failed.status, "error");
+    assert!(failed.refresh_pending);
+    assert!(!failed.owned);
+    assert_eq!(fake.counts().2, 1, "one delete before refresh failed");
+
+    // Next poll retries only the refresh: no second delete, error kept.
+    tick(&state).await;
+    let failed = state
+        .remote_access
+        .dns_state()
+        .expect("error state retained");
+    assert_eq!(failed.status, "error");
+    assert!(failed.refresh_pending);
+    assert_eq!(fake.counts().2, 1, "refresh retry must not delete again");
+
+    fake.fail_refresh.store(false, Ordering::SeqCst);
+    tick(&state).await;
+    assert!(
+        state.remote_access.dns_state().is_none(),
+        "successful refresh retry clears the pending cleanup state"
+    );
+    assert_eq!(fake.counts().2, 1);
 }
 
 #[tokio::test]

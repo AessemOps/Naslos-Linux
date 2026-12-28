@@ -1108,6 +1108,61 @@ impl DnsService {
         Some(state)
     }
 
+    /// Retry pending cleanup entries and refresh-pending states without
+    /// touching a live record.
+    async fn retry_owned_cleanup(&self, state: &DnsState) -> (Option<DnsState>, Option<String>) {
+        let mut next = state.clone();
+        let mut errors = Vec::new();
+        if next.refresh_pending {
+            if let Err(e) = self.retry_refresh_only(&mut next).await {
+                errors.push(e);
+            }
+        }
+        let mut remaining = Vec::new();
+        for mut entry in state.pending_cleanup_list() {
+            if entry.refresh_pending && !(entry.owned && !entry.record_id.is_empty()) {
+                if let Err(e) = self.retry_refresh_only(&mut entry).await {
+                    errors.push(format!("{}: {e}", entry.fqdn));
+                    remaining.push(entry);
+                }
+                continue;
+            }
+            if !entry.owned || entry.record_id.is_empty() {
+                continue;
+            }
+            match self.delete_state(&entry).await {
+                Ok(()) => {}
+                Err(e) if e.starts_with(RECORD_DELETED_REFRESH_PREFIX) => {
+                    entry.owned = false;
+                    entry.record_id.clear();
+                    entry.refresh_pending = true;
+                    if let Err(re) = self.retry_refresh_only(&mut entry).await {
+                        errors.push(format!("{}: {re}", entry.fqdn));
+                        remaining.push(entry);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {e}", entry.fqdn));
+                    remaining.push(entry);
+                }
+            }
+        }
+        next = next.with_pending_cleanup(remaining);
+        let live = next.owned && !next.record_id.is_empty();
+        let keep = live || next.pending_cleanup.is_some() || next.refresh_pending;
+        let mut result = keep.then_some(next);
+        if !errors.is_empty() {
+            let message = errors.join("; ");
+            if let Some(state) = result.as_mut() {
+                state.status = "error".to_string();
+                state.error = message.clone();
+                state.updated_at = Some(chrono::Utc::now());
+            }
+            return (result, Some(message));
+        }
+        (result, None)
+    }
+
     /// Remove only owned records whose saved domain matches `base_domain`.
     /// A live record on another domain (and its identity) is preserved, while
     /// matching pending cleanup entries are deleted even if the live record is
@@ -1131,6 +1186,11 @@ impl DnsService {
             next.base_domain = live_base.to_string();
         }
         let mut errors = Vec::new();
+        if live_matches && next.refresh_pending && !(next.owned && !next.record_id.is_empty()) {
+            if let Err(e) = self.retry_refresh_only(&mut next).await {
+                errors.push(e);
+            }
+        }
         if live_matches && next.owned && !next.record_id.is_empty() {
             match self.delete_state(&next).await {
                 Ok(()) => {
@@ -1157,6 +1217,14 @@ impl DnsService {
             };
             if !pending_base.eq_ignore_ascii_case(base_domain) {
                 remaining.push(pending);
+                continue;
+            }
+            if pending.refresh_pending && !(pending.owned && !pending.record_id.is_empty()) {
+                let mut entry = pending;
+                if let Err(e) = self.retry_refresh_only(&mut entry).await {
+                    errors.push(format!("{}: {e}", entry.fqdn));
+                    remaining.push(entry);
+                }
                 continue;
             }
             if !pending.owned || pending.record_id.is_empty() {
@@ -1502,6 +1570,13 @@ impl AppDns for DnsService {
                 (Some(next), Some(e))
             }
         }
+    }
+
+    async fn retry_cleanup(&self, rec: &Record) -> (Option<DnsState>, Option<String>) {
+        let Some(state) = &rec.dns else {
+            return (None, None);
+        };
+        self.retry_owned_cleanup(state).await
     }
 }
 
@@ -4569,6 +4644,12 @@ mod private_exposure_tests {
                 .count(),
             1
         );
+        let refreshes_after_first = fixture
+            .api
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("REFRESH"))
+            .count();
 
         local.dns = Some(first);
         let second = fixture
@@ -4587,6 +4668,13 @@ mod private_exposure_tests {
             1,
             "retrying the failed refresh must not delete again"
         );
+        let refreshes_after_second = fixture
+            .api
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("REFRESH"))
+            .count();
+        assert_eq!(refreshes_after_second, refreshes_after_first + 1);
 
         fixture.api.fail_refresh.store(false, Ordering::SeqCst);
         local.dns = Some(second);
@@ -4611,7 +4699,75 @@ mod private_exposure_tests {
                 .iter()
                 .filter(|w| w.starts_with("REFRESH"))
                 .count()
-                >= 3
+                > refreshes_after_second
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_domain_retries_refresh_pending_state_and_clears_on_success() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let state = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        let mut local = app(ExposureLevel::Local, "example.test", "jellyfin");
+        local.dns = Some(state);
+        fixture.api.fail_refresh.store(true, Ordering::SeqCst);
+        let pending = fixture
+            .service
+            .reconcile(&local, "example.test")
+            .await
+            .unwrap();
+        assert!(pending.refresh_pending);
+        assert!(!pending.owned);
+        assert_eq!(
+            fixture
+                .api
+                .writes()
+                .iter()
+                .filter(|w| w.starts_with("DELETE"))
+                .count(),
+            1
+        );
+
+        let mut removal = app(ExposureLevel::Private, "example.test", "jellyfin");
+        removal.dns = Some(pending);
+        let (next, err) = fixture
+            .service
+            .remove_domain(&removal, "example.test", "example.test")
+            .await;
+        assert!(err.is_some(), "failed refresh must abort the removal");
+        let kept = next.expect("refresh-pending state retained");
+        assert!(kept.refresh_pending);
+        assert_eq!(
+            fixture
+                .api
+                .writes()
+                .iter()
+                .filter(|w| w.starts_with("DELETE"))
+                .count(),
+            1,
+            "remove_domain must not delete again"
+        );
+
+        fixture.api.fail_refresh.store(false, Ordering::SeqCst);
+        removal.dns = Some(kept);
+        let (next, err) = fixture
+            .service
+            .remove_domain(&removal, "example.test", "example.test")
+            .await;
+        assert!(err.is_none());
+        assert!(next.is_none(), "recovered refresh clears the state");
+        assert_eq!(
+            fixture
+                .api
+                .writes()
+                .iter()
+                .filter(|w| w.starts_with("DELETE"))
+                .count(),
+            1
         );
     }
 }
