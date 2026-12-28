@@ -1103,8 +1103,6 @@ impl Router for KubeRouter {
                             errs.push(e);
                         }
                     }
-                    self.cleanup_legacy_private_route(spec.route_namespace(), &rec.name)
-                        .await;
                 }
                 Err(e) => {
                     errs.push(e);
@@ -1167,32 +1165,7 @@ impl KubeRouter {
             .await?;
         self.kube
             .delete("middleware", &format!("{name}-ipallowlist"), namespace)
-            .await?;
-        self.cleanup_legacy_private_route(namespace, name).await;
-        Ok(())
-    }
-
-    /// Remove a legacy `<name>-private` route only when its labels prove it
-    /// was this app's Private route; an app literally named `<name>-private`
-    /// owns that name as its main route and must never be deleted.
-    async fn cleanup_legacy_private_route(&self, namespace: &str, name: &str) {
-        let legacy = format!("{name}-private");
-        let Ok(Some(object)) = self.kube.get_json("ingressroute", &legacy, namespace).await else {
-            return;
-        };
-        let labels = &object["metadata"]["labels"];
-        if labels.get(APP_LABEL).and_then(serde_json::Value::as_str) == Some(name)
-            && labels
-                .get(MANAGED_BY_LABEL)
-                .and_then(serde_json::Value::as_str)
-                == Some(MANAGED_BY_VALUE)
-            && labels
-                .get(ROUTE_ROLE_LABEL)
-                .and_then(serde_json::Value::as_str)
-                == Some("private")
-        {
-            let _ = self.kube.delete("ingressroute", &legacy, namespace).await;
-        }
+            .await
     }
 }
 

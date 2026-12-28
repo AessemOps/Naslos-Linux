@@ -749,12 +749,16 @@ and `apps::exposure_level_tests`; `scripts/audit.sh` has
   in `pendingCleanup` (retried on the catalog cadence). A different-hostname
   rename/domain move creates the new record before deleting the old one; a
   same-name type change deletes the old owned record first. Domain-scoped
-  cleanup removes only records on that domain (preserving a live record on
-  another domain) and runs before a domain's provider/credential rotation
-  overwrites the Secret; a failed upsert aborts 502 (import marks the domain
-  failed) and every abort/rollback re-reconciles the removed app records with
-  the old credentials, while a successful rotation re-creates Private A
-  records including apps whose base domain differs from the managed domain.
+  cleanup removes only records on that domain (preserving a live record or
+  adopted identity on another domain) and runs before a domain's
+  provider/credential rotation overwrites the Secret; cleanup/managed/cert/DELETE
+  failures abort 502/500, a credentials write fails 400, and config import
+  marks the domain failed in its HTTP 200 report. Every abort/rollback
+  re-reconciles the removed app records with the old credentials, while a
+  successful rotation re-creates Private A records including apps whose base
+  domain differs from the managed domain, gated through the same conflict and
+  route-validation withholding flow (conflicting/validation-failing apps stay
+  cleared).
 - The Private route keeps the existing local hostname for LAN clients and
   adds `<subdomain>.<selected-managed-domain>` (or one combined route when
   they are equal) whose `ipAllowList.sourceRange` is
@@ -764,13 +768,15 @@ and `apps::exposure_level_tests`; `scripts/audit.sh` has
   using the wildcard TLS Secret for that host's own domain and a per-domain
   forwardAuth `authelia_url`; authenticated Private requires the managed
   domain to be in the SSO domain list. Validation/render failures withdraw the
-  existing routes, conflict or locked-dataset withdrawal withdraws the old
-  route/DNS (lock check first), and the extra route is removed when hosts
-  collapse or the app leaves Private. The normalised Private host also takes
-  part in app host-uniqueness checks (and is revalidated on managed domain
-  changes); the `.private` separator cannot be a release name, and legacy
-  `<name>-private` cleanup is label-guarded so an app named `<name>-private`
-  is never touched. Every Private route (catch-all and protected paths)
+  existing routes; locked/unknown-dataset withdrawal withdraws the route only
+  (lock check first); host conflict withdraws the route and deletes/queues the
+  Private A record and validation failure withholds Private DNS; the extra
+  route is removed when hosts collapse or the app leaves Private. The
+  normalised Private host also takes part in app host-uniqueness checks (and
+  is revalidated on managed domain changes); the `.private` separator cannot
+  be a release name, so an app named `<name>-private` is never touched (a
+  pre-label legacy `<name>-private` route, never released, is removed
+  manually with `kubectl delete ingressroute <name>-private -n <namespace>`). Every Private route (catch-all and protected paths)
   carries the allowlist; it refuses to render without LAN and NetBird CIDRs
   or TLS. Local keeps LAN-only; Public keeps the existing un-allowlisted
   route and CNAME path.

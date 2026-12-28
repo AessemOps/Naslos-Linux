@@ -4857,19 +4857,28 @@ Home/Apps (E5) compose those APIs without changing them.
   app base only for legacy empty states), MUST delete matching
   `pendingCleanup` entries without touching a live record on another domain,
   and MUST run before a domain's provider/credentials Secret is overwritten
-  (upsert and config import). A failed cleanup/domain write aborts the upsert
-  with 502 and config import marks that domain `Outcome::Failed` in its HTTP
-  200 report; every abort/rollback path (cleanup failure, managed-record or
-  cert-manager failure, Secret/store/import failure) MUST re-reconcile the
-  affected app records with the old credentials so no owned record is left
-  deleted. A successful rotation MUST re-create Private A records (including
-  apps whose base domain differs from the managed domain) via
-  `reconcile_dns_for_domain`, which MUST also select Private apps whose
-  selected managed domain matches. When a new record's zone refresh fails
-  after create, the old owned identity MUST still be queued for deletion; an
-  old `recordId` MUST be used for ownership only when fqdn, zone and provider
-  all match (ids repeat across zones); and a domain-scoped removal that
-  deletes the last owned/pending entry MUST clear the state. *(tests:
+  (upsert and config import). On failure: an owned-app DNS cleanup failure,
+  managed-record failure, cert-manager failure, or domain-store delete
+  persistence failure aborts domain DELETE/PUT with 502/500 as appropriate; a
+  credentials Secret write failure returns 400; config import marks that
+  domain `Outcome::Failed` in its HTTP 200 report. Every abort/rollback path
+  (cleanup failure, managed-record or cert-manager failure, Secret/store/import
+  failure) MUST re-reconcile the affected app records with the old credentials
+  so no owned record is left deleted (a domain-store delete failure restores
+  the in-memory entry first). A successful rotation MUST re-create Private A
+  records (including apps whose base domain differs from the managed domain)
+  via `reconcile_dns_for_domain`, which MUST also select Private apps whose
+  selected managed domain matches AND gate them through the same host-conflict
+  and route validation/withholding flow as `reconcile_private_apps` (a
+  conflicting or validation-failing Private app stays withheld/cleared). When a
+  new record's zone refresh fails after create (Public or Private), the new
+  identity MUST be kept with `refreshPending` and the old owned identity
+  queued for deletion; an old `recordId` MUST be used for ownership only when
+  fqdn, zone and provider all match (ids repeat across zones); and a
+  domain-scoped removal that deletes the last owned/pending entry MUST clear
+  the state while preserving an adopted live identity on another domain.
+  Private DNS is withheld in one layer using the fresh persisted record so a
+  stale snapshot cannot re-write an old identity. *(tests:
   `private_rename_create_failure_preserves_old_record_and_deletes_it_after_success`,
   `same_name_pre_delete_failure_preserves_the_pending_cleanup_chain`,
   `catalog_retry_reconciles_error_refresh_pending_and_pending_cleanup_states`,
@@ -4879,7 +4888,9 @@ Home/Apps (E5) compose those APIs without changing them.
   `remove_domain_clears_state_when_only_a_pending_entry_was_removed`,
   `clear_owned_deletes_the_live_record_and_keeps_failed_cleanup`,
   `private_rename_refresh_failure_still_queues_old_record_for_deletion`,
+  `public_rename_refresh_failure_keeps_new_identity_and_queues_old`,
   `foreign_record_reusing_the_old_id_at_a_new_fqdn_is_never_updated`,
+  `remove_domain_preserves_an_adopted_live_identity_on_another_domain`,
   `private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret`,
   `private_level_publishes_only_an_a_record_to_the_netbird_ip_never_a_cname`,
   `private_level_is_published_only_while_connected_with_ip_and_managed_domain`,
@@ -4899,8 +4910,8 @@ Home/Apps (E5) compose those APIs without changing them.
   IngressRoutes: `<name>` for the base-domain host and `<name>.private` for
   the managed-domain host (the `.` makes the name invalid as a release name,
   so an app literally named `<name>-private` is never touched; routes carry
-  app/managed-by/role labels and any legacy `<name>-private` route is removed
-  only when its labels prove it is this app's Private route). Each route MUST
+  app/managed-by/role labels, and any pre-label legacy `<name>-private` route
+  is removed manually rather than blanket-deleted). Each route MUST
   use the wildcard TLS Secret resolved for that host's domain
   (`tls_secret_for(base_domain)` vs `tls_secret_for(managed_domain)`), and
   each host's forwardAuth `authelia_url` MUST point at that host domain's
@@ -4912,9 +4923,11 @@ Home/Apps (E5) compose those APIs without changing them.
   managed domain goes away, and ANY validation/render failure MUST withdraw
   the app's existing routes so a stale managed-host route never keeps
   serving. The encrypted-dataset lock/unknown withdrawal MUST run before the
-  host-conflict check, and a conflict MUST withdraw the conflicting route and
-  delete/queue the stale owned Private A record using its saved identity
-  (surfacing the conflict on the app) rather than leaving old route/DNS live.
+  host-conflict check and withdraws the route only; a host conflict MUST
+  withdraw the conflicting route and delete/queue the stale owned Private A
+  record using its saved identity (surfacing the conflict on the app) rather
+  than leaving old route/DNS live, and a validation failure withdraws the
+  routes and withholds Private DNS.
   Every Private route (catch-all and protected path) MUST carry the
   allowlist; it MUST NEVER render an un-allowlisted/public route or
   `0.0.0.0/0` and MUST refuse to render when the LAN or NetBird CIDR list is
@@ -4936,7 +4949,8 @@ Home/Apps (E5) compose those APIs without changing them.
   `private_route_name_never_collides_with_an_app_named_foo_private`,
   `validation_failure_withdraws_existing_routes`,
   `conflict_withholds_route_and_clears_private_dns`,
-  `locked_dataset_withdrawal_precedes_host_conflict`)*
+  `locked_dataset_withdrawal_precedes_host_conflict`,
+  `private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret`)*
 - **FR-NB-16** — The remote-access connect/disconnect/NetBird-IP/selected-domain
   reconcile hooks MUST update the shared exposure snapshot and reconcile all
   Private apps' DNS records and routes automatically; the same hook MUST be
