@@ -4085,8 +4085,8 @@ Home/Apps (E5) compose those APIs without changing them.
   an unreadable `/api/auth/me` MUST NOT be treated as non-admin (neither gate
   applies until identity is read). The shell MUST re-fetch setup state on
   focus/visibility and poll while incomplete, so the admin redirect and the
-  non-admin progress page both recover without a reload. The `/setup`
-  placeholder MUST offer **Skip setup**, which marks setup complete and returns
+  non-admin progress page both recover without a reload. The `/setup` wizard
+  MUST offer **Skip setup**, which marks setup complete and returns
   to the dashboard; Settings MUST offer **Run setup again** (admin-only, hidden
   from non-admins) and route back to `/setup`. Easy navigation MUST contain
   Home, Folders, Apps, Remote access (`/remote-access`), Backup, Users and
@@ -4266,8 +4266,8 @@ Home/Apps (E5) compose those APIs without changing them.
   required, with a preview-reachability skip guard). *(tests:
   `ui/tests/folders.spec.ts`)*
 - **FR-EASY-10** — The UI MUST provide the `/setup` first-run wizard at
-  `ui/src/routes/setup/+page.svelte` for admins, replacing the E1 placeholder;
-  non-admins MUST still never see it (FR-EASY-04). The steps MUST be Welcome,
+  `ui/src/routes/setup/+page.svelte` for admins; non-admins MUST still never
+  see it (FR-EASY-04). The steps MUST be Welcome,
   Server basics, Storage, Folders, People, Alerts, Remote access, Backup, Apps
   and Finish. Welcome MUST render System, Storage (free disks and kinds), Apps
   and VM (KVM availability, RAM, cores) health cards from the existing

@@ -10,7 +10,8 @@ Easy/Advanced toggle lives in the sidebar footer and is stored server-side
 Package E1 provides the shell, setup state and toggle; package E3 owns the
 **`/setup` first-run wizard** (FR-EASY-10…15); package E4 owns Folders; package
 E5 owns **Easy Home and Easy Apps** (FR-EASY-20…22); packages N2/N5 add Remote
-access (NetBird). Each package documents its own sections below.
+access (NetBird); E6 adds the step-by-step [user manual](user-guide.md#getting-started).
+Each package documents its own sections below.
 
 ## Folders
 
@@ -339,7 +340,7 @@ and the `$lib/easy/remoteAccess.ts` seam:
 
 ## Setup wizard (`/setup`)
 
-The first-run wizard replaces the E1 placeholder and lives at
+The first-run wizard lives at
 `ui/src/routes/setup/+page.svelte` with one component per step in
 `ui/src/lib/components/setup/`. It is admin-only in practice because the shell
 redirects an admin there while setup is incomplete and shows non-admins the
