@@ -1511,8 +1511,7 @@ pub fn delete_document() -> Result<String, String> {
 /// The managed DNS-supporting domain chosen for `nas.<domain>` (OVH or
 /// Cloudflare providers only). CertSAN, status, DNS and routes all derive from
 /// this one selection (review finding 9).
-pub fn managed_dns_domain(state: &AppState) -> Option<crate::certs::Domain> {
-    let domains = state.domains.list();
+fn select_managed_domain(domains: &[crate::certs::Domain]) -> Option<crate::certs::Domain> {
     let usable = |d: &&crate::certs::Domain| {
         crate::dnsrecords::provider_supported(&d.dns_provider) && !d.base_domain.trim().is_empty()
     };
@@ -1524,6 +1523,16 @@ pub fn managed_dns_domain(state: &AppState) -> Option<crate::certs::Domain> {
         .or_else(|| domains.iter().filter(usable).find(|d| d.primary))
         .or_else(|| domains.iter().find(usable))
         .cloned()
+}
+
+pub fn managed_dns_domain(state: &AppState) -> Option<crate::certs::Domain> {
+    select_managed_domain(&state.domains.list())
+}
+
+/// The selected managed domain's base name (lowercase), if any. Used by the
+/// Private exposure snapshot at startup and on every remote-access reconcile.
+pub fn selected_managed_domain_base(domains: &[crate::certs::Domain]) -> Option<String> {
+    select_managed_domain(domains).map(|domain| domain.base_domain.trim().to_ascii_lowercase())
 }
 
 /// The managed NAS dashboard hostname for remote access (`nas.<domain>`), or
@@ -1632,7 +1641,7 @@ async fn remove_managed_dns_records_locked(state: &AppState) -> Result<(), Strin
         return Ok(());
     };
     let has_main = previous.owned && !previous.record_id.is_empty();
-    if !has_main && previous.pending_cleanup.is_none() {
+    if !has_main && previous.pending_cleanup.is_none() && !previous.refresh_pending {
         manager.set_dns_state(None);
         return Ok(());
     }
@@ -2080,6 +2089,39 @@ async fn sync_raw_sso_host(state: &AppState) {
     }
 }
 
+/// The live remote-access snapshot for Private app exposure (FR-NB-14/16).
+fn remote_exposure_context(
+    state: &AppState,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) -> crate::apps::RemoteExposure {
+    let ip = if enabled && connected {
+        valid_netbird_ipv4(netbird_ip)
+    } else {
+        None
+    };
+    crate::apps::RemoteExposure {
+        known: true,
+        connected: ip.is_some(),
+        netbird_ip: ip,
+        managed_domain: selected_managed_domain_base(&state.domains.list()),
+    }
+}
+
+/// Reconcile Private app DNS records and routes from the live hook.
+async fn reconcile_private_app_exposure(
+    state: &Arc<AppState>,
+    enabled: bool,
+    connected: bool,
+    netbird_ip: Option<&str>,
+) {
+    if let Some(apps) = &state.app_manager {
+        let ctx = remote_exposure_context(state.as_ref(), enabled, connected, netbird_ip);
+        apps.apply_remote_exposure(ctx).await;
+    }
+}
+
 /// Reconcile DNS, dashboard routes, Authelia raw-IP host and certSAN.
 async fn reconcile_remote_services_inner(
     state: &Arc<AppState>,
@@ -2088,6 +2130,7 @@ async fn reconcile_remote_services_inner(
     netbird_ip: Option<&str>,
 ) {
     reconcile_managed_dns_locked(state.as_ref(), enabled, connected, netbird_ip).await;
+    reconcile_private_app_exposure(state, enabled, connected, netbird_ip).await;
     if let Err(e) =
         sync_remote_dashboard_routes(state.as_ref(), enabled, connected, netbird_ip).await
     {
@@ -2142,6 +2185,7 @@ async fn cleanup_remote_services_after_disable(state: &Arc<AppState>) {
     } else {
         manager.set_cert_san_error(None);
     }
+    reconcile_private_app_exposure(state, false, false, None).await;
 }
 
 /// Reconcile DNS/routes/certSAN after a domain change (called by the domain

@@ -7,6 +7,7 @@
     subdomain: string;
     tls: boolean;
     auth: boolean;
+    level?: 'local' | 'private' | 'public';
     localOnly: boolean;
     internet: boolean;
     service?: string;
@@ -24,6 +25,8 @@
   export let retryDomains: () => void = () => {};
 
   const dispatch = createEventDispatcher();
+
+  $: exposureLevel = exposure.level ?? (exposure.localOnly ? 'local' : 'public');
 </script>
 
 {#if domainsError}
@@ -45,10 +48,16 @@
     {ssoDomains}
     on:change={() => dispatch('change')}
   />
-  {#if exposure.subdomain && appRecordDomains.has(baseDomain)}
+  {#if exposure.subdomain && exposureLevel === 'public' && appRecordDomains.has(baseDomain)}
     <p class="mt-4 p-3 rounded-lg border border-naslos-border bg-naslos-dark/40 text-xs text-gray-300">
       A CNAME <span class="font-mono">{exposure.subdomain}.{baseDomain}</span> will be created on
       this domain and removed when the app is uninstalled or the subdomain changes.
+    </p>
+  {:else if exposure.subdomain && exposureLevel === 'private'}
+    <p class="mt-4 p-3 rounded-lg border border-naslos-border bg-naslos-dark/40 text-xs text-gray-300">
+      An A record <span class="font-mono">{exposure.subdomain}.&lt;managed-domain&gt;</span> will
+      point at the node's NetBird address only while Remote access is connected. No public CNAME
+      is created; the local name stays available on the LAN.
     </p>
   {/if}
 {/if}

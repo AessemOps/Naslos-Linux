@@ -348,22 +348,55 @@ pub async fn domain_detail_delete(
     if let Some(response) = domain_store_unavailable(&state) {
         return response;
     }
-    let domain = match state.domains.get(&name) {
-        Ok(d) => d,
-        Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
-    };
-    // Remove owned app records before the domain (and its credentials) goes
-    // away, so the provider API is still reachable. Serialize the whole
-    // window with remote-access reconciliation so a poll cannot recreate the
-    // management record after cleanup and before the domain disappears.
-    if let Some(manager) = &state.app_manager {
-        manager.remove_dns_for_domain(&name).await;
+    if let Err(e) = state.domains.get(&name) {
+        return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
     }
+    let current_sso;
     {
         let _reconcile = state.remote_access.lock_reconcile().await;
+        // Re-read under the reconcile lock: a concurrent DELETE may already
+        // have removed the domain, and a concurrent upsert may have updated
+        // its provider/solver. Never apply stale certificate resources.
+        let current = match state.domains.get(&name) {
+            Ok(d) => d,
+            Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
+        };
+        current_sso = current.sso;
+        // Remove owned app records before the domain (and its credentials) goes
+        // away, so the provider API is still reachable. Serialize the whole
+        // window with remote-access reconciliation so a poll cannot recreate
+        // the management record after cleanup and before the domain disappears.
+        if let Some(manager) = &state.app_manager {
+            if let Err(e) = manager.remove_dns_for_domain(&name).await {
+                restore_app_dns(&state, &name).await;
+                drop(_reconcile);
+                crate::remote_access::reconcile_now(&state).await;
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "error": format!(
+                            "removing the owned app DNS records for {name} failed: {e}"
+                        )
+                    }),
+                );
+            }
+        }
         if let Err(e) =
             crate::remote_access::remove_managed_dns_for_domain_locked(&state, &name).await
         {
+            restore_app_dns(&state, &name).await;
+            // If the provider delete succeeded but refresh/pending cleanup
+            // failed, the management A is gone; re-reconcile it while the
+            // domain is still present. When the live record still exists (a
+            // plain delete failure), keep the surfaced error state untouched.
+            let management_gone = match state.remote_access.dns_state() {
+                Some(state) => !state.owned || state.record_id.is_empty(),
+                None => true,
+            };
+            drop(_reconcile);
+            if management_gone {
+                crate::remote_access::reconcile_now(&state).await;
+            }
             return json(
                 StatusCode::BAD_GATEWAY,
                 serde_json::json!({
@@ -374,15 +407,49 @@ pub async fn domain_detail_delete(
             );
         }
         if let Some(certs) = &state.certs {
-            if let Err(e) = certs.delete(&domain).await {
+            if let Err(e) = certs.delete(&current).await {
+                // Roll back while still holding the reconcile lock, using the
+                // current stored entry (never a stale pre-lock snapshot or a
+                // domain another request already deleted).
+                if let Ok(stored) = state.domains.get(&name) {
+                    if let Err(apply_err) = certs.apply(&stored).await {
+                        tracing::warn!(
+                            "could not restore cert-manager resources for domain {}: {}",
+                            crate::logsafe::field(&name),
+                            crate::logsafe::field(&redact_error(&stored, &apply_err))
+                        );
+                    }
+                }
+                restore_app_dns(&state, &name).await;
+                drop(_reconcile);
+                crate::remote_access::reconcile_now(&state).await;
                 return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
             }
         }
         if let Err(e) = state.domains.delete(&name) {
-            return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e }));
+            // Store::delete restores the entry on a persistence failure, so a
+            // re-read gives the current domain; apply while still locked.
+            if let Some(certs) = &state.certs {
+                if let Ok(stored) = state.domains.get(&name) {
+                    if let Err(apply_err) = certs.apply(&stored).await {
+                        tracing::warn!(
+                            "could not restore cert-manager resources for domain {}: {}",
+                            crate::logsafe::field(&name),
+                            crate::logsafe::field(&redact_error(&stored, &apply_err))
+                        );
+                    }
+                }
+            }
+            restore_app_dns(&state, &name).await;
+            drop(_reconcile);
+            crate::remote_access::reconcile_now(&state).await;
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            );
         }
     }
-    if domain.sso || name == state.base_domain {
+    if current_sso || name == state.base_domain {
         if let Err(e) = sync_sso_state(&state).await {
             tracing::warn!(
                 "Authelia SSO sync after removing {} failed: {e}",
@@ -659,10 +726,31 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         SecretSnapshot::empty()
     };
     if cleanup_managed_dns {
+        // Owned app records (Public CNAMEs and Private A records) capture the
+        // old provider/credentials identity. Delete them while the old Secret
+        // is still in place, BEFORE writing the new provider/credentials.
+        if let Some(manager) = &state.app_manager {
+            if let Err(e) = manager.remove_dns_for_domain(&domain.base_domain).await {
+                restore_app_dns(state, &domain.base_domain).await;
+                drop(reconcile_guard);
+                crate::remote_access::reconcile_now(state).await;
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "error": format!(
+                            "removing the owned app DNS records before changing the domain failed: {e}"
+                        )
+                    }),
+                );
+            }
+        }
         if let Err(e) =
             crate::remote_access::remove_managed_dns_for_domain_locked(state, &domain.base_domain)
                 .await
         {
+            restore_app_dns(state, &domain.base_domain).await;
+            drop(reconcile_guard);
+            crate::remote_access::reconcile_now(state).await;
             return json(
                 StatusCode::BAD_GATEWAY,
                 serde_json::json!({
@@ -675,6 +763,9 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
     }
     if let Err(e) = write_resolved_domain_fields(state, &mut domain, &resolved).await {
         restore_domain_secret(state, &secret_snapshot).await;
+        if cleanup_managed_dns {
+            restore_app_dns(state, &domain.base_domain).await;
+        }
         drop(reconcile_guard);
         if cleanup_managed_dns {
             crate::remote_access::reconcile_now(state).await;
@@ -712,6 +803,9 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
                     }
                 }
             }
+        }
+        if cleanup_managed_dns {
+            restore_app_dns(state, &domain.base_domain).await;
         }
         drop(reconcile_guard);
         if cleanup_managed_dns {
@@ -950,6 +1044,14 @@ async fn snapshot_domain_secret(
         object,
         wrote_possible: true,
     })
+}
+
+/// Reconcile app DNS records after an aborted domain change restored the old
+/// domain/Secret, so records deleted by pre-overwrite cleanup come back.
+async fn restore_app_dns(state: &Arc<AppState>, base_domain: &str) {
+    if let Some(manager) = &state.app_manager {
+        manager.reconcile_dns_for_domain(base_domain).await;
+    }
 }
 
 async fn restore_domain_secret(state: &Arc<AppState>, snapshot: &SecretSnapshot) {
@@ -1236,6 +1338,7 @@ mod tests {
     struct RecordingReconciler {
         applied: std::sync::Mutex<Vec<String>>,
         deleted: std::sync::Mutex<Vec<String>>,
+        fail_delete: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1247,6 +1350,9 @@ mod tests {
 
         async fn delete(&self, d: &Domain) -> Result<(), String> {
             self.deleted.lock().unwrap().push(d.base_domain.clone());
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("issuer delete failed after removing the certificate".into());
+            }
             Ok(())
         }
 
@@ -1322,5 +1428,301 @@ mod tests {
             stored.last_error
         );
         assert!(stored.last_error.contains("rejected the Issuer"));
+    }
+
+    #[tokio::test]
+    async fn domain_delete_restores_certificate_resources_when_cert_delete_fails() {
+        let recorder = Arc::new(RecordingReconciler::default());
+        recorder
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut state = AppState::for_test("test-secret");
+        state
+            .domains
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+        let response = domain_detail_delete(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("old.example.test".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(state.domains.get("old.example.test").is_ok());
+        assert_eq!(
+            *recorder.deleted.lock().unwrap(),
+            vec!["old.example.test".to_string()]
+        );
+        assert_eq!(
+            *recorder.applied.lock().unwrap(),
+            vec!["old.example.test".to_string()],
+            "aborting cert delete must re-apply the certificate/issuer"
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_delete_restores_certificate_resources_when_store_save_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("domains.json");
+        let store = Arc::new(crate::certs::Store::new(&path.display().to_string()));
+        store.load().unwrap();
+        store
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Replace the file with a directory so the post-delete save fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let recorder = Arc::new(RecordingReconciler::default());
+        let mut state = AppState::for_test("test-secret");
+        state.domains = store.clone();
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+        let response = domain_detail_delete(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("old.example.test".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            store.get("old.example.test").is_ok(),
+            "the store entry must survive a failed delete save"
+        );
+        assert_eq!(
+            *recorder.applied.lock().unwrap(),
+            vec!["old.example.test".to_string()],
+            "a failed store delete must re-apply the certificate/issuer"
+        );
+    }
+
+    struct GoneOnDeleteReconciler {
+        store: Arc<crate::certs::Store>,
+        applied: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::certs::Reconciler for GoneOnDeleteReconciler {
+        async fn apply(&self, d: &Domain) -> Result<(), String> {
+            self.applied.lock().unwrap().push(d.base_domain.clone());
+            Ok(())
+        }
+
+        async fn delete(&self, d: &Domain) -> Result<(), String> {
+            // Simulate a concurrent DELETE removing the store entry while
+            // cert-manager cleanup is in flight.
+            let _ = self.store.delete(&d.base_domain);
+            Err("certificate delete failed after the domain disappeared".into())
+        }
+
+        async fn status(&self, _d: &Domain) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[derive(Default)]
+    struct DetailReconciler {
+        applied: std::sync::Mutex<Vec<(String, Option<serde_json::Value>)>>,
+        deleted: std::sync::Mutex<Vec<(String, Option<serde_json::Value>)>>,
+        fail_delete: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::certs::Reconciler for DetailReconciler {
+        async fn apply(&self, d: &Domain) -> Result<(), String> {
+            self.applied
+                .lock()
+                .unwrap()
+                .push((d.dns_provider.clone(), d.solver.clone()));
+            Ok(())
+        }
+
+        async fn delete(&self, d: &Domain) -> Result<(), String> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((d.dns_provider.clone(), d.solver.clone()));
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("issuer delete failed after removing the certificate".into());
+            }
+            Ok(())
+        }
+
+        async fn status(&self, _d: &Domain) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn domain_delete_reapplies_the_current_domain_after_a_concurrent_upsert() {
+        let mut state = AppState::for_test("test-secret");
+        state
+            .domains
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                solver: Some(serde_json::json!({
+                    "webhook": { "token": "old" }
+                })),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let recorder = Arc::new(DetailReconciler {
+            fail_delete: std::sync::atomic::AtomicBool::new(true),
+            ..Default::default()
+        });
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+
+        let guard = state.remote_access.lock_reconcile().await;
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            domain_detail_delete(
+                axum::extract::State(task_state),
+                axum::extract::Path("old.example.test".to_string()),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "DELETE must block on the held reconcile lock"
+        );
+        // A concurrent PUT lands while DELETE is blocked on the lock.
+        state
+            .domains
+            .update("old.example.test", |d| {
+                d.dns_provider = "rfc2136".into();
+                d.solver = Some(serde_json::json!({
+                    "webhook": { "token": "new" }
+                }));
+            })
+            .unwrap();
+        drop(guard);
+        let response = task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let expected = (
+            "rfc2136".to_string(),
+            Some(serde_json::json!({ "webhook": { "token": "new" } })),
+        );
+        assert_eq!(
+            recorder.deleted.lock().unwrap().as_slice(),
+            std::slice::from_ref(&expected),
+            "certificate cleanup must use the under-lock re-read entry"
+        );
+        assert_eq!(
+            recorder.applied.lock().unwrap().as_slice(),
+            std::slice::from_ref(&expected),
+            "rollback must apply the under-lock re-read entry, not the stale pre-lock snapshot"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn domain_delete_store_abort_reapplies_the_current_domain_after_a_concurrent_upsert() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("domains.json");
+        let store = Arc::new(crate::certs::Store::new(&path.display().to_string()));
+        store.load().unwrap();
+        store
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                solver: Some(serde_json::json!({
+                    "webhook": { "token": "old" }
+                })),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let recorder = Arc::new(DetailReconciler::default());
+        let mut state = AppState::for_test("test-secret");
+        state.domains = store.clone();
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+
+        let guard = state.remote_access.lock_reconcile().await;
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            domain_detail_delete(
+                axum::extract::State(task_state),
+                axum::extract::Path("old.example.test".to_string()),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "DELETE must block on the held reconcile lock"
+        );
+        // A concurrent PUT lands while DELETE is blocked on the lock; the
+        // store write still succeeds before the path is sabotaged.
+        store
+            .update("old.example.test", |d| {
+                d.dns_provider = "rfc2136".into();
+                d.solver = Some(serde_json::json!({
+                    "webhook": { "token": "new" }
+                }));
+            })
+            .unwrap();
+        // Make the post-delete save fail so the in-memory entry is restored.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        drop(guard);
+        let response = task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(store.get("old.example.test").is_ok());
+        let expected = (
+            "rfc2136".to_string(),
+            Some(serde_json::json!({ "webhook": { "token": "new" } })),
+        );
+        assert_eq!(
+            recorder.applied.lock().unwrap().as_slice(),
+            &[expected],
+            "store-delete rollback must apply the under-lock re-read entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_delete_does_not_reapply_certificates_when_the_domain_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("domains.json");
+        let store = Arc::new(crate::certs::Store::new(&path.display().to_string()));
+        store.load().unwrap();
+        store
+            .upsert(Domain {
+                base_domain: "old.example.test".into(),
+                dns_provider: "passthrough".into(),
+                environment: "staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let recorder = Arc::new(GoneOnDeleteReconciler {
+            store: store.clone(),
+            applied: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut state = AppState::for_test("test-secret");
+        state.domains = store;
+        state.certs = Some(recorder.clone());
+        let state = Arc::new(state);
+        let response = domain_detail_delete(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("old.example.test".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            recorder.applied.lock().unwrap().is_empty(),
+            "a domain removed concurrently must not have its Certificate/Issuer re-applied"
+        );
     }
 }

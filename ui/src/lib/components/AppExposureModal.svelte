@@ -5,10 +5,13 @@
   import Modal from './Modal.svelte';
   import ExposureForm from './ExposureForm.svelte';
 
+  type ExposureLevel = 'local' | 'private' | 'public';
+
   interface Exposure {
     subdomain: string;
     tls: boolean;
     auth: boolean;
+    level?: ExposureLevel;
     localOnly: boolean;
     internet: boolean;
     service?: string;
@@ -18,7 +21,14 @@
 
   export let appName: string;
 
-  let exposure: Exposure = { subdomain: '', tls: true, auth: true, localOnly: false, internet: true };
+  let exposure: Exposure = {
+    subdomain: '',
+    tls: true,
+    auth: true,
+    level: 'public',
+    localOnly: false,
+    internet: true
+  };
   let baseDomain = '';
   let selectableDomains: string[] = [];
   let ssoDomains: string[] = [];
@@ -101,6 +111,7 @@
             subdomain: exposure.subdomain,
             tls: exposure.tls,
             auth: exposure.auth,
+            level: exposure.level ?? (exposure.localOnly ? 'local' : 'public'),
             localOnly: exposure.localOnly,
             internet: exposure.internet,
             service: exposure.service,

@@ -2037,7 +2037,10 @@ with a sibling `naslos-app.yaml` install-config. See
   fall back to the stale clone when the remote is unreachable. *(chartsrepo
   tests)*
 - **FR-APP-10** — Exposure MUST be orthogonal toggles: `baseDomain`, `subdomain`,
-  `tls`, `auth`, `localOnly`, `internet`. The `baseDomain` MUST be selectable
+  `tls`, `auth`, `localOnly`, `internet`, plus the D9 `level` (FR-NB-13);
+  `localOnly` stays derived/backward compatible (`true` for Local, `false` for
+  Private/Public) and older records without `level` migrate on load. The
+  `baseDomain` MUST be selectable
   among the configured domains (primary first, default the primary) and an
   unconfigured one MUST be rejected. Turning `tls` off MUST NOT inherit
   subdomain HSTS; an empty `subdomain` MUST remove the route (cluster-internal
@@ -2953,10 +2956,13 @@ API keeps A/AAAA records pointed at the appliance's current public IP. See
 
 - **FR-DNS-09** — App DNS records MUST be opt-in per domain:
   `appRecordsDdnsEntry` names a non-wildcard DDNS entry, and only domains whose
-  provider is `ovh` or `cloudflare` may set it (otherwise 400). Every exposed
-  app (non-empty `subdomain`, including `localOnly` apps) on such a domain MUST
-  get a CNAME `<subdomain>.<baseDomain>` whose target is the DDNS entry's
-  hostname. The API MUST write it with the domain's cert-manager credentials
+  provider is `ovh` or `cloudflare` may set it (otherwise 400). Every **Public**
+  app (non-empty `subdomain`) on such a domain MUST get a CNAME
+  `<subdomain>.<baseDomain>` whose target is the DDNS entry's hostname. Local
+  apps MUST NOT get a public record (and an owned CNAME from before the D9
+  level model is deleted), and Private apps MUST NEVER get a public CNAME:
+  they get only the FR-NB-14 A record to the NetBird IP on the managed domain.
+  The API MUST write it with the domain's cert-manager credentials
   (OVH ZoneDNS keys with TTL 0 and an absolute target plus a zone refresh;
   Cloudflare `proxied:false` with TTL auto), resolve the registered zone by
   walking `baseDomain` upward, and reject a target equal to the app hostname.
@@ -2970,9 +2976,13 @@ API keeps A/AAAA records pointed at the appliance's current public IP. See
   cadence while in error; deleting a DDNS entry referenced by a domain MUST be
   a 409. Uninstall, exposure removal and domain removal MUST delete owned
   records. On a rename or domain/provider move the API MUST plan and
-  create/update the new record first, then delete the previous owned record; an
-  adopted record MUST be marked not-owned and MUST never be deleted. A cleanup
-  failure MUST NOT fail the new state. *(dnsrecords tests, apps tests, server
+  create/update the new record first, then delete the previous owned record; a
+  same-name record-type change (for example Private A to Public CNAME) MUST
+  delete the owned old record first; an adopted record MUST be marked
+  not-owned and MUST never be deleted. A cleanup failure MUST NOT fail the new
+  state. Moving an app between Local/Private/Public MUST reconcile both
+  records with that saved identity, queueing a failed deletion in
+  `pendingCleanup` (FR-NB-13/14). *(dnsrecords tests, apps tests, server
   tests)*
 
 ### 3.10 Installer & first-run provisioning (`FR-INSTALL`)
@@ -4428,13 +4438,16 @@ Home/Apps (E5) compose those APIs without changing them.
   `localOnly: true` with no `level` field.
   A catalog `exposure.level` MUST NOT be adopted wholesale as the Easy default:
   only `level: "private"` seeds Private, and a reported `local`/`public` level
-  still defaults to Local. Private (`exposure.level: "private"`, package N4)
-  MUST be shown disabled with the visible hint "Needs Remote
-  access" until the API reports support (`exposure.level` or a `levels`
-  capability list on the exposure payload); once reported, enabling it MUST
-  be the single capability check and mapping in `ui/src/lib/easy/exposure.ts`
-  and it sends `exposure.level: "private"`. Authelia rules MUST remain
-  unchanged at every level and the API/RBAC MUST remain unchanged (D10).
+  still defaults to Local. Private (`exposure.level: "private"`) MUST be shown
+  disabled with the visible hint "Needs Remote access" until the API reports
+  support (`exposure.level` or a `levels` capability list on the exposure
+  payload); once reported, enabling it MUST be the single capability check and
+  mapping in `ui/src/lib/easy/exposure.ts` and it sends
+  `exposure.level: "private"`. FR-NB-13 ships the API support: catalog
+  exposure defaults and `GET /api/apps/{name}/exposure` report
+  `levels: ["local","private","public"]` and the installed exposure carries
+  `level`. Authelia rules MUST remain unchanged at every level and the
+  API/RBAC MUST remain unchanged (D10).
   *(tests: `ui/tests/easy-apps.spec.ts`)*
 
 
@@ -4682,7 +4695,7 @@ Home/Apps (E5) compose those APIs without changing them.
   and a domain DELETE MUST delete it before cert-manager/the domain store and
   abort 502 on failure. The reconciler MUST only ever manage this single
   `nas.<domain>` A record and MUST NOT publish a public A/CNAME record for a
-  Private app host (Private exposure is N4).
+  Private app host (Private exposure is FR-NB-14).
   *(tests: `management_dns_creates_on_connect_updates_on_ip_change_and_deletes_on_disconnect`,
   `management_dns_is_never_created_without_a_managed_domain_and_offers_ip_rescue`,
   `management_dns_publishes_only_the_nas_a_record`,
@@ -4794,6 +4807,195 @@ Home/Apps (E5) compose those APIs without changing them.
   `scripts/audit.sh` `check_talos_patch`,
   `scripts/render-installer-template.sh --check`; `talosctl gen config`
   patch rendering during implementation)*
+- **FR-NB-13** — App exposure MUST carry the D9 level
+  `exposure.level: "local" | "private" | "public"` (FR-NB-13). Existing
+  records without `level` MUST migrate on load: a public exposure or an app
+  with a public DNS record becomes `public`, `localOnly: true` becomes
+  `local`, and anything else maps to the closest existing behaviour (`public`
+  route); the legacy flags MUST be preserved on load and `localOnly` MUST stay
+  reported/derived (`true` only for Local). `POST /api/apps` and
+  `GET|PUT /api/apps/{name}/exposure` MUST accept and return `level` while
+  keeping legacy clients that send only `localOnly` working; `localOnly: false`
+  maps to Public and `localOnly: true` to Local. The catalog exposure defaults
+  and the exposure GET response MUST report the capability
+  `levels: ["local","private","public"]` so the Easy seam (FR-EASY-22) enables
+  Private. Private exposure MUST require TLS and an app with both auth and TLS
+  off MUST stay Local. Moving an app between levels MUST reconcile its DNS
+  record and route/allowlist idempotently (FR-NB-14/15). Config export (DM-9)
+  MUST include `level` and import MUST accept old exports without it.
+  *(tests: `legacy_exposure_records_migrate_to_levels_without_losing_flags`,
+  `exposure_patch_level_syncs_the_legacy_flag_and_forces_local_when_both_off`,
+  `private_exposure_requires_tls`,
+  `catalog_exposure_reports_the_supported_levels_capability`,
+  `store_loads_legacy_records_with_levels_and_keeps_local_only`,
+  `exposure_projection_always_has_every_dm9_field`)*
+- **FR-NB-14** — A Private app MUST keep its existing local hostname for LAN
+  clients and MUST publish ONLY an **A** record
+  `<subdomain>.<selected-managed-domain>` pointing at the connected NetBird
+  IPv4 through the managed DNS provider (D8). It MUST NEVER publish or update
+  a public CNAME/record for a Private app in any state, including while
+  disconnected, disabled, conflicted or at startup before the first live
+  remote-access observation (which MUST preserve the persisted record instead
+  of deleting it). The record is published ONLY while remote access is enabled
+  and connected with a valid NetBird IPv4 and a selected managed domain; on
+  disconnect, disable/DELETE, removal of the managed domain, or a level change
+  away from Private the owned record MUST be deleted using its saved identity
+  and credentials. Ownership/adoption/conflict MUST follow FR-DNS-09: a
+  pre-existing matching A is adopted (`owned:false`) and never deleted, any
+  other record at the name is left untouched and surfaced as a DNS error, and
+  an IP change updates the owned A in place. Level changes MUST reconcile the
+  old owned record: a same-hostname type/provider change MUST delete the owned
+  old record before planning the new one, while a different-hostname rename,
+  managed-domain move or Public→Private switch MUST keep the old record until
+  the new record exists and delete it afterwards; a failed new create MUST
+  leave the old owned record intact. Failed deletes MUST be queued in
+  `pendingCleanup` (preserving any existing chain when a same-name pre-delete
+  fails) and retried on the catalog cadence together with failed and
+  `refreshPending` states. DNS failures MUST NOT fail exposure changes or
+  the remote-access hook. Domain-scoped cleanup MUST remove only records
+  whose saved `baseDomain` matches the removed domain (falling back to the
+  app base only for legacy empty states), MUST delete matching
+  `pendingCleanup` entries without touching a live record on another domain,
+  and MUST run before a domain's provider/credentials Secret is overwritten
+  (upsert and config import). On failure: an owned-app DNS cleanup failure,
+  managed-record failure, a domain-DELETE `certs.delete` failure, or a
+  domain-store delete persistence failure aborts domain DELETE/PUT with
+  502/500 as appropriate (domain-delete cert/store aborts also re-apply the
+  Certificate/Issuer); a credentials Secret write failure returns 400; a PUT
+  certificate-apply failure is recorded in `lastError` while the request
+  succeeds, and config import records it as a per-domain warning; config
+  import marks a failed domain `Outcome::Failed` in its HTTP 200 report. Every
+  abort/rollback path (cleanup failure, managed-record or cert failure,
+  Secret/store/import failure) MUST re-reconcile the affected app records with
+  the old credentials so no owned record is left deleted (a domain-store
+  delete failure restores the in-memory entry first; domain-delete cert/store
+  aborts re-apply the current stored Certificate/Issuer and every rollback
+  restores app DNS while still under the reconcile lock, never from a stale
+  snapshot or after the domain is gone, dropping the lock only before
+  `reconcile_now`; domain DELETE also decides the post-delete SSO sync from
+  the under-lock re-read `sso` value, not the pre-lock snapshot).
+  A live owned/management delete that removed the provider record but failed
+  the zone refresh keeps a retryable `refreshPending` state on that state
+  (`reconcile_no_record`/`delete_management_record`/`clear_owned`/
+  `remove_owned_records_for_domain`) that retries only the refresh (no second
+  delete) and clears on success; same-name pre-delete failure states and
+  `pendingCleanup` entries keep their saved identity, including after a
+  delete that succeeded but whose zone refresh failed, so every reconcile
+  path re-attempts the idempotent delete (tolerating an already-removed
+  record) before refreshing; a successful cleanup retry clears the stale
+  error status/timestamp on a kept live state, and a domain
+  rotation/removal MUST retry a refresh-pending state (aborting on
+  failure) before changing credentials. `POST /api/apps/{name}/dns/reconcile`
+  MUST gate Private apps through the same host-conflict/route-validation/lock/
+  withheld flow as automatic reconciliation. A successful rotation MUST re-create Private A
+  records (including apps whose base domain differs from the managed domain)
+  via `reconcile_dns_for_domain`, which MUST also select Private apps whose
+  selected managed domain matches AND gate them through the same host-conflict
+  and route validation/withholding flow as `reconcile_private_apps` (a
+  conflicting or validation-failing Private app stays withheld/cleared). When a
+  new record's zone refresh fails after create (Public or Private), the new
+  identity MUST be kept with `refreshPending` and the old owned identity
+  queued for deletion; an old `recordId` MUST be used for ownership only when
+  fqdn, zone and provider all match (ids repeat across zones); and a
+  domain-scoped removal that deletes the last owned/pending entry MUST clear
+  the state while preserving an adopted live identity on another domain.
+  Private DNS is withheld in one layer using the fresh persisted record so a
+  stale snapshot cannot re-write an old identity. *(tests:
+  `private_rename_create_failure_preserves_old_record_and_deletes_it_after_success`,
+  `same_name_pre_delete_failure_preserves_the_pending_cleanup_chain`,
+  `catalog_retry_reconciles_error_refresh_pending_and_pending_cleanup_states`,
+  `remove_domain_deletes_only_the_live_record_on_the_removed_domain`,
+  `remove_domain_handles_pending_entries_without_touching_another_live_domain`,
+  `remove_domain_falls_back_to_the_app_base_for_legacy_empty_state`,
+  `remove_domain_clears_state_when_only_a_pending_entry_was_removed`,
+  `clear_owned_deletes_the_live_record_and_keeps_failed_cleanup`,
+  `private_rename_refresh_failure_still_queues_old_record_for_deletion`,
+  `public_rename_refresh_failure_keeps_new_identity_and_queues_old`,
+  `foreign_record_reusing_the_old_id_at_a_new_fqdn_is_never_updated`,
+  `remove_domain_preserves_an_adopted_live_identity_on_another_domain`,
+  `private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret`,
+  `private_level_publishes_only_an_a_record_to_the_netbird_ip_never_a_cname`,
+  `private_level_is_published_only_while_connected_with_ip_and_managed_domain`,
+  `private_ip_change_updates_the_a_record_and_disconnect_removes_the_owned_record`,
+  `private_level_adopts_matching_a_and_surfaces_conflicts_without_overwriting`,
+  `level_changes_reconcile_records_and_clean_up_the_old_owned_identity`,
+  `private_to_public_cleanup_failure_is_queued_or_preserved_on_collision`,
+  `private_reconcile_before_first_observation_preserves_the_record`,
+  `retry_cleanup_preserves_an_adopted_live_record`,
+  `retry_cleanup_clears_stale_error_after_pending_cleanup_succeeds`,
+  `locked_pending_refresh_failure_keeps_identity_for_unlock_reconcile`,
+  `domain_delete_reapplies_the_current_domain_after_a_concurrent_upsert`,
+  `domain_delete_store_abort_reapplies_the_current_domain_after_a_concurrent_upsert`;
+  `scripts/audit.sh` `check_private_exposure_no_public_record`)*
+- **FR-NB-15** — A Private app route MUST keep the existing local hostname and
+  add the Traefik route for `<subdomain>.<selected-managed-domain>` (or one
+  combined route when they are the same host) with a Traefik `ipAllowList`
+  whose `sourceRange` is `[LAN CIDRs, NetBird CIDRs]` (LAN from
+  `EXPOSURE_LOCAL_ONLY_CIDR`, NetBird from `networkPolicy.netbirdCIDR` /
+  `REMOTE_ACCESS_NETBIRD_CIDRS`, default `100.64.0.0/10`), reaching the app's
+  Service cross-namespace. Distinct hosts MUST be separate per-host
+  IngressRoutes: `<name>` for the base-domain host and `<name>.private` for
+  the managed-domain host (the `.` makes the name invalid as a release name,
+  so an app literally named `<name>-private` is never touched; routes carry
+  app/managed-by/role labels, and any pre-label legacy `<name>-private` route
+  is removed manually rather than blanket-deleted). Each route MUST
+  use the wildcard TLS Secret resolved for that host's domain
+  (`tls_secret_for(base_domain)` vs `tls_secret_for(managed_domain)`), and
+  each host's forwardAuth `authelia_url` MUST point at that host domain's
+  Authelia portal (separate middleware names for base vs managed). Because
+  Authelia cookies/rules only cover SSO domains, an authenticated Private host
+  whose managed domain differs from the base domain MUST require the managed
+  domain to be in the SSO domain list (reject the route otherwise). The extra
+  route MUST be deleted when the hosts collapse, the app leaves Private or the
+  managed domain goes away, and ANY validation/render failure MUST withdraw
+  the app's existing routes so a stale managed-host route never keeps
+  serving. The encrypted-dataset lock/unknown withdrawal MUST run before the
+  host-conflict check, withdraw only the route (no DNS publish), and record
+  the app as withheld so repeated key-state ticks are no-ops; while withheld it
+  MUST still delete/queue an owned Private A when no record is desired
+  (disconnect/disable/no managed domain, leaving `!known` untouched) and retry
+  pendingCleanup/refreshPending without publishing when connected, even when
+  the route-withdrawal call errors (reporting the combined error). A host
+  conflict MUST withdraw the conflicting route and delete/queue the stale
+  owned Private A record using its saved identity (surfacing the conflict on
+  the app) rather than leaving old route/DNS live, and a validation failure
+  withdraws the routes and withholds Private DNS.
+  Every Private route (catch-all and protected path) MUST carry the
+  allowlist; it MUST NEVER render an un-allowlisted/public route or
+  `0.0.0.0/0` and MUST refuse to render when the LAN or NetBird CIDR list is
+  empty or TLS is off. The managed Private host MUST participate in app
+  host-uniqueness checks alongside the local host (Store upsert/update,
+  install and exposure edits) and be revalidated when the selected managed
+  domain changes. Local routes keep the LAN-only allowlist; Public keeps the
+  existing un-allowlisted route and CNAME path. Disconnecting remote access
+  removes the Private DNS record while LAN access remains on the local name.
+  *(tests:
+  `private_route_allows_lan_and_netbird_cidrs_and_keeps_the_local_host`,
+  `private_route_never_renders_a_public_allowlist_or_collapses_hosts_it_shares`,
+  `private_route_requires_lan_and_netbird_cidrs`,
+  `spec_for_resolves_per_domain_tls_secrets_and_auth_domains`,
+  `local_route_uses_only_the_lan_allowlist_and_public_has_none`,
+  `legacy_local_only_spec_still_renders_the_lan_allowlist`,
+  `private_managed_host_takes_part_in_host_uniqueness`,
+  `managed_domain_change_revalidates_private_host_collisions`,
+  `private_route_name_never_collides_with_an_app_named_foo_private`,
+  `validation_failure_withdraws_existing_routes`,
+  `conflict_withholds_route_and_clears_private_dns`,
+  `locked_dataset_withdrawal_precedes_host_conflict`,
+  `locked_private_app_cleans_owned_dns_on_disconnect_and_managed_domain_removal`,
+  `locked_private_app_cleans_dns_when_route_withdrawal_fails`,
+  `private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret`)*
+- **FR-NB-16** — The remote-access connect/disconnect/NetBird-IP/selected-domain
+  reconcile hooks MUST update the shared exposure snapshot and reconcile all
+  Private apps' DNS records and routes automatically; the same hook MUST be
+  reused by the poll cadence and MUST be a no-op when the snapshot is
+  unchanged (no provider calls every poll). A level change on a running app
+  MUST reconcile that app's DNS record and route immediately. The shared
+  snapshot MUST start with `known: false` so startup reconciliation cannot
+  delete existing Private records before the first live NetBird observation.
+  *(tests:
+  `remote_exposure_changes_reconcile_private_apps_on_change_only`,
+  `reconcile_private_apps` matrix tests in `dnsrecords::private_exposure_tests`)*
 
 ---
 
@@ -4977,7 +5179,7 @@ operator and read-only users receive `403` on owner routes.
 - **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" }, "selfTest"?: { "device", "lastShortStarted"?, "lastLongStarted"?, "lastShort"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "lastLong"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "pending"?: { "kind", "startedAt" } } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03); `selfTest` is present only after the scheduler has touched the disk (FR-DHK-07).
 - **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
-- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool }, "setup": { "completed": bool, "completedAt": string|null, "steps": {}, "defaultMode": "easy"|"advanced" }, "server": { "displayName": string, "timezone": string } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
+- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "level", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool }, "setup": { "completed": bool, "completedAt": string|null, "steps": {}, "defaultMode": "easy"|"advanced" }, "server": { "displayName": string, "timezone": string } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).
 - **DM-11 CloudDestination / DestinationInput / Chain**: `Destination = { "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle": bool, "allowInsecureHttp": bool, "enabled": bool, "credentialsManaged": bool, "hasAccessKey": bool, "hasSecretKey": bool, "hasSessionToken": bool, "conditionalCreate": bool, "createdAt", "lastTestAt"?, "lastError"? }`; `DestinationInput` is the editable fields plus write-only `accessKeyId?`, `secretAccessKey?`, `sessionToken?`, `credentialsSecret?` (blank keeps; there is no clear-token flag in WP-1). `Chain = { "chain", "lineage", "kind": "full"|"incremental", "fromSnapshot", "toSnapshot", "fromGuid", "toGuid", "sequence", "createdAt", "chunks", "plainBytes", "raw": bool }` — `chain` is the link id used by restore/verify, `lineage` the full's id; `raw` means a dataset key is required to restore (FR-REP-11/12).
 - **DM-12 CloudJob / CloudSchedule**: `CloudJob = { "id", "kind": "send"|"restore"|"verify", "destination", "source", "dataset"?, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "error"?, "progress": { "chunk", "totalChunks"?, "plainBytes", "uploaded", "skipped", "link"?, "links"? }, "result"?: { "chain", "snapshot", "kind", "plainBytes", "pruned"?, "chunks"?, "missingIndices"?: { [chain]: number[] }, "badIndices"?: { [chain]: number[] } } }`; `CloudSchedule = { "id", "dataset", "destinations": [id], "cadence": "hourly"|"daily"|"weekly", "runAt"?, "keepLineages", "enabled", "lastRun"?, "lastResult"?, "lastError"?, "nextRun"?, "destinationResults"?: { [id]: "ok"|"failed: <category>" } }`. One running job per `(destination, source)`; restore also holds its target dataset (FR-REP-11/13).
@@ -5040,6 +5242,11 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `remote_access::tests` — NetBird unit suite | FR-NB-02/03/04/05/06/07/08/09/11 (key never echoed, 0600 private patch file deleted, SSRF cases, guarded revert, replacement document shape, status mapping, certSAN gating, alert transitions, management A record lifecycle/adoption/conflict/error, no-domain rescue) |
 | `dnsrecords::tests` — managed DNS A record suite | FR-DNS-09, FR-NB-09 (A record planning, OVH/Cloudflare create/update, adoption/conflict, error state preserves identity) |
 | `routing::tests` — remote dashboard route suite | FR-NB-10/11 (nas.<domain> UI/API/Authelia/allowlist/TLS, /api/metrics excluded, authelia namespace, raw-IP rescue route, CIDR list sourceRange) |
+| `routing::private_exposure_routing_tests` — Private app route suite | FR-NB-15 (LAN+NetBird allowlist on every Private route, per-host routes and per-domain TLS Secrets/Authelia URLs, managed SSO requirement, single-host collapse/extra-route cleanup, missing-CIDR/TLS refusal, Local LAN-only, Public un-allowlisted) |
+| `dnsrecords::private_exposure_tests` — Private app DNS suite | FR-NB-14 (A-only to NetBird IP, never CNAME, connect/disable/IP change, adoption/conflict, level-switch and rename ordering, pendingCleanup preservation/retry, domain-scoped removal preserving other domains, legacy empty-base fallback, startup preservation) |
+| `apps::exposure_level_tests` — exposure level model suite | FR-NB-13 (legacy migration, legacy flag sync, both-off fail-safe, Private TLS requirement, catalog `levels` capability, store load, DM-9 projection, catalog retry selection, Private managed-host uniqueness) |
+| `apps::route_lock_tests` — route/exposure reconcile suite | FR-NB-13/16 (remote-exposure change-only reconcile, managed-domain host-collision revalidation) |
+| `remote_access::tests` — remote access suite | FR-NB-14/16 (provider/credential rotation cleans owned Private records before overwriting the Secret, 502 on cleanup failure) |
 | `authelia::tests` — SSO fragments suite | FR-APP-15, FR-NB-10/11 (cookie coverage, admin two_factor rules before one_factor for all SSO domains and raw-IP host) |
 | `upgrade::overrides::tests` — override rebuild suite | FR-NB-10 (scalar and list CIDR overrides preserved) |
 | `netbird.rs` — NetBird route integration test | FR-NB-01/02/04/06 (non-admin 403, key absent from argv/audit/responses, Secret in `naslos-keys`, `try` then replacement patch, DELETE) |

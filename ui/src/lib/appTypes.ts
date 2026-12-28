@@ -1,7 +1,10 @@
+export type ExposureLevel = 'local' | 'private' | 'public';
+
 export interface AppExposure {
   subdomain: string;
   tls: boolean;
   auth: boolean;
+  level?: ExposureLevel;
   localOnly: boolean;
   internet: boolean;
   service?: string;

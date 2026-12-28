@@ -2257,6 +2257,7 @@ struct FakeManagementDns {
     provider: StdMutex<String>,
     fail_reconcile: AtomicBool,
     fail_delete: AtomicBool,
+    fail_refresh: AtomicBool,
     delay_ms: StdMutex<Option<u64>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
@@ -2423,7 +2424,8 @@ impl FakeManagementDns {
             .iter()
             .find(|record| record.fqdn == fqdn)
             .cloned();
-        let state = match existing {
+        let mut changed = false;
+        let mut state = match existing {
             Some(mut record) => {
                 if record.target == ip {
                     make(record.id.clone(), record.owned)
@@ -2442,6 +2444,7 @@ impl FakeManagementDns {
                             *slot = record;
                         }
                         inner.updates += 1;
+                        changed = true;
                         make(id, true)
                     } else {
                         return error_state(format!(
@@ -2462,6 +2465,7 @@ impl FakeManagementDns {
                 });
                 inner.creates += 1;
                 inner.events.push(format!("create:{fqdn}"));
+                changed = true;
                 make(id, true)
             }
         };
@@ -2480,6 +2484,22 @@ impl FakeManagementDns {
                     inner.deletes += 1;
                 }
             }
+        }
+        let pending_refresh = previous.is_some_and(|prev| {
+            prev.refresh_pending
+                && prev.owned
+                && !prev.record_id.is_empty()
+                && prev.record_id == state.record_id
+                && prev.fqdn.eq_ignore_ascii_case(&state.fqdn)
+                && prev.base_domain.eq_ignore_ascii_case(&state.base_domain)
+                && prev.provider == state.provider
+                && prev.zone.eq_ignore_ascii_case(&state.zone)
+        });
+        if (changed || pending_refresh) && self.fail_refresh.load(Ordering::SeqCst) {
+            state.status = "error".into();
+            state.error = "zone refresh failed".into();
+            state.refresh_pending = true;
+            state.updated_at = Some(Utc::now());
         }
         state
     }
@@ -2509,13 +2529,32 @@ impl crate::dnsrecords::ManagementDns for FakeManagementDns {
     async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String> {
         let mut errors = Vec::new();
         let live = state.clone();
+        if state.refresh_pending && !(state.owned && !state.record_id.is_empty()) {
+            if self.fail_refresh.load(Ordering::SeqCst) {
+                state.status = "error".into();
+                state.error = "zone refresh failed".into();
+                errors.push("zone refresh failed".to_string());
+            } else {
+                state.refresh_pending = false;
+                state.status = "ok".into();
+                state.error.clear();
+            }
+        }
         if state.owned && !state.record_id.is_empty() {
             match self.delete_record_entry(state) {
                 Ok(()) => {
                     state.owned = false;
                     state.record_id.clear();
+                    state.refresh_pending = false;
                 }
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    if e.starts_with(crate::dnsrecords::RECORD_DELETED_REFRESH_PREFIX) {
+                        state.owned = false;
+                        state.record_id.clear();
+                        state.refresh_pending = true;
+                    }
+                    errors.push(e);
+                }
             }
         }
         let mut remaining = Vec::new();
@@ -2576,6 +2615,12 @@ impl FakeManagementDns {
         if inner.records.len() != before {
             inner.deletes += 1;
             inner.events.push(format!("delete:{}", state.record_id));
+        }
+        if self.fail_refresh.load(Ordering::SeqCst) {
+            return Err(format!(
+                "{}simulated refresh failure",
+                crate::dnsrecords::RECORD_DELETED_REFRESH_PREFIX
+            ));
         }
         Ok(())
     }
@@ -3383,6 +3428,95 @@ async fn deleting_a_domain_aborts_on_dns_cleanup_failure_before_removal() {
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     assert!(state.domains.get("example.test").is_err());
     assert!(state.remote_access.dns_state().is_none());
+}
+
+#[tokio::test]
+async fn deleting_a_domain_recreates_management_dns_after_delete_refresh_failure() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    assert_eq!(fake.counts().0, 1);
+    assert!(fake.target_for("nas.example.test").is_some());
+
+    // The provider delete removes the A record, but the zone refresh fails.
+    // The handler must re-reconcile the management record on abort.
+    fake.fail_refresh.store(true, Ordering::SeqCst);
+    let response = crate::server::domains::domain_detail_delete(
+        axum::extract::State(state.clone()),
+        axum::extract::Path("example.test".to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(
+        state.domains.get("example.test").is_ok(),
+        "the domain record must survive the failed delete"
+    );
+    assert_eq!(
+        fake.counts().0,
+        2,
+        "the deleted management A record must be recreated"
+    );
+    assert!(fake.target_for("nas.example.test").is_some());
+    let restored = state.remote_access.dns_state().expect("recreated state");
+    assert_eq!(restored.status, "error");
+    assert!(restored.owned);
+    assert!(restored.refresh_pending);
+
+    fake.fail_refresh.store(false, Ordering::SeqCst);
+    tick(&state).await;
+    let recovered = state.remote_access.dns_state().expect("recovered state");
+    assert_eq!(recovered.status, "ok");
+    assert!(!recovered.refresh_pending);
+    let response = crate::server::domains::domain_detail_delete(
+        axum::extract::State(state.clone()),
+        axum::extract::Path("example.test".to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert!(state.domains.get("example.test").is_err());
+}
+
+#[tokio::test]
+async fn management_dns_refresh_pending_cleanup_retries_on_poll() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let state = state_with(node.clone(), keys);
+    add_dns_domain(&state, "example.test");
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+    connect_and_tick(&state, &node).await;
+    assert_eq!(fake.counts().0, 1, "initial management A created");
+
+    fake.fail_refresh.store(true, Ordering::SeqCst);
+    node.set_live(Vec::new(), Vec::new());
+    tick(&state).await;
+    let failed = state.remote_access.dns_state().expect("error state");
+    assert_eq!(failed.status, "error");
+    assert!(failed.refresh_pending);
+    assert!(!failed.owned);
+    assert_eq!(fake.counts().2, 1, "one delete before refresh failed");
+
+    // Next poll retries only the refresh: no second delete, error kept.
+    tick(&state).await;
+    let failed = state
+        .remote_access
+        .dns_state()
+        .expect("error state retained");
+    assert_eq!(failed.status, "error");
+    assert!(failed.refresh_pending);
+    assert_eq!(fake.counts().2, 1, "refresh retry must not delete again");
+
+    fake.fail_refresh.store(false, Ordering::SeqCst);
+    tick(&state).await;
+    assert!(
+        state.remote_access.dns_state().is_none(),
+        "successful refresh retry clears the pending cleanup state"
+    );
+    assert_eq!(fake.counts().2, 1);
 }
 
 #[tokio::test]
@@ -4522,4 +4656,349 @@ async fn raw_sso_pending_cleanup_survives_restart() {
         "stale exact-IP host removed"
     );
     assert_eq!(restarted.remote_access.raw_sso_host(), None);
+}
+
+#[tokio::test]
+async fn private_app_records_are_cleaned_before_a_credential_rotation_overwrites_the_secret() {
+    use crate::apps::{AppDns, DnsState, Exposure, ExposureLevel, Record};
+    use std::sync::Arc;
+
+    struct SelectiveRouter;
+
+    #[async_trait::async_trait]
+    impl crate::apps::Router for SelectiveRouter {
+        async fn apply(
+            &self,
+            rec: &Record,
+            _namespace: &str,
+            _base_domain: &str,
+            _sso_domains: &[String],
+        ) -> Result<(), String> {
+            if rec.name == "invalid-private" {
+                return Err("managed domain is not an SSO domain".to_string());
+            }
+            Ok(())
+        }
+        async fn delete(&self, _namespace: &str, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct RecordingDns {
+        secret_file: std::path::PathBuf,
+        seen: Arc<StdMutex<String>>,
+        calls: Arc<AtomicUsize>,
+        reconciles: Arc<AtomicUsize>,
+        reconcile_secret: Arc<StdMutex<String>>,
+        reconciled_names: Arc<StdMutex<Vec<String>>>,
+        fail: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl AppDns for RecordingDns {
+        async fn reconcile(&self, rec: &Record, _base_domain: &str) -> Option<DnsState> {
+            self.reconciles.fetch_add(1, Ordering::SeqCst);
+            self.reconciled_names.lock().unwrap().push(rec.name.clone());
+            *self.reconcile_secret.lock().unwrap() =
+                std::fs::read_to_string(&self.secret_file).unwrap_or_default();
+            if rec.dns.is_some() || rec.exposure.effective_level() != ExposureLevel::Private {
+                return rec.dns.clone();
+            }
+            Some(DnsState {
+                fqdn: format!("{}.example.test", rec.exposure.subdomain),
+                target: "100.64.7.9".into(),
+                provider: "ovh".into(),
+                zone: "example.test".into(),
+                record_id: "recreated".into(),
+                owned: true,
+                status: "ok".into(),
+                base_domain: "example.test".into(),
+                credentials_secret: "naslos-domain-example-test-creds".into(),
+                ..DnsState::default()
+            })
+        }
+        async fn remove(&self, _rec: &Record) -> Result<(), String> {
+            Ok(())
+        }
+        async fn remove_domain(
+            &self,
+            rec: &Record,
+            base_domain: &str,
+            _app_base_domain: &str,
+        ) -> (Option<DnsState>, Option<String>) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return (
+                    rec.dns.clone(),
+                    Some(format!("simulated cleanup failure for {base_domain}")),
+                );
+            }
+            let current = std::fs::read_to_string(&self.secret_file).unwrap_or_default();
+            *self.seen.lock().unwrap() = current;
+            (None, None)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (kube, _log, secret_file, fail_apply) = install_secret_kubectl(dir.path());
+    std::fs::write(&secret_file, OLD_SECRET_FIXTURE).unwrap();
+    let initial_secret = std::fs::read_to_string(&secret_file).unwrap();
+    let seen = Arc::new(StdMutex::new(String::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reconciles = Arc::new(AtomicUsize::new(0));
+    let reconcile_secret = Arc::new(StdMutex::new(String::new()));
+    let reconciled_names = Arc::new(StdMutex::new(Vec::new()));
+    let fail = Arc::new(AtomicBool::new(true));
+    let dns = Arc::new(RecordingDns {
+        secret_file: secret_file.clone(),
+        seen: seen.clone(),
+        calls: calls.clone(),
+        reconciles: reconciles.clone(),
+        reconcile_secret: reconcile_secret.clone(),
+        reconciled_names: reconciled_names.clone(),
+        fail: fail.clone(),
+    });
+    let record = Record {
+        name: "jellyfin".into(),
+        base_domain: "apps.example.test".into(),
+        exposure: Exposure {
+            subdomain: "jellyfin".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        },
+        dns: Some(DnsState {
+            fqdn: "jellyfin.example.test".into(),
+            target: "100.64.7.9".into(),
+            provider: "ovh".into(),
+            zone: "example.test".into(),
+            record_id: "a1".into(),
+            owned: true,
+            status: "ok".into(),
+            base_domain: "example.test".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            ..DnsState::default()
+        }),
+        ..Record::default()
+    };
+    let conflict_private = Record {
+        name: "conflict-private".into(),
+        base_domain: "apps.example.test".into(),
+        exposure: Exposure {
+            subdomain: "conflict".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        },
+        ..Record::default()
+    };
+    let conflict_public = Record {
+        name: "conflict-public".into(),
+        base_domain: "example.test".into(),
+        exposure: Exposure {
+            subdomain: "conflict".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Public,
+            ..Exposure::default()
+        },
+        ..Record::default()
+    };
+    let invalid_private = Record {
+        name: "invalid-private".into(),
+        base_domain: "apps.example.test".into(),
+        exposure: Exposure {
+            subdomain: "invalid".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        },
+        ..Record::default()
+    };
+    let app_store = dir.path().join("apps.json");
+    let mgr = Arc::new(crate::apps::test_manager_with_dns(
+        &app_store.display().to_string(),
+        vec![record, conflict_private, conflict_public, invalid_private],
+        Some(Arc::new(SelectiveRouter) as Arc<dyn crate::apps::Router>),
+        None,
+        Some(dns.clone() as Arc<dyn AppDns>),
+    ));
+    *mgr.remote_exposure_handle().write().unwrap() = crate::apps::RemoteExposure {
+        known: true,
+        connected: true,
+        netbird_ip: Some("100.64.7.9".into()),
+        managed_domain: Some("example.test".into()),
+    };
+
+    let mut state = AppState::for_test("test-secret");
+    state.node_settings = Arc::new(SettingsStore::new(""));
+    state.remote_access = Manager::new(FakeNode::new(MACHINE_CONFIG), FakeKeys::new(), "");
+    state.kube = Some(kube);
+    state.app_manager = Some(mgr.clone());
+    state
+        .domains
+        .upsert(Domain {
+            base_domain: "example.test".into(),
+            dns_provider: "ovh".into(),
+            credentials_secret: "naslos-domain-example-test-creds".into(),
+            provider_config: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "ovh-eu".to_string(),
+            )]),
+            sso: true,
+            primary: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let state = Arc::new(state);
+    let rotation = json!({
+        "baseDomain": "example.test",
+        "dnsProvider": "ovh",
+        "fields": {
+            "applicationKey": "rotated-key",
+            "applicationSecret": "rotated-secret",
+            "consumerKey": "rotated-consumer"
+        },
+        "environment": "staging"
+    });
+
+    // Failure removing the owned Private record aborts with 502 before the
+    // new credentials are written or the domain is changed.
+    assert_eq!(
+        put_domain(&state, rotation.clone()).await,
+        axum::http::StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(&secret_file).unwrap(),
+        initial_secret,
+        "secret must not be overwritten when Private cleanup failed"
+    );
+    assert_eq!(
+        state.domains.get("example.test").unwrap().dns_provider,
+        "ovh"
+    );
+
+    // An abort AFTER a successful cleanup (credential write failure) restores
+    // the old Secret and re-creates the owned Private A record with the old
+    // credentials.
+    fail.store(false, Ordering::SeqCst);
+    std::fs::write(&fail_apply, "1").unwrap();
+    assert_eq!(
+        put_domain(&state, rotation.clone()).await,
+        axum::http::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let after_abort = std::fs::read_to_string(&secret_file).unwrap();
+    assert!(after_abort.contains(OLD_KEY_BASE64), "{after_abort}");
+    assert!(!after_abort.contains("rotated-key"), "{after_abort}");
+    assert_eq!(
+        secret_data_key(&secret_file).as_deref(),
+        Some(OLD_KEY_BASE64)
+    );
+    assert_ne!(
+        reconcile_secret.lock().unwrap().as_str(),
+        "",
+        "rollback must reconcile the cleared app record"
+    );
+    assert!(
+        reconcile_secret.lock().unwrap().contains(OLD_KEY_BASE64),
+        "rollback reconciliation uses the restored (old) credentials: {}",
+        reconcile_secret.lock().unwrap()
+    );
+    assert!(
+        !reconcile_secret.lock().unwrap().contains("rotated"),
+        "rollback must not see rotated credentials"
+    );
+    let restored = mgr
+        .view("jellyfin")
+        .await
+        .unwrap()
+        .record
+        .dns
+        .expect("Private A record state restored after abort");
+    assert!(restored.owned);
+    assert_eq!(restored.fqdn, "jellyfin.example.test");
+    assert_eq!(restored.record_id, "recreated");
+    let conflict_rec = mgr.view("conflict-private").await.unwrap().record;
+    assert!(
+        conflict_rec.dns.is_none(),
+        "a conflicting Private app stays withheld after abort restore"
+    );
+    assert!(conflict_rec.last_error.contains("conflict.example.test"));
+    let invalid_rec = mgr.view("invalid-private").await.unwrap().record;
+    assert!(
+        invalid_rec.dns.is_none(),
+        "a validation-failing Private app stays withheld after abort restore"
+    );
+    assert!(!invalid_rec.last_error.is_empty());
+    {
+        let names = reconciled_names.lock().unwrap();
+        assert!(!names.contains(&"conflict-private".to_string()));
+        assert!(!names.contains(&"invalid-private".to_string()));
+    }
+
+    // Success: cleanup sees the OLD Secret (before apply writes the rotated
+    // one), the Secret rotates, and reconcile_dns_for_domain re-creates the
+    // Private A record with the rotated credentials even though the app base
+    // domain differs from the managed domain.
+    let reconciles_before = reconciles.load(Ordering::SeqCst);
+    assert_eq!(
+        put_domain(&state, rotation).await,
+        axum::http::StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(
+        seen.lock().unwrap().contains(OLD_KEY_BASE64),
+        "Private cleanup must see the old credentials: {}",
+        seen.lock().unwrap()
+    );
+    assert!(
+        !seen.lock().unwrap().contains("rotated"),
+        "Private cleanup must run before the rotated credentials are written"
+    );
+    assert_ne!(
+        std::fs::read_to_string(&secret_file).unwrap(),
+        initial_secret
+    );
+    assert!(
+        reconciles.load(Ordering::SeqCst) > reconciles_before,
+        "the Private record must be re-created after the rotation"
+    );
+    assert!(
+        !reconcile_secret.lock().unwrap().contains(OLD_KEY_BASE64),
+        "re-creation runs after the rotated Secret is written: {}",
+        reconcile_secret.lock().unwrap()
+    );
+    let recreated = mgr
+        .view("jellyfin")
+        .await
+        .unwrap()
+        .record
+        .dns
+        .expect("Private A record state re-created after rotation");
+    assert!(recreated.owned);
+    assert_eq!(recreated.record_id, "recreated");
+    assert_eq!(
+        recreated.credentials_secret,
+        "naslos-domain-example-test-creds"
+    );
+    let conflict_rec = mgr.view("conflict-private").await.unwrap().record;
+    assert!(
+        conflict_rec.dns.is_none(),
+        "a conflicting Private app is not republished on rotation"
+    );
+    assert!(conflict_rec.last_error.contains("conflict.example.test"));
+    let invalid_rec = mgr.view("invalid-private").await.unwrap().record;
+    assert!(
+        invalid_rec.dns.is_none(),
+        "a validation-failing Private app is not republished on rotation"
+    );
+    assert!(!invalid_rec.last_error.is_empty());
+    let names = reconciled_names.lock().unwrap();
+    assert!(!names.contains(&"conflict-private".to_string()));
+    assert!(!names.contains(&"invalid-private".to_string()));
 }

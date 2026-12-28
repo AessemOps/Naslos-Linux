@@ -9,6 +9,21 @@ use std::sync::Arc;
 use crate::apps::{DiscoveredService, Record, Router};
 
 pub const FORWARD_AUTH_NAME: &str = "naslos-app-forwardauth-authelia";
+/// forwardAuth middleware for a Private host on the managed domain when it
+/// differs from the app base domain (its `authelia_url` points at the managed
+/// domain's portal so the cookie is scoped to that host).
+pub const FORWARD_AUTH_PRIVATE_NAME: &str = "naslos-app-forwardauth-authelia-managed";
+/// Label selecting the owner/role of an app IngressRoute. The `.private`
+/// separator cannot appear in a release name, so the extra Private route can
+/// never collide with another app's main route.
+pub const ROUTE_ROLE_LABEL: &str = "naslos.local/route-role";
+
+/// Name of the separate Private-host IngressRoute. Release names cannot
+/// contain `.`, so `{name}.private` cannot collide with an app named
+/// `{name}-private`.
+pub fn private_route_name(name: &str) -> String {
+    format!("{name}.private")
+}
 pub const SECURITY_HEADERS_NAME: &str = "naslos-app-security-headers";
 /// Deletes the parent-domain Authelia session cookie before the app backend
 /// sees it (R-003). The plugin is shipped by the chart as a Traefik local
@@ -32,6 +47,10 @@ pub struct Spec {
     pub route_namespace: String,
     pub subdomain: String,
     pub base_domain: String,
+    /// D9 exposure level (Local/Private/Public).
+    pub level: crate::apps::ExposureLevel,
+    /// Selected managed DNS domain base for Private's `<app>.<domain>` host.
+    pub managed_domain: String,
     pub tls: bool,
     pub auth: bool,
     pub local_only: bool,
@@ -44,10 +63,15 @@ pub struct Spec {
     pub port: i64,
     pub scheme: String,
     pub tls_secret: String,
+    /// Wildcard TLS Secret for the selected managed domain, used by the
+    /// Private host's own IngressRoute when it differs from `base_domain`.
+    pub private_tls_secret: String,
     pub authelia_service: String,
     pub authelia_port: i64,
     pub authelia_namespace: String,
     pub local_only_cidr: String,
+    /// NetBird overlay CIDR list (CSV) for Private routes (FR-NB-15).
+    pub netbird_cidr: String,
 }
 
 impl Spec {
@@ -57,6 +81,18 @@ impl Spec {
             String::new()
         } else {
             format!("{}.{}", self.subdomain, self.base_domain)
+        }
+    }
+
+    /// The Private remote host `<subdomain>.<managed-domain>`, or `""` when
+    /// either part is unavailable.
+    pub fn private_host(&self) -> String {
+        let subdomain = self.subdomain.trim();
+        let domain = self.managed_domain.trim().to_ascii_lowercase();
+        if subdomain.is_empty() || domain.is_empty() {
+            String::new()
+        } else {
+            format!("{}.{}", subdomain.to_ascii_lowercase(), domain)
         }
     }
 
@@ -94,7 +130,71 @@ pub fn validate_protected_paths(paths: &[String]) -> Result<(), String> {
 
 /// Render the IngressRoute and middlewares for a spec.
 pub fn render(spec: &Spec) -> Result<Vec<serde_json::Value>, String> {
-    if spec.host().is_empty() {
+    let level = if spec.level == crate::apps::ExposureLevel::Public && spec.local_only {
+        crate::apps::ExposureLevel::Local
+    } else {
+        spec.level
+    };
+    if level == crate::apps::ExposureLevel::Private && !spec.tls {
+        return Err(format!("app {:?} is private but TLS is off", spec.name));
+    }
+    let base_domain = spec.base_domain.trim().to_ascii_lowercase();
+    let managed_domain = spec.managed_domain.trim().to_ascii_lowercase();
+    let local_host = spec.host();
+    let private_host = if level == crate::apps::ExposureLevel::Private {
+        spec.private_host()
+    } else {
+        String::new()
+    };
+    if local_host.is_empty() && private_host.is_empty() {
+        return Ok(Vec::new());
+    }
+    struct HostTarget {
+        host: String,
+        domain: String,
+        tls_secret: String,
+        auth_name: String,
+        route_name: String,
+    }
+    let mut targets: Vec<HostTarget> = Vec::new();
+    let distinct_private = level == crate::apps::ExposureLevel::Private
+        && !private_host.is_empty()
+        && !private_host.eq_ignore_ascii_case(&local_host);
+    if distinct_private {
+        if !local_host.is_empty() {
+            targets.push(HostTarget {
+                host: local_host.clone(),
+                domain: base_domain.clone(),
+                tls_secret: spec.tls_secret.clone(),
+                auth_name: FORWARD_AUTH_NAME.to_string(),
+                route_name: spec.name.clone(),
+            });
+        }
+        targets.push(HostTarget {
+            host: private_host,
+            domain: managed_domain.clone(),
+            tls_secret: spec.private_tls_secret.clone(),
+            auth_name: FORWARD_AUTH_PRIVATE_NAME.to_string(),
+            route_name: private_route_name(&spec.name),
+        });
+    } else if !local_host.is_empty() {
+        targets.push(HostTarget {
+            host: local_host,
+            domain: base_domain.clone(),
+            tls_secret: spec.tls_secret.clone(),
+            auth_name: FORWARD_AUTH_NAME.to_string(),
+            route_name: spec.name.clone(),
+        });
+    } else if !private_host.is_empty() {
+        targets.push(HostTarget {
+            host: private_host,
+            domain: managed_domain.clone(),
+            tls_secret: spec.private_tls_secret.clone(),
+            auth_name: FORWARD_AUTH_PRIVATE_NAME.to_string(),
+            route_name: spec.name.clone(),
+        });
+    }
+    if targets.is_empty() {
         return Ok(Vec::new());
     }
     if spec.service.is_empty() || spec.port <= 0 {
@@ -120,13 +220,42 @@ pub fn render(spec: &Spec) -> Result<Vec<serde_json::Value>, String> {
             spec.name
         ));
     }
-    let local_only_cidrs = split_cidrs(&spec.local_only_cidr);
-    if spec.local_only && local_only_cidrs.is_empty() {
-        return Err(format!(
-            "app {:?} is local-only but no LAN CIDR is configured",
-            spec.name
-        ));
+    let lan_cidrs = split_cidrs(&spec.local_only_cidr);
+    let mut allow_cidrs: Vec<String> = Vec::new();
+    match level {
+        crate::apps::ExposureLevel::Local => {
+            if lan_cidrs.is_empty() {
+                return Err(format!(
+                    "app {:?} is local-only but no LAN CIDR is configured",
+                    spec.name
+                ));
+            }
+            allow_cidrs = lan_cidrs;
+        }
+        crate::apps::ExposureLevel::Private => {
+            if lan_cidrs.is_empty() {
+                return Err(format!(
+                    "app {:?} is private but no LAN CIDR is configured",
+                    spec.name
+                ));
+            }
+            let netbird = split_cidrs(&spec.netbird_cidr);
+            if netbird.is_empty() {
+                return Err(format!(
+                    "app {:?} is private but no NetBird CIDR is configured",
+                    spec.name
+                ));
+            }
+            allow_cidrs = lan_cidrs;
+            for cidr in netbird {
+                if !allow_cidrs.iter().any(|seen| seen == &cidr) {
+                    allow_cidrs.push(cidr);
+                }
+            }
+        }
+        crate::apps::ExposureLevel::Public => {}
     }
+    let allowlisted = level != crate::apps::ExposureLevel::Public && !allow_cidrs.is_empty();
 
     let route_ns = spec.route_namespace().to_string();
     let security = serde_json::json!({
@@ -139,26 +268,30 @@ pub fn render(spec: &Spec) -> Result<Vec<serde_json::Value>, String> {
         "name": STRIP_AUTH_COOKIE_NAME, "namespace": route_ns
     });
 
-    let mut public_middlewares = vec![security.clone()];
-    if spec.auth {
-        public_middlewares.push(serde_json::json!({
-            "name": FORWARD_AUTH_NAME, "namespace": route_ns
-        }));
-    }
-    if spec.local_only {
-        public_middlewares.push(allowlist.clone());
-    }
-    // Always last: forwardAuth must still see the session cookie, and the app
-    // backend must never see it (R-003).
-    public_middlewares.push(strip_cookie.clone());
-
     let entry_point = if spec.tls { "websecure" } else { "web" };
     let mut objects = vec![security_headers_middleware(spec)];
     if forward_auth {
-        objects.push(forward_auth_middleware(spec));
+        // Each distinct host domain gets a forwardAuth middleware whose
+        // authelia_url points at that domain's portal, so the parent cookie is
+        // issued for the domain the browser is actually on.
+        let mut emitted: Vec<String> = Vec::new();
+        for target in &targets {
+            if emitted
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&target.auth_name))
+            {
+                continue;
+            }
+            emitted.push(target.auth_name.clone());
+            objects.push(forward_auth_middleware_for(
+                spec,
+                &target.auth_name,
+                &target.domain,
+            ));
+        }
     }
-    if spec.local_only {
-        objects.push(ip_allowlist_middleware(spec, &local_only_cidrs));
+    if allowlisted {
+        objects.push(ip_allowlist_middleware(spec, &allow_cidrs));
     }
     objects.push(strip_cookie_middleware(spec));
 
@@ -172,61 +305,85 @@ pub fn render(spec: &Spec) -> Result<Vec<serde_json::Value>, String> {
         // never written into the app namespace (R-002).
         service["namespace"] = serde_json::json!(spec.namespace);
     }
-    let mut routes = Vec::new();
 
-    if !spec.auth && !spec.protected_paths.is_empty() {
-        let paths = spec
-            .protected_paths
-            .iter()
-            .map(|path| format!("PathPrefix(`{path}`)"))
-            .collect::<Vec<_>>()
-            .join(" || ");
-        let mut protected_middlewares = vec![
-            security,
-            serde_json::json!({ "name": FORWARD_AUTH_NAME, "namespace": route_ns }),
-        ];
-        if spec.local_only {
-            protected_middlewares.push(allowlist);
+    for target in &targets {
+        let forward_middleware =
+            serde_json::json!({ "name": target.auth_name, "namespace": route_ns });
+        let mut public_middlewares = vec![security.clone()];
+        if spec.auth {
+            public_middlewares.push(forward_middleware.clone());
         }
-        protected_middlewares.push(strip_cookie);
+        if allowlisted {
+            public_middlewares.push(allowlist.clone());
+        }
+        // Always last: forwardAuth must still see the session cookie, and the
+        // app backend must never see it (R-003).
+        public_middlewares.push(strip_cookie.clone());
+
+        let mut routes = Vec::new();
+        if !spec.auth && !spec.protected_paths.is_empty() {
+            let paths = spec
+                .protected_paths
+                .iter()
+                .map(|path| format!("PathPrefix(`{path}`)"))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let mut protected_middlewares = vec![security.clone(), forward_middleware];
+            if allowlisted {
+                protected_middlewares.push(allowlist.clone());
+            }
+            protected_middlewares.push(strip_cookie.clone());
+            routes.push(serde_json::json!({
+                "match": format!("Host(`{}`) && ({paths})", target.host),
+                "kind": "Rule",
+                // Explicit priority: the public catch-all must not shadow the
+                // protected prefix route.
+                "priority": 100,
+                "middlewares": protected_middlewares,
+                "services": [service.clone()],
+            }));
+        }
         routes.push(serde_json::json!({
-            "match": format!("Host(`{}`) && ({paths})", spec.host()),
+            "match": format!("Host(`{}`)", target.host),
             "kind": "Rule",
-            // Explicit priority: the public catch-all must not shadow the
-            // protected prefix route.
-            "priority": 100,
-            "middlewares": protected_middlewares,
+            "priority": 1,
+            "middlewares": public_middlewares,
             "services": [service.clone()],
         }));
-    }
 
-    routes.push(serde_json::json!({
-        "match": format!("Host(`{}`)", spec.host()),
-        "kind": "Rule",
-        "priority": 1,
-        "middlewares": public_middlewares,
-        "services": [service],
-    }));
-
-    let mut route_spec = serde_json::json!({
-        "entryPoints": [entry_point],
-        "routes": routes,
-    });
-    if spec.tls {
-        // With no domain-specific Secret the route still requests TLS and
-        // Traefik serves its default certificate; nothing secret is copied.
-        if spec.tls_secret.is_empty() {
-            route_spec["tls"] = serde_json::json!({});
-        } else {
-            route_spec["tls"] = serde_json::json!({ "secretName": spec.tls_secret });
+        let mut route_spec = serde_json::json!({
+            "entryPoints": [entry_point],
+            "routes": routes,
+        });
+        if spec.tls {
+            // With no domain-specific Secret the route still requests TLS and
+            // Traefik serves its default certificate; nothing secret is copied.
+            if target.tls_secret.is_empty() {
+                route_spec["tls"] = serde_json::json!({});
+            } else {
+                route_spec["tls"] = serde_json::json!({ "secretName": target.tls_secret });
+            }
         }
+        let role = if target.route_name == spec.name {
+            "main"
+        } else {
+            "private"
+        };
+        objects.push(serde_json::json!({
+            "apiVersion": "traefik.io/v1alpha1",
+            "kind": "IngressRoute",
+            "metadata": {
+                "name": target.route_name,
+                "namespace": route_ns,
+                "labels": {
+                    APP_LABEL: spec.name,
+                    MANAGED_BY_LABEL: MANAGED_BY_VALUE,
+                    ROUTE_ROLE_LABEL: role,
+                }
+            },
+            "spec": route_spec,
+        }));
     }
-    objects.push(serde_json::json!({
-        "apiVersion": "traefik.io/v1alpha1",
-        "kind": "IngressRoute",
-        "metadata": { "name": spec.name, "namespace": route_ns },
-        "spec": route_spec,
-    }));
     Ok(objects)
 }
 
@@ -329,7 +486,7 @@ fn security_headers_middleware(spec: &Spec) -> serde_json::Value {
     })
 }
 
-fn forward_auth_middleware(spec: &Spec) -> serde_json::Value {
+fn forward_auth_middleware_for(spec: &Spec, name: &str, domain: &str) -> serde_json::Value {
     let namespace = if spec.authelia_namespace.is_empty() {
         &spec.namespace
     } else {
@@ -337,12 +494,12 @@ fn forward_auth_middleware(spec: &Spec) -> serde_json::Value {
     };
     let address = format!(
         "http://{}.{}.svc.cluster.local:{}/api/authz/forward-auth?authelia_url=https://{}/authelia/",
-        spec.authelia_service, namespace, spec.authelia_port, spec.base_domain
+        spec.authelia_service, namespace, spec.authelia_port, domain
     );
     serde_json::json!({
         "apiVersion": "traefik.io/v1alpha1",
         "kind": "Middleware",
-        "metadata": { "name": FORWARD_AUTH_NAME, "namespace": spec.route_namespace() },
+        "metadata": { "name": name, "namespace": spec.route_namespace() },
         "spec": { "forwardAuth": {
             "address": address,
             "authResponseHeaders": ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"],
@@ -641,9 +798,39 @@ pub struct Options {
     pub authelia_port: i64,
     pub authelia_namespace: String,
     pub local_only_cidr: String,
+    pub netbird_cidr: String,
+    /// Shared live remote-access state (managed domain for Private hosts).
+    pub remote_exposure: Option<Arc<std::sync::RwLock<crate::apps::RemoteExposure>>>,
     /// Resolves the TLS Secret for a base domain (the wildcard Certificate's
     /// secretName). When absent, `tls_secret` is used.
     pub tls_secret_for: Option<TlsSecretResolver>,
+}
+
+/// Require every authenticated host domain to be in the Authelia SSO list so
+/// Authelia cookies/rules cover it. For a Private app whose managed host is
+/// distinct from the app base domain, the managed domain must also be SSO when
+/// auth (or protected paths) is on.
+fn validate_route_auth_domains(spec: &Spec, sso_domains: &[String]) -> Result<(), String> {
+    let base = spec.base_domain.trim();
+    if spec.auth && !sso_domains.iter().any(|d| d.eq_ignore_ascii_case(base)) {
+        return Err(format!(
+            "base domain {base:?} is not in the SSO domain list; auth is unavailable"
+        ));
+    }
+    let private_host = if spec.level == crate::apps::ExposureLevel::Private {
+        spec.private_host()
+    } else {
+        String::new()
+    };
+    let distinct = !private_host.is_empty() && !private_host.eq_ignore_ascii_case(&spec.host());
+    let needs_auth = spec.auth || !spec.protected_paths.is_empty();
+    let managed = spec.managed_domain.trim();
+    if distinct && needs_auth && !sso_domains.iter().any(|d| d.eq_ignore_ascii_case(managed)) {
+        return Err(format!(
+            "managed domain {managed:?} is not in the SSO domain list; Private auth is unavailable"
+        ));
+    }
+    Ok(())
 }
 
 /// A routing reconciler over the kube adapter.
@@ -671,12 +858,31 @@ impl KubeRouter {
             Some(resolver) => resolver(base_domain),
             None => self.opts.tls_secret.clone(),
         };
+        let managed_domain = self
+            .opts
+            .remote_exposure
+            .as_ref()
+            .and_then(|shared| shared.read().ok().map(|state| state.managed_domain.clone()))
+            .flatten()
+            .unwrap_or_default();
+        let private_tls_secret = if managed_domain.trim().is_empty()
+            || managed_domain.eq_ignore_ascii_case(base_domain)
+        {
+            tls_secret.clone()
+        } else {
+            match &self.opts.tls_secret_for {
+                Some(resolver) => resolver(managed_domain.trim()),
+                None => self.opts.tls_secret.clone(),
+            }
+        };
         Spec {
             name: rec.name.clone(),
             namespace,
             route_namespace: self.opts.namespace.clone(),
             subdomain: rec.exposure.subdomain.clone(),
             base_domain: base_domain.to_string(),
+            level: rec.exposure.effective_level(),
+            managed_domain,
             tls: rec.exposure.tls,
             auth: rec.exposure.auth,
             local_only: rec.exposure.local_only,
@@ -686,10 +892,12 @@ impl KubeRouter {
             port: rec.exposure.port,
             scheme: rec.exposure.scheme.clone(),
             tls_secret,
+            private_tls_secret,
             authelia_service: self.opts.authelia_service.clone(),
             authelia_port: self.opts.authelia_port,
             authelia_namespace: self.opts.authelia_namespace.clone(),
             local_only_cidr: self.opts.local_only_cidr.clone(),
+            netbird_cidr: self.opts.netbird_cidr.clone(),
         }
     }
 
@@ -855,10 +1063,13 @@ impl Router for KubeRouter {
         {
             errs.push(e);
         }
-        if spec.auth && !sso_domains.iter().any(|d| d == base_domain) {
-            errs.push(format!(
-                "base domain {base_domain:?} is not in the SSO domain list; auth is unavailable"
-            ));
+        if let Err(e) = validate_route_auth_domains(&spec, sso_domains) {
+            errs.push(e);
+            // Fail closed: never leave a stale route (especially the managed
+            // Private host) serving after a validation failure.
+            if let Err(de) = self.delete_route(&spec, &rec.name).await {
+                errs.push(de);
+            }
         } else {
             match render(&spec) {
                 Ok(objects) if objects.is_empty() => {
@@ -875,8 +1086,30 @@ impl Router for KubeRouter {
                             errs.push(e);
                         }
                     }
+                    // Clean up the separate Private host route when the hosts
+                    // collapsed, the app left Private, or the managed domain
+                    // went away.
+                    let extra = private_route_name(&rec.name);
+                    let has_extra = objects.iter().any(|obj| {
+                        obj["kind"] == "IngressRoute"
+                            && obj["metadata"]["name"].as_str() == Some(extra.as_str())
+                    });
+                    if !has_extra {
+                        if let Err(e) = self
+                            .kube
+                            .delete("ingressroute", &extra, spec.route_namespace())
+                            .await
+                        {
+                            errs.push(e);
+                        }
+                    }
                 }
-                Err(e) => errs.push(e),
+                Err(e) => {
+                    errs.push(e);
+                    if let Err(de) = self.delete_route(&spec, &rec.name).await {
+                        errs.push(de);
+                    }
+                }
             }
         }
         if errs.is_empty() {
@@ -927,6 +1160,9 @@ impl KubeRouter {
 
     async fn delete_route_in(&self, namespace: &str, name: &str) -> Result<(), String> {
         self.kube.delete("ingressroute", name, namespace).await?;
+        self.kube
+            .delete("ingressroute", &private_route_name(name), namespace)
+            .await?;
         self.kube
             .delete("middleware", &format!("{name}-ipallowlist"), namespace)
             .await
@@ -1621,5 +1857,448 @@ mod tests {
         assert!(n.starts_with("naslos-sso-portal-media-example-com-"));
         assert!(n.len() <= 63);
         assert_eq!(n, portal_name("Media.Example.com"));
+    }
+}
+
+#[cfg(test)]
+mod private_exposure_routing_tests {
+    use super::*;
+    use crate::apps::ExposureLevel;
+
+    fn spec(level: ExposureLevel) -> Spec {
+        Spec {
+            name: "jellyfin".into(),
+            namespace: "naslos-app-1".into(),
+            route_namespace: "naslos-apps".into(),
+            subdomain: "jellyfin".into(),
+            base_domain: "lan.example.test".into(),
+            level,
+            managed_domain: "example.test".into(),
+            tls: true,
+            auth: true,
+            local_only: level == ExposureLevel::Local,
+            service: "jellyfin".into(),
+            port: 8096,
+            scheme: "http".into(),
+            tls_secret: "naslos-lan-example-test-tls".into(),
+            private_tls_secret: "naslos-example-test-tls".into(),
+            authelia_service: "naslos-authelia".into(),
+            authelia_port: 80,
+            authelia_namespace: "naslos".into(),
+            local_only_cidr: "192.0.2.0/24".into(),
+            netbird_cidr: "100.64.0.0/10".into(),
+            ..Default::default()
+        }
+    }
+
+    fn route_matches(objects: &[serde_json::Value]) -> Vec<String> {
+        let mut matches = Vec::new();
+        for route in objects.iter().filter(|o| o["kind"] == "IngressRoute") {
+            for entry in route["spec"]["routes"].as_array().unwrap() {
+                matches.push(entry["match"].as_str().unwrap().to_string());
+            }
+        }
+        matches
+    }
+
+    fn ingress_routes(objects: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        objects
+            .iter()
+            .filter(|o| o["kind"] == "IngressRoute")
+            .collect()
+    }
+
+    fn forward_auth_address<'a>(objects: &'a [serde_json::Value], name: &str) -> &'a str {
+        objects
+            .iter()
+            .find(|o| o["kind"] == "Middleware" && o["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("middleware {name}"))["spec"]["forwardAuth"]["address"]
+            .as_str()
+            .unwrap()
+    }
+
+    fn allowlist(objects: &[serde_json::Value]) -> Vec<String> {
+        let middleware = objects
+            .iter()
+            .find(|o| o["kind"] == "Middleware" && o["metadata"]["name"] == "jellyfin-ipallowlist")
+            .expect("ipAllowList middleware");
+        middleware["spec"]["ipAllowList"]["sourceRange"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn private_route_allows_lan_and_netbird_cidrs_and_keeps_the_local_host() {
+        let objects = render(&spec(ExposureLevel::Private)).unwrap();
+        let matches = route_matches(&objects);
+        assert!(
+            matches
+                .iter()
+                .any(|m| m == "Host(`jellyfin.lan.example.test`)"),
+            "{matches:?}"
+        );
+        assert!(
+            matches.iter().any(|m| m == "Host(`jellyfin.example.test`)"),
+            "{matches:?}"
+        );
+        assert_eq!(
+            allowlist(&objects),
+            vec!["192.0.2.0/24".to_string(), "100.64.0.0/10".to_string()]
+        );
+        let routes = ingress_routes(&objects);
+        assert_eq!(routes.len(), 2, "distinct hosts get per-host IngressRoutes");
+        let local = routes
+            .iter()
+            .find(|r| r["metadata"]["name"] == "jellyfin")
+            .unwrap();
+        let remote = routes
+            .iter()
+            .find(|r| r["metadata"]["name"] == "jellyfin.private")
+            .unwrap();
+        assert_eq!(
+            local["spec"]["tls"]["secretName"],
+            "naslos-lan-example-test-tls"
+        );
+        assert_eq!(
+            remote["spec"]["tls"]["secretName"],
+            "naslos-example-test-tls"
+        );
+        assert!(local["spec"]["routes"][0]["match"]
+            .as_str()
+            .unwrap()
+            .contains("jellyfin.lan.example.test"));
+        assert!(remote["spec"]["routes"][0]["match"]
+            .as_str()
+            .unwrap()
+            .contains("jellyfin.example.test"));
+        assert!(forward_auth_address(&objects, FORWARD_AUTH_NAME)
+            .contains("authelia_url=https://lan.example.test/authelia/"));
+        assert!(forward_auth_address(&objects, FORWARD_AUTH_PRIVATE_NAME)
+            .contains("authelia_url=https://example.test/authelia/"));
+        for route in routes {
+            assert_eq!(
+                route["spec"]["entryPoints"],
+                serde_json::json!(["websecure"])
+            );
+            for entry in route["spec"]["routes"].as_array().unwrap() {
+                let names: Vec<&str> = entry["middlewares"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["name"].as_str().unwrap())
+                    .collect();
+                assert!(
+                    names.contains(&"jellyfin-ipallowlist"),
+                    "every Private route must carry the allowlist: {names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn private_route_never_renders_a_public_allowlist_or_collapses_hosts_it_shares() {
+        let objects = render(&spec(ExposureLevel::Private)).unwrap();
+        let cidrs = allowlist(&objects);
+        assert!(!cidrs.iter().any(|c| c == "0.0.0.0/0" || c == "::/0"));
+        assert!(cidrs.contains(&"100.64.0.0/10".to_string()));
+
+        // When the app base domain is already the managed domain the local and
+        // remote host collapse into one route, still allowlisted.
+        let mut same = spec(ExposureLevel::Private);
+        same.base_domain = "example.test".into();
+        let objects = render(&same).unwrap();
+        let matches = route_matches(&objects);
+        assert_eq!(matches, vec!["Host(`jellyfin.example.test`)".to_string()]);
+        assert_eq!(
+            allowlist(&objects),
+            vec!["192.0.2.0/24".to_string(), "100.64.0.0/10".to_string()]
+        );
+    }
+
+    #[test]
+    fn private_route_requires_lan_and_netbird_cidrs() {
+        let mut missing_lan = spec(ExposureLevel::Private);
+        missing_lan.local_only_cidr.clear();
+        assert!(render(&missing_lan).is_err());
+        let mut missing_netbird = spec(ExposureLevel::Private);
+        missing_netbird.netbird_cidr.clear();
+        assert!(render(&missing_netbird).is_err());
+        let mut tls_off = spec(ExposureLevel::Private);
+        tls_off.tls = false;
+        assert!(render(&tls_off).is_err(), "Private requires TLS");
+    }
+
+    #[test]
+    fn local_route_uses_only_the_lan_allowlist_and_public_has_none() {
+        let objects = render(&spec(ExposureLevel::Local)).unwrap();
+        assert_eq!(
+            route_matches(&objects),
+            vec!["Host(`jellyfin.lan.example.test`)".to_string()]
+        );
+        assert_eq!(allowlist(&objects), vec!["192.0.2.0/24".to_string()]);
+
+        let objects = render(&spec(ExposureLevel::Public)).unwrap();
+        assert!(
+            !objects.iter().any(|o| {
+                o["kind"] == "Middleware" && o["metadata"]["name"] == "jellyfin-ipallowlist"
+            }),
+            "Public keeps the existing un-allowlisted route"
+        );
+        assert_eq!(
+            route_matches(&objects),
+            vec!["Host(`jellyfin.lan.example.test`)".to_string()]
+        );
+    }
+
+    #[test]
+    fn spec_for_resolves_per_domain_tls_secrets_and_auth_domains() {
+        let shared = Arc::new(std::sync::RwLock::new(crate::apps::RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        }));
+        let kube = Arc::new(crate::kube::Client::with_binary("true", "naslos-apps"));
+        let router = KubeRouter::new(
+            kube,
+            Options {
+                namespace: "naslos-apps".into(),
+                tls_secret: "fallback-tls".into(),
+                authelia_service: "naslos-authelia".into(),
+                authelia_port: 80,
+                authelia_namespace: "naslos".into(),
+                local_only_cidr: "192.0.2.0/24".into(),
+                netbird_cidr: "100.64.0.0/10".into(),
+                remote_exposure: Some(shared),
+                tls_secret_for: Some(Arc::new(|domain: &str| {
+                    format!("naslos-{}-tls", domain.replace('.', "-"))
+                })),
+            },
+        );
+        let rec = Record {
+            name: "jellyfin".into(),
+            base_domain: "lan.example.test".into(),
+            exposure: crate::apps::Exposure {
+                subdomain: "jellyfin".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Private,
+                service: "jellyfin".into(),
+                port: 8096,
+                scheme: "http".into(),
+                ..crate::apps::Exposure::default()
+            },
+            ..Record::default()
+        };
+        let spec = router.spec_for(&rec, "naslos-app-1", "lan.example.test");
+        assert_eq!(spec.tls_secret, "naslos-lan-example-test-tls");
+        assert_eq!(spec.private_tls_secret, "naslos-example-test-tls");
+        let objects = render(&spec).unwrap();
+        let routes = ingress_routes(&objects);
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes
+                .iter()
+                .find(|r| r["metadata"]["name"] == "jellyfin")
+                .unwrap()["spec"]["tls"]["secretName"],
+            "naslos-lan-example-test-tls"
+        );
+        assert_eq!(
+            routes
+                .iter()
+                .find(|r| r["metadata"]["name"] == "jellyfin.private")
+                .unwrap()["spec"]["tls"]["secretName"],
+            "naslos-example-test-tls"
+        );
+
+        // Both SSO domains are accepted and Authelia covers both cookies.
+        let ssos = vec!["lan.example.test".to_string(), "example.test".to_string()];
+        validate_route_auth_domains(&spec, &ssos).unwrap();
+        let (cookies, rules) = crate::authelia::fragments(&ssos).unwrap();
+        for domain in &ssos {
+            assert!(cookies.contains(&format!("domain: {domain}")), "{cookies}");
+            assert!(
+                rules.contains(&format!("domain: '*.{domain}'")),
+                "rules missing wildcard for {domain}: {rules}"
+            );
+        }
+        // A managed domain outside the SSO list is refused for authenticated
+        // Private routes instead of issuing an unusable login.
+        let err =
+            validate_route_auth_domains(&spec, &["lan.example.test".to_string()]).unwrap_err();
+        assert!(err.contains("managed domain"), "{err}");
+        // Same-host collapse keeps one route with the base-domain secret.
+        let mut collapsed = rec.clone();
+        collapsed.base_domain = "example.test".into();
+        let spec = router.spec_for(&collapsed, "naslos-app-1", "example.test");
+        let objects = render(&spec).unwrap();
+        assert_eq!(ingress_routes(&objects).len(), 1);
+        assert_eq!(
+            ingress_routes(&objects)[0]["spec"]["tls"]["secretName"],
+            "naslos-example-test-tls"
+        );
+    }
+
+    #[test]
+    fn legacy_local_only_spec_still_renders_the_lan_allowlist() {
+        let mut legacy = spec(ExposureLevel::Public);
+        legacy.local_only = true;
+        let objects = render(&legacy).unwrap();
+        assert_eq!(allowlist(&objects), vec!["192.0.2.0/24".to_string()]);
+    }
+
+    fn fake_kube(dir: &std::path::Path) -> (Arc<crate::kube::Client>, std::path::PathBuf) {
+        let script = dir.join("kubectl");
+        let log = dir.join("kubectl.log");
+        let content = format!(
+            r#"#!/bin/sh
+echo "$@" >> '{}'
+if [ "$1" = apply ]; then cat >/dev/null; fi
+echo '{{}}'
+exit 0
+"#,
+            log.display()
+        );
+        std::fs::write(&script, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (
+            Arc::new(crate::kube::Client::with_binary(
+                script.to_string_lossy().to_string(),
+                "naslos-apps",
+            )),
+            log,
+        )
+    }
+
+    fn fake_router(dir: &std::path::Path) -> (KubeRouter, std::path::PathBuf) {
+        let (kube, log) = fake_kube(dir);
+        let shared = Arc::new(std::sync::RwLock::new(crate::apps::RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        }));
+        let router = KubeRouter::new(
+            kube,
+            Options {
+                namespace: "naslos-apps".into(),
+                tls_secret: "fallback-tls".into(),
+                authelia_service: "naslos-authelia".into(),
+                authelia_port: 80,
+                authelia_namespace: "naslos".into(),
+                local_only_cidr: "192.0.2.0/24".into(),
+                netbird_cidr: "100.64.0.0/10".into(),
+                remote_exposure: Some(shared),
+                tls_secret_for: Some(Arc::new(|domain: &str| {
+                    format!("naslos-{}-tls", domain.replace('.', "-"))
+                })),
+            },
+        );
+        (router, log)
+    }
+
+    fn private_record(name: &str) -> Record {
+        Record {
+            name: name.into(),
+            base_domain: "lan.example.test".into(),
+            exposure: crate::apps::Exposure {
+                subdomain: name.into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Private,
+                service: "app".into(),
+                port: 8080,
+                scheme: "http".into(),
+                ..crate::apps::Exposure::default()
+            },
+            ..Record::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn private_route_name_never_collides_with_an_app_named_foo_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, log) = fake_router(dir.path());
+        let _ = ingress_routes(&render(&spec(ExposureLevel::Private)).unwrap());
+        assert_ne!(private_route_name("foo"), "foo-private");
+        assert!(
+            crate::apps::validate_release_name("foo.private").is_err(),
+            "a release cannot be named foo.private"
+        );
+
+        // Removing app `foo` must not delete an app literally named
+        // `foo-private` (whose main IngressRoute has that name).
+        router.delete("naslos-app-1", "foo").await.unwrap();
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log_text
+                .lines()
+                .any(|line| line.contains("delete ingressroute foo.private")),
+            "{log_text}"
+        );
+        assert!(
+            !log_text
+                .lines()
+                .any(|line| line.contains("delete ingressroute foo-private ")),
+            "another app's main route must not be deleted: {log_text}"
+        );
+
+        // Applying a Private app `foo` (legacy-route cleanup runs) must also
+        // not delete `foo-private`.
+        let before = std::fs::read_to_string(&log).unwrap().lines().count();
+        router
+            .apply(
+                &private_record("foo"),
+                "naslos-app-1",
+                "lan.example.test",
+                &["lan.example.test".into(), "example.test".into()],
+            )
+            .await
+            .unwrap();
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        let new_lines: Vec<&str> = log_text.lines().skip(before).collect();
+        assert!(
+            !new_lines
+                .iter()
+                .any(|line| line.contains("delete ingressroute foo-private ")),
+            "{log_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_failure_withdraws_existing_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, log) = fake_router(dir.path());
+        let rec = private_record("jellyfin");
+        let err = router
+            .apply(
+                &rec,
+                "naslos-app-1",
+                "lan.example.test",
+                &["lan.example.test".to_string()],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("managed domain"), "{err}");
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log_text
+                .lines()
+                .any(|line| line.contains("delete ingressroute jellyfin.private")),
+            "{log_text}"
+        );
+        assert!(
+            log_text
+                .lines()
+                .any(|line| line.contains("delete ingressroute jellyfin ")),
+            "{log_text}"
+        );
     }
 }
