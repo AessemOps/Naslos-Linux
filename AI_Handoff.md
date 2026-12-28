@@ -275,7 +275,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   carrying the fix plus a lockstep `naslos-vX.Y.Z` installer, then a clean
   re-install of the scratch VM from that pack (the fresh-install exit drill).
 - **Merged on `master` since 0.7.89, not yet released or deployed
-  (updated 2026-12-27):** everything below is on `master` only; the node still runs
+  (updated 2026-12-28):** everything below is on `master` only; the node still runs
   0.7.89 and the soak continues.
   - #391 — api/terminal images on alpine 3.25.1, kubectl v1.37.4, helm
     v4.3.3; `.trivyignore.yaml` keeps only path-scoped Go-toolchain/x-net
@@ -355,7 +355,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   - #402 — Setup wizard (E3, FR-EASY-10…15): `/setup` runs the ten steps
     (welcome/health, server basics with display name + IANA-shaped timezone,
     storage via the E2 planner with per-serial erase consent and `start fresh`,
-    folders, people, alerts, a skippable Remote access placeholder, backup
+    folders, people, alerts, a skippable Remote access placeholder (replaced by the shared flow in #408), backup
     guidance, starter-pack apps filtered by the live catalog, finish). Steps
     after Storage are skippable and resumable; node settings schema is v7
     (adds `server`; keeps N2's `remoteAccess`).
@@ -368,8 +368,45 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     one-factor rules and an exact raw-IP cookie/rule, pins etcd/kubelet to the
     LAN subnet in the VM/installer profiles. **Not yet drilled live** (N3 is
     unit/helm-tested only).
-- **Open E/N PRs:** N4 (Private app exposure, `feature/app-exposure-private`)
-  is in progress.
+  - #407 — Private app exposure (N4, FR-NB-13…16): `exposure.level:
+    local|private|public` with legacy `localOnly` migration; Private keeps the
+    LAN host and adds `<app>.<domain>` A → connected NetBird IPv4 (OVH/Cloudflare
+    only, never a public record, ownership/adoption/`pendingCleanup` per
+    FR-DNS-09) plus per-host `<name>`/`<name>.private` IngressRoutes with
+    per-domain TLS/forwardAuth and `[LAN, NetBird]` allowlists; host uniqueness
+    incl. the Private host; remote-reconcile hook on connect/disconnect/IP/domain
+    change; Easy Private seam enabled; `scripts/audit.sh` private-exposure
+    no-public-record guard. **Not yet drilled live** (unit/routing/UI-tested only).
+  - #408 — Remote access UI (N5, FR-NB-17; FR-EASY-04/10/20): admin-only
+    `/remote-access` page backed by the shared `RemoteAccessFlow` component,
+    reused as setup wizard step 7 (skippable/resumable). Guided flow: NetBird
+    account, one-off setup key with group `naslos` and recommended policy
+    (never `All`; TCP 443, optional admin TCP 50000), password-type key cleared
+    and never echoed, optional https-only management URL with explicit
+    private-network opt-in, immediate Connect with bounded polling (no reboot),
+    status/IP/dashboard/raw-IP rescue/Talos `:50000`, error fields plus
+    `setupKeyPending` and the new `cleanupFailed` status field, confirmed
+    Disconnect/Clear cleanup with server-side peer-removal caveat, add
+    phone/laptop steps and D8 no-managed-domain caveat. Advanced exposure form
+    now uses the Easy labels and gates Private on capability, connected Remote
+    access, managed domain and TLS (falls back to Local when TLS is off).
+    **Not yet drilled live** (unit/UI/mocked-tested only).
+  - #418 — Dependency refresh superseding Dependabot #409–#417 (closed):
+    Debian/Rust base-image digests, UI minor/patch (`@sveltejs/adapter-static`
+    4.0.2, `@sveltejs/vite-plugin-svelte` 7.4.0), Rust group (`rmcp 3.17.0`,
+    `ssh-key 0.7.1`, `libc`/`thiserror`/`tokio`), `jsonschema 0.67`;
+    `CREDITS.md` rows/notes refreshed; no code adaptations needed.
+  - #419 — E6/N6 docs and the 1.0 user manual: adds `docs/user-guide.md`
+    (installer, first login, `/setup` wizard, Easy/Advanced, everyday use, disk
+    replacement, unlock after reboot, NetBird remote access, recovery/DR) linked
+    from `docs/README.md` and the README; reconciles the spec/README/
+    installer-contract/netbird/easy-mode/deployment/disaster-recovery/operations docs;
+    clarifies Finish is not skippable (FR-EASY-10/14) with a mocked
+    Finish-no-Skip assertion.
+- **E/N delivery:** E1–E6 and N1–N6 are all merged on `master` (final docs and
+  the user manual in #419); no open E/N PRs. The 1.0 release cut, the remaining
+  live drills and the 7-day soak on the final candidate are still owed (see the
+  roadmap).
 - **OpenLDAP `command` override:** the StatefulSet still carries the old
   temporary `ulimit -Sn 8192` command override (the permanent cap is in the
   0.7.65 image). Helm's three-way merge keeps the live-only field; it is
@@ -378,10 +415,12 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 - **Legacy shared-namespace apps** still hold the wildcard TLS Secret; move
   them to per-app namespaces (release hygiene).
 
-- **`ssh-key` 0.7.0 stable (moved off the rc in 0.7.87):** pinned to `=0.7.0`,
-  which still clears RUSTSEC-2026-0620 (`curve25519-dalek` 5.1.0).
-  `rust/api/tests/buddy_interop.rs` proves OpenSSH compatibility against
-  `ssh-keygen` and a 0.6-written Buddy identity (docs/buddy-backup.md §2.2).
+- **`ssh-key` 0.7 stable (pinned to `=0.7.1`; moved off the RC in 0.7.87):**
+  0.7.1 carries the Unix private-key permission fix and requires
+  `ssh-encoding` >= 0.4.2 (lock: 0.4.3); the pin still clears
+  RUSTSEC-2026-0620 (`curve25519-dalek` 5.1.0). `rust/api/tests/buddy_interop.rs`
+  proves OpenSSH compatibility against `ssh-keygen` and a 0.6-written Buddy
+  identity (docs/buddy-backup.md §2).
   `rustls` 0.23.48 deprecates `crypto::ring::default_provider` (no post-quantum
   key exchange); the API/vmd provider installs are marked `#[allow(deprecated)]`
   deliberately (local TLS, ring still the installed provider). Moving those to
