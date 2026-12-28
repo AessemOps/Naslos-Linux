@@ -2630,10 +2630,35 @@ fn install_secret_kubectl(
     let secret = dir.join("secret.json");
     let fail = dir.join("fail_apply");
     let content = format!(
-        "#!/bin/sh\nLOG='{}'\nSECRET='{}'\nFAIL='{}'\ncmd=\"$1\"\nbody=''\nif [ \"$cmd\" = apply ]; then body=$(cat); fi\nprintf 'CMD %s\\n' \"$*\" >> \"$LOG\"\nif [ -n \"$body\" ]; then printf 'BODY %s\\n' \"$body\" >> \"$LOG\"; fi\nif [ \"$cmd\" = get ] && [ \"$2\" = secret ]; then\n  if [ -f \"$SECRET\" ]; then cat \"$SECRET\"; exit 0; else echo NotFound >&2; exit 1; fi\nfi\nif [ \"$cmd\" = apply ]; then\n  if [ -f \"$FAIL\" ]; then echo 'injected apply failure' >&2; exit 1; fi\n  case \"$body\" in *'\"kind\":\"Secret\"'*) printf '%s' \"$body\" > \"$SECRET\" ;; esac\n  echo '{{}}'; exit 0\nfi\nif [ \"$cmd\" = delete ] && [ \"$2\" = secret ]; then rm -f \"$SECRET\"; echo '{{}}'; exit 0; fi\necho '{{}}'; exit 0\n",
-        log.display(),
-        secret.display(),
-        fail.display()
+        r#"#!/bin/sh
+LOG='{log}'
+SECRET='{secret}'
+FAIL='{fail}'
+cmd="$1"
+body=''
+if [ "$cmd" = apply ]; then body=$(cat); fi
+printf 'CMD %s\n' "$*" >> "$LOG"
+if [ -n "$body" ]; then printf 'BODY %s\n' "$body" >> "$LOG"; fi
+if [ "$cmd" = get ] && [ "$2" = secret ]; then
+  if [ -f "$SECRET" ]; then cat "$SECRET"; exit 0; else echo NotFound >&2; exit 1; fi
+fi
+if [ "$cmd" = apply ]; then
+  if [ -f "$FAIL" ]; then echo 'injected apply failure' >&2; exit 1; fi
+  case "$body" in
+    *'"resourceVersion":'*|*'"uid":'*|*'"creationTimestamp":'*|*'"managedFields":'*)
+      echo 'the object has been modified; please apply your changes to the latest version' >&2
+      exit 1
+      ;;
+  esac
+  case "$body" in *'"kind":"Secret"'*) printf '%s' "$body" > "$SECRET" ;; esac
+  echo '{{}}'; exit 0
+fi
+if [ "$cmd" = delete ] && [ "$2" = secret ]; then rm -f "$SECRET"; echo '{{}}'; exit 0; fi
+echo '{{}}'; exit 0
+"#,
+        log = log.display(),
+        secret = secret.display(),
+        fail = fail.display()
     );
     std::fs::write(&script, content).unwrap();
     #[cfg(unix)]
@@ -2650,6 +2675,27 @@ fn install_secret_kubectl(
         secret,
         fail,
     )
+}
+
+const OLD_SECRET_FIXTURE: &str = r#"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"naslos-domain-example-test-creds","namespace":"naslos-apps","uid":"abc-123","resourceVersion":"42","creationTimestamp":"2026-12-27T00:00:00Z","managedFields":[{"manager":"kubectl"}],"labels":{"app":"naslos"},"annotations":{"naslos.io/keep":"yes"}},"type":"Opaque","data":{"applicationKey":"b2xkLWtleQ=="}}"#;
+const OLD_KEY_BASE64: &str = "b2xkLWtleQ==";
+
+fn secret_data_key(path: &std::path::Path) -> Option<String> {
+    let value: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    value
+        .get("data")?
+        .get("applicationKey")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn secret_apply_bodies(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("BODY ").map(str::to_string))
+        .filter(|body| body.contains("\"kind\":\"Secret\""))
+        .collect()
 }
 
 fn state_with_kube(
@@ -3980,11 +4026,7 @@ fn load_persists_sanitized_legacy_dns_provider_config() {
 async fn secret_write_failure_after_cleanup_restores_secret_and_recreates_record() {
     let dir = tempfile::tempdir().unwrap();
     let (kube, _log, secret_file, fail_apply) = install_secret_kubectl(dir.path());
-    std::fs::write(
-        &secret_file,
-        r#"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"naslos-domain-example-test-creds","namespace":"naslos-apps"},"stringData":{"applicationKey":"old-key"}}"#,
-    )
-    .unwrap();
+    std::fs::write(&secret_file, OLD_SECRET_FIXTURE).unwrap();
     let node = FakeNode::new(MACHINE_CONFIG);
     let keys = FakeKeys::new();
     let state = state_with_kube(node.clone(), keys, kube);
@@ -4030,20 +4072,17 @@ async fn secret_write_failure_after_cleanup_restores_secret_and_recreates_record
     assert_eq!(recreated.status, "ok");
     assert_eq!(recreated.target, "100.64.7.9");
     assert_eq!(fake.counts().0, 2);
-    let secret = std::fs::read_to_string(&secret_file).unwrap();
-    assert!(secret.contains("old-key"), "{secret}");
-    assert!(!secret.contains("rotated-key"), "{secret}");
+    assert_eq!(
+        secret_data_key(&secret_file).as_deref(),
+        Some(OLD_KEY_BASE64)
+    );
 }
 
 #[tokio::test]
 async fn domain_store_upsert_failure_after_cleanup_restores_secret_and_recreates_record() {
     let dir = tempfile::tempdir().unwrap();
-    let (kube, _log, secret_file, _fail) = install_secret_kubectl(dir.path());
-    std::fs::write(
-        &secret_file,
-        r#"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"naslos-domain-example-test-creds","namespace":"naslos-apps"},"stringData":{"applicationKey":"old-key"}}"#,
-    )
-    .unwrap();
+    let (kube, log, secret_file, _fail) = install_secret_kubectl(dir.path());
+    std::fs::write(&secret_file, OLD_SECRET_FIXTURE).unwrap();
     let domain_dir = dir.path().join("domains");
     std::fs::create_dir(&domain_dir).unwrap();
     let domains_path = domain_dir.join("domains.json").display().to_string();
@@ -4092,9 +4131,42 @@ async fn domain_store_upsert_failure_after_cleanup_restores_secret_and_recreates
     assert_eq!(recreated.status, "ok");
     assert_eq!(recreated.target, "100.64.7.9");
     assert_eq!(fake.counts().0, 2);
-    let secret = std::fs::read_to_string(&secret_file).unwrap();
-    assert!(secret.contains("old-key"), "{secret}");
-    assert!(!secret.contains("rotated-key"), "{secret}");
+    // A successful credential write is rolled back with a snapshot that
+    // strips server-managed metadata so the restore apply does not conflict
+    // with the write it is undoing.
+    let bodies = secret_apply_bodies(&log);
+    assert!(bodies.len() >= 2, "{bodies:?}");
+    assert!(
+        bodies
+            .first()
+            .is_some_and(|body| body.contains("rotated-key")),
+        "{bodies:?}"
+    );
+    let restore = bodies.last().expect("restore apply").clone();
+    assert!(restore.contains(OLD_KEY_BASE64), "{restore}");
+    for server_managed in [
+        "resourceVersion",
+        "uid",
+        "creationTimestamp",
+        "managedFields",
+    ] {
+        assert!(
+            !restore.contains(&format!("\"{server_managed}\"")),
+            "restored Secret still carries {server_managed}: {restore}"
+        );
+    }
+    assert!(
+        restore.contains("\"labels\":{\"app\":\"naslos\"}"),
+        "{restore}"
+    );
+    assert!(
+        restore.contains("\"annotations\":{\"naslos.io/keep\":\"yes\"}"),
+        "{restore}"
+    );
+    assert_eq!(
+        secret_data_key(&secret_file).as_deref(),
+        Some(OLD_KEY_BASE64)
+    );
 }
 
 #[tokio::test]

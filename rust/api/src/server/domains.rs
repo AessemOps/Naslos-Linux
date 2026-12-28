@@ -880,6 +880,48 @@ impl SecretSnapshot {
     }
 }
 
+/// Strip server-managed metadata from a fetched Secret before storing the
+/// rollback snapshot. Re-applying a raw fetched object would replay its old
+/// `resourceVersion`/`uid`/`creationTimestamp`/`managedFields` and conflict
+/// with the write it is meant to undo.
+fn snapshot_secret_object(object: &serde_json::Value) -> serde_json::Value {
+    let mut clean = serde_json::Map::new();
+    clean.insert(
+        "apiVersion".to_string(),
+        object
+            .get("apiVersion")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!("v1")),
+    );
+    clean.insert(
+        "kind".to_string(),
+        object
+            .get("kind")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!("Secret")),
+    );
+    let mut metadata = serde_json::Map::new();
+    if let Some(source) = object.get("metadata") {
+        for key in ["name", "namespace", "labels", "annotations"] {
+            if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+                metadata.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    clean.insert("metadata".to_string(), serde_json::Value::Object(metadata));
+    if let Some(kind) = object.get("type") {
+        clean.insert("type".to_string(), kind.clone());
+    }
+    clean.insert(
+        "data".to_string(),
+        object
+            .get("data")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+    );
+    serde_json::Value::Object(clean)
+}
+
 async fn snapshot_domain_secret(
     state: &Arc<AppState>,
     name: &str,
@@ -887,7 +929,10 @@ async fn snapshot_domain_secret(
     let Some(kube) = &state.kube else {
         return Err("cannot reach the Kubernetes API to snapshot credentials".to_string());
     };
-    let object = kube.get_json("secret", name, &state.apps_namespace).await?;
+    let object = kube
+        .get_json("secret", name, &state.apps_namespace)
+        .await?
+        .map(|object| snapshot_secret_object(&object));
     Ok(SecretSnapshot {
         name: name.to_string(),
         object,
@@ -1067,6 +1112,42 @@ mod tests {
         )
         .unwrap();
         assert!(resolved_endpoint.changes_secret_or_config);
+    }
+
+    #[test]
+    fn secret_snapshot_strips_server_managed_metadata() {
+        let fetched = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": "naslos-domain-example-test-creds",
+                "namespace": "naslos-apps",
+                "uid": "abc-123",
+                "resourceVersion": "42",
+                "creationTimestamp": "2026-12-27T00:00:00Z",
+                "managedFields": [{ "manager": "kubectl" }],
+                "labels": { "app": "naslos" },
+                "annotations": { "naslos.io/keep": "yes" }
+            },
+            "type": "Opaque",
+            "data": { "applicationKey": "b2xkLWtleQ==" }
+        });
+        let clean = snapshot_secret_object(&fetched);
+        let metadata = clean["metadata"].as_object().unwrap();
+        assert_eq!(metadata["name"], "naslos-domain-example-test-creds");
+        assert_eq!(metadata["namespace"], "naslos-apps");
+        assert_eq!(metadata["labels"]["app"], "naslos");
+        assert_eq!(metadata["annotations"]["naslos.io/keep"], "yes");
+        for server_managed in [
+            "uid",
+            "resourceVersion",
+            "creationTimestamp",
+            "managedFields",
+        ] {
+            assert!(!metadata.contains_key(server_managed), "{clean}");
+        }
+        assert_eq!(clean["data"]["applicationKey"], "b2xkLWtleQ==");
+        assert_eq!(clean["type"], "Opaque");
     }
 
     #[test]
