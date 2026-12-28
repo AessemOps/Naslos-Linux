@@ -301,7 +301,7 @@ AGPL, no QEMU code is linked or modified).
   AGPL-3.0-only under their own `LICENSE` files. `siderolabs/netbird` bundles
   only the BSD-3-Clause NetBird client; the AGPLv3 server components are not
   redistributed by Naslos.
-- `rmcp`: crate metadata for both 3.12 and 3.16 declares Apache-2.0 after an
+- `rmcp`: crate metadata for 3.12, 3.16 and 3.17 declares Apache-2.0 after an
   upstream MIT→Apache-2.0 transition; the earlier MIT entry in this index was
   stale.
 - CI: the `.github/workflows/` workflows use the pinned Actions listed under
