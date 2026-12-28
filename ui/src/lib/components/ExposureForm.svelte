@@ -2,10 +2,13 @@
   import { createEventDispatcher } from 'svelte';
   import FormField from './FormField.svelte';
 
+  type ExposureLevel = 'local' | 'private' | 'public';
+
   interface Exposure {
     subdomain: string;
     tls: boolean;
     auth: boolean;
+    level?: ExposureLevel;
     localOnly: boolean;
     internet: boolean;
     service?: string;
@@ -42,6 +45,23 @@
 
   function set<K extends keyof Exposure>(key: K, value: Exposure[K]) {
     exposure = { ...exposure, [key]: value };
+    changed();
+  }
+
+  $: exposureLevel = exposure.level ?? (exposure.localOnly ? 'local' : 'public');
+
+  function chooseLevel(value: ExposureLevel) {
+    exposure = { ...exposure, level: value, localOnly: value === 'local' };
+    changed();
+  }
+
+  function setLocalOnly(value: boolean) {
+    const level: ExposureLevel = value
+      ? 'local'
+      : exposure.level === 'local' || !exposure.level
+        ? 'public'
+        : exposure.level;
+    exposure = { ...exposure, localOnly: value, level };
     changed();
   }
 
@@ -170,12 +190,31 @@
     </span>
   </label>
 
+  <div>
+    <label class="label" for="exposure-level">Exposure level</label>
+    <select
+      id="exposure-level"
+      class="input"
+      value={exposureLevel}
+      on:change={(e) => chooseLevel((e.currentTarget as HTMLSelectElement).value as ExposureLevel)}
+    >
+      <option value="local">Only at home (local network)</option>
+      <option value="private">Home + my devices (LAN and NetBird)</option>
+      <option value="public">Anyone on the Internet</option>
+    </select>
+    <p class="text-xs text-gray-500 mt-1">
+      Private publishes <span class="font-mono">{exposure.subdomain || 'app'}.&lt;managed-domain&gt;</span> to
+      the NetBird address only and allows the LAN and NetBird ranges. Local allows only
+      the LAN CIDR; Public uses the existing public route and DNS record.
+    </p>
+  </div>
+
   <label class="flex items-start gap-3 cursor-pointer">
     <input
       type="checkbox"
       class="mt-1"
       checked={exposure.localOnly}
-      on:change={(e) => set('localOnly', (e.currentTarget as HTMLInputElement).checked)}
+      on:change={(e) => setLocalOnly((e.currentTarget as HTMLInputElement).checked)}
     />
     <span>
       <span class="font-medium">Local network only</span>

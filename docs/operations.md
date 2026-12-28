@@ -472,14 +472,26 @@ admin-only and audited:
   `DELETE`, or when the domain is removed. No record is created while
   disconnected or without a managed domain; the latest state/error is in
   `GET /api/remote-access/netbird` `managementDns` (poll retries failures).
-  Only `nas.<domain>` is managed this way — no public record is published for
-  Private apps (that is N4). Provider/credential changes delete the old owned
+  Private apps (FR-NB-14) publish only `<subdomain>.<managed-domain>` as an A
+  record to the same NetBird IP while remote access is enabled and connected
+  with a managed domain; they never get a public CNAME, adopted records are
+  never deleted, and disconnect/disable/level/domain changes remove the owned
+  record (LAN access stays on the local name). The same reconcile hooks and
+  poll cadence update Private app records and routes (FR-NB-16).
+  Provider/credential changes delete the old owned
   record with the old provider BEFORE overwriting the domain (502 on failure),
   domain DELETE aborts 502 on cleanup failure, and out-of-band provider
   deletes/edits/conflicts are detected on a bounded re-verify cadence; config
   import runs the same cleanup-before-overwrite, a refresh failure keeps the
   new record identity/ownership, and a legacy unidentifiable provider mismatch
   releases the state instead of blocking DELETE.
+- **Private and Local app exposure (FR-NB-13/14/15):** an app's
+  `exposure.level` is `local` (LAN only, no public DNS record),
+  `private` (LAN plus NetBird peers) or `public` (Internet, existing CNAME
+  path). A Private route keeps the local hostname for LAN clients and adds
+  `<subdomain>.<managed-domain>` with `ipAllowList.sourceRange` equal to the
+  LAN CIDR(s) plus the NetBird CIDR(s); its A record points only at the
+  connected NetBird IP. Private requires TLS; auth+TLS both off stays Local.
 - **Dashboard routes (FR-NB-10):** the API renders `nas.<domain>` routes for
   the UI, API, Authelia portal and HTTP→HTTPS redirect, allowed by
   `ipAllowList.sourceRange` ONLY from the LAN CIDR(s)

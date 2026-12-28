@@ -282,7 +282,7 @@ the live result below). A LAN-only profile without `publicIngressCIDR` would
 drop it until N3 adds the NetBird CIDR (N3 now renders the NetBird range into
 that policy and the dashboard route allowlist). For per-app Local/Private
 exposure, N3 also makes `EXPOSURE_LOCAL_ONLY_CIDR` a comma-separated list and
-renders `ipAllowList.sourceRange` as an array; N4 can reuse that plumbing for
+renders `ipAllowList.sourceRange` as an array; N4 reuses that plumbing for
 Private app routes.
 
 **What must be measured live (drill 4):**
@@ -295,7 +295,7 @@ Private app routes.
    Traefik/NetworkPolicy is `<peer-netbird-ip>` and that `ipAllowList` and
    `NetworkPolicy` behave accordingly. If Cilium turns out to SNAT hostPort
    traffic to the node IP, the source seen would instead be the node/LAN
-   address; the drill decides before N3/N4 write CIDR allowlists.
+   address; the drill decides before the N3/N4 allowlists are finalized live (code is in place).
 4. Confirm hostPort 443 remains reachable when `wt0` appears **after** Cilium
    was already running (the N2 connect case), not only when NetBird starts at
    boot.
@@ -671,7 +671,7 @@ rescue path and Talos address pinning are in place:
 - **Spec:** FR-NB-09 (management A record), FR-NB-10 (routes/allowlist/cookie),
   FR-NB-11 (no-domain rescue) and FR-NB-12 (Talos address pinning) in
   `docs/spec.md`; N4 builds Private app exposure on the same list-capable
-  routing/DNS plumbing. Review hardening adds: admin `two_factor` before every
+  routing/DNS plumbing (now implemented, see below). Review hardening adds: admin `two_factor` before every
   `one_factor` rule, read-only GET status with all reconciles/domain
   changes/DELETE cleanup serialized under one lock, provider/credential
   change cleanup before overwrite (abort 502 on failure), bounded out-of-band
@@ -718,20 +718,53 @@ once N2 applies a config.
 
 ### N4 — Private app exposure
 
-- Add `exposure.level: local|private|public` and migrate existing flags.
-  Private publishes `<app>.<domain>` A → NetBird IP and gives `<app>.<domain>`
-  a Traefik route whose `ipAllowList.sourceRange` is `[LAN, NetBird]`; never
-  publish a public CNAME/record.
-- N3 already makes `EXPOSURE_LOCAL_ONLY_CIDR` a comma-separated CIDR list and
-  `routing::render` emits a `sourceRange` array (via `split_cidrs`), and the
-  chart CIDR fields accept lists. Local-only continues to use the LAN name;
-  Private adds the NetBird DNS name/record.
-- Reconcile DNS records idempotently when levels change or the NetBird IP
-  changes, following FR-DNS-09 record ownership/adoption rules.
+**Status: implemented** (FR-NB-13…16). Code:
+[`rust/api/src/apps.rs`](../rust/api/src/apps.rs) (`ExposureLevel`,
+`RemoteExposure`, migration and `GET|PUT /api/apps/{name}/exposure`),
+[`rust/api/src/dnsrecords.rs`](../rust/api/src/dnsrecords.rs)
+(`reconcile_private` / `reconcile_public` / `reconcile_no_record`),
+[`rust/api/src/routing.rs`](../rust/api/src/routing.rs) (Private hosts and
+LAN+NetBird `sourceRange`), [`rust/api/src/remote_access.rs`](../rust/api/src/remote_access.rs)
+(`remote_exposure_context` hook on connect/disconnect/IP/domain changes) and
+[`ui/src/lib/easy/exposure.ts`](../ui/src/lib/easy/exposure.ts) (seam enabled
+by the catalog/API `levels` capability). The Rust matrix is in
+`dnsrecords::private_exposure_tests`, `routing::private_exposure_routing_tests`
+and `apps::exposure_level_tests`; `scripts/audit.sh` has
+`check_private_exposure_no_public_record` as the leak guard.
+
+- `exposure.level: local|private|public` is stored on every app; legacy
+  records without it migrate on load (local-only → Local, public exposure/
+  public DNS record → Public) without losing `localOnly`. Local/Public keep
+  the legacy flags derived; catalog and app exposure responses report
+  `levels: ["local","private","public"]` and Private requires TLS (auth+TLS
+  both off stays Local).
+- Private publishes ONLY `<subdomain>.<selected-managed-domain>` as an **A**
+  record to the connected NetBird IPv4 through the managed DNS provider
+  (D8); never a public CNAME/record in any state. The record is published only
+  while remote access is enabled and connected with a NetBird IP and managed
+  domain, adopted/conflict-checked per FR-DNS-09, updated on IP change,
+  deleted on disconnect/disable/level/domain change, and preserved across an
+  API restart before the first live observation. The old owned identity
+  (provider/zone/recordId/credentials) is saved and a failed cleanup is queued
+  in `pendingCleanup`.
+- The Private route keeps the existing local hostname for LAN clients and
+  adds `<subdomain>.<selected-managed-domain>` (or one combined route when
+  they are equal) whose `ipAllowList.sourceRange` is
+  `[LAN CIDRs, NetBird CIDRs]` — N3's list-capable `EXPOSURE_LOCAL_ONLY_CIDR`
+  and `networkPolicy.netbirdCIDR` (default `100.64.0.0/10`). Every Private
+  route (catch-all and protected paths) carries the allowlist; it refuses to
+  render without LAN and NetBird CIDRs. Local keeps LAN-only; Public keeps the
+  existing un-allowlisted route and CNAME path.
+- Moving Local/Private/Public reconciles records, routes and allowlists
+  idempotently; the remote connect/disconnect/IP/domain hook reconciles all
+  Private apps through the poll cadence and is a no-op when the snapshot is
+  unchanged.
 - Source-IP caveat from finding 4: the actual peer source IP must be confirmed
   on the scratch VM before finalizing the allowlist; if Cilium SNATs hostPort
   traffic to the node IP, the allowlist policy behaves like a LAN client
-  instead.
+  instead. No live drill was run for N4 (the feature is covered by unit,
+  routing and mocked-UI tests); the scratch-VM drill is still the N4 live
+  verification.
 
 ### N5 — UI flow
 

@@ -1432,9 +1432,46 @@ PY
   return 0
 }
 
+# N4 leak guard (FR-NB-14/15): a Private app must never get a public DNS
+# record and must never render a route without an allowlist. The Rust matrix
+# tests assert the behaviour; this grep-style guard fails if a future edit
+# introduces a CNAME call into the Private reconcile path or drops the
+# Private allowlist in routing.
+check_private_exposure_no_public_record() {
+  python3 - "$root" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+dns = (root / "rust/api/src/dnsrecords.rs").read_text()
+routing = (root / "rust/api/src/routing.rs").read_text()
+apps = (root / "rust/api/src/apps.rs").read_text()
+
+assert "enum ExposureLevel" in apps and "SUPPORTED_EXPOSURE_LEVELS" in apps, \
+    "exposure level model is missing"
+match = re.search(r"async fn reconcile_private\(([\s\S]*?)\n    async fn reconcile_public\(", dns)
+assert match, "reconcile_private path not found"
+private_body = match.group(1)
+assert "reconcile_host_with_api" in private_body, \
+    "Private must reconcile its A record through reconcile_host_with_api"
+for forbidden in ("create_cname", "update_cname", "reconcile_public", "app_records_ddns_entry"):
+    assert forbidden not in private_body, \
+        f"Private exposure path references {forbidden} (leak risk)"
+assert "ExposureLevel::Private =>" in dns and "reconcile_private" in dns, \
+    "exposure level dispatch does not route Private to reconcile_private"
+assert "ExposureLevel::Private =>" in routing, \
+    "routing has no Private allowlist branch"
+assert "private but no NetBird CIDR is configured" in routing and \
+    "ip_allowlist_middleware(spec, &allow_cidrs)" in routing, \
+    "Private routing must always install the LAN+NetBird allowlist"
+assert "app_records_ddns_entry" in dns.split("async fn reconcile_public(", 1)[1], \
+    "Public must keep the existing DDNS CNAME path"
+print("private exposure leak guard ok")
+PY
+}
+
 # The agent and API are Rust (`rust/` is a cargo workspace with the
 # `naslos-agent` and `naslos-api` crates).
 if [ -d "$root/rust" ]; then
+  run "private exposure never publishes a public record (N4 leak guard)" check_private_exposure_no_public_record
   cd "$root/rust" || exit 1
   if have cargo; then
     # rustfmt/clippy live in toolchain components, installed in CI; skip (not

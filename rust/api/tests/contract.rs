@@ -2104,6 +2104,7 @@ async fn config_export_requires_an_admin_and_emits_the_versioned_shape() {
         datasets: None,
         pool_provisioner_image: String::new(),
         app_dns: None,
+        remote_exposure: None,
         agent: None,
     })
     .unwrap();

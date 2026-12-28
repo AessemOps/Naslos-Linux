@@ -251,6 +251,19 @@ impl AppState {
             }
         };
         let ddns = build_ddns(&providers, &kube, &apps_namespace);
+        // Shared live remote-access state for Private app exposure (FR-NB-13).
+        // The selected managed domain is known from the domain store at
+        // startup; `known` stays false until the first live NetBird poll so
+        // startup reconciliation never treats a not-yet-observed NetBird as
+        // disconnected and deletes owned Private records.
+        let remote_exposure = Arc::new(std::sync::RwLock::new(crate::apps::RemoteExposure {
+            known: false,
+            connected: false,
+            netbird_ip: None,
+            managed_domain: crate::remote_access::selected_managed_domain_base(
+                &domains_store.list(),
+            ),
+        }));
         let app_manager = build_app_manager(
             &charts,
             &catalog,
@@ -261,6 +274,7 @@ impl AppState {
             Some(datasets_registry.clone()),
             ddns.as_ref().map(|manager| manager.store_arc()),
             agent.clone(),
+            remote_exposure.clone(),
         );
 
         let certs: Option<Arc<dyn crate::certs::Reconciler>> = kube.as_ref().map(|k| {
@@ -649,6 +663,7 @@ fn build_app_manager(
     datasets: Option<Arc<crate::datasets::Registry>>,
     ddns_store: Option<Arc<crate::ddns::Store>>,
     agent: Option<Arc<crate::agent::Client>>,
+    remote_exposure: Arc<std::sync::RwLock<crate::apps::RemoteExposure>>,
 ) -> Option<Arc<crate::apps::Manager>> {
     let charts = charts.clone()?;
     let apps_ns = apps_namespace.to_string();
@@ -671,6 +686,11 @@ fn build_app_manager(
             authelia_namespace: std::env::var("NASLOS_NAMESPACE")
                 .unwrap_or_else(|_| "naslos".to_string()),
             local_only_cidr: std::env::var("EXPOSURE_LOCAL_ONLY_CIDR").unwrap_or_default(),
+            netbird_cidr: std::env::var("REMOTE_ACCESS_NETBIRD_CIDRS")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "100.64.0.0/10".to_string()),
+            remote_exposure: Some(remote_exposure.clone()),
             // Domain wildcard Certificates are issued into the platform apps
             // namespace (the router's route namespace). The resolver therefore
             // only ever yields a Secret that already lives beside the
@@ -734,12 +754,15 @@ fn build_app_manager(
     let pool_settings_path = std::env::var("APPS_POOL_CONFIG")
         .unwrap_or_else(|_| "/var/lib/naslos/app-pool.json".to_string());
     let app_dns: Option<Arc<dyn crate::apps::AppDns>> = kube.map(|k| {
-        Arc::new(crate::dnsrecords::DnsService::new(
-            Some(k.clone()),
-            &apps_ns,
-            domains.clone(),
-            ddns_store.clone(),
-        )) as Arc<dyn crate::apps::AppDns>
+        Arc::new(
+            crate::dnsrecords::DnsService::new(
+                Some(k.clone()),
+                &apps_ns,
+                domains.clone(),
+                ddns_store.clone(),
+            )
+            .with_remote_exposure(remote_exposure.clone()),
+        ) as Arc<dyn crate::apps::AppDns>
     });
     let cfg = crate::apps::Config {
         store_path: std::env::var("APPS_CONFIG")
@@ -762,6 +785,7 @@ fn build_app_manager(
         pool_provisioner_image: std::env::var("APPS_POOL_PROVISIONER_IMAGE")
             .unwrap_or_else(|_| "rancher/local-path-provisioner:v0.0.26".to_string()),
         app_dns,
+        remote_exposure: Some(remote_exposure),
         agent,
     };
     match crate::apps::Manager::new(cfg) {

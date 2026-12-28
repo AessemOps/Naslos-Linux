@@ -197,6 +197,9 @@ pub struct ExposureRecord {
     pub subdomain: String,
     pub tls: bool,
     pub auth: bool,
+    /// Optional so exports from before FR-NB-13 still import.
+    #[serde(default)]
+    pub level: Option<crate::apps::ExposureLevel>,
     pub local_only: bool,
     pub protected_paths: Vec<String>,
     pub internet: bool,

@@ -48,6 +48,34 @@ pub trait RecordApi: Send + Sync {
     async fn refresh(&self, zone: &str) -> Result<(), String>;
 }
 
+#[async_trait::async_trait]
+impl RecordApi for std::sync::Arc<dyn RecordApi> {
+    async fn zone_exists(&self, zone: &str) -> Result<bool, String> {
+        (**self).zone_exists(zone).await
+    }
+    async fn find(&self, zone: &str, fqdn: &str) -> Result<Vec<ZoneRecord>, String> {
+        (**self).find(zone, fqdn).await
+    }
+    async fn create_cname(&self, zone: &str, fqdn: &str, target: &str) -> Result<String, String> {
+        (**self).create_cname(zone, fqdn, target).await
+    }
+    async fn update_cname(&self, zone: &str, id: &str, target: &str) -> Result<(), String> {
+        (**self).update_cname(zone, id, target).await
+    }
+    async fn create_a(&self, zone: &str, fqdn: &str, ip: &str) -> Result<String, String> {
+        (**self).create_a(zone, fqdn, ip).await
+    }
+    async fn update_a(&self, zone: &str, id: &str, ip: &str) -> Result<(), String> {
+        (**self).update_a(zone, id, ip).await
+    }
+    async fn delete(&self, zone: &str, id: &str) -> Result<(), String> {
+        (**self).delete(zone, id).await
+    }
+    async fn refresh(&self, zone: &str) -> Result<(), String> {
+        (**self).refresh(zone).await
+    }
+}
+
 fn read_body(body: &str) -> String {
     body.chars().take(400).collect()
 }
@@ -621,6 +649,11 @@ pub struct DnsService {
     ovh_base: Option<String>,
     cloudflare_base: Option<String>,
     zones: Mutex<HashMap<String, String>>,
+    /// Shared live remote-access state for Private exposure (FR-NB-14).
+    remote_exposure: Option<Arc<std::sync::RwLock<crate::apps::RemoteExposure>>>,
+    /// Test seam: bypass the provider HTTP/Kubernetes client.
+    #[cfg(test)]
+    test_api: Option<Arc<dyn RecordApi>>,
 }
 
 impl DnsService {
@@ -639,6 +672,9 @@ impl DnsService {
             ovh_base: None,
             cloudflare_base: None,
             zones: Mutex::new(HashMap::new()),
+            remote_exposure: None,
+            #[cfg(test)]
+            test_api: None,
         }
     }
 
@@ -649,8 +685,41 @@ impl DnsService {
         self
     }
 
+    /// Share the live remote-access snapshot used for Private exposure
+    /// (FR-NB-14).
+    pub fn with_remote_exposure(
+        mut self,
+        shared: Arc<std::sync::RwLock<crate::apps::RemoteExposure>>,
+    ) -> Self {
+        self.remote_exposure = Some(shared);
+        self
+    }
+
+    fn remote_exposure_snapshot(&self) -> crate::apps::RemoteExposure {
+        self.remote_exposure
+            .as_ref()
+            .and_then(|shared| shared.read().ok().map(|guard| guard.clone()))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn with_test_api(mut self, api: Arc<dyn RecordApi>) -> Self {
+        self.test_api = Some(api);
+        self
+    }
+
+    /// Whether a persisted record target is an IPv4 address (an A record)
+    /// rather than a CNAME hostname.
+    fn target_is_ipv4(target: &str) -> bool {
+        target.trim().parse::<std::net::Ipv4Addr>().is_ok()
+    }
+
     /// Build the provider client from the domain's cert-manager Secret.
     async fn api_for(&self, domain: &Domain) -> Result<Box<dyn RecordApi>, String> {
+        #[cfg(test)]
+        if let Some(api) = &self.test_api {
+            return Ok(Box::new(api.clone()));
+        }
         if !provider_supported(&domain.dns_provider) {
             return Err(format!(
                 "provider {:?} cannot create app DNS records",
@@ -831,14 +900,184 @@ impl DnsService {
     }
 }
 
-#[async_trait::async_trait]
-impl AppDns for DnsService {
-    async fn reconcile(&self, rec: &Record, base_domain: &str) -> Option<DnsState> {
-        let base = if rec.base_domain.is_empty() {
-            base_domain.to_string()
+impl DnsService {
+    /// No record is desired (Local, or Private while remote access is off):
+    /// delete the owned live record and retry any queued owned cleanup. Adopted
+    /// records are never deleted.
+    async fn reconcile_no_record(&self, previous: Option<&DnsState>) -> Option<DnsState> {
+        let previous = previous?;
+        if !previous.owned && previous.pending_cleanup.is_none() {
+            return None;
+        }
+        let mut state = previous.clone();
+        match self.delete_management_record(&mut state).await {
+            Ok(()) => None,
+            Err(e) => {
+                state.status = "error".to_string();
+                state.error = e;
+                state.updated_at = Some(chrono::Utc::now());
+                Some(state)
+            }
+        }
+    }
+
+    /// Retry queued owned cleanup entries; failures stay queued in the new
+    /// state's `pendingCleanup` chain.
+    async fn retry_pending_cleanup(
+        &self,
+        pending: Vec<DnsState>,
+        live: Option<&DnsState>,
+    ) -> Vec<DnsState> {
+        let mut remaining = Vec::new();
+        let mut seen: Vec<DnsState> = Vec::new();
+        for entry in pending {
+            if !entry.owned || entry.record_id.is_empty() {
+                continue;
+            }
+            if seen.iter().any(|prior| prior.same_record_identity(&entry)) {
+                continue;
+            }
+            seen.push(entry.clone());
+            if let Some(live) = live {
+                if live.same_record_identity(&entry) {
+                    continue;
+                }
+            }
+            if let Err(e) = self.delete_state(&entry).await {
+                tracing::warn!(
+                    "could not remove the previous app DNS record {}: {e}",
+                    entry.fqdn
+                );
+                remaining.push(entry);
+            }
+        }
+        remaining
+    }
+
+    /// Private (`FR-NB-14`): publish only `<subdomain>.<managed-domain>` as an
+    /// A record to the NetBird IP, and only while remote access is enabled and
+    /// connected with a managed domain. NEVER creates or updates a CNAME.
+    async fn reconcile_private(
+        &self,
+        rec: &Record,
+        previous: Option<&DnsState>,
+    ) -> Option<DnsState> {
+        let ctx = self.remote_exposure_snapshot();
+        if !ctx.known {
+            // Startup before the first remote-access observation: keep the
+            // persisted record untouched instead of deleting it.
+            return previous.cloned();
+        }
+        let subdomain = rec.exposure.subdomain.trim();
+        let managed = ctx
+            .managed_domain
+            .as_deref()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        let netbird_ip = if ctx.connected {
+            ctx.netbird_ip
+                .as_deref()
+                .and_then(|value| value.trim().parse::<std::net::Ipv4Addr>().ok())
+                .map(|ip| ip.to_string())
         } else {
-            rec.base_domain.clone()
+            None
         };
+        let (Some(domain_base), Some(ip)) = (managed, netbird_ip) else {
+            return self.reconcile_no_record(previous).await;
+        };
+        if subdomain.is_empty() {
+            return self.reconcile_no_record(previous).await;
+        }
+        let fqdn = format!("{subdomain}.{domain_base}");
+        let domain = match self.domains.get(&domain_base) {
+            Ok(domain) => domain,
+            Err(e) => return Some(Self::error_state(previous, &fqdn, &ip, "", &domain_base, e)),
+        };
+        if !provider_supported(&domain.dns_provider) {
+            return Some(Self::error_state(
+                previous,
+                &fqdn,
+                &ip,
+                &domain.dns_provider,
+                &domain_base,
+                format!(
+                    "provider {:?} cannot create Private app DNS records; use ovh or cloudflare",
+                    domain.dns_provider
+                ),
+            ));
+        }
+        let api = match self.api_for(&domain).await {
+            Ok(api) => api,
+            Err(e) => {
+                return Some(Self::error_state(
+                    previous,
+                    &fqdn,
+                    &ip,
+                    &domain.dns_provider,
+                    &domain_base,
+                    e,
+                ))
+            }
+        };
+        let mut pending: Vec<DnsState> = Vec::new();
+        let mut pre_handled = false;
+        if let Some(prev) = previous {
+            pending.extend(prev.pending_cleanup_list());
+            let prev_is_a = prev.target.is_empty() || Self::target_is_ipv4(&prev.target);
+            let compatible = prev_is_a
+                && prev.fqdn.eq_ignore_ascii_case(&fqdn)
+                && prev.base_domain.eq_ignore_ascii_case(&domain_base)
+                && prev.provider == domain.dns_provider;
+            if !compatible && prev.owned && !prev.record_id.is_empty() {
+                let old = prev.without_pending_cleanup();
+                match self.delete_state(&old).await {
+                    Ok(()) => {
+                        pre_handled = true;
+                    }
+                    Err(e) if old.fqdn.eq_ignore_ascii_case(&fqdn) => {
+                        // The old owned record must go before a new A/CNAME can
+                        // be planned at the same name; preserve its identity.
+                        let mut failed = old;
+                        failed.status = "error".to_string();
+                        failed.error = e;
+                        failed.updated_at = Some(chrono::Utc::now());
+                        return Some(failed);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "could not remove the previous app DNS record {}: {e}",
+                            old.fqdn
+                        );
+                        pending.push(old);
+                        pre_handled = true;
+                    }
+                }
+            }
+        }
+        let previous_for_plan = if pre_handled { None } else { previous };
+        let mut state = self
+            .reconcile_host_with_api(api.as_ref(), &domain, &fqdn, &ip, previous_for_plan)
+            .await;
+        if state.status == "ok" && !pre_handled {
+            if let Some(prev) = previous {
+                if prev.owned && !prev.record_id.is_empty() && !prev.same_record_identity(&state) {
+                    let old = prev.without_pending_cleanup();
+                    if !pending.iter().any(|entry| entry.same_record_identity(&old)) {
+                        pending.push(old);
+                    }
+                }
+            }
+        }
+        let remaining = self.retry_pending_cleanup(pending, Some(&state)).await;
+        state = state.with_pending_cleanup(remaining);
+        Some(state)
+    }
+
+    /// Public: the existing FR-DNS-09 CNAME to the domain's DDNS target, with
+    /// cleanup of any owned record left by a level/domain/provider move.
+    async fn reconcile_public(&self, rec: &Record, base: &str) -> Option<DnsState> {
+        let previous = rec.dns.as_ref();
+        let base = base.to_string();
         let subdomain = rec.exposure.subdomain.trim();
         let desired_fqdn = if subdomain.is_empty() || base.is_empty() {
             String::new()
@@ -848,38 +1087,12 @@ impl AppDns for DnsService {
 
         // Not desired: remove a record this platform owns.
         if desired_fqdn.is_empty() {
-            if let Some(previous) = &rec.dns {
-                if let Err(e) = self.delete_state(previous).await {
-                    return Some(Self::error_state(
-                        Some(previous),
-                        &previous.fqdn,
-                        &previous.target,
-                        &previous.provider,
-                        &base,
-                        e,
-                    ));
-                }
-            }
-            return None;
+            return self.reconcile_no_record(previous).await;
         }
 
         let domain = match self.domains.get(&base) {
             Ok(domain) => domain,
-            Err(_) => {
-                if let Some(previous) = &rec.dns {
-                    if let Err(e) = self.delete_state(previous).await {
-                        return Some(Self::error_state(
-                            Some(previous),
-                            &desired_fqdn,
-                            &previous.target,
-                            &previous.provider,
-                            &base,
-                            e,
-                        ));
-                    }
-                }
-                return None;
-            }
+            Err(_) => return self.reconcile_no_record(previous).await,
         };
         let entry_id = domain
             .app_records_ddns_entry
@@ -887,25 +1100,13 @@ impl AppDns for DnsService {
             .map(str::trim)
             .filter(|id| !id.is_empty());
         let Some(entry_id) = entry_id else {
-            if let Some(previous) = &rec.dns {
-                if let Err(e) = self.delete_state(previous).await {
-                    return Some(Self::error_state(
-                        Some(previous),
-                        &desired_fqdn,
-                        &previous.target,
-                        &domain.dns_provider,
-                        &base,
-                        e,
-                    ));
-                }
-            }
-            return None;
+            return self.reconcile_no_record(previous).await;
         };
         let entry = match self.ddns.as_ref().map(|store| store.get(entry_id)) {
             Some(Ok(entry)) => entry,
             Some(Err(e)) => {
                 return Some(Self::error_state(
-                    rec.dns.as_ref(),
+                    previous,
                     &desired_fqdn,
                     "",
                     &domain.dns_provider,
@@ -915,7 +1116,7 @@ impl AppDns for DnsService {
             }
             None => {
                 return Some(Self::error_state(
-                    rec.dns.as_ref(),
+                    previous,
                     &desired_fqdn,
                     "",
                     &domain.dns_provider,
@@ -927,7 +1128,7 @@ impl AppDns for DnsService {
         let target = ddns::fqdn(&entry.zone, &entry.record);
         if target.is_empty() {
             return Some(Self::error_state(
-                rec.dns.as_ref(),
+                previous,
                 &desired_fqdn,
                 "",
                 &domain.dns_provider,
@@ -937,7 +1138,7 @@ impl AppDns for DnsService {
         }
         if normalize_target(&target) == normalize_target(&desired_fqdn) {
             return Some(Self::error_state(
-                rec.dns.as_ref(),
+                previous,
                 &desired_fqdn,
                 &target,
                 &domain.dns_provider,
@@ -950,7 +1151,7 @@ impl AppDns for DnsService {
             Ok(api) => api,
             Err(e) => {
                 return Some(Self::error_state(
-                    rec.dns.as_ref(),
+                    previous,
                     &desired_fqdn,
                     &target,
                     &domain.dns_provider,
@@ -963,7 +1164,7 @@ impl AppDns for DnsService {
             Ok(zone) => zone,
             Err(e) => {
                 return Some(Self::error_state(
-                    rec.dns.as_ref(),
+                    previous,
                     &desired_fqdn,
                     &target,
                     &domain.dns_provider,
@@ -973,11 +1174,39 @@ impl AppDns for DnsService {
             }
         };
 
+        // A previous owned record of another type (for example a Private A
+        // record) at this same name must be deleted before planning the CNAME,
+        // otherwise it would be seen as a conflicting foreign record.
+        let mut pre_deleted_previous = false;
+        if let Some(prev) = previous {
+            if prev.owned && !prev.record_id.is_empty() {
+                let prev_is_cname = prev.target.is_empty() || !Self::target_is_ipv4(&prev.target);
+                let compatible = prev_is_cname
+                    && prev.fqdn.eq_ignore_ascii_case(&desired_fqdn)
+                    && prev.base_domain.eq_ignore_ascii_case(&base)
+                    && prev.provider == domain.dns_provider;
+                if !compatible && prev.fqdn.eq_ignore_ascii_case(&desired_fqdn) {
+                    let old = prev.without_pending_cleanup();
+                    if let Err(e) = self.delete_state(&old).await {
+                        return Some(Self::error_state(
+                            Some(prev),
+                            &desired_fqdn,
+                            &target,
+                            &domain.dns_provider,
+                            &base,
+                            e,
+                        ));
+                    }
+                    pre_deleted_previous = true;
+                }
+            }
+        }
+
         let existing = match api.find(&zone, &desired_fqdn).await {
             Ok(records) => records,
             Err(e) => {
                 return Some(Self::error_state(
-                    rec.dns.as_ref(),
+                    previous,
                     &desired_fqdn,
                     &target,
                     &domain.dns_provider,
@@ -986,7 +1215,11 @@ impl AppDns for DnsService {
                 ))
             }
         };
-        let owned = rec.dns.as_ref().filter(|state| state.owned);
+        let owned = if pre_deleted_previous {
+            None
+        } else {
+            previous.filter(|state| state.owned)
+        };
         let owned_id = owned
             .map(|state| state.record_id.clone())
             .filter(|id| !id.is_empty());
@@ -996,7 +1229,7 @@ impl AppDns for DnsService {
 
         let write_error = |error: String| {
             Self::error_state(
-                rec.dns.as_ref(),
+                previous,
                 &desired_fqdn,
                 &target,
                 &domain.dns_provider,
@@ -1033,7 +1266,7 @@ impl AppDns for DnsService {
             }
         }
 
-        let state = DnsState {
+        let mut state = DnsState {
             fqdn: desired_fqdn,
             target,
             provider: domain.dns_provider.clone(),
@@ -1052,36 +1285,52 @@ impl AppDns for DnsService {
             pending_cleanup: None,
         };
 
-        // Only after the new record exists and the new state is built, remove
-        // the previous record left behind by a rename or a domain move. An
-        // adopted record is never owned, so it is never deleted. A cleanup
-        // failure does not fail the new state: the stale record is reported in
-        // the log for a later reconcile to revisit.
-        if let Some(previous) = &rec.dns {
-            if previous.owned
-                && !previous.record_id.is_empty()
-                && previous.record_id != state.record_id
-                && (previous.fqdn != state.fqdn
-                    || previous.base_domain != state.base_domain
-                    || previous.provider != state.provider)
+        // Clean up any previous owned record (rename, domain/provider move or
+        // a level switch). A failed cleanup does not fail the new state: it is
+        // queued in `pendingCleanup` and retried by later reconciles.
+        let mut pending: Vec<DnsState> = Vec::new();
+        if let Some(prev) = previous {
+            pending.extend(prev.pending_cleanup_list());
+            if prev.owned
+                && !prev.record_id.is_empty()
+                && !pre_deleted_previous
+                && !prev.same_record_identity(&state)
             {
-                if let Err(e) = self.delete_state(previous).await {
-                    tracing::warn!(
-                        "could not remove the previous DNS record {}: {e}",
-                        previous.fqdn
-                    );
+                let old = prev.without_pending_cleanup();
+                if !pending.iter().any(|entry| entry.same_record_identity(&old)) {
+                    pending.push(old);
                 }
             }
         }
-
+        let remaining = self.retry_pending_cleanup(pending, Some(&state)).await;
+        state = state.with_pending_cleanup(remaining);
         Some(state)
+    }
+}
+
+#[async_trait::async_trait]
+impl AppDns for DnsService {
+    async fn reconcile(&self, rec: &Record, base_domain: &str) -> Option<DnsState> {
+        let base = if rec.base_domain.is_empty() {
+            base_domain.to_string()
+        } else {
+            rec.base_domain.clone()
+        };
+        match rec.exposure.effective_level() {
+            crate::apps::ExposureLevel::Local => self.reconcile_no_record(rec.dns.as_ref()).await,
+            crate::apps::ExposureLevel::Private => {
+                self.reconcile_private(rec, rec.dns.as_ref()).await
+            }
+            crate::apps::ExposureLevel::Public => self.reconcile_public(rec, &base).await,
+        }
     }
 
     async fn remove(&self, rec: &Record) -> Result<(), String> {
-        match &rec.dns {
-            Some(state) if state.owned => self.delete_state(state).await,
-            _ => Ok(()),
-        }
+        let Some(state) = &rec.dns else {
+            return Ok(());
+        };
+        let mut state = state.clone();
+        self.delete_management_record(&mut state).await
     }
 }
 
@@ -2761,5 +3010,699 @@ mod tests {
         );
         let state = futures::executor::block_on(service.reconcile(&record(""), "example.com"));
         assert!(state.is_none());
+    }
+}
+
+#[cfg(test)]
+mod private_exposure_tests {
+    use super::*;
+    use crate::apps::{Exposure, ExposureLevel, Record, RemoteExposure};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::RwLock;
+
+    #[derive(Default)]
+    struct MatrixApi {
+        records: Mutex<Vec<(String, ZoneRecord)>>,
+        next_id: Mutex<u32>,
+        writes: Mutex<Vec<String>>,
+        fail_delete: AtomicBool,
+    }
+
+    impl MatrixApi {
+        fn snapshot(&self) -> Vec<(String, String, String)> {
+            let mut out: Vec<_> = self
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(fqdn, record)| {
+                    (
+                        fqdn.clone(),
+                        record.record_type.clone(),
+                        record.target.clone(),
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        }
+        fn writes(&self) -> Vec<String> {
+            self.writes.lock().unwrap().clone()
+        }
+        fn record_writes(&self) -> Vec<String> {
+            self.writes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| {
+                    line.starts_with("CREATE")
+                        || line.starts_with("UPDATE")
+                        || line.starts_with("DELETE")
+                })
+                .cloned()
+                .collect()
+        }
+        fn id_for(&self, fqdn: &str) -> String {
+            self.records
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(name, _)| name == fqdn)
+                .map(|(_, record)| record.id.clone())
+                .expect("record present")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RecordApi for MatrixApi {
+        async fn zone_exists(&self, zone: &str) -> Result<bool, String> {
+            Ok(zone == "example.test" || zone == "apps.example.test")
+        }
+        async fn find(&self, _zone: &str, fqdn: &str) -> Result<Vec<ZoneRecord>, String> {
+            Ok(self
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(fqdn))
+                .map(|(_, record)| record.clone())
+                .collect())
+        }
+        async fn create_cname(
+            &self,
+            _zone: &str,
+            fqdn: &str,
+            target: &str,
+        ) -> Result<String, String> {
+            let mut next = self.next_id.lock().unwrap();
+            *next += 1;
+            let id = format!("c{next}");
+            self.records.lock().unwrap().push((
+                fqdn.to_string(),
+                ZoneRecord {
+                    id: id.clone(),
+                    record_type: "CNAME".into(),
+                    target: target.to_string(),
+                },
+            ));
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("CREATE CNAME {fqdn} {target}"));
+            Ok(id)
+        }
+        async fn update_cname(&self, _zone: &str, id: &str, target: &str) -> Result<(), String> {
+            let mut records = self.records.lock().unwrap();
+            let (_, record) = records
+                .iter_mut()
+                .find(|(_, record)| record.id == id)
+                .ok_or_else(|| "record not found".to_string())?;
+            record.target = target.to_string();
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("UPDATE CNAME {id} {target}"));
+            Ok(())
+        }
+        async fn create_a(&self, _zone: &str, fqdn: &str, ip: &str) -> Result<String, String> {
+            let mut next = self.next_id.lock().unwrap();
+            *next += 1;
+            let id = format!("a{next}");
+            self.records.lock().unwrap().push((
+                fqdn.to_string(),
+                ZoneRecord {
+                    id: id.clone(),
+                    record_type: "A".into(),
+                    target: ip.to_string(),
+                },
+            ));
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("CREATE A {fqdn} {ip}"));
+            Ok(id)
+        }
+        async fn update_a(&self, _zone: &str, id: &str, ip: &str) -> Result<(), String> {
+            let mut records = self.records.lock().unwrap();
+            let (_, record) = records
+                .iter_mut()
+                .find(|(_, record)| record.id == id)
+                .ok_or_else(|| "record not found".to_string())?;
+            record.target = ip.to_string();
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("UPDATE A {id} {ip}"));
+            Ok(())
+        }
+        async fn delete(&self, _zone: &str, id: &str) -> Result<(), String> {
+            if self.fail_delete.load(Ordering::SeqCst) {
+                return Err("delete failed".into());
+            }
+            self.records
+                .lock()
+                .unwrap()
+                .retain(|(_, record)| record.id != id);
+            self.writes.lock().unwrap().push(format!("DELETE {id}"));
+            Ok(())
+        }
+        async fn refresh(&self, zone: &str) -> Result<(), String> {
+            self.writes.lock().unwrap().push(format!("REFRESH {zone}"));
+            Ok(())
+        }
+    }
+
+    fn domain(base: &str, app_records: Option<&str>) -> crate::certs::Domain {
+        crate::certs::Domain {
+            base_domain: base.into(),
+            dns_provider: "ovh".into(),
+            app_records_ddns_entry: app_records.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn ddns_entry() -> ddns::Entry {
+        ddns::Entry {
+            id: "naslos".into(),
+            provider: "ovh".into(),
+            zone: "example.net".into(),
+            record: "naslos".into(),
+            record_type: "A".into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn active_context() -> RemoteExposure {
+        RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        }
+    }
+
+    struct Fixture {
+        service: DnsService,
+        api: Arc<MatrixApi>,
+        context: Arc<RwLock<RemoteExposure>>,
+    }
+
+    fn make_fixture(
+        domains: Vec<crate::certs::Domain>,
+        entries: Vec<ddns::Entry>,
+        context: RemoteExposure,
+    ) -> Fixture {
+        let domains_store = Arc::new(crate::certs::Store::new(""));
+        domains_store.load().unwrap();
+        for dom in domains {
+            domains_store.upsert(dom).unwrap();
+        }
+        let ddns_store = Arc::new(ddns::Store::new(""));
+        for entry in entries {
+            ddns_store.put(entry).unwrap();
+        }
+        let api = Arc::new(MatrixApi::default());
+        let context = Arc::new(RwLock::new(context));
+        let service = DnsService::new(None, "naslos-apps", domains_store, Some(ddns_store))
+            .with_test_api(api.clone() as Arc<dyn RecordApi>)
+            .with_remote_exposure(context.clone());
+        Fixture {
+            service,
+            api,
+            context,
+        }
+    }
+
+    fn app(level: ExposureLevel, base: &str, subdomain: &str) -> Record {
+        Record {
+            name: "jellyfin".into(),
+            base_domain: base.into(),
+            exposure: Exposure {
+                subdomain: subdomain.into(),
+                tls: true,
+                auth: true,
+                level,
+                local_only: level == ExposureLevel::Local,
+                ..Exposure::default()
+            },
+            ..Record::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn private_level_publishes_only_an_a_record_to_the_netbird_ip_never_a_cname() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let state = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .expect("private record");
+        assert_eq!(state.status, "ok");
+        assert!(state.owned);
+        assert_eq!(state.fqdn, "jellyfin.example.test");
+        assert_eq!(state.target, "100.64.7.9");
+        assert_eq!(state.provider, "ovh");
+        assert_eq!(state.zone, "example.test");
+        assert_eq!(state.base_domain, "example.test");
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.9".to_string()
+            )]
+        );
+        let writes = fixture.api.writes();
+        assert!(
+            writes.iter().any(|w| w.starts_with("CREATE A ")),
+            "{writes:?}"
+        );
+        assert!(
+            !writes.iter().any(|w| w.contains("CNAME")),
+            "a Private app must never write a CNAME: {writes:?}"
+        );
+
+        // A second reconcile is idempotent (no create/update/delete).
+        let writes_before = fixture.api.record_writes();
+        let again = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(again.record_id, state.record_id);
+        assert_eq!(fixture.api.record_writes(), writes_before);
+    }
+
+    #[tokio::test]
+    async fn private_level_is_published_only_while_connected_with_ip_and_managed_domain() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let state = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        let mut with_state = rec.clone();
+        with_state.dns = Some(state);
+
+        // Disconnected removes the owned record.
+        *fixture.context.write().unwrap() = RemoteExposure {
+            connected: false,
+            ..active_context()
+        };
+        assert!(fixture
+            .service
+            .reconcile(&with_state, "example.test")
+            .await
+            .is_none());
+        assert!(fixture.api.snapshot().is_empty());
+
+        // No NetBird IP or no managed domain also publishes nothing.
+        for ctx in [
+            RemoteExposure {
+                netbird_ip: None,
+                ..active_context()
+            },
+            RemoteExposure {
+                managed_domain: None,
+                ..active_context()
+            },
+        ] {
+            *fixture.context.write().unwrap() = ctx;
+            assert!(fixture
+                .service
+                .reconcile(
+                    &app(ExposureLevel::Private, "example.test", "jellyfin"),
+                    "example.test"
+                )
+                .await
+                .is_none());
+            assert!(fixture.api.snapshot().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn private_ip_change_updates_the_a_record_and_disconnect_removes_the_owned_record() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let first = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        let id = fixture.api.id_for("jellyfin.example.test");
+        let mut with_state = rec.clone();
+        with_state.dns = Some(first.clone());
+
+        *fixture.context.write().unwrap() = RemoteExposure {
+            netbird_ip: Some("100.64.7.10".into()),
+            ..active_context()
+        };
+        let updated = fixture
+            .service
+            .reconcile(&with_state, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(updated.status, "ok");
+        assert_eq!(updated.record_id, id);
+        assert_eq!(updated.target, "100.64.7.10");
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.10".to_string()
+            )]
+        );
+        assert!(fixture
+            .api
+            .writes()
+            .iter()
+            .any(|w| w.starts_with("UPDATE A ")));
+
+        *fixture.context.write().unwrap() = RemoteExposure {
+            connected: false,
+            netbird_ip: None,
+            ..active_context()
+        };
+        let mut with_updated = with_state;
+        with_updated.dns = Some(updated);
+        assert!(fixture
+            .service
+            .reconcile(&with_updated, "example.test")
+            .await
+            .is_none());
+        assert!(fixture.api.snapshot().is_empty());
+        assert!(fixture
+            .api
+            .writes()
+            .iter()
+            .any(|w| w == &format!("DELETE {id}")));
+    }
+
+    #[tokio::test]
+    async fn private_level_adopts_matching_a_and_surfaces_conflicts_without_overwriting() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        fixture.api.records.lock().unwrap().push((
+            "jellyfin.example.test".into(),
+            ZoneRecord {
+                id: "existing".into(),
+                record_type: "A".into(),
+                target: "100.64.7.9".into(),
+            },
+        ));
+        let rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let adopted = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(adopted.status, "ok");
+        assert!(!adopted.owned, "a pre-existing matching A is adopted");
+        assert_eq!(adopted.record_id, "existing");
+        assert!(fixture.api.record_writes().is_empty());
+        assert_eq!(fixture.api.snapshot().len(), 1);
+
+        // Moving to Local must never delete the adopted record.
+        let mut local = app(ExposureLevel::Local, "example.test", "jellyfin");
+        local.dns = Some(adopted);
+        assert!(fixture
+            .service
+            .reconcile(&local, "example.test")
+            .await
+            .is_none());
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.9".to_string()
+            )]
+        );
+
+        // A different unowned A is a conflict, left untouched.
+        let conflict = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        conflict.api.records.lock().unwrap().push((
+            "jellyfin.example.test".into(),
+            ZoneRecord {
+                id: "other".into(),
+                record_type: "A".into(),
+                target: "100.64.7.99".into(),
+            },
+        ));
+        let failed = conflict
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(failed.status, "error");
+        assert!(
+            failed.error.contains("different A record"),
+            "{}",
+            failed.error
+        );
+        assert_eq!(
+            conflict.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.99".to_string()
+            )]
+        );
+        assert!(conflict.api.record_writes().is_empty());
+
+        // Any other record type (for example a CNAME) conflicts too.
+        let cname = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        cname.api.records.lock().unwrap().push((
+            "jellyfin.example.test".into(),
+            ZoneRecord {
+                id: "cname".into(),
+                record_type: "CNAME".into(),
+                target: "elsewhere.example.net".into(),
+            },
+        ));
+        let failed = cname.service.reconcile(&rec, "example.test").await.unwrap();
+        assert_eq!(failed.status, "error");
+        assert!(
+            failed.error.contains("another DNS record"),
+            "{}",
+            failed.error
+        );
+        assert_eq!(cname.api.snapshot().len(), 1);
+        assert_eq!(cname.api.snapshot()[0].1, "CNAME");
+    }
+
+    #[tokio::test]
+    async fn level_changes_reconcile_records_and_clean_up_the_old_owned_identity() {
+        let fixture = make_fixture(
+            vec![domain("example.test", Some("naslos"))],
+            vec![ddns_entry()],
+            active_context(),
+        );
+
+        let public = app(ExposureLevel::Public, "example.test", "jellyfin");
+        let public_state = fixture
+            .service
+            .reconcile(&public, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(public_state.target, "naslos.example.net");
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "CNAME".to_string(),
+                "naslos.example.net".to_string()
+            )]
+        );
+
+        // Public -> Private: delete the owned CNAME at the same name first.
+        let mut private = app(ExposureLevel::Private, "example.test", "jellyfin");
+        private.dns = Some(public_state);
+        let private_state = fixture
+            .service
+            .reconcile(&private, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(private_state.status, "ok");
+        assert!(private_state.owned);
+        assert_eq!(private_state.target, "100.64.7.9");
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "A".to_string(),
+                "100.64.7.9".to_string()
+            )]
+        );
+        let writes = fixture.api.record_writes();
+        assert!(
+            writes.iter().any(|w| w.starts_with("DELETE ")),
+            "the old CNAME is deleted: {writes:?}"
+        );
+
+        // Private -> Local: remove the owned A record.
+        let mut local = app(ExposureLevel::Local, "example.test", "jellyfin");
+        local.dns = Some(private_state.clone());
+        assert!(fixture
+            .service
+            .reconcile(&local, "example.test")
+            .await
+            .is_none());
+        assert!(fixture.api.snapshot().is_empty());
+
+        // Private -> Public: delete the owned A record before creating the CNAME.
+        let mut private_again = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let private_state = fixture
+            .service
+            .reconcile(&private_again, "example.test")
+            .await
+            .unwrap();
+        private_again.dns = Some(private_state);
+        let mut public_again = app(ExposureLevel::Public, "example.test", "jellyfin");
+        public_again.dns = private_again.dns;
+        let back_to_public = fixture
+            .service
+            .reconcile(&public_again, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(back_to_public.target, "naslos.example.net");
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.example.test".to_string(),
+                "CNAME".to_string(),
+                "naslos.example.net".to_string()
+            )]
+        );
+
+        // Idempotent: another Public reconcile writes nothing.
+        public_again.dns = Some(back_to_public);
+        let writes_before = fixture.api.record_writes();
+        fixture
+            .service
+            .reconcile(&public_again, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(fixture.api.record_writes(), writes_before);
+    }
+
+    #[tokio::test]
+    async fn private_to_public_cleanup_failure_is_queued_or_preserved_on_collision() {
+        // Different host (app domain != managed domain): create the public
+        // CNAME and carry the old owned A record in pendingCleanup.
+        let fixture = make_fixture(
+            vec![
+                domain("example.test", None),
+                domain("apps.example.test", Some("naslos")),
+            ],
+            vec![ddns_entry()],
+            active_context(),
+        );
+        let private = app(ExposureLevel::Private, "apps.example.test", "jellyfin");
+        let private_state = fixture
+            .service
+            .reconcile(&private, "apps.example.test")
+            .await
+            .unwrap();
+        assert_eq!(private_state.fqdn, "jellyfin.example.test");
+
+        fixture.api.fail_delete.store(true, Ordering::SeqCst);
+        let mut public = app(ExposureLevel::Public, "apps.example.test", "jellyfin");
+        public.dns = Some(private_state.clone());
+        let public_state = fixture
+            .service
+            .reconcile(&public, "apps.example.test")
+            .await
+            .unwrap();
+        assert_eq!(public_state.status, "ok");
+        assert_eq!(public_state.fqdn, "jellyfin.apps.example.test");
+        assert_eq!(public_state.target, "naslos.example.net");
+        let pending = public_state
+            .pending_cleanup
+            .as_deref()
+            .expect("old A record pending cleanup");
+        assert_eq!(pending.fqdn, "jellyfin.example.test");
+        assert_eq!(pending.target, "100.64.7.9");
+        assert!(pending.owned);
+        assert_eq!(fixture.api.snapshot().len(), 2);
+
+        // Retry succeeds and drops pending cleanup.
+        fixture.api.fail_delete.store(false, Ordering::SeqCst);
+        public.dns = Some(public_state);
+        let retried = fixture
+            .service
+            .reconcile(&public, "apps.example.test")
+            .await
+            .unwrap();
+        assert!(retried.pending_cleanup.is_none());
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "jellyfin.apps.example.test".to_string(),
+                "CNAME".to_string(),
+                "naslos.example.net".to_string()
+            )]
+        );
+
+        // Same host: the old owned A must be deleted before a CNAME can be
+        // planned, so a delete failure surfaces an error preserving the A and
+        // never creates a CNAME.
+        let same = make_fixture(
+            vec![domain("example.test", Some("naslos"))],
+            vec![ddns_entry()],
+            active_context(),
+        );
+        let private = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let private_state = same
+            .service
+            .reconcile(&private, "example.test")
+            .await
+            .unwrap();
+        same.api.fail_delete.store(true, Ordering::SeqCst);
+        let mut public = app(ExposureLevel::Public, "example.test", "jellyfin");
+        public.dns = Some(private_state.clone());
+        let failed = same
+            .service
+            .reconcile(&public, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(failed.status, "error");
+        assert_eq!(failed.fqdn, "jellyfin.example.test");
+        assert_eq!(failed.target, "100.64.7.9");
+        assert!(failed.owned);
+        assert_eq!(same.api.snapshot().len(), 1);
+        assert_eq!(same.api.snapshot()[0].1, "A");
+        assert!(!same.api.writes().iter().any(|w| w.contains("CNAME")));
+    }
+
+    #[tokio::test]
+    async fn private_reconcile_before_first_observation_preserves_the_record() {
+        let fixture = make_fixture(vec![domain("example.test", None)], vec![], active_context());
+        let rec = app(ExposureLevel::Private, "example.test", "jellyfin");
+        let state = fixture
+            .service
+            .reconcile(&rec, "example.test")
+            .await
+            .unwrap();
+        let mut with_state = rec.clone();
+        with_state.dns = Some(state.clone());
+        *fixture.context.write().unwrap() = RemoteExposure {
+            known: false,
+            connected: false,
+            netbird_ip: None,
+            managed_domain: Some("example.test".into()),
+        };
+        let writes_before = fixture.api.record_writes();
+        let preserved = fixture
+            .service
+            .reconcile(&with_state, "example.test")
+            .await
+            .unwrap();
+        assert_eq!(preserved.record_id, state.record_id);
+        assert_eq!(fixture.api.snapshot().len(), 1);
+        assert_eq!(fixture.api.record_writes(), writes_before);
     }
 }

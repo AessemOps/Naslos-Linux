@@ -76,6 +76,15 @@ pub struct ExposureDefaults {
     pub tls: bool,
     #[serde(default)]
     pub auth: bool,
+    /// D9 exposure level a manifest recommends for new installs. Only
+    /// `private` seeds the Easy default; `local`/`public` still default to
+    /// Local there (FR-EASY-22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<crate::apps::ExposureLevel>,
+    /// Capability list of exposure levels the API supports (FR-NB-13). The
+    /// Easy Apps seam reads `levels` to enable Private.
+    #[serde(default = "supported_levels")]
+    pub levels: Vec<crate::apps::ExposureLevel>,
     #[serde(default, rename = "localOnly")]
     pub local_only: bool,
     /// Path prefixes that require Authelia even when the app itself is public.
@@ -97,12 +106,22 @@ fn default_true() -> bool {
     true
 }
 
+fn supported_levels() -> Vec<crate::apps::ExposureLevel> {
+    vec![
+        crate::apps::ExposureLevel::Local,
+        crate::apps::ExposureLevel::Private,
+        crate::apps::ExposureLevel::Public,
+    ]
+}
+
 impl Default for ExposureDefaults {
     fn default() -> Self {
         Self {
             subdomain: String::new(),
             tls: false,
             auth: false,
+            level: None,
+            levels: supported_levels(),
             local_only: false,
             protected_paths: Vec::new(),
             internet: true,

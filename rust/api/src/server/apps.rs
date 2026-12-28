@@ -495,10 +495,18 @@ pub async fn app_exposure_get(
     } else {
         rec.base_domain.clone()
     };
+    let mut exposure = serde_json::to_value(&rec.exposure).unwrap_or_default();
+    if let Some(object) = exposure.as_object_mut() {
+        object.insert(
+            "levels".to_string(),
+            serde_json::json!(crate::apps::SUPPORTED_EXPOSURE_LEVELS),
+        );
+    }
     json(
         StatusCode::OK,
         serde_json::json!({
-            "exposure": rec.exposure,
+            "exposure": exposure,
+            "levels": crate::apps::SUPPORTED_EXPOSURE_LEVELS,
             "baseDomain": base_domain,
             "primaryDomain": state.base_domain,
             "selectableDomains": selectable_domains(&state),

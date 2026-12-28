@@ -182,15 +182,21 @@ not read the Secret.
 ## App DNS records
 
 When a base domain sets `appRecordsDdnsEntry` (see
-[dynamic-dns.md](dynamic-dns.md#app-records-fr-dns-09)), every exposed app on
+[dynamic-dns.md](dynamic-dns.md#app-records-fr-dns-09)), every **Public** app on
 that domain gets a CNAME `<subdomain>.<baseDomain>` pointing at the DDNS entry's
 hostname. The toggle is per domain and only offered for `ovh` and `cloudflare`
-domains. The record is created after install, follows exposure changes,
+domains. The record is created after install, follows exposure/level changes,
 subdomain/domain changes (delete + create), and uninstall (delete); a name held
 by a different record is left untouched and surfaced as a DNS error on the app
-(`GET /api/apps/{name}` → `dns`). `POST /api/apps/{name}/dns/reconcile` retries
-manually; failed records also retry on the catalog-refresh cadence. A chart
-install or exposure change never fails because DNS failed.
+(`GET /api/apps/{name}` → `dns`). Local apps get no public record. A **Private**
+app (`exposure.level: "private"`, FR-NB-13/14) gets only an A record
+`<subdomain>.<selected-managed-domain>` → the connected NetBird IPv4 while
+remote access is enabled and connected, through the same OVH/Cloudflare
+ownership/adoption rules, and never a public CNAME; disconnecting removes the
+owned A record and LAN access stays on the local host. `POST
+/api/apps/{name}/dns/reconcile` retries manually; failed records also retry on
+the catalog-refresh cadence. A chart install or exposure change never fails
+because DNS failed.
 
 ## Install / manage lifecycle
 
@@ -317,7 +323,9 @@ parent-domain SSO cookie.
 | `subdomain` | `Host(<subdomain>.<baseDomain>)`; empty ⇒ no route (cluster-internal only) |
 | `tls` | on ⇒ `websecure` + TLS Secret; off ⇒ `web` (plain HTTP), no redirect |
 | `auth` | on ⇒ Authelia forwardAuth middleware; only offered when the selected `baseDomain` is in the effective SSO list |
-| `localOnly` | on ⇒ `IPAllowList.sourceRange` rendered from the comma-separated `EXPOSURE_LOCAL_ONLY_CIDR` list |
+| `level` | D9 exposure level `local` (LAN only), `private` (LAN + NetBird), `public` (Internet); legacy records without it migrate from `localOnly` (true → local, false → public); Private requires TLS and auth+TLS both off stays local |
+| `localOnly` | legacy flag kept derived from `level`: true for Local, false for Private/Public; on ⇒ `IPAllowList.sourceRange` rendered from the comma-separated `EXPOSURE_LOCAL_ONLY_CIDR` list |
+| Private routing | keeps `Host(<subdomain>.<baseDomain>)` for LAN and adds `Host(<subdomain>.<selected-managed-domain>)` (or one combined route when equal) with `IPAllowList.sourceRange` = `[LAN CIDRs, NetBird CIDRs]` (`REMOTE_ACCESS_NETBIRD_CIDRS`, default `100.64.0.0/10`); never an un-allowlisted route (FR-NB-15) |
 | `internet` | on (default) ⇒ additive `<app>-internet` `NetworkPolicy` allowing public egress (never the cluster, LAN or metadata ranges); off ⇒ only the base DNS + app-to-app policy |
 
 The opt-out is enforced only for a baseline app with a dedicated namespace

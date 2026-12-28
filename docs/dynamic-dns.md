@@ -288,12 +288,14 @@ connection cannot redirect it (`AUD-2611-T7-2`).
 
 ## App records (FR-DNS-09)
 
-A base domain can opt into automatic CNAMEs for exposed apps by naming a DDNS
+A base domain can opt into automatic CNAMEs for **Public** apps by naming a DDNS
 entry in `appRecordsDdnsEntry`. Only `ovh` (ZoneDNS API keys) and `cloudflare`
 (`api-token`) domains qualify, and the entry must not be a wildcard. Every
-installed app with a non-empty `subdomain` on that domain then gets
+**Public** installed app with a non-empty `subdomain` on that domain then gets
 `<subdomain>.<baseDomain>` → the DDNS entry's hostname (`record` `@`/empty uses
-the zone itself).
+the zone itself). Local and Private apps never get this CNAME (FR-NB-13/14):
+Local has no public record, and Private gets only an A record to the NetBird
+IP on the managed domain (FR-NB-14).
 
 | Aspect | Behavior |
 | --- | --- |
@@ -302,8 +304,8 @@ the zone itself).
 | OVH writes | CNAME target absolute (`host.`), TTL 0 (zone default), then `POST /domain/zone/<zone>/refresh`. Record ids come from the list endpoint as bare numbers; the API fetches each record for its type/target |
 | Cloudflare writes | `proxied:false`, TTL auto (`1`), content without a trailing dot |
 | Ownership | Only records Naslos created (or adopted because an existing CNAME already had the exact target) are updated or deleted. Any other record at the name is left alone and the app records `dns.status: error` |
-| Changes | Reconcile runs after install/exposure changes, on startup, when the entry or domain changes, on `POST /api/apps/{name}/dns/reconcile`, and on the catalog-refresh cadence while in error. A changed subdomain/base domain deletes the old record before creating the new one |
-| Cleanup | Uninstall, exposure removal and domain removal delete owned records; a held record is reported as an error and retried rather than silently abandoned |
+| Changes | Reconcile runs after install/exposure/level changes, on startup, when the entry or domain changes, on `POST /api/apps/{name}/dns/reconcile`, and on the catalog-refresh cadence while in error. A changed subdomain/base domain or a level change deletes the old owned record before creating the new one; a failed delete is queued in `pendingCleanup` and retried |
+| Cleanup | Uninstall, exposure removal, a level change away from Public, and domain removal delete owned records; a held record is reported as an error and retried rather than silently abandoned. Adopted records are never deleted |
 
 `GET /api/apps/{name}` and `GET /api/apps/{name}/exposure` return `dns`:
 `{fqdn, target, provider, zone, recordId, owned, status, error, updatedAt,

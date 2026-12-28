@@ -173,10 +173,13 @@ extensions). Nothing is forked.
   and newly released upstream images for floating tags; applying an update
   forces a re-pull. The catalog refreshes in the background.
 - **Exposure that fits the app.** A subdomain route, TLS with wildcard ACME
-  certificates, Authelia auth, protected paths, and local-only mode are all UI
-  settings. Per-app environment variables live in a Kubernetes Secret mounted
-  only into the app's main container, and a base domain can opt into automatic
-  per-app CNAMEs pointing at a DDNS hostname (see
+  certificates, Authelia auth, protected paths, and three exposure levels —
+  Local (LAN only), Private (LAN plus NetBird peers: an A record to the
+  NetBird IP plus a LAN+NetBird allowlisted route, never a public record) and
+  Public (the existing public CNAME path) — are all UI settings. Per-app
+  environment variables live in a Kubernetes Secret mounted only into the
+  app's main container, and a base domain can opt into automatic per-app
+  CNAMEs for Public apps pointing at a DDNS hostname (see
   [docs/app-catalog.md](docs/app-catalog.md) and
   [docs/dynamic-dns.md](docs/dynamic-dns.md)).
 - **Remote access (NetBird).** API-owned NetBird settings with admin-only,
@@ -185,10 +188,10 @@ extensions). Nothing is forked.
   guarded `--mode=try` apply with revert, a document replacement that drops
   the key after `wt0` appears, `ext-netbird`/`wt0` status and lost/restored
   alerts. With a managed domain the API publishes `nas.<domain>` A → NetBird
-  IP through the existing OVH/Cloudflare providers and serves a
-  LAN+NetBird-CIDR-restricted dashboard route; without one it offers raw-IP
-  rescue access. The full UI page lands in N5; see
-  [docs/netbird.md](docs/netbird.md).
+  IP and Private app hosts A → NetBird IP through the existing
+  OVH/Cloudflare providers and serves LAN+NetBird-CIDR-restricted dashboard
+  and Private app routes; without one it offers raw-IP rescue access. The
+  full UI page lands in N5; see [docs/netbird.md](docs/netbird.md).
 - **Virtual machines.** A first-party QEMU/KVM supervisor (`rust/vmd`): VM
   datasets under `<pool>/vms/<name>` with quota equal to the declared disk,
   UEFI/BIOS with optional Secure Boot and an optional TPM 2.0 (`swtpm`; the
@@ -242,9 +245,9 @@ extensions). Nothing is forked.
   and a link to the right page.
   Easy **Apps** is a curated catalog grid with one-step install, a folder
   picker built from datasets that have an SMB share, and exposure in plain
-  words — Only at home, Home + my devices (enabled once Remote access is
-  available) and Anyone on the Internet — mapped onto the existing exposure
-  flags (see [docs/easy-mode.md](docs/easy-mode.md)).
+  words — Only at home, Home + my devices (enabled when the API reports the
+  exposure `levels` capability; the N4 API does) and Anyone on the Internet —
+  mapped onto the exposure level model (see [docs/easy-mode.md](docs/easy-mode.md)).
 
 ### Operations and automation
 

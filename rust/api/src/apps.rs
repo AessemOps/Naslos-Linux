@@ -129,8 +129,33 @@ pub fn render_service_name(name: &str, release: &str) -> String {
         .to_string()
 }
 
+/// The D9 exposure level of an installed app: Local (LAN only), Private
+/// (LAN plus NetBird peers) or Public (Internet). Kept alongside the legacy
+/// `localOnly` flag for backwards compatibility: Local maps to `localOnly: true`
+/// and Private/Public map to `localOnly: false`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExposureLevel {
+    Local,
+    Private,
+    #[default]
+    Public,
+}
+
+impl ExposureLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+}
+
+pub const SUPPORTED_EXPOSURE_LEVELS: [&str; 3] = ["local", "private", "public"];
+
 /// The exposure configuration of an installed app.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Exposure {
     #[serde(default)]
     pub subdomain: String,
@@ -138,6 +163,10 @@ pub struct Exposure {
     pub tls: bool,
     #[serde(default)]
     pub auth: bool,
+    /// The D9 level. Always serialized; legacy records without the field are
+    /// migrated on deserialization from `localOnly` (true -> Local, false ->
+    /// Public).
+    pub level: ExposureLevel,
     #[serde(default, rename = "localOnly")]
     pub local_only: bool,
     /// Path prefixes that require Authelia even when `auth` is false. The app
@@ -160,6 +189,87 @@ pub struct Exposure {
     pub scheme: String,
 }
 
+/// Wire shape accepted from older app records that predate `level`.
+#[derive(serde::Deserialize)]
+struct ExposureWire {
+    #[serde(default)]
+    subdomain: String,
+    #[serde(default)]
+    tls: bool,
+    #[serde(default)]
+    auth: bool,
+    #[serde(default, rename = "localOnly")]
+    local_only: bool,
+    #[serde(default)]
+    level: Option<ExposureLevel>,
+    #[serde(default, rename = "protectedPaths")]
+    protected_paths: Vec<String>,
+    #[serde(default = "default_true")]
+    internet: bool,
+    #[serde(default)]
+    service: String,
+    #[serde(default)]
+    port: i64,
+    #[serde(default)]
+    scheme: String,
+}
+
+impl<'de> serde::Deserialize<'de> for Exposure {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ExposureWire::deserialize(deserializer)?;
+        // Migration of existing records: a public exposure or a public DNS
+        // record becomes Public, a local-only app becomes Local, and anything
+        // else maps to the closest existing behaviour (Public route).
+        let (level, local_only) = match wire.level {
+            Some(level) => (level, level == ExposureLevel::Local),
+            None => (
+                if wire.local_only {
+                    ExposureLevel::Local
+                } else {
+                    ExposureLevel::Public
+                },
+                wire.local_only,
+            ),
+        };
+        Ok(Self {
+            subdomain: wire.subdomain,
+            tls: wire.tls,
+            auth: wire.auth,
+            level,
+            local_only,
+            protected_paths: wire.protected_paths,
+            internet: wire.internet,
+            service: wire.service,
+            port: wire.port,
+            scheme: wire.scheme,
+        })
+    }
+}
+
+impl Exposure {
+    /// The level this record represents. `level` is always explicit after
+    /// migration; `localOnly` remains derived for legacy clients.
+    pub fn effective_level(&self) -> ExposureLevel {
+        if self.level == ExposureLevel::Public && self.local_only {
+            ExposureLevel::Local
+        } else {
+            self.level
+        }
+    }
+
+    /// Keep the legacy `localOnly` flag derived from the D9 level and apply
+    /// the fail-safe: an app with neither auth nor TLS stays Local.
+    pub fn normalize_level(&mut self) {
+        if !self.tls && !self.auth {
+            self.level = ExposureLevel::Local;
+        }
+        self.local_only = self.level == ExposureLevel::Local;
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -170,6 +280,7 @@ impl Default for Exposure {
             subdomain: String::new(),
             tls: false,
             auth: false,
+            level: ExposureLevel::Public,
             local_only: false,
             protected_paths: Vec::new(),
             internet: true,
@@ -178,6 +289,18 @@ impl Default for Exposure {
             scheme: String::new(),
         }
     }
+}
+
+/// Validate the level-specific exposure constraints. Private exposure requires
+/// TLS; an app with both auth and TLS off is normalized to Local before this
+/// check, so only a TLS-less Private request is rejected.
+pub fn validate_exposure(exposure: &Exposure) -> Result<(), String> {
+    validate_subdomain(&exposure.subdomain)?;
+    validate_protected_paths(&exposure.protected_paths)?;
+    if exposure.effective_level() == ExposureLevel::Private && !exposure.tls {
+        return Err("private exposure requires TLS".to_string());
+    }
+    Ok(())
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -304,6 +427,22 @@ impl DnsState {
     }
 }
 
+/// Snapshot of remote-access state needed to reconcile Private exposure
+/// (FR-NB-13/14). Shared between the remote-access reconciler, app routing and
+/// the app DNS adapter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteExposure {
+    /// Whether the live NetBird state has been observed at least once since
+    /// startup. Before the first poll, Private DNS records are left untouched
+    /// instead of being mistaken for "disconnected" and deleted.
+    pub known: bool,
+    /// Remote access enabled and connected with a valid NetBird IPv4.
+    pub connected: bool,
+    pub netbird_ip: Option<String>,
+    /// Selected managed DNS domain base (OVH/Cloudflare), when one exists.
+    pub managed_domain: Option<String>,
+}
+
 /// A partial exposure update. Omitted fields keep their stored value instead
 /// of defaulting to `false`, which used to silently disable TLS/auth on a
 /// partial PUT (SEC-2026-D11).
@@ -315,6 +454,10 @@ pub struct ExposurePatch {
     pub tls: Option<bool>,
     #[serde(default)]
     pub auth: Option<bool>,
+    /// D9 exposure level; wins over the legacy `localOnly` flag when both are
+    /// supplied. Omitted keeps the stored level.
+    #[serde(default)]
+    pub level: Option<ExposureLevel>,
     #[serde(default, rename = "localOnly")]
     pub local_only: Option<bool>,
     #[serde(default, rename = "protectedPaths")]
@@ -341,8 +484,16 @@ impl ExposurePatch {
         if let Some(v) = self.auth {
             merged.auth = v;
         }
-        if let Some(v) = self.local_only {
+        if let Some(level) = self.level {
+            merged.level = level;
+            merged.local_only = level == ExposureLevel::Local;
+        } else if let Some(v) = self.local_only {
             merged.local_only = v;
+            merged.level = if v {
+                ExposureLevel::Local
+            } else {
+                ExposureLevel::Public
+            };
         }
         if let Some(v) = &self.protected_paths {
             merged.protected_paths = v.clone();
@@ -361,6 +512,7 @@ impl ExposurePatch {
         if let Some(v) = &self.scheme {
             merged.scheme = v.clone();
         }
+        merged.normalize_level();
         merged
     }
 }
@@ -898,8 +1050,10 @@ pub struct Config {
     pub datasets: Option<Arc<crate::datasets::Registry>>,
     /// Image for a pool-scoped local-path provisioner, created on demand.
     pub pool_provisioner_image: String,
-    /// App CNAME maintenance (FR-DNS-09); absent when DNS is unavailable.
+    /// App CNAME/A maintenance (FR-DNS-09); absent when DNS is unavailable.
     pub app_dns: Option<Arc<dyn AppDns>>,
+    /// Shared live remote-access state for Private exposure (FR-NB-13).
+    pub remote_exposure: Option<Arc<std::sync::RwLock<RemoteExposure>>>,
     /// The agent client, used to read dataset encryption state so a path on a
     /// locked dataset is never mounted (FR-ENC-09).
     pub agent: Option<Arc<crate::agent::Client>>,
@@ -953,6 +1107,11 @@ pub struct Manager {
     datasets: Option<Arc<crate::datasets::Registry>>,
     pool_provisioner_image: String,
     app_dns: Option<Arc<dyn AppDns>>,
+    /// Shared live remote-access state for Private exposure (FR-NB-13).
+    remote_exposure: Arc<std::sync::RwLock<RemoteExposure>>,
+    /// Last remote-access context reconciled into Private apps, so the poll
+    /// cadence only re-reconciles when connect state/IP/managed domain change.
+    last_remote_exposure: Mutex<Option<RemoteExposure>>,
     /// Agent client for dataset encryption state (FR-ENC-09 preflight).
     agent: Option<Arc<crate::agent::Client>>,
     /// Apps whose attached datasets are on a locked encrypted dataset, so their
@@ -1237,6 +1396,8 @@ impl Manager {
             datasets: cfg.datasets,
             pool_provisioner_image: cfg.pool_provisioner_image,
             app_dns: cfg.app_dns,
+            remote_exposure: cfg.remote_exposure.unwrap_or_default(),
+            last_remote_exposure: Mutex::new(None),
             agent: cfg.agent,
             locked_apps: Mutex::new(HashMap::new()),
             withheld_apps: Mutex::new(HashSet::new()),
@@ -1721,8 +1882,7 @@ impl Manager {
         let mut exposure = exposure_for(&app, req.exposure.as_ref(), &req.name);
         // The catalog's default subdomain was never validated on the install
         // path; an invalid host must not reach routing or an app CNAME.
-        validate_subdomain(&exposure.subdomain)?;
-        validate_protected_paths(&exposure.protected_paths)?;
+        validate_exposure(&exposure)?;
         let base_domain = if req.base_domain.is_empty() {
             self.base_domain.clone()
         } else {
@@ -2254,8 +2414,7 @@ impl Manager {
         let _guard = lock.lock().await;
         let rec = self.store.get(name)?;
         let mut merged = patch.apply(&rec.exposure);
-        validate_subdomain(&merged.subdomain)?;
-        validate_protected_paths(&merged.protected_paths)?;
+        validate_exposure(&merged)?;
         let base_domain = if base_domain.is_empty() {
             if rec.base_domain.is_empty() {
                 self.base_domain.clone()
@@ -2595,7 +2754,7 @@ impl Manager {
         }
     }
 
-    /// Converge one app's CNAME and persist the result.
+    /// Converge one app's DNS record and persist the result.
     async fn reconcile_app_dns(&self, rec: &Record) {
         let Some(dns) = &self.app_dns else {
             return;
@@ -2603,6 +2762,79 @@ impl Manager {
         let state = dns.reconcile(rec, &self.dns_base_domain(rec)).await;
         if let Err(e) = self.store.update(&rec.name, |r| r.dns = state) {
             tracing::warn!("app {:?}: recording DNS state: {e}", rec.name);
+        }
+    }
+
+    /// The live remote-access snapshot shared with the DNS/router adapters.
+    pub fn remote_exposure(&self) -> RemoteExposure {
+        self.remote_exposure
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// The shared handle passed to the router and DNS service at startup.
+    pub fn remote_exposure_handle(&self) -> Arc<std::sync::RwLock<RemoteExposure>> {
+        self.remote_exposure.clone()
+    }
+
+    /// Apply the current remote-access state. Reconciles all Private apps when
+    /// connect state, the NetBird IP or the selected managed domain changed
+    /// (FR-NB-16). The poll cadence calls this each tick, so the fast path is a
+    /// no-op until something actually changes.
+    pub async fn apply_remote_exposure(&self, ctx: RemoteExposure) {
+        if let Ok(mut guard) = self.remote_exposure.write() {
+            *guard = ctx.clone();
+        }
+        let changed = {
+            let mut last = self
+                .last_remote_exposure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *last == Some(ctx.clone()) {
+                false
+            } else {
+                *last = Some(ctx);
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        self.reconcile_private_apps().await;
+    }
+
+    /// Reconcile DNS records and routes for Private apps (plus any app still
+    /// carrying a DNS state so an obsolete owned record is cleaned up).
+    pub async fn reconcile_private_apps(&self) {
+        let datasets = self.datasets_snapshot().await;
+        for rec in self.store.list() {
+            if rec.orphaned {
+                continue;
+            }
+            let level = rec.exposure.effective_level();
+            if level != ExposureLevel::Private && rec.dns.is_none() {
+                continue;
+            }
+            let lock = self.app_lock(&rec.name);
+            let _guard = lock.lock().await;
+            let Ok(current) = self.store.get(&rec.name) else {
+                continue;
+            };
+            if current.orphaned {
+                continue;
+            }
+            if current.exposure.effective_level() == ExposureLevel::Private {
+                self.reconcile_app_dns(&current).await;
+                if let Err(e) = self.apply_route(&current, "", datasets.as_deref()).await {
+                    tracing::warn!(
+                        "app {:?}: applying the route after a remote-access change: {e}",
+                        current.name
+                    );
+                }
+            } else if current.dns.is_some() {
+                self.reconcile_app_dns(&current).await;
+            }
         }
     }
 
@@ -2625,7 +2857,11 @@ impl Manager {
             if rec.orphaned {
                 continue;
             }
-            if self.dns_base_domain(&rec) == base_domain {
+            let state_matches = rec
+                .dns
+                .as_ref()
+                .is_some_and(|state| state.base_domain.eq_ignore_ascii_case(base_domain));
+            if self.dns_base_domain(&rec).eq_ignore_ascii_case(base_domain) || state_matches {
                 self.reconcile_app_dns(&rec).await;
             }
         }
@@ -2638,8 +2874,14 @@ impl Manager {
             return;
         };
         for rec in self.store.list() {
-            let owned = rec.dns.as_ref().map(|state| state.owned).unwrap_or(false);
-            if !owned || self.dns_base_domain(&rec) != base_domain {
+            let owned_here = rec.dns.as_ref().is_some_and(|state| {
+                (state.owned && state.base_domain.eq_ignore_ascii_case(base_domain))
+                    || state.pending_cleanup_list().iter().any(|pending| {
+                        pending.owned && pending.base_domain.eq_ignore_ascii_case(base_domain)
+                    })
+                    || (state.owned && self.dns_base_domain(&rec).eq_ignore_ascii_case(base_domain))
+            });
+            if !owned_here {
                 continue;
             }
             match dns.remove(&rec).await {
@@ -4128,10 +4370,16 @@ pub fn exposure_for(
     override_: Option<&ExposurePatch>,
     release: &str,
 ) -> Exposure {
+    let catalog_level = app.exposure.level.unwrap_or(if app.exposure.local_only {
+        ExposureLevel::Local
+    } else {
+        ExposureLevel::Public
+    });
     let mut e = Exposure {
         subdomain: app.exposure.subdomain.clone(),
         tls: app.exposure.tls,
         auth: app.exposure.auth,
+        level: catalog_level,
         local_only: app.exposure.local_only,
         protected_paths: app.exposure.protected_paths.clone(),
         internet: app.exposure.internet,
@@ -4154,8 +4402,16 @@ pub fn exposure_for(
         if let Some(v) = o.auth {
             e.auth = v;
         }
-        if let Some(v) = o.local_only {
+        if let Some(level) = o.level {
+            e.level = level;
+            e.local_only = level == ExposureLevel::Local;
+        } else if let Some(v) = o.local_only {
             e.local_only = v;
+            e.level = if v {
+                ExposureLevel::Local
+            } else {
+                ExposureLevel::Public
+            };
         }
         if let Some(v) = o.internet {
             e.internet = v;
@@ -4177,6 +4433,7 @@ pub fn exposure_for(
     if e.scheme.is_empty() {
         e.scheme = "http".to_string();
     }
+    e.normalize_level();
     e
 }
 
@@ -7612,6 +7869,7 @@ mod route_lock_tests {
             datasets,
             pool_provisioner_image: String::new(),
             app_dns: None,
+            remote_exposure: None,
             agent: None,
         })
         .unwrap();
@@ -7822,5 +8080,175 @@ mod route_lock_tests {
             ["plex"],
             "an unknown state must withdraw the route"
         );
+    }
+    #[tokio::test]
+    async fn remote_exposure_changes_reconcile_private_apps_on_change_only() {
+        let router = Arc::new(RecordingRouter::default());
+        let (mgr, _dir) = manager(router.clone(), None);
+        let rec = Record {
+            name: "jellyfin".into(),
+            exposure: Exposure {
+                subdomain: "jellyfin".into(),
+                tls: true,
+                auth: true,
+                level: ExposureLevel::Private,
+                ..Exposure::default()
+            },
+            base_domain: "example.test".into(),
+            ..Record::default()
+        };
+        mgr.store.upsert(rec).unwrap();
+        let ctx = RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        };
+        mgr.apply_remote_exposure(ctx.clone()).await;
+        assert_eq!(router.applies.lock().unwrap().as_slice(), ["jellyfin"]);
+        mgr.apply_remote_exposure(ctx.clone()).await;
+        assert_eq!(
+            router.applies.lock().unwrap().len(),
+            1,
+            "an unchanged poll is a no-op"
+        );
+        mgr.apply_remote_exposure(RemoteExposure {
+            netbird_ip: Some("100.64.7.10".into()),
+            ..ctx
+        })
+        .await;
+        assert_eq!(router.applies.lock().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod exposure_level_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_exposure_records_migrate_to_levels_without_losing_flags() {
+        let local: Exposure = serde_json::from_str(
+            r#"{"subdomain":"media","tls":true,"auth":true,"localOnly":true}"#,
+        )
+        .unwrap();
+        assert_eq!(local.effective_level(), ExposureLevel::Local);
+        assert!(local.local_only, "legacy localOnly flag is preserved");
+        assert!(local.tls && local.auth);
+
+        let public: Exposure = serde_json::from_str(
+            r#"{"subdomain":"media","tls":true,"auth":true,"localOnly":false}"#,
+        )
+        .unwrap();
+        assert_eq!(public.effective_level(), ExposureLevel::Public);
+        assert!(!public.local_only);
+
+        // A public DNS record with the legacy flag was a public app too.
+        let with_dns: Record = serde_json::from_str(
+            r#"{"name":"radarr","exposure":{"subdomain":"radarr","tls":true,"auth":true,"localOnly":false},"dns":{"fqdn":"radarr.example.test","target":"naslos.example.net","owned":true,"status":"ok"}}"#,
+        )
+        .unwrap();
+        assert_eq!(with_dns.exposure.effective_level(), ExposureLevel::Public);
+
+        let explicit: Exposure = serde_json::from_str(
+            r#"{"subdomain":"media","tls":true,"auth":true,"level":"private"}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.effective_level(), ExposureLevel::Private);
+        assert!(!explicit.local_only);
+        let value = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(value["level"], "private");
+        assert_eq!(value["localOnly"], false);
+    }
+
+    #[test]
+    fn exposure_patch_level_syncs_the_legacy_flag_and_forces_local_when_both_off() {
+        let current = Exposure {
+            subdomain: "media".into(),
+            tls: true,
+            auth: true,
+            level: ExposureLevel::Public,
+            local_only: false,
+            ..Exposure::default()
+        };
+        let patch: ExposurePatch = serde_json::from_str(r#"{"level":"private"}"#).unwrap();
+        let merged = patch.apply(&current);
+        assert_eq!(merged.effective_level(), ExposureLevel::Private);
+        assert!(!merged.local_only);
+
+        let patch: ExposurePatch = serde_json::from_str(r#"{"localOnly":true}"#).unwrap();
+        let merged = patch.apply(&current);
+        assert_eq!(merged.effective_level(), ExposureLevel::Local);
+        assert!(merged.local_only);
+
+        let patch: ExposurePatch = serde_json::from_str(r#"{"localOnly":false}"#).unwrap();
+        let merged = patch.apply(&current);
+        assert_eq!(merged.effective_level(), ExposureLevel::Public);
+        assert!(!merged.local_only);
+
+        // Legacy clients still drive the old flag; auth+TLS both off stays Local.
+        let patch: ExposurePatch =
+            serde_json::from_str(r#"{"level":"public","tls":false,"auth":false}"#).unwrap();
+        let merged = patch.apply(&current);
+        assert_eq!(merged.effective_level(), ExposureLevel::Local);
+        assert!(merged.local_only, "both off fails safe to localOnly");
+    }
+
+    #[test]
+    fn private_exposure_requires_tls() {
+        let mut exposure = Exposure {
+            subdomain: "media".into(),
+            tls: false,
+            auth: true,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        };
+        assert!(validate_exposure(&exposure)
+            .unwrap_err()
+            .contains("private exposure requires TLS"));
+        exposure.tls = true;
+        validate_exposure(&exposure).unwrap();
+    }
+
+    #[test]
+    fn catalog_exposure_reports_the_supported_levels_capability() {
+        let app = crate::catalog::App::default();
+        assert_eq!(
+            app.exposure.levels,
+            vec![
+                ExposureLevel::Local,
+                ExposureLevel::Private,
+                ExposureLevel::Public
+            ]
+        );
+        let json = serde_json::to_value(&app.exposure).unwrap();
+        assert_eq!(
+            json["levels"],
+            serde_json::json!(["local", "private", "public"])
+        );
+        let derived = exposure_for(&app, None, "demo");
+        assert_eq!(derived.effective_level(), ExposureLevel::Local);
+        assert!(derived.local_only);
+    }
+
+    #[test]
+    fn store_loads_legacy_records_with_levels_and_keeps_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.json");
+        std::fs::write(
+            &path,
+            r#"[
+              {"name":"localapp","exposure":{"subdomain":"localapp","tls":true,"auth":true,"localOnly":true}},
+              {"name":"publicapp","exposure":{"subdomain":"publicapp","tls":true,"auth":true,"localOnly":false},"baseDomain":"example.test"}
+            ]"#,
+        )
+        .unwrap();
+        let mut store = Store::new(&path.display().to_string());
+        store.load().unwrap();
+        let local = store.get("localapp").unwrap();
+        assert_eq!(local.exposure.effective_level(), ExposureLevel::Local);
+        assert!(local.exposure.local_only);
+        let public = store.get("publicapp").unwrap();
+        assert_eq!(public.exposure.effective_level(), ExposureLevel::Public);
+        assert!(!public.exposure.local_only);
     }
 }

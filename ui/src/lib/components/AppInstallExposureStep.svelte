@@ -7,6 +7,7 @@
     subdomain: string;
     tls: boolean;
     auth: boolean;
+    level?: 'local' | 'private' | 'public';
     localOnly: boolean;
     internet: boolean;
     service?: string;

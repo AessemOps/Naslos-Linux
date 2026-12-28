@@ -263,13 +263,16 @@ unchanged. Easy mode replaces the page with a curated catalog grid:
 | Plain label | D9 level | Current flags sent to `POST /api/apps` |
 | --- | --- | --- |
 | **Only at home** | Local | `localOnly: true` (the Easy default until Remote access is connected) |
-| **Home + my devices** | Private | `localOnly: false` and `level: "private"` — **disabled** with the visible hint **Needs Remote access** until the API (N4) reports support |
+| **Home + my devices** | Private | `localOnly: false` and `level: "private"` — enabled once the API reports the `levels` capability (FR-NB-13; the N4 API does); otherwise **disabled** with the visible hint **Needs Remote access** |
 | **Anyone on the Internet** | Public | `localOnly: false` |
 
   The mapping lives in `ui/src/lib/easy/exposure.ts`. `privateExposureSupported`
   is the single place that turns the Private level on once the catalog/apps
-  exposure payload reports the D9 `level` (or a `levels` capability list);
-  Local/Public omit `level` so the current API contract is untouched. TLS,
+  exposure payload reports the D9 `level` (or a `levels` capability list; the
+  N4 API reports `levels: ["local","private","public"]`). Local/Public still
+  omit `level` in the Easy mapping (the server derives the legacy flag). On the
+  N4 server a Private app publishes only an A record to the NetBird IP and a
+  LAN+NetBird allowlisted route, never a public CNAME (FR-NB-14/15). TLS,
   Authelia auth, subdomain and the app's own Internet egress default come from
   the catalog entry as before; an app with neither TLS nor auth is kept
   local-only as a fail-safe. The Public description is conditional on the

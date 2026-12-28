@@ -16,6 +16,7 @@
     subdomain: string;
     tls: boolean;
     auth: boolean;
+    level?: 'local' | 'private' | 'public';
     localOnly: boolean;
     internet: boolean;
     service?: string;
@@ -49,7 +50,14 @@
   let installing = false;
   let error = '';
   let values: Record<string, any> = {};
-  let exposure: Exposure = { subdomain: '', tls: true, auth: true, localOnly: false, internet: true };
+  let exposure: Exposure = {
+    subdomain: '',
+    tls: true,
+    auth: true,
+    level: 'public',
+    localOnly: false,
+    internet: true
+  };
   let baseDomain = '';
   let selectableDomains: string[] = [];
   let ssoDomains: string[] = [];
@@ -181,11 +189,13 @@
       app = await res.json();
       if (app) {
         values = { ...app.defaultValues };
+        const localOnly = app.exposure?.localOnly ?? false;
         exposure = {
           subdomain: app.exposure?.subdomain || app.name,
           tls: app.exposure?.tls ?? true,
           auth: app.exposure?.auth ?? true,
-          localOnly: app.exposure?.localOnly ?? false,
+          level: app.exposure?.level ?? (localOnly ? 'local' : 'public'),
+          localOnly,
           internet: app.exposure?.internet ?? true,
           service: app.services?.[0]?.name,
           port: app.services?.[0]?.port,
@@ -195,6 +205,7 @@
         // beyond the LAN by default.
         if (!exposure.tls && !exposure.auth) {
           exposure.localOnly = true;
+          exposure.level = 'local';
         }
       }
     } catch (e) {
