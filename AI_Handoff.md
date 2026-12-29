@@ -224,7 +224,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
   shipped in 0.7.88 (#374), with the holds fix in 0.7.89 (#378); drilled on
   0.7.89. **All 10 P0 items have shipped.** The **7-day soak started with the
-  0.7.89 deploy (2026-12-14 08:02Z, revision 96) and **restarted with the
+  0.7.89 deploy (2026-12-14 08:02Z, revision 96) and restarted with the
   0.7.90 deploy (2026-12-30 00:28 CET, revision 97)**.
 - **Drill results (2026-12-30, node 0.7.90, revision 97, Talos v1.14.8):**
   live Playwright **156 passed / 0 failed / 128 skipped** (mocked-only and
