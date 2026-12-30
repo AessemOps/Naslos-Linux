@@ -254,6 +254,14 @@ async fn a_plain_share_keeps_the_default_smb_options() {
         conf.contains("   server multi channel support = yes\n"),
         "{conf}"
     );
+    for line in [
+        "   host msdfs = no\n",
+        "   access based share enum = yes\n",
+        "   interfaces = 0.0.0.0/0\n",
+        "   bind interfaces only = yes\n",
+    ] {
+        assert!(conf.contains(line), "missing {line:?}: {conf}");
+    }
     assert!(!conf.contains("shadow_copy2"), "{conf}");
     assert!(!conf.contains("full_audit"), "{conf}");
     assert!(!conf.contains("logging = file"), "{conf}");

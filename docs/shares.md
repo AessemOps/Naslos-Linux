@@ -587,6 +587,34 @@ Discovery is **best-effort**: if Avahi or wsdd cannot start (no multicast, port
 conflict), the failure is logged and SMB keeps serving — a client can always
 connect by address (see the share card URL).
 
+A container restart no longer leaves a stale `/run/dbus/pid` behind (the
+entrypoint clears it before starting the system bus), so Avahi comes back with
+the Samba container instead of staying off until the pod is recreated.
+
+### Repeated password prompts
+
+A client that keeps asking for the password even when the credentials are
+correct usually points at one of three server-side conditions; the rendered
+`smb.conf` closes all three:
+
+- **Connecting by the `.local` name.** `naslos.local` is the mDNS/DNS name, not
+  the NetBIOS name (`netbios name = NASLOS`). With Samba's default
+  `host msdfs = yes`, a tree connect addressed to the FQDN is parsed as a DFS
+  path and rejected (`parse_dfs_path_strict: Hostname naslos.local is not
+  ours`), which macOS and some Linux clients present as a credential loop.
+  `host msdfs = no` makes the FQDN a normal server name.
+- **Browsing a share the user may not use.** A share restricted with
+  `validUsers`/`validGroups` still appears in the share list when
+  `access based share enum` is off; a file manager that mounts all enumerated
+  shares then hits `ACCESS_DENIED`, which looks like a bad password and
+  re-prompts. `access based share enum = yes` filters the list per user. A
+  client bookmark to a share that was deleted or never granted to the user is
+  client-side state and must be removed on the client.
+- **The IPv6 `AAAA` record.** `naslos.local` may resolve to both an IPv4 and an
+  IPv6 address; share allow-lists are IPv4 LAN CIDRs. Listening on IPv4 only
+  (`interfaces = 0.0.0.0/0`, `bind interfaces only = yes`) makes the IPv6
+  attempt fail at TCP and the client fall back to IPv4.
+
 ### How fast a password change applies
 
 Measured on the VM against a fresh SMB login (a *new* connection, not an
@@ -627,6 +655,15 @@ one that works, while intermediate and initial passwords are rejected.
 - `[global]` workgroup `NASLOS`, `security = user`, `server min protocol =
   SMB3`, an explicit `server multi channel support = yes|no`, and the fruit VFS
   (`fruit:time machine = yes`, `fruit:model = MacSamba`, …) for macOS interop.
+  It also sets `host msdfs = no` (Naslos exports no DFS roots, and leaving
+  Samba's default on makes connections addressed by the mDNS/FQDN name
+  `naslos.local` fail or loop on the credentials prompt),
+  `access based share enum = yes` (shares a user cannot access stay out of the
+  enumerated share list instead of inviting repeated credential prompts), and
+  `interfaces = 0.0.0.0/0` with `bind interfaces only = yes` so Samba listens on
+  IPv4 only: clients that resolve the server's `AAAA` record get a refused IPv6
+  connection and fall back to IPv4 instead of hitting a `hosts allow` denial
+  that looks like a wrong password.
 - `logging = file` and `log level = 1` are added **only while an audited share
   exists**, so audit records reach the smbd log without changing logging for a
   normal install.

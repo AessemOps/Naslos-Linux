@@ -183,6 +183,7 @@ start_discovery() {
 
   mkdir -p /run/dbus /run/avahi-daemon
   chown avahi:avahi /run/avahi-daemon 2>/dev/null || true
+  rm -f /run/dbus/pid /run/dbus/system_bus_socket /run/avahi-daemon/pid
 
   # avahi-daemon needs the system D-Bus.
   if ! dbus-daemon --system --fork >/tmp/dbus.out 2>&1; then

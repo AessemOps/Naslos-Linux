@@ -1863,6 +1863,15 @@ later phases and are marked **[OPEN]** below.
   monotonically increasing revision with a nonce, applies are serialised in the
   API, and the agent MUST refuse a revision that is not newer than the applied
   one (surfaced as `409 Conflict`). *(revision tests)*
+- **FR-SHR-19** — The rendered SMB server MUST disable MSDFS (`host msdfs =
+  no`) so connections addressed by the mDNS/FQDN name are served as normal
+  shares instead of being rejected by DFS path parsing, MUST enable
+  `access based share enum = yes` so shares restricted by `validUsers` /
+  `validGroups` are hidden from the browse list for users who cannot access
+  them, and MUST listen on IPv4 only (`interfaces = 0.0.0.0/0`,
+  `bind interfaces only = yes`) so an IPv6 `AAAA` resolution fails at TCP and
+  the client falls back to IPv4 instead of looping on an authentication prompt.
+  *(render + options tests)*
 
 #### NFSv3 (`FR-NFS3`) — all `[OPEN]`
 
@@ -5681,9 +5690,10 @@ Rust tests cover the parts that need no node: `rust/api/src/identity.rs`
 (NT-hash known vectors against OpenSSL-computed values);
 `rust/api/src/shares.rs` (smbpasswd and
 extrausers rendering, stable group GIDs, access-list groups, NetBIOS name
-sanitising, multichannel/shadow-copy/audit rendering, FR-SHR-13/14/15);
+sanitising, multichannel/shadow-copy/audit rendering, server globals against
+credential-prompt loops, FR-SHR-13/14/15/19);
 `rust/api/tests/shares_options.rs` (the SMB-only option contract, the `.zfs`
-path refusal, and the options round-trip, FR-SHR-14/15/16);
+path refusal, and the options round-trip, FR-SHR-14/15/16/19);
 `rust/api/src/shares/acl.rs` (fixed POSIX ACL presets, mode/entry mapping and
 the service-account lockout guard, FR-ACL-01/02); `rust/api/src/server/`
 (the user-edit membership diff, FR-IDN-04; the write-only ntfy token,
