@@ -151,9 +151,12 @@ unmodified Talos installation, administered through a web UI.
   and the slapcat backup Job MUST run non-root with no service-account token,
   resource limits and the same container hardening. *(audit
   `check_security_rendering`)*
-- **SEC-21** — The ONLY unauthenticated HTTP exception is the share-link
-  listener (FR-LINK, `[OPEN]`): `naslos-api` MAY open a second listener on
-  `:8081` serving only `/s/*`, with no admin/API route mounted and no SPA. No
+- **SEC-21** — Beyond the existing public `/api/health` and `/api/ready`
+  probes (and the bearer-token-guarded `/mcp` endpoint, which is not behind
+  Authelia), the ONLY unauthenticated user-facing HTTP exception is the
+  share-link listener (FR-LINK, `[OPEN]`): `naslos-api` MAY open a second
+  listener on `:8081` serving only `/s/*`, with no admin/API route mounted and
+  no SPA. No
   Authelia bypass MAY be added to the `/api` rules: the LAN/NetBird route
   `https://<naslos host>/s/<token>` targets `:8081` with an `ipAllowList` of
   LAN and NetBird CIDRs, and the admin-opted-in public
@@ -3083,15 +3086,17 @@ implemented here).
 - **FR-INSTALL-12** — The engine MUST stream step progress as newline-delimited
   JSON on stdout, ending in a `done` or `error` event; the shell MUST render a
   progress bar and MUST be able to cancel by killing the child. **[OPEN]**
-- **FR-INSTALL-13** — a released pack (`vX.Y.Z`) MUST pin each of the 8 chart
-  images (`api`, `agent`, `ui`, `samba`, `nfs`, `terminal`, `openldap`, `vmd`)
-  by digest
-  to the public registry (`ghcr.io/aessemops/naslos-*`), and the tag workflow
-  MUST publish those images before it builds the pack, so a pack never
-  references an unpublished image. The digest MUST win over the tag (VER-2), and
-  the pack build MUST fail closed when a chart image has no digest. *(audit
-  `check_image_digest_render` / `check_pack_digest_pinning`; workflow
-  `.github/workflows/release.yml`)*
+- **FR-INSTALL-13** — a released pack (`vX.Y.Z`) MUST pin each chart image
+  (`api`, `agent`, `ui`, `samba`, `nfs`, `terminal`, `openldap`, `vmd`, and
+  `naslos-files` once the FR-FILE image lands — nine images) by digest to the
+  public registry (`ghcr.io/aessemops/naslos-*`), and the tag workflow MUST
+  publish those images before it builds the pack, so a pack never references
+  an unpublished image. When `naslos-files` is added, its image, digest and
+  stale maps, the fixed image count in `scripts/audit.sh` and the
+  installer-contract image list MUST be updated together. The digest MUST win
+  over the tag (VER-2), and the pack build MUST fail closed when a chart image
+  has no digest. *(audit `check_image_digest_render` /
+  `check_pack_digest_pinning`; workflow `.github/workflows/release.yml`)*
 - **FR-INSTALL-14** — Build inputs MUST be pinned: every Dockerfile base image
   and both `bootstrap/local-path` images by `tag@sha256:…`, every GitHub Action
   by commit SHA, and `scripts/check-release-version.sh` MUST parse every
@@ -4123,10 +4128,13 @@ Home/Apps (E5) compose those APIs without changing them.
   non-admin progress page both recover without a reload. The `/setup` wizard
   MUST offer **Skip setup**, which marks setup complete and returns
   to the dashboard; Settings MUST offer **Run setup again** (admin-only, hidden
-  from non-admins) and route back to `/setup`. Easy navigation MUST contain
-  Home, Folders, Apps, Remote access (`/remote-access`), Backup, Users and
-  Settings; Advanced MUST keep the grouped sidebar with Remote access in
-  Networking. A visible Easy/Advanced toggle
+  from non-admins) and route back to `/setup`. For administrators, Easy
+  navigation MUST contain Home, Folders, Apps, Remote access
+  (`/remote-access`), Backup, Users and Settings; Advanced MUST keep the
+  grouped sidebar with Remote access in Networking. For non-admins, the
+  sidebar MUST show only Dashboard, Files, Search and Account (FR-FILE-15;
+  mocked tests in `ui/tests/files.spec.ts`); this supersedes the list above
+  for non-admins in both modes. A visible Easy/Advanced toggle
   MUST sit in the sidebar footer, be gated on the loaded shell state (no
   pressed button before the preference resolves), use no colour transition
   that can drop contrast mid-switch, and persist through
@@ -5173,9 +5181,11 @@ packages.
   fsync and rename without replacing, and overwrite needs explicit
   confirmation. Stale parts MUST be removed after 24 h. A failed or full
   upload MUST remove the partial data and leave any original untouched.
-- **FR-FILE-11** — **[OPEN]** The tight binary body exemption at the auth
-  content-type guard (`rust/api/src/auth.rs:275`) MUST apply only to the upload
-  chunk route. Audit MUST record upload begin, commit and cancel, not each
+- **FR-FILE-11** — **[OPEN]** The existing tight binary body exemption at the
+  auth content-type guard (`rust/api/src/auth.rs:275`, currently
+  `/api/virt/images/upload` for FR-VMT) MUST remain; the same single-route
+  exemption MUST be extended to the FR-FILE upload chunk route, and no other
+  route added. Audit MUST record upload begin, commit and cancel, not each
   chunk; every other file mutation MUST be audited, and an unavailable audit
   log MUST refuse mutations (fail closed).
 - **FR-FILE-12** — **[OPEN]** Moves and copies: same-dataset moves MUST be a
@@ -5335,10 +5345,10 @@ access through MCP, and browsing ZFS snapshots.
 - **FR-RAG-14** — **[OPEN]** Vector search is a linear scan, so each dataset
   MUST have a chunk cap derived from the A0 benchmark:
   `max_chunks = min(100_000, floor(38_400_000 / embedding_dimension))`
-  (100,000 chunks at 384 dims, 50,000 at 768, 25,000 at 1536 — about 150 MiB raw
-  vectors and ~275 ms p95 for a k=10 query on the 4 vCPU / 8 GiB scratch VM).
-  At the cap, name and keyword search MUST stay available and the UI MUST show
-  a warning.
+  (100,000 chunks at 384 dims, 50,000 at 768, 25,000 at 1536 — about 146 MiB
+  of float32 vectors, ~157–166 MiB SQLite on disk including WAL, and
+  ~275 ms p95 for a k=10 query on the 4 vCPU / 8 GiB scratch VM). At the cap,
+  name and keyword search MUST stay available and the UI MUST show a warning.
 - **FR-RAG-15** — **[OPEN]** Changing the embedding model MUST build a new
   index alongside the old one and then swap. If the provider is down, search
   MUST fall back to keywords and say so.
@@ -5518,9 +5528,18 @@ per-route table is `rust/api/src/rbac.rs`; the intended Phase 4
 read-only/operator classification is in
 [`docs/rbac-audit.md`](rbac-audit.md) §3–§4. Until that reclassification lands,
 operator and read-only users receive `403` on owner routes. When implemented,
-the FR-FILE routes are declared at the signed-in baseline tier and refuse MCP
-tokens (FR-FILE-08), and `/s/*` is not behind Authelia (SEC-21). The `/files`
-UI is already implemented against the planned request shapes documented in
+the new routes' tiers are:
+- FR-FILE `/api/files/*` — signed-in baseline and MCP tokens refused
+  (FR-FILE-08);
+- FR-LINK `/api/share-links/*` — signed-in baseline, with users managing their
+  own links and admins seeing/revoking all (FR-LINK-08);
+- FR-RAG `/api/search` and `/api/search/ask` — signed-in baseline with a live
+  per-user permission check on every hit (FR-RAG-16/17), while `/api/ai/*`
+  stays admin-only;
+- `/s/*` on `:8081` — not behind Authelia (SEC-21).
+
+The `/files` UI is already implemented against the planned request shapes
+documented in
 [api.md](api.md#file-browser-and-share-links-fr-filefr-link-planned) and
 isolated in `ui/src/lib/files/api.ts`; the live `/api/files/*` and
 `/api/share-links/*` handlers remain `[OPEN]`.
