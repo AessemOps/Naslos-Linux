@@ -19,6 +19,14 @@ pub(crate) async fn quiesce_pair(
     operation: &str,
 ) -> Result<(), (StatusCode, String)> {
     let Some(client) = state.files.as_ref() else {
+        if let Some(err) = state.files_config_error.as_ref() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "the files broker client is misconfigured, refusing to {operation} {dataset} without quiescing: {err}"
+                ),
+            ));
+        }
         return Ok(());
     };
     match client.quiesce(dataset, operation).await {
@@ -57,6 +65,9 @@ pub(crate) async fn quiesce(
 /// reported separately; it never undoes a successful unlock.
 pub(crate) async fn resume(state: &AppState, dataset: &str, operation: &str) {
     let Some(client) = state.files.as_ref() else {
+        if let Some(err) = state.files_config_error.as_ref() {
+            tracing::warn!("files broker resume after {operation} for {dataset} skipped: {err}");
+        }
         return;
     };
     match client.resume(dataset, operation).await {
@@ -86,6 +97,15 @@ mod tests {
         let state = state_with_broker(None);
         quiesce_pair(&state, "tank/data", "lock").await.unwrap();
         resume(&state, "tank/data", "unlock").await;
+    }
+
+    #[tokio::test]
+    async fn configured_but_broken_broker_fails_closed_with_503() {
+        let mut state = state_with_broker(None);
+        state.files_config_error = Some("FILES_CA_FILE is required".into());
+        let (status, msg) = quiesce_pair(&state, "tank/data", "lock").await.unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(msg.contains("misconfigured"), "{msg}");
     }
 
     #[tokio::test]

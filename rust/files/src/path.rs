@@ -122,16 +122,64 @@ pub fn validate_dataset_name(name: &str) -> Result<(), PathError> {
 /// Open `raw` relative to `root_fd` with the full confinement mask.
 pub fn open_beneath(root_fd: RawFd, raw: &str, flags: i32) -> Result<OwnedFd, PathError> {
     let normalized = normalize_relative_path(raw)?;
+    openat2_at(root_fd, &normalized, flags, RESOLVE_MASK)
+}
+
+/// Broker-internal child open (`.naslos/`, `index/`, `trash/`): still confined
+/// with the full mask, but the reserved `.naslos` name is allowed for the
+/// broker's own fd-relative state directory.
+pub(crate) fn open_internal_beneath(
+    root_fd: RawFd,
+    raw: &str,
+    flags: i32,
+) -> Result<OwnedFd, PathError> {
+    let normalized = normalize_internal_relative(raw)?;
+    openat2_at(root_fd, &normalized, flags, RESOLVE_MASK)
+}
+
+pub(crate) fn normalize_internal_relative(raw: &str) -> Result<String, PathError> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return Err(PathError::Invalid("invalid character".into()));
+    }
+    if raw.starts_with('/') {
+        return Err(PathError::Invalid("absolute paths are not accepted".into()));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for component in raw.split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(PathError::Escape);
+                }
+            }
+            other => {
+                if other.len() > 255 {
+                    return Err(PathError::Invalid("component longer than 255 bytes".into()));
+                }
+                parts.push(other);
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn openat2_at(
+    root_fd: RawFd,
+    normalized: &str,
+    flags: i32,
+    resolve: u64,
+) -> Result<OwnedFd, PathError> {
     let path = if normalized.is_empty() {
         ".".to_string()
     } else {
-        normalized
+        normalized.to_string()
     };
     let c_path = CString::new(path).map_err(|_| PathError::Invalid("path contains NUL".into()))?;
     let how = OpenHow {
         flags: (flags as u64) | libc::O_CLOEXEC as u64,
         mode: 0,
-        resolve: RESOLVE_MASK,
+        resolve,
     };
     let fd = unsafe {
         libc::syscall(

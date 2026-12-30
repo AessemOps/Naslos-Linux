@@ -406,7 +406,13 @@ impl SambaUserStore {
             if name.is_empty() {
                 continue;
             }
-            let gid = if g.gid <= 0 { group_gid(&name) } else { g.gid };
+            let gid = crate::identity::canonical_primary_group_gid(&name).unwrap_or_else(|| {
+                if g.gid <= 0 {
+                    group_gid(&name)
+                } else {
+                    g.gid
+                }
+            });
             let entry = groups.entry(name).or_insert_with(|| Entry {
                 gid,
                 members: std::collections::BTreeSet::new(),
@@ -755,6 +761,48 @@ mod tests {
         assert!(
             out.contains("naslos_users:x:10000:elisa,florentin\n"),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn canonical_group_gid_matches_render_group_for_custom_primary_users() {
+        // A user with primary gid 10042 in LDAP group `naslos_users` and an
+        // LDAP group named `group10042` must agree with render_group's
+        // name-keyed primary entries.
+        assert_eq!(crate::identity::canonical_group_gid("naslos_users"), 10000);
+        assert_eq!(crate::identity::canonical_group_gid("group10042"), 10042);
+        assert_eq!(
+            crate::identity::resolved_group_gid("naslos_users", 10042),
+            10000
+        );
+        assert_eq!(
+            crate::identity::resolved_group_gid("naslos_admins", 10042),
+            crate::shares::group_gid("naslos_admins")
+        );
+        let mut store = SambaUserStore::new("");
+        store
+            .upsert(
+                &PosixIdentity {
+                    uid: "carol".into(),
+                    uid_num: 10044,
+                    gid_num: 10042,
+                    ..Default::default()
+                },
+                "8846F7EAEE8FB117AD06BDD830B7586C",
+            )
+            .unwrap();
+        let rendered = store.render_group(&[NssGroup {
+            name: "naslos_users".into(),
+            gid: crate::shares::group_gid("naslos_users"),
+            members: vec!["carol".into()],
+        }]);
+        assert!(
+            rendered.contains("naslos_users:x:10000:carol"),
+            "render_group must keep naslos_users at gid 10000: {rendered}"
+        );
+        assert!(
+            rendered.contains("group10042:x:10042:carol"),
+            "render_group must carry the custom primary group: {rendered}"
         );
     }
 

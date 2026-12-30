@@ -804,7 +804,14 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/part-of: naslos
 spec:
-  podSelector: {}
+  # Select every privileged workload except naslos-files, whose dedicated
+  # egress policy (DNS + LDAP only) must not be widened by this shared allow.
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - naslos-files
   policyTypes:
     - Egress
   egress:
@@ -935,7 +942,14 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/part-of: naslos
 spec:
-  endpointSelector: {}
+  # naslos-files is excluded: its dedicated egress policy only allows cluster
+  # DNS and OpenLDAP, and it never dials the host/API server.
+  endpointSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - naslos-files
   egress:
     - toEntities:
         - host

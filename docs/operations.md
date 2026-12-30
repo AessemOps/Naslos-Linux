@@ -909,8 +909,11 @@ See [files.md](files.md) for the full architecture.
   read-only rootfs, `/var/mnt` RW `HostToContainer`.
 - Readiness: `curl -sk https://naslos-files.naslos-privileged.svc.cluster.local:9092/ready`
   from a trusted pod; health is `/health`.
-- Identity comes from OpenLDAP using the API's bind secret
-  (`naslos-openldap`/`service-password`) and `api.ldapCA`. If LDAP is down the
+- Identity comes from OpenLDAP through the workload-namespace copy
+  `naslos-files-ldap` (`service-password` + `ca.crt`, rendered from
+  `naslos-openldap`/`api.ldapCA`) over the cross-namespace FQDN; the OpenLDAP
+  certificate SAN includes that FQDN (rotate `naslos-openldap-tls` before
+  upgrading from a chart whose cert lacked it). If LDAP is down the
   broker fails identity requests closed (503) and does not serve stale cache.
 - Dataset maintenance (lock, rollback, destroy including forced unmount,
   promote, pool destroy/export) calls the broker quiesce hook first and fails

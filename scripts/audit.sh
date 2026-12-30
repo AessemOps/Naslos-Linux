@@ -370,14 +370,39 @@ for secret_name, namespaces in [
     ("naslos-files", {"naslos-privileged", "naslos"}),
     ("naslos-files-tls", {"naslos-privileged"}),
     ("naslos-files-tls-ca", {"naslos"}),
+    ("naslos-files-ldap", {"naslos-privileged"}),
 ]:
     got = {d["metadata"].get("namespace") for d in docs if d.get("kind") == "Secret" and d["metadata"]["name"] == secret_name}
     assert got == namespaces, (secret_name, got)
 for env_name in ("FILES_BASE_URL", "FILES_TOKEN", "FILES_CA_FILE"):
     assert env_name in env, f"the API deployment must wire {env_name}"
-# The broker's LDAP credential comes from a file, never an env literal.
+# The broker's LDAP credential comes from a file, never an env literal; its
+# workload-namespace copy of the password+CA must exist and the host must be
+# the cross-namespace FQDN whose SAN is in the OpenLDAP certificate.
 files_env = {e["name"]: e for e in files_ctr.get("env", [])}
 assert "LDAP_BIND_PASS_FILE" in files_env and "LDAP_BIND_PASS" not in files_env, files_env
+assert files_env["LDAP_HOST"]["value"].endswith(".svc.cluster.local"), files_env["LDAP_HOST"]
+ldap_secret = [d for d in docs if d.get("kind") == "Secret" and d["metadata"]["name"] == "naslos-files-ldap" and d["metadata"].get("namespace") == "naslos-privileged"]
+assert ldap_secret, "naslos-files-ldap Secret missing in naslos-privileged"
+ldap_data = ldap_secret[0].get("stringData") or ldap_secret[0].get("data") or {}
+assert "service-password" in ldap_data and "ca.crt" in ldap_data, ldap_data.keys()
+assert any(v.get("name") == "files-ldap" for v in files_vols.values()), files_vols
+# The shared privileged-namespace egress policy must exclude naslos-files so
+# the broker's dedicated DNS+LDAP-only policy is the effective egress bound.
+wingress = [d for d in docs if d.get("kind") == "NetworkPolicy" and d.get("metadata", {}).get("namespace") == "naslos-privileged" and d.get("metadata", {}).get("name") == "naslos-workload-egress"]
+assert wingress, "privileged workload egress missing"
+sel = wingress[0]["spec"]["podSelector"]
+assert any(
+    e.get("key") == "app.kubernetes.io/name" and e.get("operator") == "NotIn" and "naslos-files" in e.get("values", [])
+    for e in sel.get("matchExpressions", [])
+), sel
+cilium_host = [d for d in docs if d.get("kind") == "CiliumNetworkPolicy" and d.get("metadata", {}).get("namespace") == "naslos-privileged" and d.get("metadata", {}).get("name") == "naslos-allow-host"]
+assert cilium_host, "privileged Cilium allow-host policy missing"
+csel = cilium_host[0]["spec"]["endpointSelector"]
+assert any(
+    e.get("key") == "app.kubernetes.io/name" and e.get("operator") == "NotIn" and "naslos-files" in e.get("values", [])
+    for e in csel.get("matchExpressions", [])
+), csel
 # The openldap ingress policy admits the files broker for identity resolution.
 for d in docs:
     if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == "naslos-openldap-ingress":

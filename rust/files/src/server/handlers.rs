@@ -4,8 +4,8 @@ use super::error::{json_response, read_json, write_error, MAX_JSON_BODY_BYTES};
 use super::AppState;
 use crate::dataset::{filter_roots, visible_candidates, DatasetMeta, VisibilityRequest};
 use crate::identity::IdentityError;
-use crate::naslos::{ensure_naslos, parse_purpose};
-use crate::path::validate_dataset_name;
+use crate::naslos::{ensure_naslos_fd, parse_purpose};
+use crate::path::{open_dataset_root, validate_dataset_name};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -104,9 +104,15 @@ pub async fn datasets_visible(State(state): State<Arc<AppState>>, body: Body) ->
         share_targets: req.share_targets,
         buddy_receive: req.buddy_receive,
     };
+    let _maintenance = state.maintenance.lock().await;
+    let quiesced = state.quiesced.lock().await;
     let mut probed: HashMap<String, bool> = HashMap::new();
     for candidate in visible_candidates(&visibility) {
         if candidate.locked {
+            continue;
+        }
+        if super::dataset_quiesced(&quiesced, &candidate.dataset.name) {
+            probed.insert(candidate.dataset.name.clone(), false);
             continue;
         }
         let accessible = match state
@@ -125,6 +131,7 @@ pub async fn datasets_visible(State(state): State<Arc<AppState>>, body: Body) ->
         };
         probed.insert(candidate.dataset.name.clone(), accessible);
     }
+    drop(quiesced);
     let roots = filter_roots(&visibility, identity.admin(), |name| {
         *probed.get(name).unwrap_or(&false)
     });
@@ -152,16 +159,17 @@ pub async fn quiesce(State(state): State<Arc<AppState>>, body: Body) -> Response
     } else {
         req.operation.clone()
     };
-    let jobs_stopped = state.jobs.stop_dataset(&req.dataset).await;
-    let workers_ended = match &state.workers {
-        Some(workers) => workers.end_all().await,
-        None => 0,
-    };
+    let _maintenance = state.maintenance.lock().await;
     state
         .quiesced
         .lock()
         .await
         .insert(req.dataset.clone(), operation.clone());
+    let jobs_stopped = state.jobs.stop_dataset(&req.dataset).await;
+    let workers_ended = match &state.workers {
+        Some(workers) => workers.quiesce_dataset(&req.dataset).await,
+        None => 0,
+    };
     tracing::info!(
         "quiesced {} for {} (jobs={}, workers={})",
         req.dataset,
@@ -190,7 +198,11 @@ pub async fn resume(State(state): State<Arc<AppState>>, body: Body) -> Response 
     if let Err(e) = validate_dataset_name(&req.dataset) {
         return write_error(StatusCode::BAD_REQUEST, e.to_string());
     }
+    let _maintenance = state.maintenance.lock().await;
     state.quiesced.lock().await.remove(&req.dataset);
+    if let Some(workers) = &state.workers {
+        workers.resume_dataset(&req.dataset).await;
+    }
     let operation = if req.operation.trim().is_empty() {
         "unlock".to_string()
     } else {
@@ -232,13 +244,37 @@ pub async fn naslos_ensure(State(state): State<Arc<AppState>>, body: Body) -> Re
         Ok(purpose) => purpose,
         Err(e) => return write_error(StatusCode::BAD_REQUEST, e),
     };
-    let root = state.datasets_root.join(&req.dataset);
-    let report = match tokio::task::spawn_blocking(move || ensure_naslos(&root, purpose)).await {
-        Ok(Ok(report)) => report,
-        Ok(Err(e)) => return write_error(StatusCode::CONFLICT, e),
-        Err(e) => return write_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    json_response(StatusCode::OK, &report)
+    let _maintenance = state.maintenance.lock().await;
+    {
+        let quiesced = state.quiesced.lock().await;
+        if super::dataset_quiesced(&quiesced, &req.dataset) {
+            return write_error(
+                StatusCode::CONFLICT,
+                format!("dataset {} is quiesced for maintenance", req.dataset),
+            );
+        }
+    }
+    let datasets_root = state.datasets_root.clone();
+    let dataset = req.dataset.clone();
+    let display_root = datasets_root.join(&dataset);
+    let result = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+        let root_fd = open_dataset_root(&datasets_root, &dataset)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        ensure_naslos_fd(
+            std::os::fd::AsRawFd::as_raw_fd(&root_fd),
+            &display_root,
+            0,
+            0,
+            purpose,
+        )
+        .map_err(|e| (StatusCode::CONFLICT, e))
+    })
+    .await;
+    match result {
+        Ok(Ok(report)) => json_response(StatusCode::OK, &report),
+        Ok(Err((status, e))) => write_error(status, e),
+        Err(e) => write_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +449,102 @@ mod tests {
         let roots = value["roots"].as_array().unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0]["dataset"], "tank/data");
+    }
+
+    async fn post_json(
+        server: &Server,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", "Bearer token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn quiesce_blocks_probes_visibility_and_naslos_ensure_until_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path().to_path_buf(), vec!["tank/data"]);
+        let (status, _) = post_json(
+            &server,
+            "/api/v1/quiesce",
+            serde_json::json!({"dataset":"tank/data","operation":"rollback"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, value) = post_json(
+            &server,
+            "/api/v1/datasets/visible",
+            serde_json::json!({
+                "uid":"alice",
+                "datasets":[{"name":"tank/data","guid":"g1","mountpoint":"/var/mnt/tank/data","kind":"filesystem","encryption":"off","keystatus":"none","mounted":true}],
+                "shareTargets":[],
+                "buddyReceive":null
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["roots"].as_array().unwrap().len(), 0);
+        let (status, _) = post_json(
+            &server,
+            "/api/v1/naslos/ensure",
+            serde_json::json!({"dataset":"tank/data","purpose":"index"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = post_json(
+            &server,
+            "/api/v1/resume",
+            serde_json::json!({"dataset":"tank/data","operation":"unlock"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, value) = post_json(
+            &server,
+            "/api/v1/datasets/visible",
+            serde_json::json!({
+                "uid":"alice",
+                "datasets":[{"name":"tank/data","guid":"g1","mountpoint":"/var/mnt/tank/data","kind":"filesystem","encryption":"off","keystatus":"none","mounted":true}],
+                "shareTargets":[],
+                "buddyReceive":null
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["roots"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn naslos_ensure_refuses_a_symlinked_dataset_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tank")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("tank/data")).unwrap();
+        let server = test_server(dir.path().to_path_buf(), vec![]);
+        let (status, _) = post_json(
+            &server,
+            "/api/v1/naslos/ensure",
+            serde_json::json!({"dataset":"tank/data","purpose":"index"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!outside.path().join(".naslos").exists());
     }
 
     #[tokio::test]

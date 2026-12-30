@@ -240,16 +240,37 @@ pub fn primary_group_name(gid: i32) -> String {
     }
 }
 
-/// Resolve a group name to a gid given the identity's primary gid. The
-/// primary-group entry wins by name (matching `render_group`, which keys the
-/// extrausers map by group name), so `naslos_users` is always gid 10000 for a
-/// user whose primary gid is 10000 rather than its FNV-hashed gid.
-pub fn resolved_group_gid(name: &str, primary_gid: i32) -> i32 {
-    if name == primary_group_name(primary_gid) {
-        primary_gid
-    } else {
-        group_gid(name)
+/// Canonical gid for a group name, independent of the caller's primary gid.
+///
+/// The `extrausers` renderer keys its map by group **name**, so the primary
+/// group entries (`naslos_users` -> 10000, `group<gid>` -> gid) always win
+/// over an LDAP group of the same name. Applying that rule here keeps the
+/// web/worker/Samba views consistent even when a user with a custom primary
+/// gid belongs to an LDAP group named `naslos_users`.
+pub fn canonical_primary_group_gid(name: &str) -> Option<i32> {
+    if name == "naslos_users" {
+        return Some(10000);
     }
+    if let Some(rest) = name.strip_prefix("group") {
+        if let Ok(gid) = rest.parse::<i32>() {
+            if gid > 0 && gid != 10000 {
+                return Some(gid);
+            }
+        }
+    }
+    None
+}
+
+/// Canonical gid for a group name: primary-group names always map to their
+/// primary gid, other names use the stable FNV-hash rule.
+pub fn canonical_group_gid(name: &str) -> i32 {
+    canonical_primary_group_gid(name).unwrap_or_else(|| group_gid(name))
+}
+
+/// Resolve a group name to a gid with the shared name-keyed rule (the
+/// primary-group name is canonical independent of the caller's primary gid).
+pub fn resolved_group_gid(name: &str, _primary_gid: i32) -> i32 {
+    canonical_group_gid(name)
 }
 
 /// An LDAP operation, so the retry-once logic lives in one place.
@@ -1060,6 +1081,18 @@ mod shared_group_tests {
         assert_eq!(
             primary_group_name(effective_primary_gid(10042)),
             "group10042"
+        );
+    }
+
+    #[test]
+    fn canonical_primary_names_do_not_depend_on_the_callers_primary_gid() {
+        assert_eq!(canonical_group_gid("naslos_users"), 10000);
+        assert_eq!(resolved_group_gid("naslos_users", 10042), 10000);
+        assert_eq!(canonical_group_gid("group10042"), 10042);
+        assert_eq!(resolved_group_gid("group10042", 10000), 10042);
+        assert_eq!(
+            resolved_group_gid("naslos_admins", 10042),
+            group_gid("naslos_admins")
         );
     }
 

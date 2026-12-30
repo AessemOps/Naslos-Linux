@@ -44,6 +44,20 @@ pub struct AppState {
     pub jobs: Arc<JobTracker>,
     /// Datasets that were quiesced and await the post-unlock resume hook.
     pub quiesced: Mutex<HashMap<String, String>>,
+    /// Serializes quiesce/resume with probes and `.naslos` creation so the
+    /// maintenance window cannot be raced by new opens/workers.
+    pub maintenance: Mutex<()>,
+}
+
+/// Whether `dataset` (or an ancestor/descendant of it) is quiesced.
+pub(crate) fn dataset_quiesced(map: &HashMap<String, String>, dataset: &str) -> bool {
+    map.keys().any(|q| {
+        dataset == q
+            || dataset
+                .strip_prefix(q.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+            || q.strip_prefix(dataset).is_some_and(|r| r.starts_with('/'))
+    })
 }
 
 /// Service options. Empty TLS paths mean plain HTTP (local development only).
@@ -117,6 +131,7 @@ impl Server {
                 workers: opts.workers,
                 jobs: Arc::new(JobTracker::new()),
                 quiesced: Mutex::new(HashMap::new()),
+                maintenance: Mutex::new(()),
             }),
             tls_cert_file: opts.tls_cert_file,
             tls_key_file: opts.tls_key_file,
@@ -145,7 +160,8 @@ impl Server {
 
     pub async fn start(&self) -> anyhow::Result<()> {
         let addr = parse_addr(&self.addr)?;
-        let tls = !self.tls_cert_file.is_empty() && !self.tls_key_file.is_empty();
+        validate_tls_configuration(&self.tls_cert_file, &self.tls_key_file)?;
+        let tls = !self.tls_cert_file.is_empty();
         if tls {
             let config = tls_config(&self.tls_cert_file, &self.tls_key_file).await?;
             let mut server = axum_server::bind_rustls(addr, config);
@@ -182,6 +198,17 @@ fn configure_http(
     http1.header_read_timeout(std::time::Duration::from_secs(10));
 }
 
+fn validate_tls_configuration(cert: &str, key: &str) -> anyhow::Result<()> {
+    if cert.is_empty() != key.is_empty() {
+        anyhow::bail!(
+            "TLS is half-configured (cert={}, key={}); refusing to serve the bearer-token API in cleartext",
+            if cert.is_empty() { "unset" } else { "set" },
+            if key.is_empty() { "unset" } else { "set" }
+        );
+    }
+    Ok(())
+}
+
 fn parse_addr(addr: &str) -> anyhow::Result<SocketAddr> {
     let normalized = match addr.strip_prefix(':') {
         Some(rest) => format!("0.0.0.0:{rest}"),
@@ -195,6 +222,14 @@ fn parse_addr(addr: &str) -> anyhow::Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_configured_tls_is_refused() {
+        assert!(validate_tls_configuration("/tmp/cert", "").is_err());
+        assert!(validate_tls_configuration("", "/tmp/key").is_err());
+        assert!(validate_tls_configuration("/tmp/cert", "/tmp/key").is_ok());
+        assert!(validate_tls_configuration("", "").is_ok());
+    }
 
     #[test]
     fn tls_path_installs_a_process_crypto_provider() {

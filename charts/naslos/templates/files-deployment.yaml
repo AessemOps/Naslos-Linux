@@ -8,7 +8,7 @@ Mounts:
             datasets mounted later (pool import/create) appear without a
             restart. The rootfs is read-only; /tmp is a small emptyDir.
   files-tls secret - server cert/key (TLS always on by default).
-  ldap-bind secret - service-password file (matches the API's LDAP setup).
+  files-ldap secret - workload-namespace copy of the LDAP service password + CA.
 
 Capabilities: root with the minimum set for worker spawning and `.naslos/`:
 CHOWN (trash/<uid> owner), DAC_OVERRIDE (create `.naslos` in a user dataset),
@@ -18,6 +18,7 @@ LINUX_IMMUTABLE (set the immutable flag on `.naslos/`), SETGID/SETPCAP/SETUID
 */}}
 {{- $files := get .Values "files" | default dict }}
 {{- $filesTLS := get $files "tls" | default dict }}
+{{- $ldapServiceName := .Values.openldap.serviceName | default "naslos-openldap" }}
 {{- if $files.enabled }}
 apiVersion: apps/v1
 kind: Deployment
@@ -88,12 +89,21 @@ spec:
             - name: FILES_ALLOW_PLAINTEXT
               value: "1"
             {{- end }}
+            # Cross-namespace FQDN; the OpenLDAP cert SANs include this name.
+            - name: LDAP_HOST
+              value: {{ printf "%s.%s.svc.cluster.local" $ldapServiceName .Release.Namespace | quote }}
+            - name: LDAP_PORT
+              value: "636"
+            - name: LDAP_USE_TLS
+              value: "true"
+            - name: LDAP_BASE_DN
+              value: {{ .Values.openldap.baseDN | default "dc=naslos,dc=local" | quote }}
+            - name: LDAP_BIND_DN
+              value: {{ .Values.openldap.bindDN | default "cn=naslos-service,ou=services,dc=naslos,dc=local" | quote }}
             - name: LDAP_BIND_PASS_FILE
-              value: /var/run/secrets/ldap-bind/service-password
-            {{- if .Values.api.ldapCA.secretName }}
+              value: /var/run/secrets/ldap/service-password
             - name: LDAP_CA_CERT
-              value: /var/run/secrets/ldap.ca/ca.crt
-            {{- end }}
+              value: /var/run/secrets/ldap/ca.crt
           volumeMounts:
             - name: host-var-mnt
               mountPath: /var/mnt
@@ -105,14 +115,9 @@ spec:
               mountPath: /etc/naslos/files-tls
               readOnly: true
             {{- end }}
-            - name: ldap-bind
-              mountPath: /var/run/secrets/ldap-bind
+            - name: files-ldap
+              mountPath: /var/run/secrets/ldap
               readOnly: true
-            {{- if .Values.api.ldapCA.secretName }}
-            - name: ldap-ca
-              mountPath: /var/run/secrets/ldap.ca
-              readOnly: true
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /ready
@@ -145,20 +150,17 @@ spec:
           secret:
             secretName: {{ $filesTLS.secretName | default "naslos-files-tls" }}
         {{- end }}
-        - name: ldap-bind
+        - name: files-ldap
           secret:
-            secretName: naslos-openldap
+            # Workload-namespace copy (openldap-secrets.yaml): Secrets cannot
+            # cross namespaces and the OpenLDAP secret lives in the release
+            # namespace.
+            secretName: naslos-files-ldap
             items:
               - key: service-password
                 path: service-password
-        {{- if .Values.api.ldapCA.secretName }}
-        - name: ldap-ca
-          secret:
-            secretName: {{ .Values.api.ldapCA.secretName }}
-            items:
-              - key: {{ .Values.api.ldapCA.key | default "ca.crt" }}
+              - key: ca.crt
                 path: ca.crt
-        {{- end }}
 ---
 apiVersion: v1
 kind: Service

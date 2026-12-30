@@ -10,11 +10,17 @@
 //! immutable flag is set on `.naslos/` itself; its subfolders stay writable.
 //! If the flag is unavailable, ownership is verified on every open and a bad
 //! `.naslos/` is recreated (its contents are rebuildable).
+//!
+//! Every privileged operation in the broker is descriptor-relative
+//! (`openat2`/`mkdirat`/`fchmod`/`fchown`/`ioctl` on an already-open directory
+//! fd) so a user cannot race a rename or symlink substitution between
+//! validation and use.
 
-use std::ffi::CString;
-use std::fs;
+use crate::path;
+use std::ffi::{CStr, CString};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub const NASLOS_DIR: &str = ".naslos";
@@ -46,6 +52,128 @@ pub struct EnsureReport {
 }
 
 /// Ensure `.naslos/` and the requested subfolder, owned by root (uid 0).
+/// The caller must pass an already-open, confined dataset-root fd (see
+/// [`path::open_dataset_root`]).
+pub fn ensure_naslos_fd(
+    root_fd: RawFd,
+    display_root: &Path,
+    owner_uid: u32,
+    owner_gid: u32,
+    purpose: Purpose,
+) -> Result<EnsureReport, String> {
+    let root_st = fstat(root_fd)?;
+    if !is_dir(&root_st) {
+        return Err("dataset root fd is not a directory".into());
+    }
+    if let Purpose::Trash { uid, gid } = purpose {
+        if uid == 0 || gid == 0 {
+            return Err("trash directory refuses uid/gid 0".into());
+        }
+    }
+
+    let mut created = false;
+    let mut rebuilt = false;
+
+    let naslos = match open_child_dir(root_fd, NASLOS_DIR) {
+        Ok(fd) => match verify_naslos_fd(&fd, owner_uid, owner_gid, root_st.st_dev) {
+            Ok(()) => fd,
+            Err(reason) => {
+                if is_immutable_fd(fd.as_raw_fd()).unwrap_or(false) {
+                    return Err(format!(
+                        "{NASLOS_DIR} is immutable and failed verification: {reason}"
+                    ));
+                }
+                drop(fd);
+                remove_tree_at(root_fd, NASLOS_DIR)?;
+                mkdir_at(root_fd, NASLOS_DIR, NASLOS_MODE)?;
+                let fd = open_child_dir(root_fd, NASLOS_DIR)
+                    .map_err(|e| format!("opening {NASLOS_DIR}: {e}"))?;
+                verify_naslos_fd(&fd, owner_uid, owner_gid, root_st.st_dev)?;
+                rebuilt = true;
+                fd
+            }
+        },
+        Err(e) if e.errno == libc::ENOENT => {
+            mkdir_at(root_fd, NASLOS_DIR, NASLOS_MODE)?;
+            let fd = open_child_dir(root_fd, NASLOS_DIR)
+                .map_err(|e| format!("opening {NASLOS_DIR}: {e}"))?;
+            verify_naslos_fd(&fd, owner_uid, owner_gid, root_st.st_dev)?;
+            created = true;
+            fd
+        }
+        Err(e) => {
+            return Err(format!(
+            "refusing {NASLOS_DIR}: must be a real directory, not a symlink or child dataset ({e})"
+        ))
+        }
+    };
+
+    fchmod(naslos.as_raw_fd(), NASLOS_MODE)?;
+
+    // The immutable flag on `.naslos/` also blocks creating top-level entries
+    // inside it, so both fixed subfolders are created before the flag is set;
+    // `index/` and `trash/` themselves stay writable afterwards.
+    let _index = ensure_subdir_at(
+        naslos.as_raw_fd(),
+        INDEX_DIR,
+        owner_uid,
+        owner_gid,
+        SUBDIR_MODE,
+    )?;
+    let trash = ensure_subdir_at(
+        naslos.as_raw_fd(),
+        TRASH_DIR,
+        owner_uid,
+        owner_gid,
+        NASLOS_MODE,
+    )?;
+
+    let immutable = match is_immutable_fd(naslos.as_raw_fd()) {
+        Ok(true) => true,
+        Ok(false) => match set_immutable_fd(naslos.as_raw_fd(), true) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(
+                    "cannot set immutable flag on {}: {e}",
+                    display_root.join(NASLOS_DIR).display()
+                );
+                false
+            }
+        },
+        Err(e) => {
+            tracing::warn!(
+                "cannot read immutable flag on {}: {e}",
+                display_root.join(NASLOS_DIR).display()
+            );
+            false
+        }
+    };
+
+    // Ownership is always verified on open (required when the flag is absent).
+    let meta = fstat(naslos.as_raw_fd())?;
+    if !is_dir(&meta) || meta.st_uid != owner_uid || meta.st_gid != owner_gid {
+        return Err(format!(
+            "{NASLOS_DIR} ownership check failed (got {}:{}, want {}:{})",
+            meta.st_uid, meta.st_gid, owner_uid, owner_gid
+        ));
+    }
+
+    if let Purpose::Trash { uid, gid } = purpose {
+        let name = uid.to_string();
+        ensure_subdir_at(trash.as_raw_fd(), &name, uid, gid, SUBDIR_MODE)?;
+    }
+
+    Ok(EnsureReport {
+        path: display_root.join(NASLOS_DIR).to_string_lossy().into_owned(),
+        created,
+        rebuilt,
+        immutable,
+        ownership_verified: true,
+    })
+}
+
+/// Path wrapper for tests/legacy callers. Opens the root directory with
+/// `O_NOFOLLOW` and then uses the descriptor-relative implementation.
 pub fn ensure_naslos(root: &Path, purpose: Purpose) -> Result<EnsureReport, String> {
     ensure_naslos_as(root, 0, 0, purpose)
 }
@@ -58,258 +186,316 @@ pub fn ensure_naslos_as(
     owner_gid: u32,
     purpose: Purpose,
 ) -> Result<EnsureReport, String> {
-    let root_meta = fs::symlink_metadata(root)
-        .map_err(|e| format!("stat dataset root {}: {e}", root.display()))?;
-    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
-        return Err(format!(
-            "dataset root {} is not a real directory",
-            root.display()
-        ));
-    }
-    if let Purpose::Trash { uid, .. } = purpose {
-        if uid == 0 {
-            return Err("trash directory refuses uid 0".into());
-        }
-    }
-
-    let naslos = root.join(NASLOS_DIR);
-    let mut created = false;
-    let mut rebuilt = false;
-
-    match fs::symlink_metadata(&naslos) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            create_owned_dir(&naslos, NASLOS_MODE, owner_uid, owner_gid)?;
-            created = true;
-        }
-        Err(e) => return Err(format!("stat {}: {e}", naslos.display())),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!(
-                    "{} must be a plain directory, not a symlink or file",
-                    naslos.display()
-                ));
-            }
-            if meta.dev() != root_meta.dev() {
-                return Err(format!(
-                    "{} is a mountpoint/child dataset; custom mountpoints are disallowed",
-                    naslos.display()
-                ));
-            }
-            let immutable = is_immutable(&naslos).unwrap_or(false);
-            if meta.uid() != owner_uid || meta.gid() != owner_gid {
-                if immutable {
-                    return Err(format!(
-                        "{} is immutable and not owned by the expected root identity",
-                        naslos.display()
-                    ));
-                }
-                // The immutable flag is unavailable or unset: recreate the
-                // internal, rebuildable folder rather than trusting it.
-                fs::remove_dir_all(&naslos)
-                    .map_err(|e| format!("recreating {}: {e}", naslos.display()))?;
-                create_owned_dir(&naslos, NASLOS_MODE, owner_uid, owner_gid)?;
-                rebuilt = true;
-            } else {
-                if meta.mode() & 0o777 != NASLOS_MODE {
-                    fs::set_permissions(&naslos, fs::Permissions::from_mode(NASLOS_MODE))
-                        .map_err(|e| format!("chmod {}: {e}", naslos.display()))?;
-                }
-            }
-        }
-    }
-    // The immutable flag on `.naslos/` also blocks creating top-level entries
-    // inside it, so both fixed subfolders are created before the flag is set;
-    // `index/` and `trash/` themselves stay writable afterwards.
-    let index = naslos.join(INDEX_DIR);
-    let trash = naslos.join(TRASH_DIR);
-    ensure_subdir(&index, owner_uid, owner_gid, SUBDIR_MODE)?;
-    ensure_subdir(&trash, owner_uid, owner_gid, NASLOS_MODE)?;
-
-    let immutable = match is_immutable(&naslos) {
-        Ok(true) => true,
-        Ok(false) => match set_immutable(&naslos, true) {
-            Ok(true) => true,
-            Ok(false) => false,
-            Err(e) => {
-                tracing::warn!("cannot set immutable flag on {}: {e}", naslos.display());
-                false
-            }
-        },
-        Err(e) => {
-            tracing::warn!("cannot read immutable flag on {}: {e}", naslos.display());
-            false
-        }
-    };
-    // Ownership is always verified on open (required when the flag is absent).
-    let meta =
-        fs::symlink_metadata(&naslos).map_err(|e| format!("stat {}: {e}", naslos.display()))?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(format!("{} is not a directory", naslos.display()));
-    }
-    if meta.uid() != owner_uid || meta.gid() != owner_gid {
-        return Err(format!(
-            "{} ownership check failed (got {}:{}, want {}:{})",
-            naslos.display(),
-            meta.uid(),
-            meta.gid(),
-            owner_uid,
-            owner_gid
-        ));
-    }
-
-    if let Purpose::Trash { uid, gid } = purpose {
-        let user_trash = trash.join(uid.to_string());
-        ensure_subdir(&user_trash, uid, gid, SUBDIR_MODE)?;
-    }
-
-    Ok(EnsureReport {
-        path: naslos.to_string_lossy().into_owned(),
-        created,
-        rebuilt,
-        immutable,
-        ownership_verified: true,
-    })
+    let fd = open_dir_nofollow(root)?;
+    ensure_naslos_fd(fd.as_raw_fd(), root, owner_uid, owner_gid, purpose)
 }
 
-fn ensure_subdir(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_owned_dir(path, mode, uid, gid),
-        Err(e) => Err(format!("stat {}: {e}", path.display())),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!(
-                    "{} must be a plain directory, not a symlink or file",
-                    path.display()
-                ));
-            }
-            if meta.uid() != uid || meta.gid() != gid {
-                return Err(format!(
-                    "{} ownership check failed (got {}:{}, want {}:{})",
-                    path.display(),
-                    meta.uid(),
-                    meta.gid(),
-                    uid,
-                    gid
-                ));
-            }
-            if meta.mode() & 0o777 != mode {
-                fs::set_permissions(path, fs::Permissions::from_mode(mode))
-                    .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-            }
-            Ok(())
-        }
+fn verify_naslos_fd(fd: &OwnedFd, uid: u32, gid: u32, root_dev: u64) -> Result<(), String> {
+    let st = fstat(fd.as_raw_fd())?;
+    if !is_dir(&st) {
+        return Err("not a directory".into());
     }
-}
-
-fn create_owned_dir(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<(), String> {
-    fs::create_dir(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-    if let Err(e) = chown(path, uid, gid) {
-        let _ = fs::remove_dir(path);
-        return Err(e);
+    if st.st_dev != root_dev {
+        return Err("child dataset/mountpoint is not allowed".into());
+    }
+    if st.st_uid != uid || st.st_gid != gid {
+        return Err(format!(
+            "ownership is {}:{}, want {uid}:{gid}",
+            st.st_uid, st.st_gid
+        ));
     }
     Ok(())
 }
 
-fn chown(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
-    let c = CString::new(path.as_os_str().as_encoded_bytes())
+fn ensure_subdir_at(
+    parent_fd: RawFd,
+    name: &str,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Result<OwnedFd, String> {
+    match open_child_dir(parent_fd, name) {
+        Ok(fd) => {
+            let st = fstat(fd.as_raw_fd())?;
+            if !is_dir(&st) {
+                return Err(format!("{name} is not a directory"));
+            }
+            if st.st_uid != uid || st.st_gid != gid {
+                return Err(format!(
+                    "{name} ownership check failed (got {}:{}, want {uid}:{gid})",
+                    st.st_uid, st.st_gid
+                ));
+            }
+            if mode_of(&st) != mode {
+                fchmod(fd.as_raw_fd(), mode)?;
+            }
+            Ok(fd)
+        }
+        Err(e) if e.errno == libc::ENOENT => {
+            match mkdir_at(parent_fd, name, mode) {
+                Ok(()) => {}
+                Err(e) if e.errno == libc::EEXIST => {}
+                Err(e) => return Err(format!("creating {name}: {e}")),
+            }
+            let fd = open_child_dir(parent_fd, name).map_err(|e| format!("opening {name}: {e}"))?;
+            let st = fstat(fd.as_raw_fd())?;
+            if !is_dir(&st) {
+                return Err(format!("{name} is not a directory"));
+            }
+            fchmod(fd.as_raw_fd(), mode)?;
+            fchown(fd.as_raw_fd(), uid, gid)?;
+            let st = fstat(fd.as_raw_fd())?;
+            if st.st_uid != uid || st.st_gid != gid {
+                return Err(format!(
+                    "{name} ownership check failed (got {}:{}, want {uid}:{gid})",
+                    st.st_uid, st.st_gid
+                ));
+            }
+            Ok(fd)
+        }
+        Err(e) => Err(format!(
+            "refusing {name}: not a symlink-free directory ({e})"
+        )),
+    }
+}
+
+fn open_child_dir(parent_fd: RawFd, name: &str) -> Result<OwnedFd, Errno> {
+    path::open_internal_beneath(parent_fd, name, libc::O_RDONLY | libc::O_DIRECTORY)
+        .map_err(Errno::from)
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, String> {
+    let c = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| format!("{} contains NUL", path.display()))?;
-    let rc = unsafe { libc::chown(c.as_ptr(), uid, gid) };
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(format!(
+            "open {} (O_NOFOLLOW|O_DIRECTORY): {}",
+            path.display(),
+            io::Error::last_os_error()
+        ))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn mkdir_at(parent_fd: RawFd, name: &str, mode: u32) -> Result<(), Errno> {
+    let c = CString::new(name).map_err(|_| Errno::new(libc::EINVAL, "NUL in name"))?;
+    let rc = unsafe { libc::mkdirat(parent_fd, c.as_ptr(), mode as libc::mode_t) };
     if rc == 0 {
         Ok(())
     } else {
+        Err(Errno::last())
+    }
+}
+
+fn fstat(fd: RawFd) -> Result<libc::stat, String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc == 0 {
+        Ok(st)
+    } else {
+        Err(format!("fstat: {}", io::Error::last_os_error()))
+    }
+}
+
+fn is_dir(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+fn mode_of(st: &libc::stat) -> u32 {
+    st.st_mode & 0o7777
+}
+
+fn fchmod(fd: RawFd, mode: u32) -> Result<(), String> {
+    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } == 0 {
+        Ok(())
+    } else {
+        Err(format!("fchmod({mode:#o}): {}", io::Error::last_os_error()))
+    }
+}
+
+fn fchown(fd: RawFd, uid: u32, gid: u32) -> Result<(), String> {
+    if unsafe { libc::fchown(fd, uid, gid) } == 0 {
+        Ok(())
+    } else {
         Err(format!(
-            "chown {} to {uid}:{gid}: {}",
-            path.display(),
+            "fchown({uid}:{gid}): {}",
             io::Error::last_os_error()
         ))
     }
 }
 
-/// Read the immutable flag on a path. An unsupported filesystem/ioctl is
-/// reported as an error, not silently treated as immutable.
-pub fn is_immutable(path: &Path) -> Result<bool, String> {
-    let c = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| format!("{} contains NUL", path.display()))?;
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "open {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ));
-    }
-    struct Fd(i32);
-    impl Drop for Fd {
-        fn drop(&mut self) {
-            unsafe { libc::close(self.0) };
+#[derive(Debug, Clone)]
+struct Errno {
+    errno: i32,
+    message: String,
+}
+
+impl Errno {
+    fn last() -> Self {
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        Self {
+            errno,
+            message: io::Error::from_raw_os_error(errno).to_string(),
         }
     }
-    let fd = Fd(fd);
-    let mut flags: libc::c_long = 0;
-    let rc = unsafe { libc::ioctl(fd.0, FS_IOC_GETFLAGS, &mut flags) };
-    if rc != 0 {
+    fn new(errno: i32, message: &str) -> Self {
+        Self {
+            errno,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for Errno {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (errno {})", self.message, self.errno)
+    }
+}
+
+impl From<path::PathError> for Errno {
+    fn from(e: path::PathError) -> Self {
+        match e {
+            path::PathError::Io { errno, message } => Self { errno, message },
+            other => Self::new(libc::EINVAL, &other.to_string()),
+        }
+    }
+}
+
+impl From<Errno> for String {
+    fn from(e: Errno) -> Self {
+        e.to_string()
+    }
+}
+
+/// Remove a tree descriptor-relative, never following symlinks. Used only to
+/// rebuild a failed/ownership-invalid `.naslos/` when it is not immutable.
+fn remove_tree_at(parent_fd: RawFd, name: &str) -> Result<(), String> {
+    let c = CString::new(name).map_err(|_| "NUL in name".to_string())?;
+    let child = unsafe {
+        libc::openat(
+            parent_fd,
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if child < 0 {
         return Err(format!(
-            "FS_IOC_GETFLAGS {}: {}",
-            path.display(),
+            "opening {name} for removal: {}",
             io::Error::last_os_error()
         ));
+    }
+    let dir = unsafe { libc::fdopendir(child) };
+    if dir.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(child) };
+        return Err(format!("reading {name} for removal: {err}"));
+    }
+    let dir_fd = unsafe { libc::dirfd(dir) };
+    let mut result = Ok(());
+    loop {
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        let entry = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = entry.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let entry_name = match CString::new(bytes) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                entry_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            result = Err(format!("stat entry {name}: {}", io::Error::last_os_error()));
+            break;
+        }
+        let step = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let entry_text = String::from_utf8_lossy(bytes).into_owned();
+            remove_tree_at(dir_fd, &entry_text)
+        } else {
+            let rc = unsafe { libc::unlinkat(dir_fd, entry_name.as_ptr(), 0) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "unlink entry in {name}: {}",
+                    io::Error::last_os_error()
+                ))
+            }
+        };
+        if let Err(e) = step {
+            result = Err(e);
+            break;
+        }
+    }
+    unsafe { libc::closedir(dir) };
+    result?;
+    let rc = unsafe { libc::unlinkat(parent_fd, c.as_ptr(), libc::AT_REMOVEDIR) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("rmdir {name}: {}", io::Error::last_os_error()))
+    }
+}
+
+/// Read the immutable flag on an open directory descriptor.
+pub fn is_immutable_fd(fd: RawFd) -> Result<bool, String> {
+    let mut flags: libc::c_long = 0;
+    let rc = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut flags) };
+    if rc != 0 {
+        return Err(format!("FS_IOC_GETFLAGS: {}", io::Error::last_os_error()));
     }
     Ok(flags & FS_IMMUTABLE_FL != 0)
 }
 
-/// Set or clear the immutable flag on `.naslos/`. Clearing is only used by
-/// tests; the running broker never clears it to serve a request.
-pub fn set_immutable(path: &Path, enabled: bool) -> Result<bool, String> {
-    let c = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| format!("{} contains NUL", path.display()))?;
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "open {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ));
-    }
-    struct Fd(i32);
-    impl Drop for Fd {
-        fn drop(&mut self) {
-            unsafe { libc::close(self.0) };
-        }
-    }
-    let fd = Fd(fd);
+/// Set or clear the immutable flag on an open directory descriptor. Clearing
+/// is only used by tests; the running broker never clears it to serve a
+/// request.
+pub fn set_immutable_fd(fd: RawFd, enabled: bool) -> Result<(), String> {
     let mut flags: libc::c_long = 0;
-    if unsafe { libc::ioctl(fd.0, FS_IOC_GETFLAGS, &mut flags) } != 0 {
-        return Err(format!(
-            "FS_IOC_GETFLAGS {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ));
+    if unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut flags) } != 0 {
+        return Err(format!("FS_IOC_GETFLAGS: {}", io::Error::last_os_error()));
     }
     if enabled {
         flags |= FS_IMMUTABLE_FL;
     } else {
         flags &= !FS_IMMUTABLE_FL;
     }
-    if unsafe { libc::ioctl(fd.0, FS_IOC_SETFLAGS, &flags) } != 0 {
-        return Err(format!(
-            "FS_IOC_SETFLAGS {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ));
+    if unsafe { libc::ioctl(fd, FS_IOC_SETFLAGS, &flags) } != 0 {
+        return Err(format!("FS_IOC_SETFLAGS: {}", io::Error::last_os_error()));
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Path wrapper: opens the directory with `O_NOFOLLOW` and reads flags on the
+/// descriptor. The broker uses [`is_immutable_fd`] on an already-open fd.
+pub fn is_immutable(path: &Path) -> Result<bool, String> {
+    let fd = open_dir_nofollow(path)?;
+    is_immutable_fd(fd.as_raw_fd())
+}
+
+/// Path wrapper: opens the directory with `O_NOFOLLOW` and sets flags on the
+/// descriptor. The broker uses [`set_immutable_fd`].
+pub fn set_immutable(path: &Path, enabled: bool) -> Result<bool, String> {
+    let fd = open_dir_nofollow(path)?;
+    set_immutable_fd(fd.as_raw_fd(), enabled).map(|()| true)
 }
 
 /// Exposed for integration tests only; production callers must never clear
@@ -320,12 +506,16 @@ pub fn clear_immutable_for_tests(path: &Path) -> Result<bool, String> {
 }
 
 /// Validate the JSON purpose from the broker API and construct a `Purpose`.
+/// Trash requires both the user's uid and primary gid; never default gid to 0.
 pub fn parse_purpose(purpose: &str, uid: Option<u32>, gid: Option<u32>) -> Result<Purpose, String> {
     match purpose {
         "index" => Ok(Purpose::Index),
         "trash" => {
             let uid = uid.ok_or_else(|| "trash requires a numeric uid".to_string())?;
-            let gid = gid.unwrap_or(0);
+            let gid = gid.ok_or_else(|| "trash requires a numeric gid".to_string())?;
+            if uid == 0 || gid == 0 {
+                return Err("trash refuses uid/gid 0".into());
+            }
             Ok(Purpose::Trash { uid, gid })
         }
         other => Err(format!(
@@ -342,7 +532,8 @@ pub fn naslos_path(root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::fs;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
     fn current_ids() -> (u32, u32) {
         unsafe { (libc::geteuid(), libc::getegid()) }
@@ -357,13 +548,12 @@ mod tests {
         assert!(report.ownership_verified);
         let naslos = dir.path().join(".naslos");
         let meta = fs::symlink_metadata(&naslos).unwrap();
-        assert_eq!(meta.mode() & 0o777, NASLOS_MODE);
+        assert_eq!(meta.permissions().mode() & 0o777, NASLOS_MODE);
         assert_eq!(meta.uid(), uid);
         let index = naslos.join("index");
         let imeta = fs::symlink_metadata(&index).unwrap();
-        assert_eq!(imeta.mode() & 0o777, 0o700);
+        assert_eq!(imeta.permissions().mode() & 0o777, 0o700);
         assert_eq!(imeta.uid(), uid);
-        // Second call is idempotent.
         let again = ensure_naslos_as(dir.path(), uid, gid, Purpose::Index).unwrap();
         assert!(!again.created);
         assert!(!again.rebuilt);
@@ -377,14 +567,17 @@ mod tests {
         assert!(report.created);
         let user_trash = dir.path().join(".naslos/trash").join(uid.to_string());
         let meta = fs::symlink_metadata(&user_trash).unwrap();
-        assert_eq!(meta.mode() & 0o777, 0o700);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
         assert_eq!(meta.uid(), uid);
         assert_eq!(meta.gid(), gid);
         assert_eq!(
             parse_purpose("trash", Some(uid), Some(gid)).unwrap(),
             Purpose::Trash { uid, gid }
         );
-        assert!(parse_purpose("trash", None, None).is_err());
+        assert!(parse_purpose("trash", None, Some(gid)).is_err());
+        assert!(parse_purpose("trash", Some(uid), None).is_err());
+        assert!(parse_purpose("trash", Some(0), Some(gid)).is_err());
+        assert!(parse_purpose("trash", Some(uid), Some(0)).is_err());
         assert!(parse_purpose("other", None, None).is_err());
     }
 
@@ -394,8 +587,23 @@ mod tests {
         let (uid, gid) = current_ids();
         symlink("/tmp", dir.path().join(".naslos")).unwrap();
         let err = ensure_naslos_as(dir.path(), uid, gid, Purpose::Index).unwrap_err();
-        assert!(err.contains("plain directory"), "{err}");
+        assert!(
+            err.contains("symlink") || err.contains("real directory"),
+            "{err}"
+        );
         assert!(ensure_naslos_as(dir.path(), uid, gid, Purpose::Trash { uid: 0, gid: 0 }).is_err());
+    }
+
+    #[test]
+    fn fd_relative_ops_do_not_follow_a_parent_symlink() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let tank = base.path().join("tank");
+        fs::create_dir(&tank).unwrap();
+        symlink(outside.path(), tank.join("data")).unwrap();
+        let err = path::open_dataset_root(base.path(), "tank/data").unwrap_err();
+        let _ = err;
+        assert!(!outside.path().join(".naslos").exists());
     }
 
     #[test]
@@ -403,19 +611,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (uid, _gid) = current_ids();
         fs::create_dir(dir.path().join(".naslos")).unwrap();
-        // Expected owner root (0) differs from the current non-root test user,
-        // or (when the tests run as root) from a deliberately wrong owner.
         if uid != 0 {
-            // Non-root cannot chown to 0; the ownership failure must be
-            // reported rather than silently accepted.
             assert!(
                 ensure_naslos_as(dir.path(), 0, 0, Purpose::Index).is_err(),
                 "a wrong-owner .naslos must be refused when it cannot be recreated"
             );
         } else {
             let naslos = dir.path().join(".naslos");
-            let c = std::ffi::CString::new(naslos.to_string_lossy().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::chown(c.as_ptr(), 65534, 65534) }, 0);
+            let fd = open_dir_nofollow(&naslos).unwrap();
+            fchown(fd.as_raw_fd(), 65534, 65534).unwrap();
+            drop(fd);
             let report = ensure_naslos_as(dir.path(), 0, 0, Purpose::Index).unwrap();
             assert!(report.rebuilt);
         }

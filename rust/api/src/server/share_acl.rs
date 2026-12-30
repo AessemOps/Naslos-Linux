@@ -169,8 +169,9 @@ pub struct EffectiveAccess {
 /// share access lists use.
 ///
 /// The node has no LDAP NSS, so a group the agent could name is either one of
-/// the seeded NAS groups or an LDAP `groupOfNames` whose POSIX gid is derived
-/// by `shares::group_gid` (the `extrausers` renderer's rule).
+/// the seeded NAS groups or an LDAP `groupOfNames` whose POSIX gid follows the
+/// shared `canonical_group_gid` rule (the same name-keyed merge `render_group`
+/// and the files worker use).
 async fn resolve_group_gid(state: &AppState, name: &str) -> Result<u32, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -182,7 +183,7 @@ async fn resolve_group_gid(state: &AppState, name: &str) -> Result<u32, String> 
             .await
             .map_err(|e| format!("reading LDAP groups to resolve {name:?}: {e}"))?;
         match groups.iter().find(|g| g.cn == name) {
-            Some(group) => crate::shares::group_gid(&group.cn).max(0) as u32,
+            Some(group) => crate::identity::canonical_group_gid(&group.cn).max(0) as u32,
             None => {
                 return Err(format!(
                     "group {name:?} is not an LDAP group; pick a group from the group list"
@@ -190,11 +191,11 @@ async fn resolve_group_gid(state: &AppState, name: &str) -> Result<u32, String> 
             }
         }
     } else {
-        crate::shares::group_gid(name).max(0) as u32
+        crate::identity::canonical_group_gid(name).max(0) as u32
     };
-    if gid == 0 || !(20000..=27999).contains(&gid) {
+    if gid == 0 || (gid != 10000 && !(20000..=27999).contains(&gid)) {
         return Err(format!(
-            "group {name:?} does not resolve to a POSIX gid in the 20000-27999 range (got {gid})"
+            "group {name:?} does not resolve to a POSIX gid in 10000 or 20000-27999 (got {gid})"
         ));
     }
     Ok(gid)
@@ -468,7 +469,12 @@ async fn attach_group_names(state: &AppState, response: &mut AclResponse) {
         Some(identity) => match identity.list_groups().await {
             Ok(groups) => groups
                 .into_iter()
-                .map(|g| (crate::shares::group_gid(&g.cn).max(0) as u32, g.cn))
+                .map(|g| {
+                    (
+                        crate::identity::canonical_group_gid(&g.cn).max(0) as u32,
+                        g.cn,
+                    )
+                })
                 .collect(),
             Err(_) => std::collections::HashMap::new(),
         },

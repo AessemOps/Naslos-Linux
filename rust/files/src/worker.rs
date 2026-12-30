@@ -17,7 +17,7 @@ use crate::identity::WorkerIdentity;
 use crate::path;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -417,6 +417,12 @@ pub struct WorkerManager {
     exe: PathBuf,
     datasets_root: PathBuf,
     workers: Mutex<HashMap<String, Arc<Mutex<WorkerProcess>>>>,
+    /// Serializes worker probing/spawning with `end_all` so a quiesce cannot
+    /// race a new worker spawn.
+    lifecycle: Mutex<()>,
+    /// Datasets quiesced for maintenance; probes and worker lookups refuse
+    /// them until `resume_dataset`.
+    quiesced: Mutex<HashSet<String>>,
 }
 
 impl WorkerManager {
@@ -425,13 +431,16 @@ impl WorkerManager {
             exe,
             datasets_root,
             workers: Mutex::new(HashMap::new()),
+            lifecycle: Mutex::new(()),
+            quiesced: Mutex::new(HashSet::new()),
         }
     }
 
     fn key(identity: &WorkerIdentity) -> String {
         format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             identity.uid,
+            identity.uid_number,
             identity.gid_number,
             identity
                 .supplementary_gids
@@ -530,6 +539,10 @@ impl WorkerManager {
         identity: &WorkerIdentity,
         dataset: &str,
     ) -> Result<bool, String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if Self::dataset_is_quiesced(&*self.quiesced.lock().await, dataset) {
+            return Err(format!("dataset {dataset} is quiesced for maintenance"));
+        }
         let worker = self.worker_for(identity).await?;
         let result = {
             let mut process = worker.lock().await;
@@ -558,8 +571,37 @@ impl WorkerManager {
         self.workers.lock().await.remove(&Self::key(identity));
     }
 
+    fn dataset_is_quiesced(set: &HashSet<String>, dataset: &str) -> bool {
+        set.iter().any(|q| {
+            dataset == q
+                || dataset
+                    .strip_prefix(q.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+                || q.strip_prefix(dataset).is_some_and(|r| r.starts_with('/'))
+        })
+    }
+
+    /// Quiesce one dataset: mark it blocked, then end every worker process
+    /// (closing all files it held). Returns the number of workers ended.
+    pub async fn quiesce_dataset(&self, dataset: &str) -> usize {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.quiesced.lock().await.insert(dataset.to_string());
+        self.end_all_locked().await
+    }
+
+    /// Clear the quiesce marker after unlock/resume.
+    pub async fn resume_dataset(&self, dataset: &str) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.quiesced.lock().await.remove(dataset);
+    }
+
     /// End every worker process (closing all files it held). Returns the count.
     pub async fn end_all(&self) -> usize {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.end_all_locked().await
+    }
+
+    async fn end_all_locked(&self) -> usize {
         let processes: Vec<Arc<Mutex<WorkerProcess>>> = {
             let mut workers = self.workers.lock().await;
             workers.drain().map(|(_, v)| v).collect()
@@ -711,10 +753,49 @@ NoNewPrivs:\t1
     }
 
     #[test]
+    fn worker_key_includes_the_resolved_uid_number() {
+        let base = WorkerIdentity {
+            uid: "alice".into(),
+            uid_number: 10001,
+            gid_number: 10000,
+            primary_group: "naslos_users".into(),
+            groups: vec!["naslos_users".into()],
+            supplementary_gids: vec![10000],
+            is_admin: false,
+        };
+        let mut changed = base.clone();
+        changed.uid_number = 20002;
+        assert_ne!(WorkerManager::key(&base), WorkerManager::key(&changed));
+    }
+
+    #[test]
     fn probe_open_root_rejects_invalid_dataset_names() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!probe_open_root(dir.path(), "tank/missing").unwrap());
         assert!(probe_open_root(dir.path(), "../tank").is_err());
+    }
+
+    #[tokio::test]
+    async fn quiesced_dataset_refuses_probe_before_spawning_a_worker() {
+        let mgr = WorkerManager::new(
+            PathBuf::from("/nonexistent/naslos-files"),
+            PathBuf::from("/var/mnt"),
+        );
+        let identity = WorkerIdentity {
+            uid: "alice".into(),
+            uid_number: 10001,
+            gid_number: 10000,
+            primary_group: "naslos_users".into(),
+            groups: vec!["naslos_users".into()],
+            supplementary_gids: vec![10000],
+            is_admin: false,
+        };
+        assert_eq!(mgr.quiesce_dataset("tank/data").await, 0);
+        let err = mgr.probe_root(&identity, "tank/data").await.unwrap_err();
+        assert!(err.contains("quiesced"), "{err}");
+        mgr.resume_dataset("tank/data").await;
+        let err = mgr.probe_root(&identity, "tank/data").await.unwrap_err();
+        assert!(!err.contains("quiesced"), "{err}");
     }
 
     #[tokio::test]

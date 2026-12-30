@@ -18,14 +18,25 @@ struct Cli {
     files_worker: bool,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
 
+    // Worker mode must run on the single main thread before Tokio creates any
+    // other threads: PR_SET_NO_NEW_PRIVS, the bounding-set drop and capset are
+    // per-thread, so a pre-existing runtime would leave sibling threads
+    // privileged.
     if cli.files_worker {
         std::process::exit(run_worker_main());
     }
 
+    if let Err(e) = run(cli) {
+        eprintln!("naslos-files: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[tokio::main]
+async fn run(cli: Cli) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -37,8 +48,7 @@ async fn main() {
     // are the API (the vmd/agent bearer-token pattern).
     let auth_token = std::env::var("FILES_TOKEN").unwrap_or_default();
     if auth_token.is_empty() {
-        eprintln!("FILES_TOKEN is required; mount it from the naslos-files Secret");
-        std::process::exit(1);
+        anyhow::bail!("FILES_TOKEN is required; mount it from the naslos-files Secret");
     }
 
     // One port of the vmd pattern: both TLS vars must be set together, and
@@ -46,15 +56,13 @@ async fn main() {
     let tls_cert = std::env::var("FILES_TLS_CERT").unwrap_or_default();
     let tls_key = std::env::var("FILES_TLS_KEY").unwrap_or_default();
     if tls_cert.is_empty() != tls_key.is_empty() {
-        eprintln!("FILES_TLS_CERT and FILES_TLS_KEY must be set together");
-        std::process::exit(1);
+        anyhow::bail!("FILES_TLS_CERT and FILES_TLS_KEY must be set together");
     }
     if tls_cert.is_empty() {
         if std::env::var("FILES_ALLOW_PLAINTEXT").as_deref() != Ok("1") {
-            eprintln!(
+            anyhow::bail!(
                 "FILES_TLS_CERT/FILES_TLS_KEY are unset and FILES_ALLOW_PLAINTEXT is not 1; refusing to serve the files token in cleartext"
             );
-            std::process::exit(1);
         }
         tracing::warn!("naslos-files is serving plaintext (FILES_ALLOW_PLAINTEXT=1)");
     }
@@ -62,20 +70,12 @@ async fn main() {
     let datasets_root = PathBuf::from(
         std::env::var("FILES_DATASETS_ROOT").unwrap_or_else(|_| "/var/mnt".to_string()),
     );
-    let identity = match IdentityResolver::from_env() {
-        Ok(resolver) => Arc::new(resolver),
-        Err(e) => {
-            eprintln!("naslos-files LDAP identity configuration failed: {e}");
-            std::process::exit(1);
-        }
-    };
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => {
-            eprintln!("naslos-files cannot resolve its own executable: {e}");
-            std::process::exit(1);
-        }
-    };
+    let identity = Arc::new(
+        IdentityResolver::from_env()
+            .map_err(|e| anyhow::anyhow!("LDAP identity configuration failed: {e}"))?,
+    );
+    let exe = std::env::current_exe()
+        .map_err(|e| anyhow::anyhow!("cannot resolve own executable: {e}"))?;
     let workers = Arc::new(WorkerManager::new(exe, datasets_root.clone()));
 
     let server = Server::new(
@@ -95,15 +95,13 @@ async fn main() {
 
     tokio::select! {
         res = server.start() => {
-            if let Err(e) = res {
-                eprintln!("files server error: {e}");
-                std::process::exit(1);
-            }
+            res.map_err(|e| anyhow::anyhow!("files server error: {e}"))?;
         }
         _ = shutdown_signal() => {
             tracing::info!("Shutting down...");
         }
     }
+    Ok(())
 }
 
 async fn shutdown_signal() {

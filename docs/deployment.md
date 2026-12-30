@@ -730,7 +730,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 | `api.*` | enabled, 1 replica, port 8080 | ClusterIP service |
 | `ui.*` | enabled, 1 replica, port 80 | ClusterIP service |
 | `agent.*` | privileged, host mounts | DaemonSet per node; `agent.smartctl.*` bundles the static SMART reader and mounts `/sys` read-only |
-| `files.*` | enabled, image `ghcr.io/aessemops/naslos-files`, TLS on, token generated | file broker in `naslos-privileged` (FR-FILE, A1 skeleton): pod-network Service :9092, `/var/mnt` RW HostToContainer, read-only rootfs, min caps incl. `LINUX_IMMUTABLE`, token/TLS Secrets, ingress from API only and no Internet egress; see [files.md](files.md) |
+| `files.*` | enabled, image `ghcr.io/aessemops/naslos-files`, TLS on, token generated | file broker in `naslos-privileged` (FR-FILE, A1 skeleton): pod-network Service :9092, `/var/mnt` RW HostToContainer, read-only rootfs, min caps incl. `LINUX_IMMUTABLE`, token/TLS secrets + workload copy `naslos-files-ldap` (LDAP password+CA), ingress from API only, no Internet egress and excluded from shared workload egress; see [files.md](files.md) |
 | `diskHealth.*` | enabled, 55 °C, 80 % | per-disk SMART/ZFS notification thresholds |
 | `shares.*` | SMB/NFS on, AFP off | see [shares.md](shares.md) |
 | `traefik.*` | web :80, websecure :443 | LoadBalancer service, dashboard API on with `basePath: /traefik`; `values-vm` adds `ports.*.hostPort` |

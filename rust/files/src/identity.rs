@@ -321,6 +321,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_primary_gid_keeps_canonical_naslos_users_gid() {
+        let (r, _) = resolver(
+            Ok((10042, 10042)),
+            Ok(person("carol", &["naslos_users", "group10042"])),
+            Duration::from_secs(60),
+        );
+        let id = r.resolve("carol").await.unwrap();
+        assert_eq!(id.primary_group, "group10042");
+        assert!(id.supplementary_gids.contains(&10042));
+        assert!(id.supplementary_gids.contains(&10000), "{id:?}");
+        assert_eq!(id.supplementary_gids, vec![10000, 10042]);
+    }
+
+    #[tokio::test]
     async fn caches_within_ttl_and_refreshes_after_expiry() {
         let (r, backend) = resolver(
             Ok((10001, 10000)),

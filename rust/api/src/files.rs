@@ -68,12 +68,35 @@ impl Client {
     }
 
     /// Build from the environment: base URL, `FILES_TOKEN`, `FILES_CA_FILE`.
-    /// An `https://` URL without a CA file is refused (fail closed, PF-M5).
-    pub fn from_env() -> Result<Self, String> {
-        let base = Self::base_url_from_env();
+    ///
+    /// Absent configuration (all three variables empty/unset) yields
+    /// `Ok(None)`. Anything partially configured is an error so the API cannot
+    /// silently fail open on mandatory quiesce hooks.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let base = std::env::var("FILES_BASE_URL").unwrap_or_default();
         let token = std::env::var("FILES_TOKEN").unwrap_or_default();
         let ca_file = std::env::var("FILES_CA_FILE").unwrap_or_default();
-        Self::new(&base, &token, &ca_file)
+        Self::from_values(&base, &token, &ca_file)
+    }
+
+    pub fn from_values(base: &str, token: &str, ca_file: &str) -> Result<Option<Self>, String> {
+        let configured =
+            !base.trim().is_empty() || !token.trim().is_empty() || !ca_file.trim().is_empty();
+        if !configured {
+            return Ok(None);
+        }
+        if token.trim().is_empty() {
+            return Err(
+                "the files broker client is partially configured: FILES_TOKEN is required when FILES_BASE_URL/FILES_CA_FILE are set"
+                    .to_string(),
+            );
+        }
+        let base_url = if base.trim().is_empty() {
+            Self::base_url_from_env()
+        } else {
+            base.trim().to_string()
+        };
+        Self::new(&base_url, token, ca_file).map(Some)
     }
 
     pub fn new(base_url: &str, token: &str, ca_file: &str) -> Result<Self, String> {
@@ -193,6 +216,22 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("FILES_CA_FILE"), "{err}");
+    }
+
+    #[test]
+    fn from_values_distinguishes_unconfigured_from_broken() {
+        assert!(Client::from_values("", "", "").unwrap().is_none());
+        let err = Client::from_values("https://naslos-files.example:9092", "", "")
+            .err()
+            .expect("partial config must error");
+        assert!(err.contains("FILES_TOKEN"), "{err}");
+        let err = Client::from_values("https://naslos-files.example:9092", "tok", "")
+            .err()
+            .expect("https without CA must error");
+        assert!(err.contains("FILES_CA_FILE"), "{err}");
+        assert!(Client::from_values("http://127.0.0.1:9092", "tok", "")
+            .unwrap()
+            .is_some());
     }
 
     #[test]

@@ -107,6 +107,7 @@ for reserved in (
     "naslos-files",
     "naslos-files-tls",
     "naslos-files-tls-ca",
+    "naslos-files-ldap",
     "naslos-buddy",
     "naslos-buddy-kek",
     "naslos-authelia",

@@ -60,8 +60,9 @@ share links and the browser UI (`FR-FILE-08` onward stay `[OPEN]`).
   `mountPropagation: HostToContainer` so newly mounted datasets appear without a
   restart.
 - Network: ingress allowed only from the `naslos-api` pod on TCP 9092;
-  egress limited to cluster DNS and OpenLDAP :636 (combined with the
-  namespace-wide policy there is no Internet path).
+  `naslos-files` is excluded from the shared privileged-namespace egress and
+  Cilium host-egress policies, so its dedicated policy (cluster DNS and
+  OpenLDAP :636 only) is the effective egress bound — no Internet path.
 - TLS is on by default: the chart generates `naslos-files-tls` in the workload
   namespace and a CA-only `naslos-files-tls-ca` in the API namespace, exactly
   like vmd. The API refuses an `https://` URL without `FILES_CA_FILE`.
@@ -71,8 +72,10 @@ share links and the browser UI (`FR-FILE-08` onward stay `[OPEN]`).
 ### Worker isolation (`FR-FILE-02`)
 
 The broker never switches identity per thread. It keeps one child process per
-identity (`naslos-files --files-worker`). Each child applies the A0 drop
-sequence before any user path:
+identity (`naslos-files --files-worker`). Worker mode is dispatched
+synchronously before Tokio creates any runtime threads, so the per-thread drop
+sequence covers the whole worker; a changed `uidNumber` gets a new worker.
+Each child applies the A0 drop sequence before any user path:
 
 1. `prctl(PR_SET_NO_NEW_PRIVS, 1)`.
 2. Drop every capability from the bounding set with `PR_CAPBSET_DROP` while
@@ -137,7 +140,12 @@ Layout at each dataset root:
 - Created lazily on first indexing or trash use; never pre-created. `index/` and `trash/` are created with `.naslos/` (before the immutable flag is set, which would block new top-level entries), and `trash/<uid>/` is created on first trash use for that user.
 - `.naslos/` itself is root-owned and gets `FS_IMMUTABLE_FL` (requires
   `CAP_LINUX_IMMUTABLE`), so a user with write access to the dataset root
-  cannot rename or replace it, while its subfolders remain writable.
+  cannot rename or replace it, while its subfolders remain writable. All
+  broker operations on `.naslos/` are descriptor-relative (`openat2` with
+  `RESOLVE_NO_SYMLINKS|NO_XDEV`, `mkdirat`, `fchmod`, `fchown`, ioctl on the
+  open fd), and the dataset root is resolved with `open_dataset_root` first;
+  a symlinked parent or `.naslos` substitution cannot redirect a privileged
+  operation. Trash requires both the user's `uid` and `gid`.
 - Must not be a child dataset or mountpoint; the broker refuses a symlink,
   wrong ownership or a different `st_dev`.
 - If the immutable flag is unavailable, ownership is verified on every open and
@@ -155,10 +163,14 @@ leaves old and new readers on different data; a quiesce hook is mandatory.
 - Before lock, rollback, destroy (including its forced-unmount ladder), promote
   and pool destroy/export (including setup start-fresh and VM dataset
   destroy/rollback), the API calls `POST /api/v1/quiesce` on the broker.
-  The broker stops tracked jobs for the dataset, ends all worker processes
-  (closing their open files) and records the quiesced state. If the broker is
-  configured and unreachable, the maintenance operation fails with 503 rather
-  than racing open handles.
+  The broker records the quiesced state, stops tracked jobs for the dataset,
+  ends all worker processes (closing their open files), and gates worker
+  spawns/probes and `.naslos/ensure` on the quiesced set until `resume`.
+  If the broker is configured and unreachable — or misconfigured (e.g. an
+  `https://` URL without `FILES_CA_FILE`) — the maintenance operation fails
+  with 503 rather than racing open handles; only fully unconfigured
+  (`FILES_TOKEN`/`FILES_BASE_URL`/`FILES_CA_FILE` all unset) treats the hook
+  as absent.
 - After a successful unlock, the API calls `POST /api/v1/resume`; A1 records
   the resume hook, and A2 will run `.part` cleanup and any deferred rebuild
   there.
@@ -176,8 +188,15 @@ leaves old and new readers on different data; a quiesce hook is mandatory.
   chart packages; the provisioned node has no imagePullSecret. No release has
   been cut and the broker is not deployed to the production node by A1.
 - The chart generates `naslos-files` (token) and `naslos-files-tls` /
-  `naslos-files-tls-ca`; the broker reuses the API's OpenLDAP write-bind
-  secret (`naslos-openldap`/`service-password`) and `api.ldapCA` certificate.
+  `naslos-files-tls-ca`. Because Secrets cannot cross namespaces,
+  `openldap-secrets.yaml` also renders `naslos-files-ldap` in the workload
+  namespace with only the LDAP service-account password and the pinned CA
+  (`api.ldapCA`). The broker dials the cross-namespace FQDN
+  `naslos-openldap.<release-ns>.svc.cluster.local`; the OpenLDAP certificate's
+  SANs include that FQDN. Existing installations whose `naslos-openldap-tls`
+  was generated before that SAN was added must rotate the OpenLDAP TLS secret
+  (delete `naslos-openldap-tls` and rerun the bootstrap Job) so the broker's
+  pinned TLS verification succeeds.
 - Health: `curl -sk https://naslos-files.<workload-ns>.svc.cluster.local:9092/ready`
   from a trusted pod; do not expose port 9092 outside the cluster.
 
