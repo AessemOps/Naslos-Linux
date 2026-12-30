@@ -70,7 +70,8 @@ NoNewPrivs: 1
 (before `setresuid`), or the bounding set is left populated. The sequence above
 passes with all four capability sets zero and `NoNewPrivs: 1`.
 
-**ACL fixture.** Dataset file owned `10001:10000`, mode `0640`, with
+**ACL fixture.** Dataset file owned `10001:10000`, effective mode `0660`
+(created `0640`, then the `rw-` ACL mask sets the group bits), with
 `u:10002:rw-`, `u:10003:r--`, `g:10004:r--` and mask `rw-`; setgid directories
 owned `10001:10000` mode `2770`, one with a default ACL and one without.
 
@@ -177,27 +178,32 @@ Benchmark: `sqlite-vec` `v0.1.9` loaded into SQLite `3.40.1` via Python
 (20 for the 1,536-dimension rows). Insert time includes NumPy vector
 generation and batch commits.
 
-| Dim | Chunks | Insert time | Insert/s | DB MiB | Query p50 ms | Query p95 ms | Process max RSS MiB |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 384 | 10,000 | 0.39 s | 25,531 | 12.2 | 20.05 | 20.94 | 39.7 |
-| 384 | 50,000 | 2.48 s | 20,122 | 74.7 | 116.75 | 137.94 | 39.7 |
-| 384 | 100,000 | 5.14 s | 19,438 | 149.4 | 228.41 | 273.51 | 39.5 |
-| 768 | 10,000 | 4.78 s | 2,093 | 30.3 | 40.66 | 43.00 | 45.5 |
-| 768 | 50,000 | 26.75 s | 1,869 | 148.3 | 216.51 | 272.69 | 45.5 |
-| 768 | 100,000 | 52.15 s | 1,918 | 296.5 | 427.47 | 462.84 | 45.6 |
-| 1536 | 10,000 | 19.07 s | 524 | 60.3 | 81.87 | 90.61 | 57.2 |
-| 1536 | 25,000 | 48.37 s | 517 | 150.8 | 215.31 | 241.69 | 57.1 |
-| 1536 | 50,000 | 98.26 s | 509 | 295.5 | 434.18 | 493.11 | 57.0 |
+| Dim | Chunks | Insert time | Insert/s | DB MiB | WAL MiB | Query p50 ms | Query p95 ms | Process max RSS MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 384 | 10,000 | 0.39 s | 25,531 | 12.2 | 6.5 | 20.05 | 20.94 | 39.7 |
+| 384 | 50,000 | 2.48 s | 20,122 | 74.7 | 7.7 | 116.75 | 137.94 | 39.7 |
+| 384 | 100,000 | 5.14 s | 19,438 | 149.4 | 7.7 | 228.41 | 273.51 | 39.5 |
+| 768 | 10,000 | 4.78 s | 2,093 | 30.3 | 6.7 | 40.66 | 43.00 | 45.5 |
+| 768 | 50,000 | 26.75 s | 1,869 | 148.3 | 9.0 | 216.51 | 272.69 | 45.5 |
+| 768 | 100,000 | 52.15 s | 1,918 | 296.5 | 9.0 | 427.47 | 462.84 | 45.6 |
+| 1536 | 10,000 | 19.07 s | 524 | 60.3 | 13.3 | 81.87 | 90.61 | 57.2 |
+| 1536 | 25,000 | 48.37 s | 517 | 150.8 | 15.3 | 215.31 | 241.69 | 57.1 |
+| 1536 | 50,000 | 98.26 s | 509 | 295.5 | 17.8 | 434.18 | 493.11 | 57.0 |
 
-Search is a linear scan, and latency scales with vector dimension × chunk
-count (the `1536/50k` row has double the vector payload of `768/50k` and takes
-about twice as long). The 4 vCPU / 8 GiB node absorbed the largest run
-(296.5 MiB database) with a 57 MiB Python process peak; ZFS page cache usage is
-additional kernel memory. Insert throughput is reported for completeness; the
-API's embedding calls dominate production indexing, not local insertion.
+The WAL is included because the benchmark measured while WAL mode was active
+(e.g. `384/10k` is 12.2 MiB DB + 6.5 MiB WAL = 18.7 MiB total, above the
+14.65 MiB raw float32 vector payload). Search is a linear scan, and latency
+scales with vector dimension × chunk count (the `1536/50k` row has double the
+vector payload of `768/50k` and takes about twice as long). The 4 vCPU / 8 GiB
+node absorbed the largest run (295.5 MiB database + 17.8 MiB WAL = 313.3 MiB)
+with a 57 MiB Python process peak; ZFS page cache usage is additional kernel
+memory.
+Insert throughput is reported for completeness; the API's embedding calls
+dominate production indexing, not local insertion.
 
 **Recommended cap (encoded in FR-RAG-14):** a per-dataset budget of 38.4M
-vector scalars (about 146 MiB raw vectors, ~150 MiB database at these sizes):
+vector scalars (about 146 MiB raw float32 vectors, ~157–166 MiB SQLite on disk
+including WAL at these sizes):
 
 ```
 max_chunks = min(100_000, floor(38_400_000 / embedding_dimension))
@@ -205,9 +211,9 @@ max_chunks = min(100_000, floor(38_400_000 / embedding_dimension))
 
 | Embedding dim | Chunk cap | Measured/scaled result |
 | ---: | ---: | --- |
-| 384 | 100,000 | 273.5 ms p95, 149.4 MiB DB |
-| 768 | 50,000 | 272.7 ms p95, 148.3 MiB DB |
-| 1536 | 25,000 | 241.7 ms p95, 150.8 MiB DB |
+| 384 | 100,000 | 273.5 ms p95, 149.4 MiB DB + 7.7 MiB WAL |
+| 768 | 50,000 | 272.7 ms p95, 148.3 MiB DB + 9.0 MiB WAL |
+| 1536 | 25,000 | 241.7 ms p95, 150.8 MiB DB + 15.3 MiB WAL |
 
 At the cap, name and keyword search stay available and the UI warns; the cap is
 per dataset, so searching several datasets at the cap adds their query times.
