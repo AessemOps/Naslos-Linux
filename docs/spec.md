@@ -78,6 +78,7 @@ unmodified Talos installation, administered through a web UI.
 | --- | --- | --- |
 | `naslos-api` | Deployment | The brain: Talos API + K8s API + ZFS orchestration + HTTP API for the UI |
 | `naslos-agent` | privileged DaemonSet (hostNetwork) | Executes `zpool`/`zfs` via `chroot /host`, and is the only writer of the rendered share configuration on the host (`/var/lib/naslos/shares`) |
+| `naslos-files` | Deployment in `naslos-privileged` (planned, FR-FILE `[OPEN]`) | Privileged root broker + per-user worker plus an unprivileged extractor sidecar for the file browser and dataset scan; API-pod ingress only, no Internet egress |
 | `naslos-ui` | Deployment (nginx, static SvelteKit) | Dashboard, wizards, terminal, admin pages |
 | `naslos-samba` | DaemonSet (hostNetwork) | Serves SMB on the node's :445, reloads on config change, imports the account mirror, advertises via mDNS/WSD |
 | `naslos-openldap` | StatefulSet | Identity store (users, groups, password hashes) |
@@ -150,6 +151,34 @@ unmodified Talos installation, administered through a web UI.
   and the slapcat backup Job MUST run non-root with no service-account token,
   resource limits and the same container hardening. *(audit
   `check_security_rendering`)*
+- **SEC-21** — The ONLY unauthenticated HTTP exception is the share-link
+  listener (FR-LINK, `[OPEN]`): `naslos-api` MAY open a second listener on
+  `:8081` serving only `/s/*`, with no admin/API route mounted and no SPA. No
+  Authelia bypass MAY be added to the `/api` rules: the LAN/NetBird route
+  `https://<naslos host>/s/<token>` targets `:8081` with an `ipAllowList` of
+  LAN and NetBird CIDRs, and the admin-opted-in public
+  `https://share.<domain>/s/<token>` is rendered at runtime in the apps
+  namespace with the domain's wildcard TLS Secret, client identity headers
+  stripped and security headers added. Every access MUST re-resolve the
+  creator, open the bound path as that user, and answer every failure
+  (disabled creator, lost permission, locked dataset, expiry, revocation,
+  replacement, unknown token) with the same generic 404. Tokens MUST be 256
+  random bits stored only as SHA-256, redacted from logs and audit records,
+  and subject to per-IP/per-link rate limits, password backoff and a global
+  concurrent-download cap; responses MUST be `no-store`,
+  `Referrer-Policy: no-referrer` and `noindex`.
+- **SEC-22** — The `naslos-files` file service (FR-FILE, `[OPEN]`) MUST be
+  reachable only from the API pod on a pod-network Service (never
+  `hostNetwork`), have no Internet egress, and keep a read-only root
+  filesystem with only `/var/mnt` writable (`HostToContainer`). Its root
+  broker MUST use the minimum capabilities (including `CAP_LINUX_IMMUTABLE`
+  for the `.naslos` immutable flag), and MUST NOT switch identity per thread:
+  each user request runs in a worker process dropped to that user's
+  `uid`/`gid`/supplementary groups with `no_new_privs` and every capability
+  removed before touching a user path (umask `0007`). An unprivileged
+  extractor sidecar with no data mounts, dropped capabilities and CPU, memory,
+  time and output limits MUST parse hostile documents; they MUST NEVER be
+  parsed as root.
 - **SEC-4** — The user's LDAP password MUST be mirrored to Samba's passdb as
   an NT hash at password-change time; plaintext passwords MUST NOT be stored
   anywhere.
@@ -198,8 +227,14 @@ unmodified Talos installation, administered through a web UI.
 Browser → Traefik (TLS, IngressRoute) → forwardAuth (Authelia → OpenLDAP)
        → naslos-ui (static) ── XHR /api/* ──► naslos-api ──► Talos API / K8s API
                                               │
-                                              └─► naslos-agent (zpool/zfs on node)
+                                              ├─► naslos-agent (zpool/zfs on node)
+                                              └─► naslos-files (broker/worker) ──► /var/mnt
+Link recipient → Traefik → naslos-api :8081 (share routes only, SEC-21)
 ```
+
+The planned file service also runs an extractor sidecar that receives file
+bytes over a Unix socket and has no data mounts; the API alone talks to model
+providers (FR-FILE, FR-LINK, FR-RAG, `[OPEN]`).
 
 ---
 
@@ -5048,12 +5083,295 @@ Home/Apps (E5) compose those APIs without changing them.
   *(tests: `ui/tests/remote-access.spec.ts`, `ui/tests/setup-wizard.spec.ts`,
   `ui/tests/easy-home.spec.ts`)*
 
+### 3.21 File browser (`FR-FILE`) — all `[OPEN]`
+
+This section supersedes roadmap decision **D5** ("file manager: a catalog app").
+The file browser, share links and per-dataset search are core for 1.0.0 and
+block its release. A0 spike evidence (worker identity with POSIX ACLs,
+`openat2`, the immutable flag, SQLite across snapshot/rollback, `sqlite-vec`
+speed and node CPU/RAM) is in
+[file-browser-rag-spike.md](file-browser-rag-spike.md). Requirements in
+§3.21–§3.23 reserve stable IDs; executable tests ship with the implementation
+packages.
+
+- **FR-FILE-01** — **[OPEN]** The file broker MUST be a new `naslos-files`
+  service (crate `rust/files/`, image `naslos-files`, in `naslos-privileged`)
+  on a pod-network Service (never `hostNetwork`). It MUST copy the vmd pattern
+  for the bearer token, pinned TLS and CA copy (`vmd-token.yaml`,
+  `vmd-tls-secret.yaml`, `rust/api/src/vmd.rs`). The broker MUST run as root
+  with the minimum capabilities (including `CAP_LINUX_IMMUTABLE`), a read-only
+  root filesystem and `/var/mnt` read-write with `HostToContainer`; its
+  ingress MUST be allowed only from the API pod, and it MUST have no Internet
+  egress.
+- **FR-FILE-02** — **[OPEN]** Each user request MUST run in a worker process
+  for that identity (one process per identity, never switching identity per
+  thread inside the broker). Before touching any user path the worker MUST
+  call `setgroups`, `setresgid` and `setresuid` for the user's primary gid/uid
+  and supplementary groups, set `no_new_privs`, drop all capabilities
+  (including the bounding set while still privileged) and use umask `0007` to
+  match Samba. A worker MUST NOT touch a user path until its effective
+  uid/gid, supplementary groups, capability sets and `NoNewPrivs` match that
+  identity.
+- **FR-FILE-03** — **[OPEN]** Identity MUST be resolved per request from LDAP
+  with a cache of at most 60 s using `get_posix_ids`, `get_person().groups`
+  and `group_gid()`; the primary-group logic MUST be shared with
+  `render_group` so the web and Samba cannot drift. `Person.enabled` MUST be
+  required (`get_posix_ids` ignores disabled accounts); uid/gid 0 and uid
+  below 10001 MUST be refused; LDAP unavailability MUST fail closed. Admins
+  MUST NOT get a permission bypass in the browser: they change ACLs instead.
+  The known residual that the first LDAP user can share uid 10001 with the
+  app/share service account already applies over SMB and MUST be documented,
+  not changed.
+- **FR-FILE-04** — **[OPEN]** Requests MUST carry a dataset GUID and a
+  relative path. Resolution MUST be relative to the dataset root with
+  `openat2` using
+  `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`.
+  An escaping path MUST fail; `NO_XDEV` stops a locked or nested dataset being
+  served as an empty folder, and nested datasets MUST be listed as separate
+  roots. Symlinks MUST be listed/shown but never followed; absolute paths,
+  `.zfs` components and `.naslos` user paths MUST be refused. A `..` component
+  that resolves inside the root is harmless to `openat2` but MUST be
+  normalised before recording or authorizing so the stored and audited path
+  is unambiguous.
+- **FR-FILE-05** — **[OPEN]** Visible datasets MUST hide the Buddy receive
+  dataset, `<pool>/vms`, app storage (`<pool>/apps`), zvols and `.zfs`; a pool
+  root MUST be listed only when it is the target of a share. Locked datasets
+  MUST be shown as locked; unknown lock state means no access. Non-admins
+  MUST see only datasets whose root their worker can open.
+- **FR-FILE-06** — **[OPEN]** Each dataset's internal state MUST live in a
+  root-owned `.naslos/` folder at the dataset root, holding `index/` (`0700`)
+  and `trash/<uid>/` (`0700`, owned by the user). It inherits the dataset's
+  encryption and lock state, is created only when the dataset first uses
+  trash or indexing, and MUST NOT be a child dataset (lock refuses mounted
+  descendants, custom mountpoints are disallowed, and destroy/clone would need
+  new rules). The immutable flag MUST be set on `.naslos/` itself so a user
+  with write access to the dataset root cannot rename it, while its subfolders
+  remain writable; if the flag is unavailable, ownership MUST be verified on
+  open and the folder recreated and rebuilt. `.naslos/` MUST be hidden in the
+  browser and vetoed in Samba, and the docs MUST state that it appears over
+  NFS and is included in snapshots, replication and backups.
+- **FR-FILE-07** — **[OPEN]** Quiesce hook: before lock, unmount, rollback,
+  destroy, promote or pool export, the API MUST tell the broker to stop jobs,
+  end workers and close files for that dataset. Rollback and other maintenance
+  MUST NOT proceed while a worker holds index files open (the A0 spike showed
+  `zfs rollback` succeeding with an open SQLite handle and leaving old and new
+  readers on different data); `.part` cleanup and any deferred rebuild MUST
+  run after unlock.
+- **FR-FILE-08** — **[OPEN]** Routes under `/api/files/*` MUST cover roots,
+  paged list, stat, download, preview, mkdir, rename, move, copy, delete,
+  trash (list, restore, empty), upload sessions and jobs. Each MUST be declared
+  in `rbac.rs` at the signed-in baseline tier, and MCP tokens (which have no
+  POSIX identity) MUST be refused.
+- **FR-FILE-09** — **[OPEN]** Downloads MUST stream with `Range`, `ETag` and
+  backpressure. Folder downloads MUST stream a ZIP64 archive with no staging
+  on disk; unreadable entries MUST be skipped and listed in a manifest inside
+  the zip.
+- **FR-FILE-10** — **[OPEN]** Uploads MUST be resumable sessions: begin, 8 MiB
+  chunks at an explicit offset, commit and cancel. A session MUST survive a
+  page reload. The broker MUST write a hidden `.part` file **in the destination
+  folder** as the user so setgid, default ACLs and quotas apply; commit MUST
+  fsync and rename without replacing, and overwrite needs explicit
+  confirmation. Stale parts MUST be removed after 24 h. A failed or full
+  upload MUST remove the partial data and leave any original untouched.
+- **FR-FILE-11** — **[OPEN]** The tight binary body exemption at the auth
+  content-type guard (`rust/api/src/auth.rs:275`) MUST apply only to the upload
+  chunk route. Audit MUST record upload begin, commit and cancel, not each
+  chunk; every other file mutation MUST be audited, and an unavailable audit
+  log MUST refuse mutations (fail closed).
+- **FR-FILE-12** — **[OPEN]** Moves and copies: same-dataset moves MUST be a
+  rename. Cross-dataset moves MUST be cancellable jobs that delete the source
+  only after a verified copy; cross-dataset copies MUST also be cancellable
+  jobs and MUST NOT modify the source.
+- **FR-FILE-13** — **[OPEN]** Trash MUST rename the entry into
+  `trash/<uid>/` with its original path recorded; if a rename to trash is not
+  permitted the operation MUST return the error and NEVER fall back to
+  permanent deletion. A daily purge MUST remove items older than 30 days.
+- **FR-FILE-14** — **[OPEN]** Preview safety: user files share the admin UI's
+  origin. Inline serving MUST be allowed only for raster images, audio, video,
+  PDF and text served as `text/plain`; HTML and SVG MUST always download. File
+  responses MUST carry `nosniff` and a sandboxing CSP.
+- **FR-FILE-15** — **[OPEN]** The UI MUST provide `/files` in both Easy and
+  Advanced modes with breadcrumbs, table/grid views, multi-select,
+  drag-and-drop, an upload queue, preview, trash and "My links", with keyboard
+  and mobile support. Datasets, Folders and Shares MUST link to it. The
+  non-admin sidebar MUST show only Dashboard, Files, Search and Account.
+- **FR-FILE-16** — **[OPEN]** The extractor MUST be a sidecar from the same
+  image with no data mounts, dropped capabilities and CPU, memory, time and
+  output limits. The broker MUST pass file bytes over a Unix socket; hostile
+  documents MUST NEVER be parsed as root.
+- **FR-FILE-17** — **[OPEN]** Failure semantics: when `naslos-files` is down,
+  files, links and search MUST show unavailable while SMB/NFS and the rest of
+  the UI are unaffected; when LDAP is down, file access MUST be refused; when
+  audit is unavailable, mutations (including link creation) MUST be refused;
+  a dataset locked mid-transfer MUST end the transfer with a clear error and
+  run `.part` cleanup after unlock; a full pool or quota MUST fail the upload,
+  remove partial data and leave the original untouched.
+- **FR-FILE-18** — **[OPEN]** Upgrades and rollback: upgrades MUST add no Helm
+  keys to the eight preserved installer keys; all toggles live in node
+  settings. The browser is on after upgrade; share links, public reach and
+  indexing are off until an admin enables them. `.naslos/` is created only
+  when a dataset first uses trash or indexing. Rolling back leaves user files
+  untouched, old builds ignore `.naslos/` and `share-links.json`, and the
+  bumped `node_settings` schema MUST be confirmed readable by the N-1 build
+  (or the rollback step documented).
+
+### 3.22 Share links (`FR-LINK`) — all `[OPEN]`
+
+Share links are download-only links to a file or a folder zip; anonymous upload
+is out of scope. Public reach is an admin opt-in on a managed domain; otherwise
+reach is LAN and NetBird only.
+
+- **FR-LINK-01** — **[OPEN]** Share links MUST be served by an isolated second
+  `naslos-api` listener on `:8081` whose router mounts only `/s/*`; admin and
+  `/api` routes MUST NOT exist on it, and no Authelia bypass MAY be added to
+  the `/api` rules. Pages MUST be small server-rendered HTML with no SPA.
+- **FR-LINK-02** — **[OPEN]** On LAN and NetBird, `https://<naslos host>/s/<token>`
+  MUST route to `:8081` with an `ipAllowList` of LAN and NetBird CIDRs. Public
+  reach MUST be an admin opt-in: `https://share.<domain>/s/<token>` MUST be
+  rendered at runtime like `nas.<domain>` in the apps namespace, use the
+  domain's wildcard TLS Secret, strip client identity headers and add security
+  headers. Its DNS MUST follow public app records with the ownership and
+  conflict rules of FR-DNS-09.
+- **FR-LINK-03** — **[OPEN]** The `share` host label MUST be reserved:
+  `validate_subdomain` MUST block new uses, the host-claim check MUST include
+  it, and enabling public links MUST be refused if an installed app already
+  uses it.
+- **FR-LINK-04** — **[OPEN]** Tokens MUST be 256 random bits stored only as
+  their SHA-256 hash. The link URL MUST be shown once; a lost link is replaced
+  by creating a new one. Links MUST expire after 7 days by default, with an
+  admin-configurable maximum defaulting to 90 days; a password (Argon2id,
+  optional, submitted by POST into a cookie scoped to that link) and a download
+  limit are optional.
+- **FR-LINK-05** — **[OPEN]** Every access MUST re-resolve the creator and open
+  the path as that user. The link MUST be bound to the dataset GUID, path and
+  inode so a replaced file is not exposed. A disabled creator, lost permission,
+  locked dataset, expiry, revocation or replacement MUST all return the same
+  generic 404.
+- **FR-LINK-06** — **[OPEN]** Share-link access MUST apply per-IP and per-link
+  rate limits, password backoff and a global concurrent-download cap; responses
+  MUST be `no-store`, `Referrer-Policy: no-referrer` and `noindex`. Tokens MUST
+  be redacted from access logs and audit records.
+- **FR-LINK-07** — **[OPEN]** A download MUST count when its first byte is
+  served; `Range` continuations in the same session MUST NOT count again.
+- **FR-LINK-08** — **[OPEN]** Users MUST be able to list and revoke their own
+  links; admins MUST see and revoke all links; turning the feature off MUST
+  disable every link at once. Link creation and revocation MUST be audited,
+  and link creation MUST be refused when audit is unavailable. The browser MUST
+  expose "My links".
+- **FR-LINK-09** — **[OPEN]** Links MUST be stored in `share-links.json` on the
+  state volume, written atomically at mode `0600`, using the existing
+  corrupt-store policy.
+
+### 3.23 Search and cited answers (`FR-RAG`) — all `[OPEN]`
+
+Per-dataset search and optional cited answers are implemented across the
+broker, the extractor, the API and an admin UI; the operator supplies cloud
+models or an own OpenAI-compatible server (Ollama or compatible). Out of scope
+for 1.0: model runtime or GPU on the NAS, anonymous uploads, chat history,
+user-supplied API keys, audio/video transcription, in-browser editing, file
+access through MCP, and browsing ZFS snapshots.
+
+- **FR-RAG-01** — **[OPEN]** Model connections MUST use one OpenAI-compatible
+  client for `/embeddings` and `/chat/completions`, with presets for OpenAI,
+  Mistral, Gemini, OpenRouter, Ollama and Custom; each preset's current API
+  MUST be verified before shipping. A provider without embeddings MAY be used
+  only for answers.
+- **FR-RAG-02** — **[OPEN]** Model connection metadata MUST live in a new `ai`
+  section of `node_settings` (schema bumped); keys MUST live in Kubernetes
+  Secrets in `naslos-keys` and MUST NEVER be returned, logged or exported.
+- **FR-RAG-03** — **[OPEN]** Provider URLs MUST reuse the connect-time pinned
+  resolver from `cloud/net.rs`: cloud endpoints MUST use HTTPS on 443 to
+  public addresses only; an own server MUST require an explicit "private
+  network" opt-in limited to `nodeCIDR` or a Service in a Naslos app namespace
+  (HTTP allowed there with a warning); loopback, metadata, the node IP and
+  other cluster addresses MUST always be blocked. The chart MUST render a
+  `naslos-api-ai-egress` TCP 443 policy by default; the LAN remains reachable
+  through `nodeCIDR` across web upgrades, and no Helm toggle MAY be added for
+  it.
+- **FR-RAG-04** — **[OPEN]** "Test connection" MUST check the embedding
+  dimension and, when configured, a short answer.
+- **FR-RAG-05** — **[OPEN]** Each dataset's indexing MUST be admin-controlled:
+  enable, embedding connection/model, optional answer connection/model, OCR
+  languages, excluded folders, maximum file size and optional monthly token
+  cap. Users MUST see a Cloud/Local badge for the dataset. Read-only datasets
+  MUST be refused.
+- **FR-RAG-06** — **[OPEN]** Before enabling, a dry scan MUST show file count,
+  size and estimated tokens (never a price). Cloud consent MUST name the
+  provider and dataset and be recorded in the audit log; changing to a
+  different provider MUST ask again; encrypted datasets MUST get an extra
+  warning that text leaves the encrypted boundary. Disabling MUST offer to
+  delete the index.
+- **FR-RAG-07** — **[OPEN]** The index MUST be one SQLite file per dataset with
+  FTS5 and `sqlite-vec` pinned to stable `0.1.9` (not the alpha `0.1.10`),
+  behind a `VectorStore` trait, and MUST always be rebuildable from the files.
+- **FR-RAG-08** — **[OPEN]** The pipeline MUST be: broker scans and stores;
+  extractor produces text; API requests embeddings and returns vectors. API
+  keys MUST NEVER reach the root pod.
+- **FR-RAG-09** — **[OPEN]** Change detection MUST use inode, size, mtime and
+  ctime, then a content hash to skip re-embedding; deleted files MUST be
+  removed from the index.
+- **FR-RAG-10** — **[OPEN]** Indexed formats MUST include text, Markdown, code,
+  CSV, HTML, PDF, DOCX/XLSX/PPTX, ODT/ODS/ODP and EPUB. Tesseract MUST be used
+  for images and for PDF pages with no text layer. All other files are
+  searchable by name only.
+- **FR-RAG-11** — **[OPEN]** OCR languages shipped MUST be English, Ukrainian,
+  French, German, Spanish, Italian, Portuguese, Polish and Dutch; an admin
+  picks them per dataset with English as the default.
+- **FR-RAG-12** — **[OPEN]** Extraction MUST enforce limits on size, pages,
+  pixels, decompression ratio and time. One bad file MUST be recorded with a
+  reason and MUST NEVER stop the job; parsing runs in the unprivileged
+  extractor (FR-FILE-16), never as root.
+- **FR-RAG-13** — **[OPEN]** Indexing load control: one dataset at a time, low
+  CPU/IO priority, bounded batches, provider backoff, paused during scrub or
+  resilver, resumable after restart, stopped when pool free space is low or
+  the token cap is reached. Indexing covers one dataset, never its child
+  datasets. Rescan is hourly by default and immediate for changes made in the
+  browser.
+- **FR-RAG-14** — **[OPEN]** Vector search is a linear scan, so each dataset
+  MUST have a chunk cap derived from the A0 benchmark:
+  `max_chunks = min(100_000, floor(38_400_000 / embedding_dimension))`
+  (100,000 chunks at 384 dims, 50,000 at 768, 25,000 at 1536 — about 150 MiB raw
+  vectors and ~275 ms p95 for a k=10 query on the 4 vCPU / 8 GiB scratch VM).
+  At the cap, name and keyword search MUST stay available and the UI MUST show
+  a warning.
+- **FR-RAG-15** — **[OPEN]** Changing the embedding model MUST build a new
+  index alongside the old one and then swap. If the provider is down, search
+  MUST fall back to keywords and say so.
+- **FR-RAG-16** — **[OPEN]** `POST /api/search` MUST search one dataset or all
+  datasets the user can read, merging keyword and vector results with
+  reciprocal rank fusion per dataset (vectors from different models are not
+  comparable).
+- **FR-RAG-17** — **[OPEN]** Permission check: the index is built as root, so
+  every hit MUST be opened by the **user's worker** before its name, passage
+  or count is returned. The search MUST fetch more candidates until the page
+  is full and MUST NEVER reveal a hidden-hit count. A repeat after an ACL
+  change without re-indexing MUST obey the live check.
+- **FR-RAG-18** — **[OPEN]** `POST /api/search/ask` MUST stream an answer for
+  **one** dataset; only passages that passed the permission check MAY be sent
+  to the model. Citations MUST link to the file. Prior turns live in the
+  browser only (no saved chat history). If the passages do not support an
+  answer, the answer MUST say so. Ask MUST be unavailable when no answer model
+  is configured.
+- **FR-RAG-19** — **[OPEN]** Prompt injection: passages are untrusted and the
+  model has no tools. Rendered passages MUST be sanitised text with no images
+  or external links (the UI's CSP allows remote images and could leak data);
+  links MUST come only from Naslos-built citations.
+- **FR-RAG-20** — **[OPEN]** Search and Ask MUST apply per-user rate limits and
+  audit that a question was asked, the dataset and the provider, but NOT the
+  question or answer text.
+- **FR-RAG-21** — **[OPEN]** Failure semantics: a corrupt index MUST be moved
+  aside and rebuilt, with keyword/semantic search unavailable meanwhile; a
+  provider error or bad key MUST pause indexing with a reason and an alert
+  while keyword search continues; a provider outage during search MUST fall
+  back to keywords and say so.
+
 ## 4. API contracts (normative)
 
 ### 4.1 Conventions
 
 - **API-01** — All `naslos-api` routes live under `/api/`; agent routes under
-  `/api/v1/`.
+  `/api/v1/`. The isolated share-link listener on `:8081` serves only `/s/*`
+  under the SEC-21 exception.
 - **API-02** — Errors MUST use `{"error": "<message>"}` with a proper HTTP
   status (400 invalid input, 404 unknown, 405 wrong method, 503 dependency
   unavailable). Unknown `/api/*` paths remain behind the auth gate. *(contract
@@ -5178,6 +5496,12 @@ Home/Apps (E5) compose those APIs without changing them.
 | `/api/mcp/tokens` | POST | Create a scoped bearer token; the plaintext is shown once (§3.14, SEC-17) |
 | `/api/mcp/tokens/{id}` | DELETE | Revoke a token |
 | `/mcp` | POST, GET | The MCP endpoint itself: Streamable HTTP, bearer-token guarded, no Authelia (§3.14) |
+| `/api/files/*` | GET, POST, PUT, DELETE | File browser (FR-FILE; `[OPEN]`): roots, paged list, stat, download/preview, mkdir/rename/move/copy/delete, trash list/restore/empty, upload sessions, jobs; baseline, MCP refused |
+| `/api/share-links/*` | GET, POST, DELETE | Share links (FR-LINK; `[OPEN]`): users manage their own, admins see/revoke all; audited; never returns a lost token |
+| `/api/search` | POST | Search one dataset or all readable datasets (FR-RAG; `[OPEN]`) |
+| `/api/search/ask` | POST | Streamed cited answer for one dataset (FR-RAG; `[OPEN]`) |
+| `/api/ai/*` | GET, PUT, POST | Model connections and per-dataset indexing settings, admin-only, audited; keys write-only (FR-RAG; `[OPEN]`) |
+| `/s/*` on `:8081` | GET, POST | Share-link pages on the isolated listener, no Authelia (FR-LINK, SEC-21; `[OPEN]`) |
 | `/api/ws/logs` `/api/ws/exec` | WS | Streams (§3.6) |
 | `/*` | GET | UI static assets (legacy `/var/naslos/ui` path; the served UI is the `naslos-ui` deployment) |
 
@@ -5188,7 +5512,9 @@ Buddy/MCP surfaces remains **admin-only** (`naslos_admins`). The authoritative
 per-route table is `rust/api/src/rbac.rs`; the intended Phase 4
 read-only/operator classification is in
 [`docs/rbac-audit.md`](rbac-audit.md) §3–§4. Until that reclassification lands,
-operator and read-only users receive `403` on owner routes.
+operator and read-only users receive `403` on owner routes. When implemented,
+the FR-FILE routes are declared at the signed-in baseline tier and refuse MCP
+tokens (FR-FILE-08), and `/s/*` is not behind Authelia (SEC-21).
 
 ### 4.3 `naslos-agent` routes (host-level)
 
