@@ -16,19 +16,22 @@ rules and conventions are in [`AGENTS.md`](AGENTS.md).
 
 A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 
-## Production instance (2026-12-14)
+## Production instance (2026-12-30)
 
 - **Hardware:** the production NAS is the bare-metal node `talos-zgr-9yg` at
-  `192.168.1.38` (Talos v1.14.7, Kubernetes v1.37.0, control-plane Ready). The
+  `192.168.1.38` (Talos v1.14.8, Kubernetes v1.37.0, control-plane Ready). The
   old `192.168.1.117` VM is powered off. The recovery bundle imported into
   `bootstrap/vm/` points at `.38`; the `vm` names (`bootstrap/vm/*`,
   `values-vm.yaml`, `install-vm`, `deploy-vm.sh`) are historical paths for the
   single node, not a VM.
-- **Deployed release:** Helm `naslos` chart **`naslos-0.7.89`**, revision 96
-  (2026-12-14, `make install-vm VM_IP=<node-ip>` from `master`), every image
-  digest-pinned by `values-vm.yaml` (digests are under "Latest release" below),
-  every `naslos`/`naslos-privileged` pod Running. The node runs Talos
-  **v1.14.7**. Revision 95 ran 0.7.88, 94 ran 0.7.87, and 89 ran 0.7.80.
+- **Deployed release:** Helm `naslos` chart **`naslos-0.7.90`**, revision 97
+  (2026-12-30 00:28 CET, `make install-vm VM_IP=<node-ip>` from `master`, then
+  `talosctl upgrade` to the NetBird schematic), every image digest-pinned by
+  `values-vm.yaml` (digests are under "Latest release" below), every
+  `naslos`/`naslos-privileged` pod Running. The node runs Talos **v1.14.8**
+  (schematic `e9b08940…0c21`: `zfs 2.4.4-v1.14.8` + `netbird 0.82.0`;
+  `machine.install.image` patched to the v1.14.8 installer image). Revision 96
+  ran 0.7.89, 95 ran 0.7.88, 94 ran 0.7.87, and 89 ran 0.7.80.
 - **Live drills (2026-12-06, 0.7.79/0.7.80 — the 1.0 P0 wave):**
 
   | Drill | Result |
@@ -65,8 +68,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     the `cleanupFailed` status field. Also the fresh-install OpenLDAP TLS fix
     (#387), the dependency refresh (#418: base images, `rmcp 3.17.0`,
     `ssh-key 0.7.1`, `jsonschema 0.67`, UI minor/patch), and the E6/N6 docs
-    with the new 1.0 user manual (`docs/user-guide.md`, #419). Not yet
-    installed.
+    with the new 1.0 user manual (`docs/user-guide.md`, #419). Deployed
+    2026-12-30 00:28 CET as Helm revision 97 (Talos upgraded from v1.14.7 to
+    v1.14.8 with the NetBird schematic the same minute).
   - `0.7.89` (2026-12-13) — **Snapshot holds fix (#378).** On 0.7.88,
     `GET /api/datasets/{name}/snapshots` returned 500 for every dataset with
     snapshots: the agent ran `zfs holds -r <filesystem>` (OpenZFS accepts
@@ -198,11 +202,15 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
 - **Latest release:** `v0.7.90` (2026-12-28), Easy mode, NetBird remote access
-  and the 1.0 docs; **not yet installed**. The node runs `v0.7.89` (Helm
-  revision 96, 2026-12-14 08:02Z, every image on the pinned 0.7.89 digest:
+  and the 1.0 docs, **installed** on the node: Helm revision 97 (2026-12-30
+  00:28 CET), every image on the pinned 0.7.90 digest (api `b64e3836…`, ui
+  `9d5a5509…`, agent `a08a3e1e…`, vmd `e8ed45c8…`, samba `f9f12c5c…`, nfs
+  `8977da8a…`, terminal `28591855…`, openldap `8b466fc5…`). The node runs
+  Talos v1.14.8 with schematic `e9b08940…0c21` (zfs 2.4.4-v1.14.8 + netbird
+  0.82.0). Prior revision 96 ran 0.7.89 (2026-12-14 08:02Z, digests
   api `c1fa02ac…`, ui `301d59bb…`, agent `a02d01a7…`, vmd `de9af7ce…`,
   samba `076cfb95…`, nfs `6359aaa4…`, terminal `e1489ddb…`, openldap
-  `75053b0b…`). Revision 95 ran 0.7.88 and revision 94 ran 0.7.87. Earlier fix releases: `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
+  `75053b0b…`), 95 ran 0.7.88 and 94 ran 0.7.87. Earlier fix releases: `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
   (0.7.86) and SMART scheduler state tracking (0.7.87). Packs are attached for
   each tag and the node overlay digests are pinned. `v0.7.82` (2026-12-10) was
   the 1.0 P0-wave release; `0.7.83` was abandoned (a stale overlay digest was
@@ -216,7 +224,16 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
   shipped in 0.7.88 (#374), with the holds fix in 0.7.89 (#378); drilled on
   0.7.89. **All 10 P0 items have shipped.** The **7-day soak started with the
-  0.7.89 deploy (2026-12-14 08:02Z, revision 96)**; any later deploy restarts it.
+  0.7.89 deploy (2026-12-14 08:02Z, revision 96) and restarted with the
+  0.7.90 deploy (2026-12-30 00:28 CET, revision 97)**.
+- **Drill results (2026-12-30, node 0.7.90, revision 97, Talos v1.14.8):**
+  live Playwright **156 passed / 0 failed / 128 skipped** (mocked-only and
+  environment-conditional specs skipped); `/api/health` 200 and the UI 302 to
+  Authelia; `/api/system/version` reports 0.7.90 / Talos v1.14.8 / schematic
+  `e9b08940…0c21`; `talosctl get extensions` lists `zfs 2.4.4-v1.14.8` and
+  `netbird 0.82.0`; the Remote access API reports `enabled: false` and
+  `serviceState: absent` (the extension is idle until configured). **Feature
+  drills for E/N on this node are still owed** (the owner is testing now).
 - **Drill results (2026-12-14, node 0.7.89, revision 96):**
   - Playwright: **144 passed / 0 failed / 29 skipped**;
     `dataset-lifecycle.spec.ts` passed 4/4 (it includes the auth setup).
@@ -275,7 +292,7 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   notes.
 - **1.0 exit-criteria drills still open:** an N-1→N web upgrade on an
   **installer-profile** node (the production node is `values-vm`, so this needs
-  a scratch install), a 7-day soak (in progress since the 0.7.89 deploy, 2026-12-14), and the drills below.
+  a scratch install), a 7-day soak (restarted with the 0.7.90 deploy, 2026-12-30 00:28 CET, revision 97), and the drills below.
 - **Scratch VM (2026-12-18):** a local QEMU/libvirt guest `naslos-scratch`
   (4 vCPU / 8 GiB, 40 GiB OS disk plus three empty 20 GiB data disks for ZFS
   drills), installed with the headless installer engine from the 0.7.89 pack
@@ -290,9 +307,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-openldap-ca`) and the install resumed. **Owed:** a patch release
   carrying the fix plus a lockstep `naslos-vX.Y.Z` installer, then a clean
   re-install of the scratch VM from that pack (the fresh-install exit drill).
-- **Released in 0.7.90 (merged on `master` since 0.7.89), not yet deployed
-  (updated 2026-12-28):** everything below is on `master` and in the 0.7.90
-  release; the node still runs 0.7.89 and the soak continues.
+- **Merged on `master` since 0.7.89 (released in 0.7.90, deployed 2026-12-30
+  as revision 97):** everything below is on `master`, in the 0.7.90 release
+  and now on the node.
   - #391 — api/terminal images on alpine 3.25.1, kubectl v1.37.4, helm
     v4.3.3; `.trivyignore.yaml` keeps only path-scoped Go-toolchain/x-net
     ignores for the vendored CLIs (expire 2027-01-31; the talosctl Go-stdlib
