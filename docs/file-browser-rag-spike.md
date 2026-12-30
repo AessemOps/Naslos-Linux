@@ -195,13 +195,14 @@ The WAL is included because the benchmark measured while WAL mode was active
 14.65 MiB raw float32 vector payload). Search is a linear scan, and latency
 scales with vector dimension × chunk count (the `1536/50k` row has double the
 vector payload of `768/50k` and takes about twice as long). The 4 vCPU / 8 GiB
-node absorbed the largest run (296.5 MiB database + 17.8 MiB WAL) with a
-57 MiB Python process peak; ZFS page cache usage is additional kernel memory.
+node absorbed the largest run (295.5 MiB database + 17.8 MiB WAL = 313.3 MiB)
+with a 57 MiB Python process peak; ZFS page cache usage is additional kernel
+memory.
 Insert throughput is reported for completeness; the API's embedding calls
 dominate production indexing, not local insertion.
 
 **Recommended cap (encoded in FR-RAG-14):** a per-dataset budget of 38.4M
-vector scalars (about 146 MiB raw float32 vectors, ~150–166 MiB SQLite on disk
+vector scalars (about 146 MiB raw float32 vectors, ~157–166 MiB SQLite on disk
 including WAL at these sizes):
 
 ```

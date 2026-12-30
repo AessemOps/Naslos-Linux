@@ -5341,7 +5341,7 @@ access through MCP, and browsing ZFS snapshots.
   MUST have a chunk cap derived from the A0 benchmark:
   `max_chunks = min(100_000, floor(38_400_000 / embedding_dimension))`
   (100,000 chunks at 384 dims, 50,000 at 768, 25,000 at 1536 — about 146 MiB
-  of float32 vectors, ~150–166 MiB SQLite on disk including WAL, and
+  of float32 vectors, ~157–166 MiB SQLite on disk including WAL, and
   ~275 ms p95 for a k=10 query on the 4 vCPU / 8 GiB scratch VM). At the cap,
   name and keyword search MUST stay available and the UI MUST show a warning.
 - **FR-RAG-15** — **[OPEN]** Changing the embedding model MUST build a new
