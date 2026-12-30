@@ -244,6 +244,29 @@
         }
       }
     },
+    "files": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": { "$ref": "#/definitions/image" },
+        "tls": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "secretName": { "type": "string" }
+          }
+        },
+        "tokenSecret": { "type": "string" },
+        "service": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": { "port": { "type": "integer", "minimum": 1, "maximum": 65535 } }
+        },
+        "resources": { "type": "object" }
+      }
+    },
     "terminal": {
       "type": "object",
       "additionalProperties": true,

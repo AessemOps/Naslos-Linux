@@ -1456,6 +1456,9 @@ pub async fn pool_detail_delete(
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    if let Err(resp) = super::files::quiesce(&state, &pool, "pool-destroy").await {
+        return resp;
+    }
     match client.delete_pool(&pool, force).await {
         Ok(()) => json(
             StatusCode::OK,
@@ -2970,6 +2973,9 @@ pub async fn datasets_rollback_post(
     {
         return resp;
     }
+    if let Err(resp) = super::files::quiesce(&state, &name, "rollback").await {
+        return resp;
+    }
     // `rollback_snapshot_checked` owns the per-dataset API lock; taking it
     // here too would deadlock on the non-reentrant mutex.
     match client
@@ -3148,6 +3154,9 @@ pub async fn datasets_promote_post(
             StatusCode::CONFLICT,
             serde_json::json!({ "error": format!("dataset {name} is encrypted; promoting it would move the encryption root before the key Secret can be migrated. Keep it as a clone until Secret migration ships, or destroy and re-clone from an unencrypted parent (see docs/dataset-encryption.md)") }),
         );
+    }
+    if let Err(resp) = super::files::quiesce(&state, &name, "promote").await {
+        return resp;
     }
     match client.promote_dataset(&name).await {
         Ok(()) => {
@@ -3767,6 +3776,7 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
     // the guard would queue `change-key`/destroy behind it.
     drop(_unlock_guard);
     reconcile_encrypted_consumers(state.clone()).await;
+    super::files::resume(&state, &root, "unlock").await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -3805,6 +3815,9 @@ pub async fn datasets_lock_post(State(state): State<Arc<AppState>>, body: Body) 
     } else {
         status.encryption_root.clone()
     };
+    if let Err(resp) = super::files::quiesce(&state, &root, "lock").await {
+        return resp;
+    }
     if let Err(e) = client.lock_dataset(&root).await {
         return write_agent_error(&e);
     }
@@ -4283,6 +4296,7 @@ pub(crate) async fn destroy_dataset_internal(
         }
     }
 
+    super::files::quiesce_pair(state, name, "destroy").await?;
     client
         .destroy_dataset_with_guid(name, options.recursive, expected_guid)
         .await

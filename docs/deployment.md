@@ -95,7 +95,7 @@ For the end-user install, first-setup and recovery walkthrough, see the
   branches (e.g. `{Prod: main}` for a repository with only `main`).
 - **Cilium node access (R5).** The `naslos-allow-host` policies grant
   node-local services only on 6443 (API server), 10250 (kubelet) and 50000
-  (the upgrader's `talosctl`); the agent `:9090` and vmd `:9091` listeners are
+  (the upgrader's `talosctl`); the agent `:9090`, vmd `:9091` and files `:9092` listeners are
   granted to the API pod alone by `naslos-api-host-egress`. The optional host
   firewall (`networkPolicy.cilium.hostFirewall`) follows the same split and
   additionally admits public 80/443 from `networkPolicy.publicIngressCIDR`
@@ -172,14 +172,14 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
 - `.github/workflows/ci.yml` runs on every PR/push to `master`: the full
   `scripts/audit.sh` sweep (with `gitleaks` installed so the secret scan does not
   skip), a `supply-chain` job (`cargo audit`, `cargo deny`, `trivy fs`), a
-  gitleaks scan, a no-push Docker build of all 9 images with a Trivy
+  gitleaks scan, a no-push Docker build of all 10 images with a Trivy
   HIGH/CRITICAL gate and a CycloneDX SBOM per image, and a local install-pack
   build.
 - `.github/workflows/release.yml` runs on a strict-semver **`vX.Y.Z`** tag:
   `guard` (the tag must equal `charts/naslos/Chart.yaml` `version`/`appVersion`
   and `ui/package.json` `version`; `scripts/check-release-version.sh` also
   requires every image tag in `values.yaml` and `values-installer.yaml` to match
-  `appVersion`) → build + push all 9 images to
+  `appVersion`) → build + push all 10 images to
   `ghcr.io/aessemops/naslos-*` (linux/amd64) → build the install pack with every
   chart image **pinned by digest** (FR-INSTALL-13) → require green
   `audit`/`supply-chain`/`gitleaks` check runs for the commit, verify the pack
@@ -197,7 +197,7 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
   resolve a packless tag.
 - **Operator prerequisites** (not code): the `INSTALLER_DISPATCH_TOKEN` secret
   (fine-grained PAT with `Contents: read and write` on `AessemOps/Naslos-Installer`;
-  without it the dispatch is skipped), and the 8 GHCR packages made **public**
+  without it the dispatch is skipped), and the 9 chart GHCR packages made **public** (including the new `naslos-files` package)
   (one-time, per package → Settings → visibility). `GITHUB_TOKEN` with
   `packages: write` can publish but cannot change package visibility, so a
   `publish=true` release verifies anonymous pullability and fails if a package
@@ -217,6 +217,7 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
 | `naslos-nfs` | Debian slim | ~153 MB | NFS-Ganesha + VFS FSAL (not packaged for Alpine). |
 | `naslos-openldap` | Debian slim | ~213 MB | slapd + the Debian entrypoint paths/schema layout. |
 | `naslos-buddy-receiver` | distroless static | ~17 MB | Static binary, no shell; the image is already minimal. |
+| `naslos-files` | Debian slim | (A1 skeleton; measure on first build) | Root file broker from `rust/files/`; no extra runtime packages beyond the Debian base. |
 
 The Debian images run `apt-get dist-upgrade` on purpose (security pocket) and
 `--no-install-recommends`; packages nothing in the entrypoints/config uses are
@@ -273,7 +274,7 @@ Images are built and published by CI, not on the node or the operator's
 workstation. Either consume a released `:X.Y.Z` image (digest-pinned by the
 install pack) or run Actions → `release` → Run workflow with `publish=false`
 to publish immutable `:sha-<commit>` tags for the current `master`, then put
-those tags in `charts/naslos/values-vm.yaml` (all eight images from the same
+those tags in `charts/naslos/values-vm.yaml` (all nine images from the same
 commit). A new commit means new tags: the chart pulls with `IfNotPresent`.
 
 The packages are public, so no registry login is needed on the node or the
@@ -729,6 +730,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 | `api.*` | enabled, 1 replica, port 8080 | ClusterIP service |
 | `ui.*` | enabled, 1 replica, port 80 | ClusterIP service |
 | `agent.*` | privileged, host mounts | DaemonSet per node; `agent.smartctl.*` bundles the static SMART reader and mounts `/sys` read-only |
+| `files.*` | enabled, image `ghcr.io/aessemops/naslos-files`, TLS on, token generated | file broker in `naslos-privileged` (FR-FILE, A1 skeleton): pod-network Service :9092, `/var/mnt` RW HostToContainer, read-only rootfs, min caps incl. `LINUX_IMMUTABLE`, token/TLS Secrets, ingress from API only and no Internet egress; see [files.md](files.md) |
 | `diskHealth.*` | enabled, 55 °C, 80 % | per-disk SMART/ZFS notification thresholds |
 | `shares.*` | SMB/NFS on, AFP off | see [shares.md](shares.md) |
 | `traefik.*` | web :80, websecure :443 | LoadBalancer service, dashboard API on with `basePath: /traefik`; `values-vm` adds `ports.*.hostPort` |

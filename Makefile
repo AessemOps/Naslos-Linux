@@ -44,6 +44,7 @@ NFS_IMAGE := $(REGISTRY)/naslos-nfs:$(IMAGE_TAG)
 TERMINAL_IMAGE := $(REGISTRY)/naslos-terminal:$(IMAGE_TAG)
 BUDDY_RECEIVER_IMAGE := $(REGISTRY)/naslos-buddy-receiver:$(IMAGE_TAG)
 VMD_IMAGE := $(REGISTRY)/naslos-vmd:$(IMAGE_TAG)
+FILES_IMAGE := $(REGISTRY)/naslos-files:$(IMAGE_TAG)
 
 # Extra flags passed through to helm upgrade (e.g. image registry overrides).
 HELM_FLAGS :=
@@ -79,7 +80,7 @@ buddyctl:
 	cp rust/target/release/buddyctl bin/buddyctl
 
 # Build all Naslos container images locally.
-images: api-image agent-image ui-image openldap-image samba-image nfs-image terminal-image buddy-receiver-image vmd-image
+images: api-image agent-image ui-image openldap-image samba-image nfs-image terminal-image buddy-receiver-image vmd-image files-image
 
 api-image:
 	$(DOCKER) build -t $(API_IMAGE) -f rust/api/Dockerfile .
@@ -114,6 +115,9 @@ buddy-receiver-image:
 vmd-image:
 	$(DOCKER) build -t $(VMD_IMAGE) -f vmd/Dockerfile .
 
+files-image:
+	$(DOCKER) build -t $(FILES_IMAGE) -f files/Dockerfile .
+
 # Push all Naslos container images to REGISTRY (requires docker login / insecure-registry config for HTTP registries).
 push-images: images
 	$(DOCKER) push $(API_IMAGE)
@@ -125,6 +129,7 @@ push-images: images
 	$(DOCKER) push $(TERMINAL_IMAGE)
 	$(DOCKER) push $(BUDDY_RECEIVER_IMAGE)
 	$(DOCKER) push $(VMD_IMAGE)
+	$(DOCKER) push $(FILES_IMAGE)
 
 # Print the digests of the images built for IMAGE_TAG, for pinning them in
 # values (NAS-022: a tag is mutable, a digest is not). This reads the local
@@ -133,7 +138,7 @@ push-images: images
 image-digests:
 	@for image in $(API_IMAGE) $(AGENT_IMAGE) $(UI_IMAGE) $(OPENLDAP_IMAGE) \
 	              $(SAMBA_IMAGE) $(NFS_IMAGE) $(TERMINAL_IMAGE) $(BUDDY_RECEIVER_IMAGE) \
-	              $(VMD_IMAGE); do \
+	              $(VMD_IMAGE) $(FILES_IMAGE); do \
 		digest=$$($(DOCKER) inspect --format '{{index .RepoDigests 0}}' $$image 2>/dev/null); \
 		if [ -n "$$digest" ]; then echo "$$image -> $$digest"; \
 		else echo "$$image -> (not pushed yet: push first, a digest only exists remotely)"; fi; \

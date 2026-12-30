@@ -1,0 +1,187 @@
+{{- /*
+The file broker (FR-FILE-01). A root pod-network Service (never hostNetwork)
+in the privileged workload namespace. It copies the vmd pattern for the bearer
+token, TLS and CA, and is reachable only from the API pod.
+
+Mounts:
+  /var/mnt  RW HostToContainer - the ZFS datasets; HostToContainer makes
+            datasets mounted later (pool import/create) appear without a
+            restart. The rootfs is read-only; /tmp is a small emptyDir.
+  files-tls secret - server cert/key (TLS always on by default).
+  ldap-bind secret - service-password file (matches the API's LDAP setup).
+
+Capabilities: root with the minimum set for worker spawning and `.naslos/`:
+CHOWN (trash/<uid> owner), DAC_OVERRIDE (create `.naslos` in a user dataset),
+FOWNER (chmod/chown checks), KILL (end worker processes after their uid drop),
+LINUX_IMMUTABLE (set the immutable flag on `.naslos/`), SETGID/SETPCAP/SETUID
+(worker drop sequence). No Kubernetes API access and no RBAC.
+*/}}
+{{- $files := get .Values "files" | default dict }}
+{{- $filesTLS := get $files "tls" | default dict }}
+{{- if $files.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: naslos-files
+  namespace: {{ include "naslos.workloadNamespace" . }}
+  labels:
+    app.kubernetes.io/name: naslos-files
+    app.kubernetes.io/component: files
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: naslos-files
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: naslos-files
+    spec:
+      serviceAccountName: naslos-files
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      containers:
+        - name: files
+          image: {{ include "naslos.image" $files.image }}
+          imagePullPolicy: {{ $files.image.pullPolicy }}
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - CHOWN
+                - DAC_OVERRIDE
+                - FOWNER
+                - KILL
+                - LINUX_IMMUTABLE
+                - SETGID
+                - SETPCAP
+                - SETUID
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - containerPort: 9092
+              name: files
+          env:
+            - name: FILES_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $files.tokenSecret | default "naslos-files" }}
+                  key: token
+            - name: FILES_DATASETS_ROOT
+              value: /var/mnt
+            {{- if $filesTLS.enabled }}
+            - name: FILES_TLS_CERT
+              value: /etc/naslos/files-tls/tls.crt
+            - name: FILES_TLS_KEY
+              value: /etc/naslos/files-tls/tls.key
+            {{- else }}
+            - name: FILES_ALLOW_PLAINTEXT
+              value: "1"
+            {{- end }}
+            - name: LDAP_BIND_PASS_FILE
+              value: /var/run/secrets/ldap-bind/service-password
+            {{- if .Values.api.ldapCA.secretName }}
+            - name: LDAP_CA_CERT
+              value: /var/run/secrets/ldap.ca/ca.crt
+            {{- end }}
+          volumeMounts:
+            - name: host-var-mnt
+              mountPath: /var/mnt
+              mountPropagation: HostToContainer
+            - name: tmp
+              mountPath: /tmp
+            {{- if $filesTLS.enabled }}
+            - name: files-tls
+              mountPath: /etc/naslos/files-tls
+              readOnly: true
+            {{- end }}
+            - name: ldap-bind
+              mountPath: /var/run/secrets/ldap-bind
+              readOnly: true
+            {{- if .Values.api.ldapCA.secretName }}
+            - name: ldap-ca
+              mountPath: /var/run/secrets/ldap.ca
+              readOnly: true
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 9092
+              {{- if $filesTLS.enabled }}
+              scheme: HTTPS
+              {{- end }}
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 9092
+              {{- if $filesTLS.enabled }}
+              scheme: HTTPS
+              {{- end }}
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            {{- toYaml $files.resources | nindent 12 }}
+      volumes:
+        - name: host-var-mnt
+          hostPath:
+            path: /var/mnt
+            type: Directory
+        - name: tmp
+          emptyDir: {}
+        {{- if $filesTLS.enabled }}
+        - name: files-tls
+          secret:
+            secretName: {{ $filesTLS.secretName | default "naslos-files-tls" }}
+        {{- end }}
+        - name: ldap-bind
+          secret:
+            secretName: naslos-openldap
+            items:
+              - key: service-password
+                path: service-password
+        {{- if .Values.api.ldapCA.secretName }}
+        - name: ldap-ca
+          secret:
+            secretName: {{ .Values.api.ldapCA.secretName }}
+            items:
+              - key: {{ .Values.api.ldapCA.key | default "ca.crt" }}
+                path: ca.crt
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: naslos-files
+  namespace: {{ include "naslos.workloadNamespace" . }}
+  labels:
+    app.kubernetes.io/name: naslos-files
+    app.kubernetes.io/component: files
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: naslos-files
+  ports:
+    - name: {{ if $filesTLS.enabled }}https{{ else }}http{{ end }}
+      port: {{ $files.service.port | default 9092 }}
+      targetPort: 9092
+      protocol: TCP
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: naslos-files
+  namespace: {{ include "naslos.workloadNamespace" . }}
+# No ClusterRole/ClusterRoleBinding: naslos-files never calls the Kubernetes API.
+{{- end }}

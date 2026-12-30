@@ -161,6 +161,14 @@ can read Secrets there.
   NFS-Ganesha config) and export ZFS dataset paths under `/var/mnt`.
 - **naslos-terminal** — a privileged Deployment in `naslos-privileged`; the UI
   discovers which namespace holds it rather than assuming one.
+- **naslos-files** (FR-FILE, A1 skeleton) — a root pod-network Deployment in
+  `naslos-privileged` (never `hostNetwork`): read-only rootfs, minimal
+  capabilities including `CAP_LINUX_IMMUTABLE`, `/var/mnt` read-write with
+  `HostToContainer`, ingress only from `naslos-api`, and no Internet egress.
+  It resolves identities from OpenLDAP per request (cache ≤60 s), runs one
+  worker process per identity with the A0 drop sequence, confines paths with
+  `openat2`, owns `.naslos/` state, and exposes the FR-FILE-07 quiesce hook;
+  see [files.md](files.md).
 
 ## Layer 3 — Component Model (naslos-api internals)
 
@@ -203,7 +211,8 @@ can read Secrets there.
 | `system` | `rust/api/src/system.rs` | Release facts, update check/stepping rule, upgrader Job spec and operation status |
 | `upgrade` | `rust/api/src/upgrade/` | The `naslos-upgrade` Job entrypoint: pack verification, etcd snapshot, Helm/Talos/Kubernetes operations, status ConfigMap |
 | `shares` | `rust/api/src/shares.rs` | Share CRUD + generated `smb.conf` and NFS-Ganesha config |
-| `identity` | `rust/api/src/identity.rs` | OpenLDAP client: persons/groups, SetPassword; NT-hash computed for the agent-pushed `smbusers` mirror |
+| `identity` | `rust/identity/src/` | Shared OpenLDAP client: persons/groups, SetPassword, primary-group helpers; NT-hash computed for the agent-pushed `smbusers` mirror |
+| `files` | `rust/files/src/` | `naslos-files` file broker (FR-FILE, A1 skeleton): bearer/TLS API, per-identity worker isolation, LDAP identity cache, dataset visibility, `.naslos/` state, quiesce hook |
 | `metrics` | `rust/api/src/metrics.rs` | SystemMetrics snapshot + dashboard projection |
 | `notifications` | `rust/api/src/notifications.rs` | ntfy settings + push delivery |
 | `providers` | `rust/api/src/providers.rs` | Declarative DNS providers: embedded YAML + override dir, cert-manager solver rendering |

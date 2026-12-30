@@ -519,7 +519,7 @@ traefik:
   #
   # Accepted residual (C-5): that Role grants get,list,watch on every Secret in
   # every watched namespace, including the release namespace's Talos config,
-  # proxy secret, LDAP passwords, agent/vmd tokens and Buddy KEK. It cannot be
+  # proxy secret, LDAP passwords, agent/vmd/files tokens and Buddy KEK. It cannot be
   # narrowed: Traefik's kubernetesCRD client unconditionally starts a Secret
   # informer for each watched namespace and refuses to start the provider if
   # any cache fails to sync
@@ -1293,6 +1293,39 @@ virt:
     # declared guest memory (the wizard default is 2048Mi) would OOM-kill the
     # VM. A shared CPU limit would also throttle every guest together. Size
     # the node for the sum of declared VM memory plus QEMU overhead instead.
+
+
+# File browser broker (spec FR-FILE, docs/files.md). A1 ships the broker
+# skeleton: bearer token, pinned TLS/CA, LDAP identity resolution, worker
+# process isolation, dataset visibility, `.naslos/` state creation and the
+# quiesce hook. File-browser routes/UI (A2+) remain [OPEN].
+files:
+  enabled: true
+  image:
+    repository: ghcr.io/aessemops/naslos-files
+    tag: "0.7.90"
+    # Pin the exact image (NAS-022): repo@sha256:… is immutable; a mutable tag
+    # plus pullPolicy IfNotPresent can keep running old code after a retag.
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Serve the broker over TLS (the vmd/agent PF-M5 pattern): the chart
+  # generates a CA + server certificate into naslos-files-tls and pins it in
+  # the API client. Set false only for local development.
+  tls:
+    enabled: true
+  # Use a Secret you manage out of band for the files bearer token; it must
+  # have a `token` key. Empty means the chart generates `naslos-files`/`token`.
+  tokenSecret: ""
+  # Pod-network Service fronting the broker (port 9092).
+  service:
+    port: 9092
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
 
 # MCP endpoint (spec FR-MCP, docs/mcp.md): a Streamable HTTP MCP server inside
 # the API pod that lets LLM clients manage the NAS through scoped bearer

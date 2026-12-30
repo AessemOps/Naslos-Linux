@@ -18,8 +18,8 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-12-28.** Maintenance: update this file whenever a direct dependency changes in
-`rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
+**Last reviewed: 2026-12-30.** Maintenance: update this file whenever a direct dependency changes in
+`rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `rust/files/Cargo.toml`, `rust/identity/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
 ## Platform & runtime
@@ -46,14 +46,14 @@ It also lists the GitHub Actions used by the CI/release workflows.
 
 | Component | Pin | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
-| Debian (slim base) | `debian:trixie-slim`, `debian:bookworm-slim` (the vmd runtime) | Debian DFSG (mixed per package) | https://www.debian.org/ |
+| Debian (slim base) | `debian:trixie-slim`, `debian:bookworm-slim` (the vmd and naslos-files runtimes) | Debian DFSG (mixed per package) | https://www.debian.org/ |
 | Alpine Linux | `alpine:3.25` | Alpine (musl MIT, BusyBox GPL-2.0-only, apk-tools GPL-2.0-only) | https://alpinelinux.org/ |
 | distroless static | `gcr.io/distroless/static-debian12:nonroot` | Apache-2.0 | https://github.com/GoogleContainerTools/distroless |
 | nginx unprivileged | `nginxinc/nginx-unprivileged:1.31.7-alpine-slim` | BSD-2-Clause | https://github.com/nginxinc/docker-nginx-unprivileged |
-| Rust toolchain | `rust:1.100-alpine`, `rust:1.100-slim-bookworm` (the vmd builder) | MIT OR Apache-2.0 | https://www.rust-lang.org/ |
+| Rust toolchain | `rust:1.100-alpine`, `rust:1.100-slim-bookworm` (the vmd and naslos-files builders) | MIT OR Apache-2.0 | https://www.rust-lang.org/ |
 | Node.js toolchain | `node:24-bookworm-slim` | MIT | https://nodejs.org/ |
 
-## Rust crates — direct (`rust/agent` + `rust/api` + `rust/vmd`)
+## Rust crates — direct (`rust/agent` + `rust/api` + `rust/vmd` + `rust/identity` + `rust/files`)
 
 The privileged agent was ported from Go to Rust (Phase 1 of the Go→Rust plan,
 `.kilo/plans/1791069821704-go-to-rust-migration.md`). The Phase 2 API port
@@ -61,7 +61,11 @@ The privileged agent was ported from Go to Rust (Phase 1 of the Go→Rust plan,
 tracing, chrono and ipnet; Phase 3 added the `buddyctl` / `buddy-receiver`
 binaries (tar streaming, a PTY for terminal exec). The QEMU supervisor
 (`rust/vmd`, `naslos-vmd`, `.kilo/plans/1795118719895-qemu-hypervisor.md`)
-adds the same set plus the agent-pattern token/TLS server. Direct dependencies:
+adds the same set plus the agent-pattern token/TLS server. The file broker
+(`rust/files`, `naslos-files`) and the shared LDAP identity crate
+(`rust/identity`, `naslos-identity`) reuse ldap3, rustls, axum/axum-server,
+tokio, serde, subtle and libc; no new direct dependency or base image was
+introduced. Direct dependencies:
 
 | Component | Version | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
@@ -252,6 +256,11 @@ authoritative copyright file ships in the image at
 | --- | --- | --- |
 | slapd, ldap-utils (OpenLDAP) | OpenLDAP Public License (OLDAP-2.8 style) | https://www.openldap.org/ |
 | openssl | Apache-2.0 | https://www.openssl.org/ |
+
+### files image (`files/Dockerfile`)
+
+No extra Debian packages: the runtime is `debian:bookworm-slim` with the
+naslos-files Rust binary (the same base image credited above). Direct Rust dependencies are the shared set above.
 
 ### vmd image (`vmd/Dockerfile`)
 

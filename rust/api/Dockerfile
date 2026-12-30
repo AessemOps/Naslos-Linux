@@ -13,18 +13,23 @@ COPY rust/Cargo.lock Cargo.lock
 COPY rust/agent/Cargo.toml agent/Cargo.toml
 COPY rust/api/Cargo.toml api/Cargo.toml
 COPY rust/vmd/Cargo.toml vmd/Cargo.toml
+COPY rust/identity/Cargo.toml identity/Cargo.toml
+COPY rust/files/Cargo.toml files/Cargo.toml
 # Warm the dependency cache before copying sources (placeholder crates, then
 # touched after the real COPY so they rebuild). The placeholder set covers
 # every workspace member: cargo needs all manifests to load the workspace.
-RUN mkdir -p agent/src api/src vmd/src \
+RUN mkdir -p agent/src api/src vmd/src identity/src files/src \
     && echo 'pub fn placeholder(){}' > agent/src/lib.rs && echo 'fn main(){}' > agent/src/main.rs \
     && echo 'pub fn placeholder(){}' > api/src/lib.rs && echo 'fn main(){}' > api/src/main.rs \
     && echo 'pub fn placeholder(){}' > vmd/src/lib.rs && echo 'fn main(){}' > vmd/src/main.rs \
+    && echo 'pub fn placeholder(){}' > identity/src/lib.rs \
+    && echo 'pub fn placeholder(){}' > files/src/lib.rs && echo 'fn main(){}' > files/src/main.rs \
     && cargo build --release --locked --package naslos-api || true
 COPY rust/agent/src agent/src
 COPY rust/api/src api/src
 COPY rust/vmd/src vmd/src
-RUN touch agent/src/lib.rs agent/src/main.rs api/src/lib.rs api/src/main.rs vmd/src/lib.rs vmd/src/main.rs \
+COPY rust/identity/src identity/src
+RUN touch agent/src/lib.rs agent/src/main.rs api/src/lib.rs api/src/main.rs vmd/src/lib.rs vmd/src/main.rs identity/src/lib.rs \
     && cargo build --release --locked --package naslos-api
 
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e

@@ -212,18 +212,19 @@ async fn resolve_user(state: &AppState, username: &str) -> Result<(u32, u32, Vec
         .get_posix_ids(username)
         .await
         .map_err(|e| format!("resolving the POSIX ids of {username:?}: {e}"))?;
-    let mut gids = vec![primary_gid.max(0) as u32];
+    let effective_primary = crate::identity::effective_primary_gid(primary_gid);
+    let mut gids = vec![effective_primary.max(0) as u32];
     for group in identity
         .get_person_groups(username)
         .await
         .map_err(|e| format!("reading the groups of {username:?}: {e}"))?
     {
-        let gid = crate::shares::group_gid(&group).max(0) as u32;
+        let gid = crate::identity::resolved_group_gid(&group, effective_primary).max(0) as u32;
         if !gids.contains(&gid) {
             gids.push(gid);
         }
     }
-    Ok((uid.max(0) as u32, primary_gid.max(0) as u32, gids))
+    Ok((uid.max(0) as u32, effective_primary.max(0) as u32, gids))
 }
 
 /// The share-level decision: does the share's Samba/NFS allow-list admit

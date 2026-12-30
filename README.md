@@ -217,6 +217,11 @@ extensions). Nothing is forked.
   vhdx with a fixed allow-list) and stopped-VM disk export, and ZFS
   snapshots/rollback per VM (see
   [docs/virtual-machines.md](docs/virtual-machines.md)).
+- **File browser (in progress).** A1 ships the `naslos-files` broker skeleton
+  and `rust/files/`: worker-process isolation, LDAP identity resolution with a
+  bounded cache, dataset visibility, `.naslos/` state and the quiesce hook
+  (see [docs/files.md](docs/files.md)); browser routes, share links and
+  per-dataset search remain `[OPEN]` until A2/B1/C.
 - **A light and dark UI.** Svelte 5 + Tailwind design tokens, self-hosted Fira
   Sans/Fira Code, a persisted theme with a no-FOUC bootstrap, a grouped
   sidebar with a responsive off-canvas drawer, shared
@@ -303,7 +308,7 @@ extensions). Nothing is forked.
   [docs/installer-contract.md §7](docs/installer-contract.md#7-web-upgrades-fr-upd)).
 - **Release engineering.** Every PR runs the full gate sweep, supply-chain scan,
   secret scan, and a Docker build of every image with a CVE gate and SBOM. A
-  semantic `vX.Y.Z` tag pushes all 9 images to `ghcr.io/aessemops/naslos-*` and
+  semantic `vX.Y.Z` tag pushes all 10 images to `ghcr.io/aessemops/naslos-*` and
   publishes the install pack with every chart image pinned by digest
   (`FR-INSTALL-13`, see [docs/deployment.md](docs/deployment.md)).
 
@@ -313,12 +318,15 @@ extensions). Nothing is forked.
 rust/agent/  Rust DaemonSet, privileged: the only process that runs zpool/zfs via chroot /host
 rust/api/    Rust API: Talos/K8s/ZFS orchestration + buddyctl/buddy-receiver
 rust/vmd/    Rust QEMU/KVM supervisor (naslos-vmd), privileged and QMP-controlled
+rust/identity/ shared LDAP identity client + primary-group helpers (Samba/files)
+rust/files/  Rust file broker skeleton (naslos-files, FR-FILE A1)
 ui/          SvelteKit + Tailwind: dashboard, wizards, terminal, VM console
-charts/      naslos umbrella chart (api, ui, agent, vmd, openldap, samba, nfs, terminal, Traefik/Authelia)
+charts/      naslos umbrella chart (api, ui, agent, vmd, files, openldap, samba, nfs, terminal, Traefik/Authelia)
 samba/       Samba image + config
 nfs/         NFS-Ganesha image + config
 terminal/    web-terminal image
 vmd/         naslos-vmd image (QEMU supervisor runtime)
+files/       naslos-files image (file broker runtime, A1 skeleton)
 openldap/    OpenLDAP SSO image (identity store; the workloads live in charts/naslos)
 bootstrap/   schematic (ZFS + NetBird) + ISO generator, Cilium manifest, VM + installer machine-config patches
 scripts/     deploy-vm.sh, render-cilium.sh, build-install-pack.sh, audit.sh

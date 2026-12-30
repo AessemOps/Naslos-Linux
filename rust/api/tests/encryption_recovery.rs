@@ -33,6 +33,7 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
         talos: None,
         agent: Some(Arc::new(agent)),
         vmd: None,
+        files: None,
         vms: Arc::new(naslos_api::virt::Store::new("")),
         shares: Mutex::new(SharesManager::new("", "/var/mnt")),
         samba_users: Mutex::new(SambaUserStore::new("")),

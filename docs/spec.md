@@ -1396,7 +1396,7 @@ never by name: the agent runs only
   `delete_requires_a_kind_and_an_identity`; rust/api/src/server/quotas.rs:
   `sizes_parse_to_exact_bytes`, `sizes_refuse_zero_fractions_and_junk`,
   `names_resolve_case_insensitively`,
-  `ids_map_back_to_names_and_stale_ids_stay_visible`; rust/api/src/identity/
+  `ids_map_back_to_names_and_stale_ids_stay_visible`; rust/identity/src/
   quotas.rs: `parses_uid_and_uid_number_pairs`,
   `skips_entries_missing_a_number_or_with_junk`)*
 - **FR-QUO-05** — The pool page MUST offer per-user/per-group quotas for a
@@ -3083,8 +3083,8 @@ implemented here).
 - **FR-INSTALL-12** — The engine MUST stream step progress as newline-delimited
   JSON on stdout, ending in a `done` or `error` event; the shell MUST render a
   progress bar and MUST be able to cancel by killing the child. **[OPEN]**
-- **FR-INSTALL-13** — a released pack (`vX.Y.Z`) MUST pin each of the 8 chart
-  images (`api`, `agent`, `ui`, `samba`, `nfs`, `terminal`, `openldap`, `vmd`)
+- **FR-INSTALL-13** — a released pack (`vX.Y.Z`) MUST pin each of the 9 chart
+  images (`api`, `agent`, `ui`, `samba`, `nfs`, `terminal`, `openldap`, `vmd`, `files`)
   by digest
   to the public registry (`ghcr.io/aessemops/naslos-*`), and the tag workflow
   MUST publish those images before it builds the pack, so a pack never
@@ -5102,7 +5102,7 @@ packages.
   with the minimum capabilities (including `CAP_LINUX_IMMUTABLE`), a read-only
   root filesystem and `/var/mnt` read-write with `HostToContainer`; its
   ingress MUST be allowed only from the API pod, and it MUST have no Internet
-  egress.
+  egress. *(A1 tests: `server::tests::health_and_ready_are_public`, `server::tests::every_api_route_requires_the_token`, `server::tests::tls_path_installs_a_process_crypto_provider`, `api::files::tests::quiesce_posts_the_dataset_and_operation_with_the_token`, `scripts/audit.sh` files chart assertions; broker endpoints/tests in `rust/files/`)*
 - **FR-FILE-02** — **[OPEN]** Each user request MUST run in a worker process
   for that identity (one process per identity, never switching identity per
   thread inside the broker). Before touching any user path the worker MUST
@@ -5111,7 +5111,7 @@ packages.
   (including the bounding set while still privileged) and use umask `0007` to
   match Samba. A worker MUST NOT touch a user path until its effective
   uid/gid, supplementary groups, capability sets and `NoNewPrivs` match that
-  identity.
+  identity. *(A1 tests: `worker::tests::accepts_the_a0_dropped_identity_status`, `worker::tests::rejects_any_residual_capability_or_wrong_identity`, `worker::tests::identity_drop_sequence_mentions_every_required_call_in_order`)*
 - **FR-FILE-03** — **[OPEN]** Identity MUST be resolved per request from LDAP
   with a cache of at most 60 s using `get_posix_ids`, `get_person().groups`
   and `group_gid()`; the primary-group logic MUST be shared with
@@ -5121,7 +5121,7 @@ packages.
   MUST NOT get a permission bypass in the browser: they change ACLs instead.
   The known residual that the first LDAP user can share uid 10001 with the
   app/share service account already applies over SMB and MUST be documented,
-  not changed.
+  not changed. *(A1 tests: `identity::tests::resolves_primary_group_like_the_samba_render`, `identity::tests::cache_ttl_is_capped_at_sixty_seconds`, `identity::tests::caches_within_ttl_and_refreshes_after_expiry`, `identity::tests::refuses_disabled_accounts_and_bad_ids`, `identity::tests::ldap_failure_fails_closed_even_with_a_stale_cache_entry`, `shares::smbusers::tests::web_and_worker_primary_group_resolution_matches_render_group`)*
 - **FR-FILE-04** — **[OPEN]** Requests MUST carry a dataset GUID and a
   relative path. Resolution MUST be relative to the dataset root with
   `openat2` using
@@ -5132,12 +5132,12 @@ packages.
   `.zfs` components and `.naslos` user paths MUST be refused. A `..` component
   that resolves inside the root is harmless to `openat2` but MUST be
   normalised before recording or authorizing so the stored and audited path
-  is unambiguous.
+  is unambiguous. *(A1 tests: `path::tests::normalizes_dot_segments_and_refuses_escapes`, `path::tests::refuses_absolute_reserved_and_control_paths`, `path::tests::open_beneath_confines_paths_on_linux`)*
 - **FR-FILE-05** — **[OPEN]** Visible datasets MUST hide the Buddy receive
   dataset, `<pool>/vms`, app storage (`<pool>/apps`), zvols and `.zfs`; a pool
   root MUST be listed only when it is the target of a share. Locked datasets
   MUST be shown as locked; unknown lock state means no access. Non-admins
-  MUST see only datasets whose root their worker can open.
+  MUST see only datasets whose root their worker can open. *(A1 tests: `dataset::tests::hides_reserved_zvol_and_dot_zfs_datasets`, `dataset::tests::pool_root_is_only_listed_when_it_is_a_share_target`, `dataset::tests::locked_is_shown_locked_and_unknown_has_no_access`, `dataset::tests::non_admins_only_see_roots_their_worker_can_open_and_admins_see_flags`, `dataset::tests::nested_datasets_are_separate_roots`)*
 - **FR-FILE-06** — **[OPEN]** Each dataset's internal state MUST live in a
   root-owned `.naslos/` folder at the dataset root, holding `index/` (`0700`)
   and `trash/<uid>/` (`0700`, owned by the user). It inherits the dataset's
@@ -5149,14 +5149,14 @@ packages.
   remain writable; if the flag is unavailable, ownership MUST be verified on
   open and the folder recreated and rebuilt. `.naslos/` MUST be hidden in the
   browser and vetoed in Samba, and the docs MUST state that it appears over
-  NFS and is included in snapshots, replication and backups.
+  NFS and is included in snapshots, replication and backups. *(A1 tests: `naslos::tests::creates_index_tree_and_verifies_ownership`, `naslos::tests::creates_trash_subdir_owned_by_the_user`, `naslos::tests::rejects_symlink_naslos_and_refuses_uid_zero_trash`, `shares::render::tests::every_samba_share_vetoes_the_naslos_state_directory`; NFS visibility and snapshot/backup inclusion documented in `docs/files.md`)*
 - **FR-FILE-07** — **[OPEN]** Quiesce hook: before lock, unmount, rollback,
   destroy, promote or pool export, the API MUST tell the broker to stop jobs,
   end workers and close files for that dataset. Rollback and other maintenance
   MUST NOT proceed while a worker holds index files open (the A0 spike showed
   `zfs rollback` succeeding with an open SQLite handle and leaving old and new
   readers on different data); `.part` cleanup and any deferred rebuild MUST
-  run after unlock.
+  run after unlock. *(A1 tests: `server::handlers::tests::quiesce_and_resume_track_state`, `api::files::tests::quiesce_posts_the_dataset_and_operation_with_the_token`, `worker::tests::job_tracker_stops_dataset_jobs`, `server::files::tests::unreachable_broker_fails_closed_with_503`, `server::files::tests::broker_quiesce_is_called_before_the_operation`; hooks wired in `rust/api/src/server/zfs.rs`)*
 - **FR-FILE-08** — **[OPEN]** Routes under `/api/files/*` MUST cover roots,
   paged list, stat, download, preview, mkdir, rename, move, copy, delete,
   trash (list, restore, empty), upload sessions and jobs. Each MUST be declared
@@ -5660,7 +5660,7 @@ are additionally verified against the live VM (not by Playwright):
 | Remove the SMTP relay, enrol a second account, and read the code from `/config/notification.txt` | FR-IDN-22 (filesystem fallback stays safe) |
 | Lock an admin out (clear the password + second factor) and recover from the recovery ZIP per `docs/operations.md` | FR-IDN-23 |
 
-Rust tests cover the parts that need no node: `rust/api/src/identity.rs`
+Rust tests cover the parts that need no node: `rust/identity/src/lib.rs`
 (NT-hash known vectors against OpenSSL-computed values);
 `rust/api/src/shares.rs` (smbpasswd and
 extrausers rendering, stable group GIDs, access-list groups, NetBIOS name
@@ -5887,7 +5887,7 @@ and the UI role-aware controls/audit viewer (`ui/tests/rbac.spec.ts`,
 `ui/tests/audit.spec.ts`).
 
 LDAP resilience (FR-IDN-11/12) is covered by
-`rust/api/src/identity.rs` (lazy client and retry-after-failure cases) plus this
+`rust/identity/src/lib.rs` (lazy client and retry-after-failure cases) plus this
 live drill:
 
 1. `kubectl -n naslos scale sts naslos-openldap --replicas=0`
@@ -5903,7 +5903,7 @@ and checksum gate (`scripts/audit.sh` → `check_install_pack`), `helm lint` of
 `render-installer-template.sh --check` tripwire against `cilium.yaml`, and the
 released-pack digest pinning (FR-INSTALL-13: `check_image_digest_render` proves
 the chart renders `repository@sha256:…`, `check_pack_digest_pinning` proves the
-pack build pins all 8 chart images, records them in `metadata.json.images`, and fails
+pack build pins all 9 chart images, records them in `metadata.json.images`, and fails
 closed on a missing image). The engine-side steps are verified end to end from
 `Naslos-Installer`: boot the ISO
 from the pack's URL, run `naslos-install` headless, then check node Ready, pods

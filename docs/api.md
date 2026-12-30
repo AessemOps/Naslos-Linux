@@ -1384,7 +1384,7 @@ rule, client configuration).
 | `SYSTEM_UPGRADER_SERVICE_ACCOUNT` / `_CONFIGMAP` | `naslos-upgrader` / `naslos-system-operation` | Job identity and status object |
 | `SYSTEM_UPGRADER_TALOS_SECRET` / `_STATE_PVC` | `api.talosConfigSecret` / `naslos-shares-config` | Job mounts |
 | `SYSTEM_UPGRADER_BACKOFF_LIMIT` / `_TTL_SECONDS` | `3` / `3600` | Job retry/retention |
-| `NASLOS_WORKLOAD_NAMESPACE` | `naslos-privileged` | Where the agent/samba/nfs/terminal/vmd workloads live |
+| `NASLOS_WORKLOAD_NAMESPACE` | `naslos-privileged` | Where the agent/samba/nfs/terminal/vmd/files workloads live |
 | `SMB_NETBIOS_NAME` | `shares.discovery.name` | NetBIOS name rendered into `smb.conf` (same identity as mDNS/WSD) |
 | `NASLOS_LAN_CIDR` | `networkPolicy.nfsClientCIDR` | Default client restriction for a share with no `allowedHosts` |
 | `SHARES_SMB_MULTICHANNEL` | `shares.smb.multichannel` (`true`) | Explicit `server multi channel support = yes|no` in `smb.conf` (FR-SHR-13) |
@@ -1392,8 +1392,16 @@ rule, client configuration).
 | `VMD_BASE_URL` | `https://naslos-vmd.<workload ns>.svc.cluster.local:9091` | The QEMU supervisor the API pushes desired state to. Absent client (no `VMD_TOKEN`) disables `/api/virt/*` with 503 |
 | `VMD_TOKEN` | — | Bearer token the supervisor requires (from the `naslos-vmd` Secret, key `token`) |
 | `VMD_CA_FILE` | — | The chart-generated vmd CA, pinned by the API client; **required** for an `https://` `VMD_BASE_URL` (fail closed, PF-M5) |
+| `FILES_BASE_URL` | `https://naslos-files.<workload ns>.svc.cluster.local:9092` | The file broker the API sends FR-FILE quiesce/resume hooks to. Absent client (no `FILES_TOKEN`/CA) skips the hooks (legacy tests); a configured broker that cannot be reached fails maintenance with 503 |
+| `FILES_TOKEN` | — | Bearer token the broker requires (from the `naslos-files` Secret, key `token`) |
+| `FILES_CA_FILE` | — | The chart-generated files CA, pinned by the API client; **required** for an `https://` `FILES_BASE_URL` |
 | `VMS_CONFIG` | `/var/lib/naslos/vms.json` | VM records on the state PVC (`api.vmsFile` value) |
 | `VIRT_CONSOLE_MAX_SESSION_SECS` / `_IDLE_TIMEOUT_SECS` / `_MAX_SESSIONS` | `14400` / `600` / `4` | Console bridge session caps (`api.virtConsole` values) |
+
+The `naslos-files` broker listens on `:9092` (pod-network only) and reads
+`FILES_TOKEN`, `FILES_TLS_CERT`/`FILES_TLS_KEY` (or `FILES_ALLOW_PLAINTEXT=1`),
+`FILES_DATASETS_ROOT` (default `/var/mnt`), and the same LDAP variables as the
+API (`LDAP_BIND_PASS_FILE`, `LDAP_CA_CERT`; see [files.md](files.md)).
 
 The `naslos-agent` uses `NODE_NAME` (from `spec.nodeName`) and listens on `:9090`.
 The `naslos-vmd` supervisor listens on `:9091` (see

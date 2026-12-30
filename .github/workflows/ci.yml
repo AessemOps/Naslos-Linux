@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Single source of truth for the 8 image build contexts. release.yml reads the
+  # Single source of truth for the 10 image build contexts. release.yml reads the
   # same file, so the CI and release matrices cannot drift.
   image-matrix:
     runs-on: ubuntu-latest

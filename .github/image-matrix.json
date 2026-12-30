@@ -7,5 +7,6 @@
   { "name": "terminal", "context": "terminal/image", "file": "terminal/image/Dockerfile" },
   { "name": "openldap", "context": "openldap/image", "file": "openldap/image/Dockerfile" },
   { "name": "buddy-receiver", "context": ".", "file": "rust/api/Dockerfile.receiver" },
+  { "name": "files", "context": ".", "file": "files/Dockerfile" },
   { "name": "vmd", "context": ".", "file": "vmd/Dockerfile" }
 ]

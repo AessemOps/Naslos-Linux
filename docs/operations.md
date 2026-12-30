@@ -898,6 +898,31 @@ local-path provisioner in `local-path-storage` and a
 previous behaviour. The dataset selector is separate: it controls the app's
 media/data claim, not its persistence PVCs.
 
+## File broker (`naslos-files`, FR-FILE A1)
+
+The file browser broker is an A1 skeleton: it has no browser UI or `/api/files/*`
+routes yet, and the production node does not deploy it until a release is cut.
+See [files.md](files.md) for the full architecture.
+
+- Pod: `deploy/naslos-files` in `naslos-privileged` (pod-network, never
+  `hostNetwork`), Service `naslos-files:9092`, root with minimum caps and a
+  read-only rootfs, `/var/mnt` RW `HostToContainer`.
+- Readiness: `curl -sk https://naslos-files.naslos-privileged.svc.cluster.local:9092/ready`
+  from a trusted pod; health is `/health`.
+- Identity comes from OpenLDAP using the API's bind secret
+  (`naslos-openldap`/`service-password`) and `api.ldapCA`. If LDAP is down the
+  broker fails identity requests closed (503) and does not serve stale cache.
+- Dataset maintenance (lock, rollback, destroy including forced unmount,
+  promote, pool destroy/export) calls the broker quiesce hook first and fails
+  with 503 if the configured broker cannot be reached; unlock calls resume for
+  deferred cleanup. There is no new Helm toggle for this.
+- `.naslos/` appears over NFS and inside snapshots, replication and backups;
+  it is hidden in the browser and vetoed in Samba. Never delete it manually on
+  a live dataset; if the immutable flag is unavailable ownership is checked on
+  open and a bad folder is rebuilt.
+- First release: make the `ghcr.io/aessemops/naslos-files` GHCR package public
+  before deploying, like the other chart images.
+
 ## Privileged workloads and why (AUDIT-L3)
 
 There are two namespaces, separated by AUDIT-M6: the hostNetwork/privileged

@@ -23,15 +23,20 @@ COPY rust/vmd/Cargo.toml vmd/Cargo.toml
 # the vmd crate.
 COPY rust/agent/Cargo.toml agent/Cargo.toml
 COPY rust/api/Cargo.toml api/Cargo.toml
+COPY rust/identity/Cargo.toml identity/Cargo.toml
+COPY rust/files/Cargo.toml files/Cargo.toml
 # Warm the dependency cache before copying sources so a code change does not
 # rebuild the whole graph.
-RUN mkdir -p vmd/src agent/src api/src \
+RUN mkdir -p vmd/src agent/src api/src identity/src files/src \
     && echo 'fn main() {}' > vmd/src/main.rs \
     && echo 'pub fn placeholder() {}' > vmd/src/lib.rs \
     && echo 'fn main() {}' > agent/src/main.rs \
     && echo 'pub fn placeholder() {}' > agent/src/lib.rs \
     && echo 'pub fn placeholder() {}' > api/src/lib.rs \
     && echo 'fn main() {}' > api/src/main.rs \
+    && echo 'pub fn placeholder() {}' > identity/src/lib.rs \
+    && echo 'pub fn placeholder() {}' > files/src/lib.rs \
+    && echo 'fn main() {}' > files/src/main.rs \
     && cargo build --release --locked --package naslos-vmd || true
 COPY rust/vmd/src vmd/src
 # Bust the placeholder build (touch the lib too, so the dependency crate is

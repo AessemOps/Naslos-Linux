@@ -8,7 +8,10 @@ Guide for working with the Naslos codebase: layout, builds, and how to extend.
 Naslos-Linux/
 ├── rust/                cargo workspace
 │   ├── api/             Rust HTTP API (the brain) + buddyctl / buddy-receiver bins
-│   └── agent/           Rust privileged DaemonSet for ZFS (chroot /host)
+│   ├── agent/           Rust privileged DaemonSet for ZFS (chroot /host)
+│   ├── vmd/             QEMU/KVM supervisor (naslos-vmd)
+│   ├── identity/        shared LDAP identity client + primary-group helpers
+│   └── files/           file broker skeleton (naslos-files, FR-FILE A1)
 ├── ui/                  SvelteKit + Tailwind + @xterm
 ├── charts/naslos/        umbrella Helm chart (api, ui, agent, deps…)
 ├── bootstrap/schematic/ Image Factory schematic (ZFS + NetBird extensions)
@@ -17,6 +20,7 @@ Naslos-Linux/
 ├── samba/               Samba image + config
 ├── nfs/                 NFS-Ganesha image + config
 ├── terminal/            web-terminal image
+├── files/               naslos-files image (file broker runtime)
 ├── scripts/             deploy-vm.sh, render-cilium.sh, audit.sh
 ├── Makefile             build/install/dev targets
 └── docs/                this documentation set
@@ -28,6 +32,7 @@ Naslos-Linux/
 | --- | --- | --- |
 | API | `cd rust && cargo build --release -p naslos-api` | `rust/target/release/naslos-api` |
 | Agent | `make agent` | `rust/target/release/naslos-agent` |
+| Files broker | `cd rust && cargo build --release -p naslos-files` | `rust/target/release/naslos-files` |
 | UI | `make ui` | `ui/dist` (static) |
 | All | `make all` | agent + UI |
 | Dev cluster | `make dev-cluster` | local Talos cluster |

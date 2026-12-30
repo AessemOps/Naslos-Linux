@@ -88,6 +88,14 @@ virt:
     # with "GLIBC_2.38 not found".
     tag: "0.7.90"
     digest: "sha256:e8ed45c84ea3930bd1346ecf0098c74fb2df6576536c0476fbf312cd52166c71"
+# File broker (FR-FILE, A1 skeleton). A new image; the digest stays empty
+# until a release publishes it (the pack pins the released digest).
+files:
+  enabled: true
+  image:
+    repository: ghcr.io/aessemops/naslos-files
+    tag: "0.7.90"
+    digest: ""
 openldap:
   # Debian 13 / slapd 2.6.10 with /var/run/slapd created in the image and
   # LDAPS-only listening (LDAP_TLS_ENFORCE; no plaintext ldap:///).

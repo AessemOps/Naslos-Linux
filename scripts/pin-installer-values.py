@@ -14,11 +14,12 @@ Usage:
 The digests input (file or `--digests`) is either JSON
 `{"api": "repo@sha256:...", ...}` or `component=repo@sha256:...` lines/pairs.
 Components map to the chart's `.image.digest`:
-`api`, `agent`, `ui`, `samba` (`.shares.smb`), `nfs` (`.shares.nfs`) and
-`terminal`; `openldap` is a single full reference (`.openldap.image`). Each
-`<comp>.image.tag` is kept for humans - the chart's digest wins over the tag.
+`api`, `agent`, `ui`, `samba` (`.shares.smb`), `nfs` (`.shares.nfs`),
+`terminal`, `vmd` (`.virt.image`) and `files` (`.files.image`); `openldap` is a
+single full reference (`.openldap.image`). Each `<comp>.image.tag` is kept for
+humans - the chart's digest wins over the tag.
 
-`--require-all` fails closed: every one of the 8 chart images must be present.
+`--require-all` fails closed: every one of the 9 chart images must be present.
 """
 import argparse
 import json
@@ -40,6 +41,7 @@ DIGEST_IMAGES = {
     "nfs": ("shares", "nfs", "image"),
     "terminal": ("terminal", "image"),
     "vmd": ("virt", "image"),
+    "files": ("files", "image"),
 }
 # Component -> scalar full reference (not a repository/tag/digest map).
 OPENLDAP = "openldap"
