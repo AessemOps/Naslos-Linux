@@ -1218,6 +1218,41 @@ shell, never an arbitrary command.
 | DELETE | `/api/virt/images/{name}?pool=` | Delete a library file (409 while a running/starting VM attaches it) |
 | GET | `/api/ws/vm/{name}/vnc` | Console: plain GET = preflight (`vncPort`, per-boot `vncPassword`, `ready to attach`; 409 while stopped); websocket upgrade = RFB bridge to QEMU's loopback VNC (origin must be exactly the HTTPS request `Host`, per-VM attach rate limit, session caps like `/api/ws/exec`); audited begin/end and 503 while the audit log is degraded |
 
+### File browser and share links (`FR-FILE`/`FR-LINK`, planned)
+
+The `/files` UI (FR-FILE-15) is implemented against the planned `/api/files/*`
+and `/api/share-links/*` contract below, isolated in
+`ui/src/lib/files/api.ts` and exercised with a mocked Playwright suite
+(`ui/tests/files.spec.ts`). The broker/API routes themselves remain `[OPEN]`
+(FR-FILE-08, FR-LINK-08); when FR-FILE/FR-LINK land, update the client module
+and the mocked spec alongside the handlers. All `/api/files/*` and
+`/api/share-links/*` routes are signed-in baseline; `/api/share-links/*` lets
+users manage their own links and admins see/revoke all; all mutations and link
+creation are audited, and link creation refuses when audit is unavailable.
+
+| Route | Methods | Notes |
+| --- | --- | --- |
+| `/api/files/roots` | GET | Visible readable datasets as a JSON array: `{dataset, name, datasetName?, locked?, writable?}` (`dataset` is the dataset GUID used by every file route, FR-FILE-04/05) |
+| `/api/files/list` | GET | Paged list: `?dataset=&path=&offset=&limit=` → `{entries, total, offset, limit}`; each entry is `{name, path, kind: "file"\|"dir"\|"symlink"\|"other", size, mtime, mime?, previewable?, target?}` |
+| `/api/files/stat` | GET | `?dataset=&path=` → one entry object |
+| `/api/files/download` | GET | `?dataset=&path=`; streams a file, or a ZIP64 archive for a folder, with `Range`, `ETag` and backpressure (FR-FILE-09) |
+| `/api/files/preview` | GET | `?dataset=&path=`; inline only for raster images, audio, video, PDF and `text/plain`, with `nosniff` and a sandboxing CSP; HTML and SVG always download (FR-FILE-14) |
+| `/api/files/mkdir` | POST | `{dataset, path, name}` creates a folder under `path` |
+| `/api/files/rename` | POST | `{dataset, path, name}` renames in place |
+| `/api/files/move` `/copy` | POST | `{dataset, path, to: {dataset, path}}` where `to.path` is the destination path including the name; responds `{ok:true}` or `202 {jobId}` for cross-dataset cancellable jobs (FR-FILE-12) |
+| `/api/files/delete` | POST | `{dataset, path}` moves the entry to the dataset trash; never falls back to permanent deletion (FR-FILE-13) |
+| `/api/files/trash` | GET | JSON array of `{id, dataset, name, originalPath, kind, size, deletedAt}` |
+| `/api/files/trash/restore` | POST | `{dataset, id}` restores one trash entry to its original path |
+| `/api/files/trash/empty` | POST | `{}` (or `{dataset}` for one dataset) permanently empties the trash |
+| `/api/files/upload/begin` | POST | `{dataset, path, name, size, overwrite?, sessionId?}` → `{sessionId, offset, chunkSize, size?}`; passing the existing `sessionId` resumes at the server offset (FR-FILE-10) |
+| `/api/files/upload/{sessionId}/chunk` | PUT | `?offset=` with `application/octet-stream` body (8 MiB default chunks); the only binary body exemption on this route (FR-FILE-11) |
+| `/api/files/upload/{sessionId}/commit` | POST | `{overwrite?}` fsyncs and renames; returns `409` when the destination exists and `overwrite` is not set |
+| `/api/files/upload/{sessionId}` | DELETE | Cancels the upload session |
+| `/api/files/jobs/{id}` | GET, DELETE | Job status `{id, kind, state: "running"\|"succeeded"\|"failed"\|"cancelled", progress?, error?}` / cancellation |
+| `/api/share-links` | GET | JSON array of the caller's links (admins see all): `{id, name, dataset, path, kind: "file"\|"folder", createdAt, expiresAt, downloads, maxDownloads?, hasPassword?, owner?}`; never includes a URL/token |
+| `/api/share-links` | POST | `{dataset, path, expiresInDays?, password?, maxDownloads?}` → `{link, url}`; the URL/token is returned once and never again (FR-LINK-04) |
+| `/api/share-links/{id}` | DELETE | Revokes one link (own link, or any link for an admin) |
+
 ### Static assets
 
 | Method | Path | Description |

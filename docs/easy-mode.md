@@ -1,11 +1,18 @@
 # Easy mode
 
 Easy mode is the household-facing view of one Naslos UI (decision D10): a
-short navigation (Home, Folders, Apps, Remote access, Backup, Users,
-Settings) and plain-language pages that compose the existing APIs. Easy mode
-only hides and composes UI; the API and RBAC are unchanged. The per-user
-Easy/Advanced toggle lives in the sidebar footer and is stored server-side
-(see [spec.md](spec.md#319-easy-mode-and-first-run-setup-fr-easy)).
+short navigation (Home, Files, Search, Folders, Apps, Remote access, Backup,
+Users, Settings for administrators) and plain-language pages that compose the
+existing APIs. Non-admin accounts see only Dashboard, Files, Search and Account
+in both modes (FR-FILE-15). Easy mode only hides and composes UI; the API and
+RBAC are unchanged. The per-user Easy/Advanced toggle lives in the sidebar
+footer and is stored server-side
+(see [spec.md](spec.md#319-easy-mode-and-first-run-setup-fr-easy)). The
+`/files` browser (FR-FILE-15) is documented in
+[`user-guide.md`](user-guide.md#files); its API client is isolated in
+`ui/src/lib/files/api.ts` against the planned contract in
+[`api.md`](api.md#file-browser-and-share-links-fr-filefr-link-planned) while
+the broker routes are `[OPEN]`.
 
 Package E1 provides the shell, setup state and toggle; package E3 owns the
 **`/setup` first-run wizard** (FR-EASY-10…15); package E4 owns Folders; package

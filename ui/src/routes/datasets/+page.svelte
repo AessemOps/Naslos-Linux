@@ -493,7 +493,11 @@
     title="Datasets"
     subtitle="Register the ZFS datasets an installed app may mount. Apps never get the whole /var/mnt tree."
     breadcrumbs={[{ label: 'Storage' }, { label: 'Datasets' }]}
-  />
+  >
+    <div slot="actions" class="flex flex-wrap items-center gap-2">
+      <Button href="/files" variant="secondary">Browse files</Button>
+    </div>
+  </PageHeader>
 
   {#if formError}<div role="alert" class="callout callout-bad">{formError}</div>{/if}
   {#if success}<div role="status" class="callout callout-ok">{success}</div>{/if}

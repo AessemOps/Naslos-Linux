@@ -28,11 +28,25 @@
     items: NavItem[];
   }
 
+  const nonAdminNavGroups: NavGroup[] = [
+    {
+      label: 'Overview',
+      items: [
+        { name: 'Dashboard', path: '/', icon: 'dashboard' },
+        { name: 'Files', path: '/files', icon: 'file' },
+        { name: 'Search', path: '/search', icon: 'search' },
+        { name: 'Account', path: '/account', icon: 'user' }
+      ]
+    }
+  ];
+
   const advancedNavGroups: NavGroup[] = [
     {
       label: 'Overview',
       items: [
         { name: 'Dashboard', path: '/', icon: 'dashboard' },
+        { name: 'Files', path: '/files', icon: 'file' },
+        { name: 'Search', path: '/search', icon: 'search' },
         { name: 'Account', path: '/account', icon: 'user' },
         { name: 'Notifications', path: '/notifications', icon: 'bell' }
       ]
@@ -88,6 +102,8 @@
       label: 'Easy',
       items: [
         { name: 'Home', path: '/', icon: 'dashboard' },
+        { name: 'Files', path: '/files', icon: 'file' },
+        { name: 'Search', path: '/search', icon: 'search' },
         { name: 'Folders', path: '/folders', icon: 'folder' },
         { name: 'Apps', path: '/apps', icon: 'package' },
         { name: 'Remote access', path: '/remote-access', icon: 'globe' },
@@ -100,7 +116,12 @@
 
   let navGroups: NavGroup[] = [];
   let navItems: NavItem[] = [];
-  $: navGroups = $interfaceMode === 'easy' ? easyNavGroups : advancedNavGroups;
+  $: navGroups =
+    $identityLoaded && !$isAdmin
+      ? nonAdminNavGroups
+      : $interfaceMode === 'easy'
+        ? easyNavGroups
+        : advancedNavGroups;
   $: navItems = navGroups.flatMap((g) => g.items);
 
   // Longest-prefix match so detail routes highlight their parent: /pools/tank
