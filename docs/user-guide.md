@@ -271,10 +271,11 @@ signed-in user. It browses the datasets that account can open; a locked dataset
 stays visible but cannot be entered until an administrator unlocks it.
 
 - **Browse** with the dataset picker and the folder breadcrumb trail. Switch
-  between **Table** and **Grid** views, sort-free directory pages show size,
-  modified time and kind, and locked datasets or empty folders have explicit
-  states. **Datasets**, **Folders** and **Shares** each carry a **Browse files**
-  link to `/files`.
+  between **Table** and **Grid** views; directory pages show size, modified
+  time and kind, paged folders offer **Load more** until every entry is
+  reachable, and locked datasets or empty folders have explicit states.
+  **Datasets**, **Folders** and **Shares** each carry a **Browse files** link
+  to `/files`.
 - **Select** one or more entries with the row checkboxes (the header checkbox
   selects all). With one item selected you can **Rename** or create a **Share
   link**; for any selection you can **Download**, **Move**, **Copy** or **Move

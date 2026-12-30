@@ -13,9 +13,9 @@
 
   let dataset = initialDataset || roots.find((root) => !root.locked)?.dataset || '';
   let path = initialPath;
-  let expiresInDays = 7;
+  let expiresInDays: number | null = 7;
   let password = '';
-  let maxDownloads = '';
+  let maxDownloads: number | null = null;
   let error = '';
   let saving = false;
 
@@ -27,12 +27,14 @@
       error = 'Choose a dataset.';
       return;
     }
-    const days = Number(expiresInDays);
+    const days = expiresInDays === null ? NaN : Number(expiresInDays);
     if (!Number.isFinite(days) || days < 1 || Math.floor(days) !== days) {
       error = 'Enter a whole number of days (at least 1).';
       return;
     }
-    const limit = maxDownloads.trim() ? Number(maxDownloads) : undefined;
+    const rawLimit = maxDownloads;
+    const hasLimit = rawLimit !== null && String(rawLimit).trim() !== '';
+    const limit = hasLimit ? Number(rawLimit) : undefined;
     if (limit !== undefined && (!Number.isFinite(limit) || limit < 1 || Math.floor(limit) !== limit)) {
       error = 'Enter a whole download limit of at least 1, or leave it empty.';
       return;

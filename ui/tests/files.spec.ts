@@ -114,6 +114,8 @@ interface MockOptions {
   groups?: string;
   username?: string;
   empty?: boolean;
+  pageSize?: number;
+  lockedDataset?: string;
   rootsFailures?: number;
   holdRoots?: Promise<void>;
   chunkSize?: number;
@@ -156,6 +158,7 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
   const sessions = new Map<string, UploadSession>();
   const jobs = new Map<string, { id: string; kind: string; state: string }>();
   const requests: Array<{ method: string; path: string }> = [];
+  const listQueries: string[] = [];
   const chunkOffsets: number[] = [];
   const chunkWrites: Array<{ id: string; offset: number; size: number }> = [];
   const cancelRequests: string[] = [];
@@ -233,7 +236,10 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
         rootsFailures -= 1;
         return json(route, { error: 'files unavailable' }, 503);
       }
-      return json(route, ROOTS);
+      return json(
+        route,
+        ROOTS.map((root) => (root.dataset === options.lockedDataset ? { ...root, locked: true } : root))
+      );
     }
 
     if (pathName === '/api/files/list') {
@@ -241,7 +247,16 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
       const dir = url.searchParams.get('path') ?? '';
       const key = `${dataset}:${dir}`;
       const list = options.empty && key === 'ds-docs:' ? [] : entries[key] ?? [];
-      return json(route, { entries: list, total: list.length, offset: 0, limit: 100 });
+      const offset = Number(url.searchParams.get('offset') ?? '0') || 0;
+      const requested = Number(url.searchParams.get('limit') ?? '100') || 100;
+      const limit = options.pageSize ?? requested;
+      listQueries.push(url.search);
+      return json(route, {
+        entries: list.slice(offset, offset + limit),
+        total: list.length,
+        offset,
+        limit
+      });
     }
 
     if (pathName === '/api/files/preview') {
@@ -480,6 +495,7 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
 
   return {
     requests,
+    listQueries,
     chunkOffsets,
     chunkWrites,
     cancelRequests,
@@ -594,6 +610,32 @@ test('browse folders, switch views, keyboard navigation, preview and multi-selec
   await expect(page.getByText('2 selected')).toBeVisible();
   await page.getByRole('button', { name: 'Clear selection' }).click();
   await expect(page.getByText('2 selected')).toHaveCount(0);
+});
+
+test('paged folder listings reach entries past the first page with Load more', async ({ page }) => {
+  const mock = await mockFiles(page, { pageSize: 2 });
+  await page.goto('/files');
+  await expect(fileButton(page, 'Projects')).toBeVisible();
+  await expect(fileButton(page, 'notes.txt')).toBeVisible();
+  await expect(fileButton(page, 'photo.png')).toHaveCount(0);
+  await expect(page.getByText('Showing 2 of 4 items in this folder.')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Load more (2 of 4)' }).click();
+  await expect(fileButton(page, 'photo.png')).toBeVisible();
+  await expect(fileButton(page, 'vector.svg')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Load more/ })).toHaveCount(0);
+  await expect(page.getByText('Showing 4 of 4 items in this folder.')).toBeVisible();
+  expect(mock.requests.filter((r) => r.path === '/api/files/list').length).toBe(2);
+});
+
+test('a locked dataset deep link shows the lock without requesting its contents', async ({
+  page
+}) => {
+  const mock = await mockFiles(page, { lockedDataset: 'ds-media' });
+  await page.goto('/files?dataset=ds-media&path=secret');
+  await expect(page.getByRole('alert')).toContainText('This dataset is locked');
+  await expect(page.getByRole('button', { name: 'Upload' })).toBeDisabled();
+  expect(mock.listQueries.some((query) => query.includes('ds-media'))).toBe(false);
 });
 
 test('folder, rename, copy, move job, delete and safe preview operations', async ({ page }) => {
@@ -834,11 +876,6 @@ test('My links creates a link with a one-time URL, lists it and revokes it', asy
     ]
   });
   await page.goto('/files');
-  await page.getByRole('button', { name: 'My links' }).click();
-  await expect(page.getByTestId('share-link')).toHaveCount(1);
-  await expect(page.getByRole('button', { name: 'Revoke link photo.png' })).toBeVisible();
-
-  await page.getByRole('button', { name: 'Files', exact: true }).click();
   await page.getByRole('checkbox', { name: 'Select notes.txt' }).check();
   await page.getByRole('button', { name: 'Share link' }).click();
   const dialog = page.getByRole('dialog');
@@ -846,6 +883,7 @@ test('My links creates a link with a one-time URL, lists it and revokes it', asy
   await expect(dialog.getByLabel('Path')).toHaveValue('notes.txt');
   await dialog.getByLabel('Expires in days *').fill('3');
   await dialog.getByLabel('Password (optional)').fill('secret');
+  await dialog.getByLabel('Download limit (optional)').fill('5');
   await dialog.getByRole('button', { name: 'Create link' }).click();
   await expect(dialog).toHaveCount(0);
   await expect(page.getByTestId('created-link-url')).toHaveText(
@@ -853,8 +891,15 @@ test('My links creates a link with a one-time URL, lists it and revokes it', asy
   );
   await expect(page.getByText(/shown once/)).toBeVisible();
   await expect(page.getByTestId('share-link')).toHaveCount(2);
+  await expect(page.getByRole('button', { name: 'Revoke link photo.png' })).toBeVisible();
   expect(mock.createLinkBodies).toEqual([
-    { dataset: 'ds-docs', path: 'notes.txt', expiresInDays: 3, password: 'secret' }
+    {
+      dataset: 'ds-docs',
+      path: 'notes.txt',
+      expiresInDays: 3,
+      password: 'secret',
+      maxDownloads: 5
+    }
   ]);
 
   await page.getByRole('button', { name: 'Revoke link notes.txt' }).click();

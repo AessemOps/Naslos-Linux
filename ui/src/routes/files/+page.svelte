@@ -60,9 +60,11 @@
   let currentPath = '';
   let entries: FileEntry[] = [];
   let listLoading = false;
+  let listLoadingMore = false;
   let listError = '';
   let listTotal = 0;
   let listSeq = 0;
+  const LIST_LIMIT = 100;
   let selected = new Set<string>();
   let view: 'table' | 'grid' = 'table';
   let actionError = '';
@@ -201,18 +203,22 @@
       listError = '';
       return;
     }
-    if (currentRoot?.locked) {
+    const root = roots.find((entry) => entry.dataset === dataset);
+    if (root?.locked) {
       entries = [];
       listLoading = false;
+      listLoadingMore = false;
       listError = '';
+      listTotal = 0;
       selected = new Set();
       return;
     }
     const seq = ++listSeq;
     listLoading = true;
+    listLoadingMore = false;
     listError = '';
     try {
-      const data = await listFiles({ dataset, path: currentPath });
+      const data = await listFiles({ dataset, path: currentPath, offset: 0, limit: LIST_LIMIT });
       if (seq !== listSeq) return;
       entries = data.entries;
       listTotal = data.total;
@@ -220,10 +226,35 @@
     } catch (e) {
       if (seq !== listSeq) return;
       entries = [];
+      listTotal = 0;
       selected = new Set();
       listError = errorMessage(e, 'Could not load this folder.');
     } finally {
       if (seq === listSeq) listLoading = false;
+    }
+  }
+
+  async function loadMore() {
+    if (!selectedDataset || listLoadingMore || entries.length >= listTotal) return;
+    const seq = listSeq;
+    listLoadingMore = true;
+    clearMessages();
+    try {
+      const data = await listFiles({
+        dataset: selectedDataset,
+        path: currentPath,
+        offset: entries.length,
+        limit: LIST_LIMIT
+      });
+      if (seq !== listSeq) return;
+      const seen = new Set(entries.map((entry) => entry.path));
+      entries = [...entries, ...data.entries.filter((entry) => !seen.has(entry.path))];
+      listTotal = data.total;
+    } catch (e) {
+      if (seq !== listSeq) return;
+      actionError = errorMessage(e, 'Could not load more files.');
+    } finally {
+      if (seq === listSeq) listLoadingMore = false;
     }
   }
 
@@ -562,11 +593,12 @@
     createdLink = result;
     copiedLink = '';
     links = [result.link, ...links.filter((link) => link.id !== result.link.id)];
-    linksLoaded = true;
+    linksLoaded = false;
     linksError = '';
     linkActionError = '';
     linkActionSuccess = `Created link for ${result.link.name}.`;
     activeTab = 'links';
+    void loadLinks();
   }
 
   async function loadTrash() {
@@ -1075,14 +1107,27 @@
                   {/each}
                 </div>
               {/if}
+              {#if entries.length < listTotal}
+                <div class="mt-4 flex justify-center">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={listLoadingMore}
+                    disabled={listLoadingMore}
+                    on:click={loadMore}
+                  >
+                    Load more ({entries.length} of {listTotal})
+                  </Button>
+                </div>
+              {/if}
             </AsyncState>
           </div>
         {/if}
       </div>
 
       <p class="mt-2 text-xs text-gray-500">
-        {listTotal} item{listTotal === 1 ? '' : 's'} in this folder. Drag files here or choose
-        Upload.
+        Showing {entries.length} of {listTotal} item{listTotal === 1 ? '' : 's'} in this folder.
+        Drag files here or choose Upload.
       </p>
     {/if}
 
