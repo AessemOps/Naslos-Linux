@@ -243,13 +243,17 @@ footer. The choice is stored server-side for your account, so it follows you
 between browsers. New installs default to **Easy**; a node that already has a
 pool is seeded as set up in **Advanced**.
 
-- **Easy mode** is the short household navigation: **Home**, **Folders**,
-  **Apps**, **Remote access**, **Backup**, **Users** and **Settings**.
-- **Advanced mode** keeps the full grouped sidebar: Overview (Dashboard,
-  Account, Notifications), Storage (Pools, Datasets, Replication, Disks, Disk
-  Health), Access (Users, Groups, Shares), Workloads (Apps, Virtual Machines),
-  Networking (Domains, Dynamic DNS, Remote access) and System (Backups, Cloud
-  backup, Terminal, Settings).
+- **Easy mode** for administrators is the short household navigation:
+  **Home**, **Files**, **Search**, **Folders**, **Apps**, **Remote access**,
+  **Backup**, **Users** and **Settings**.
+- **Advanced mode** for administrators keeps the full grouped sidebar: Overview
+  (Dashboard, Files, Search, Account, Notifications), Storage (Pools, Datasets,
+  Replication, Disks, Disk Health), Access (Users, Groups, Shares), Workloads
+  (Apps, Virtual Machines), Networking (Domains, Dynamic DNS, Remote access)
+  and System (Backups, Cloud backup, Terminal, Settings).
+- **Non-admin accounts** see only **Dashboard**, **Files**, **Search** and
+  **Account** in both Easy and Advanced modes. The role comes from the signed-in
+  identity; the Easy/Advanced toggle still switches the admin shell.
 
 Easy mode only hides and composes UI: the API and permissions are unchanged,
 and anything not shown in Easy mode is still available in Advanced mode. The
@@ -259,6 +263,47 @@ Network, UPS, Domains & TLS, Dynamic DNS, Pools, Disks, Disk Health,
 Replication, Backups, Apps, Virtual Machines, Datasets, MCP, Terminal).
 
 ## Everyday use
+
+### Files
+
+**Files** (`/files`) is available in both Easy and Advanced modes for every
+signed-in user. It browses the datasets that account can open; a locked dataset
+stays visible but cannot be entered until an administrator unlocks it.
+
+- **Browse** with the dataset picker and the folder breadcrumb trail. Switch
+  between **Table** and **Grid** views, sort-free directory pages show size,
+  modified time and kind, and locked datasets or empty folders have explicit
+  states. **Datasets**, **Folders** and **Shares** each carry a **Browse files**
+  link to `/files`.
+- **Select** one or more entries with the row checkboxes (the header checkbox
+  selects all). With one item selected you can **Rename** or create a **Share
+  link**; for any selection you can **Download**, **Move**, **Copy** or **Move
+  to trash**, or **Clear selection**. Cross-dataset moves and copies run as
+  cancellable background jobs.
+- **Keyboard and mobile:** arrow keys move between entries (Grid view also uses
+  left/right), **Space** toggles selection, **Enter** opens a folder or preview,
+  and **Escape** clears the selection. The toolbar wraps and the table scrolls
+  horizontally on narrow screens; the sidebar becomes the usual drawer.
+- **Upload:** drag files onto the browser area or choose **Upload**. The queue
+  sends resumable chunks, shows real byte progress, and offers **Pause**,
+  **Resume**, **Cancel**, **Retry**, **Dismiss** and **Overwrite** when a file
+  already exists. After a page reload an interrupted session is listed as
+  **Interrupted**; choose **Resume** and select the same file to continue.
+- **Preview:** clicking a file opens a preview dialog for raster images, audio,
+  video, PDF and plain text. HTML and SVG always download instead of opening
+  inline; other types offer **Download** only.
+- **Trash:** **Move to trash** sends entries to the dataset trash for 30 days.
+  The **Trash** section lists them with their original path, restores one item,
+  and empties the trash after typing `EMPTY` to confirm.
+- **My links:** the **My links** section lists download-only share links you
+  created and lets you revoke them. Creating a link (from a selected entry or
+  **New link**) asks for an expiry (7 days by default), an optional password and
+  an optional download limit; the URL is shown once and must be copied then.
+  A lost link can only be replaced by creating a new one.
+
+The file browser UI is implemented against the planned `/api/files/*` and
+`/api/share-links/*` contract; the Search page is the placeholder route linked
+for non-admins until per-dataset indexing is enabled.
 
 ### Home
 

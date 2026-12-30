@@ -313,10 +313,13 @@
     title="Folders"
     subtitle="One folder for documents, photos, media or backups — with sharing, permissions and versions set up for you."
   >
-    <Button slot="actions" on:click={openWizard}>
-      <Icon name="plus" size={18} />
-      New folder
-    </Button>
+    <div slot="actions" class="flex flex-wrap items-center gap-2">
+      <Button href="/files" variant="secondary">Browse files</Button>
+      <Button on:click={openWizard}>
+        <Icon name="plus" size={18} />
+        New folder
+      </Button>
+    </div>
   </PageHeader>
 
   {#if actionError}

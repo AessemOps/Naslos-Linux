@@ -5083,7 +5083,7 @@ Home/Apps (E5) compose those APIs without changing them.
   *(tests: `ui/tests/remote-access.spec.ts`, `ui/tests/setup-wizard.spec.ts`,
   `ui/tests/easy-home.spec.ts`)*
 
-### 3.21 File browser (`FR-FILE`) — all `[OPEN]`
+### 3.21 File browser (`FR-FILE`) — broker/API `[OPEN]`; UI (`FR-FILE-15`) implemented
 
 This section supersedes roadmap decision **D5** ("file manager: a catalog app").
 The file browser, share links and per-dataset search are core for 1.0.0 and
@@ -5190,11 +5190,14 @@ packages.
   origin. Inline serving MUST be allowed only for raster images, audio, video,
   PDF and text served as `text/plain`; HTML and SVG MUST always download. File
   responses MUST carry `nosniff` and a sandboxing CSP.
-- **FR-FILE-15** — **[OPEN]** The UI MUST provide `/files` in both Easy and
-  Advanced modes with breadcrumbs, table/grid views, multi-select,
-  drag-and-drop, an upload queue, preview, trash and "My links", with keyboard
-  and mobile support. Datasets, Folders and Shares MUST link to it. The
-  non-admin sidebar MUST show only Dashboard, Files, Search and Account.
+- **FR-FILE-15** — The UI MUST provide `/files` in both Easy and Advanced
+  modes with breadcrumbs, table/grid views, multi-select, drag-and-drop, an
+  upload queue, preview, trash and "My links", with keyboard and mobile
+  support. Datasets, Folders and Shares MUST link to it. The non-admin sidebar
+  MUST show only Dashboard, Files, Search and Account. *(Mocked Playwright:
+  `ui/tests/files.spec.ts`; the API client is isolated in
+  `ui/src/lib/files/api.ts` against the planned `/api/files/*` and
+  `/api/share-links/*` contract in [api.md](api.md).)*
 - **FR-FILE-16** — **[OPEN]** The extractor MUST be a sidecar from the same
   image with no data mounts, dropped capabilities and CPU, memory, time and
   output limits. The broker MUST pass file bytes over a Unix socket; hostile
@@ -5257,7 +5260,9 @@ reach is LAN and NetBird only.
   links; admins MUST see and revoke all links; turning the feature off MUST
   disable every link at once. Link creation and revocation MUST be audited,
   and link creation MUST be refused when audit is unavailable. The browser MUST
-  expose "My links".
+  expose "My links". *(UI part implemented in `/files` → My links against the
+  planned contract, with mocked coverage in `ui/tests/files.spec.ts`; the
+  share-link API/listener remains `[OPEN]`.)*
 - **FR-LINK-09** — **[OPEN]** Links MUST be stored in `share-links.json` on the
   state volume, written atomically at mode `0600`, using the existing
   corrupt-store policy.
@@ -5514,7 +5519,11 @@ read-only/operator classification is in
 [`docs/rbac-audit.md`](rbac-audit.md) §3–§4. Until that reclassification lands,
 operator and read-only users receive `403` on owner routes. When implemented,
 the FR-FILE routes are declared at the signed-in baseline tier and refuse MCP
-tokens (FR-FILE-08), and `/s/*` is not behind Authelia (SEC-21).
+tokens (FR-FILE-08), and `/s/*` is not behind Authelia (SEC-21). The `/files`
+UI is already implemented against the planned request shapes documented in
+[api.md](api.md#file-browser-and-share-links-fr-filefr-link-planned) and
+isolated in `ui/src/lib/files/api.ts`; the live `/api/files/*` and
+`/api/share-links/*` handlers remain `[OPEN]`.
 
 ### 4.3 `naslos-agent` routes (host-level)
 
@@ -5632,6 +5641,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `setup.spec.ts` — first-run setup and Easy/Advanced shell | FR-EASY-03/04 (admins redirect to `/setup` only while incomplete, non-admins see setup-in-progress, failed identity is not non-admin, focus refresh recovers both sides, Skip setup completes and releases the redirect, Settings re-runs the wizard only for admins, Easy/Advanced nav and the server-side preference toggle; all shell APIs mocked so the spec is deterministic on a `completed=true` node) |
 | `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
 | `folders.spec.ts` — Easy Folders page (mocked) | FR-EASY-08 (Easy nav reaches `/folders`, folders and advanced datasets listed, wizard preset/permission/keep-versions request, pool retry, protocol from payload, API error only in top alert, rollback left-behind error shown, typed-confirmation delete, axe-clean in both themes; every API mocked, preview skip guard) |
+| `files.spec.ts` — file browser and role-filtered navigation (mocked) | FR-FILE-15, FR-LINK-08 UI (loading/error+Retry/empty states, folder browse and breadcrumbs, table/grid views, keyboard navigation and multi-select, preview including HTML/SVG download-only safety, mkdir/rename/copy/move-job/delete operations, chunked upload queue with pause/resume/cancel and reload resume, drag-and-drop upload, trash list/restore/typed-empty, My links create with one-time URL/list/revoke, non-admin sidebar only Dashboard/Files/Search/Account in Easy and Advanced while admin navigation stays, Datasets/Folders/Shares links to `/files`, mobile layout, axe-clean in both themes; every API mocked with preview skip guard) |
 | `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, no-update-check neutral state, blocked-reason warn state with "Up to date" absent, backup source composition with all `503` sources treated as not configured and no partial note, partial notification-channel failure note, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
 | `setup-wizard.spec.ts` — first-run setup wizard (mocked) | FR-EASY-10/11/12/13/14/15 (welcome health cards and partial-failure retry, focus moves to step headings, `aria-current="step"`, keyboard stepper, server basics/timezone helpers, resume and skip (optional steps only; Finish has no Skip button), per-serial erase consent and prototype-named serial safety with no unticked serial sent, zero-data plan without eraseConsent, 409 re-plan, running-job 409, expired-token refresh, exact start-fresh confirmation, import with keep box and selection reconciliation, job progress polling/transient error recovery/404 stop, folder presets and load-error retry, people and partial-failure refresh, alerts SMTP save/test-send, starter-pack filtering against the catalog and Easy install defaults, installed-list retry, finish/complete/dashboard, axe-clean every distinct step layout in both themes; every API mocked, preview skip guard) |
 | `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, domain loading/failure+Retry/no-base-domain states, app-detail empty state for an empty body and a 404, enabled/browseable exact-mountpoint SMB folder rule including subfolder/disabled/non-browseable/NFS exclusion mixed-case and supplementary-character code-point tie-break, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, Public and Private disabled when auth and TLS are both off even with N4 support and posted `localOnly: true` with no `level`, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams plus `level: 'public'` still defaulting to Local, privileged confirmation, install error, axe-clean grid and dialog in both themes) |

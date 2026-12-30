@@ -226,11 +226,25 @@ extensions). Nothing is forked.
   installable as a PWA: a web app manifest, maskable and Apple touch icons, a
   same-origin service worker with an offline fallback, and an **Install app**
   action in the sidebar (with Add to Home Screen guidance on iOS).
+- **File browser UI and role-filtered navigation.** The `/files` page works in
+  both Easy and Advanced modes with a dataset picker, folder breadcrumbs,
+  table/grid views, multi-select, keyboard navigation, drag-and-drop resumable
+  chunked uploads with pause/resume/cancel and reload recovery, safe previews
+  (HTML/SVG always download), mkdir/rename/copy/move/delete operations, a
+  restorable 30-day trash and a **My links** share-link manager with one-time
+  URLs. Datasets, Folders and Shares link to it. Non-admin accounts see only
+  Dashboard, Files, Search and Account in the sidebar; administrators keep the
+  existing navigation with Files and Search added. The UI is implemented
+  against the planned `/api/files/*` and `/api/share-links/*` contract in
+  [`docs/api.md`](docs/api.md#file-browser-and-share-links-fr-filefr-link-planned)
+  with a fully mocked Playwright suite (`ui/tests/files.spec.ts`); the broker
+  and share-link backend remain `[OPEN]` (FR-FILE/FR-LINK).
 - **Easy mode and first-run setup.** A per-user Easy/Advanced toggle in the
-  sidebar footer switches between a short household navigation (Home, Folders,
-  Apps, Remote access, Backup, Users, Settings) and the full grouped sidebar;
-  the choice is stored server-side per uid so it follows the user across
-  browsers. New installs default to Easy and send admins to a skippable
+  sidebar footer switches between a short household navigation (Home, Files,
+  Search, Folders, Apps, Remote access, Backup, Users, Settings for admins; non-admins
+  see only Dashboard, Files, Search and Account in both modes) and the full
+  grouped sidebar; the choice is stored server-side per uid so it follows the
+  user across browsers. New installs default to Easy and send admins to a skippable
   `/setup` first-run wizard until setup is complete, while a node that already
   has a pool is seeded as set up in Advanced. The wizard checks the node's
   health (system, free disks, apps, VM support), saves the server display name
@@ -387,7 +401,7 @@ topic:
 
 | Doc | Topic |
 | --- | --- |
-| [user-guide](docs/user-guide.md) | User manual: getting started, first setup, everyday use, replacing a disk, unlocking encrypted datasets, remote access, recovery |
+| [user-guide](docs/user-guide.md) | User manual: getting started, first setup, everyday use (including Files and My links), replacing a disk, unlocking encrypted datasets, remote access, recovery |
 | [architecture](docs/architecture.md) | Design principles, system/deployment/component diagrams, data flows |
 | [spec](docs/spec.md) | Normative requirements (FR/SEC/NFR IDs) and contracts |
 | [api](docs/api.md) | HTTP API reference for `naslos-api` and `naslos-agent` |

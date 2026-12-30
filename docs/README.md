@@ -23,10 +23,10 @@ order for the full picture, or jump to the topic you need.
 
 | Document | Covers | Status |
 | --- | --- | --- |
-| [user-guide.md](user-guide.md) | **User manual**: desktop-installer getting started, first browser login, the `/setup` wizard (Easy vs Advanced, skipping/resuming/re-running), everyday Home/Apps/Folders/shares/users/backups/updates/alerts/monitoring, replacing a disk, unlocking encrypted datasets after a reboot, NetBird remote access (policy, rescue path, phones/laptops) and recovery/DR | New |
+| [user-guide.md](user-guide.md) | **User manual**: desktop-installer getting started, first browser login, the `/setup` wizard (Easy vs Advanced, skipping/resuming/re-running), everyday Files/Home/Apps/Folders/shares/users/backups/updates/alerts/monitoring, replacing a disk, unlocking encrypted datasets after a reboot, NetBird remote access (policy, rescue path, phones/laptops) and recovery/DR | New |
 | [spec.md](spec.md) | **Normative system specification**: requirements (FR/SEC/NFR IDs), API and data contracts, acceptance criteria, conformance | Authoritative |
 | [architecture.md](architecture.md) | Design principles, system-context / deployment / component diagrams, data flows, trust map | Rebuilt |
-| [api.md](api.md) | HTTP API surface of `naslos-api` and `naslos-agent`, env vars, error format | New |
+| [api.md](api.md) | HTTP API surface of `naslos-api` and `naslos-agent`, env vars, error format; planned `/api/files/*` and `/api/share-links/*` contract used by the mocked `/files` UI | New |
 | [bootstrap.md](bootstrap.md) | Image Factory schematic, ZFS + NetBird extensions, boot-time pool import, upgrades | New |
 | [storage-zfs.md](storage-zfs.md) | ZFS pools, datasets, zvols, snapshots, topology advisor, Talos gotchas | New |
 | [dataset-encryption.md](dataset-encryption.md) | ZFS native encryption: Secret-backed raw-key custody, dataset create, keystatus, explicit unlock/lock, encrypted send, Buddy threat-model comparison, migration (FR-ENC) | Raw-key path implemented; passphrase/send/migration `[OPEN]` |
@@ -36,7 +36,7 @@ order for the full picture, or jump to the topic you need.
 | [external-directory.md](external-directory.md) | Optional external LDAP source (FR-EXT): phase-1 configuration, TLS, search bases, uid/gid mapping, AD/Kerberos roadmap | New |
 | [rbac-audit.md](rbac-audit.md) | Read-only/operator/admin role model, route classification, append-only hash-chained audit log (FR-RBAC/FR-AUD) | Phase 2 + audit v1 implemented; delegation/auth/UI phases open |
 | [shares.md](shares.md) | SMB / NFS / Time-Machine share model, generated configs | New |
-| [file-browser-rag-spike.md](file-browser-rag-spike.md) | A0 spec/spikes for the file browser, share links and per-dataset RAG (`FR-FILE`/`FR-LINK`/`FR-RAG`, `[OPEN]`): worker identity + POSIX ACLs, `openat2`, immutable `.naslos/`, SQLite snapshot/rollback, `sqlite-vec` benchmark/chunk cap, node CPU/RAM | Spike (`[OPEN]`) |
+| [file-browser-rag-spike.md](file-browser-rag-spike.md) | A0 spec/spikes for the file browser, share links and per-dataset RAG (`FR-FILE`/`FR-LINK`/`FR-RAG`, broker/API `[OPEN]`, `FR-FILE-15` UI implemented): worker identity + POSIX ACLs, `openat2`, immutable `.naslos/`, SQLite snapshot/rollback, `sqlite-vec` benchmark/chunk cap, node CPU/RAM | Spike; `/files` UI implemented against the planned API |
 | [easy-mode.md](easy-mode.md) | Easy mode: setup state/shell and redirect, the `/setup` first-run wizard and storage consent, Easy Home health cards, Easy Apps curated grid, folder picker and plain-language exposure, composed Folders (dataset/share/ACL/schedule, transactional create, typed-confirmation delete), and the shared Remote access page / wizard step 7 (FR-EASY, FR-SETUP, N5); the walkthrough is in [user-guide.md](user-guide.md) | E1–E5 implemented |
 | [nfsv3.md](nfsv3.md) | Why NFSv3 is not served, and what would be required | Current |
 | [acl.md](acl.md) | Dataset/share ACL decision spike: POSIX presets vs NFSv4 + Samba mapping, migration fallout, recommendation | New |
