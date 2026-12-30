@@ -160,7 +160,10 @@
     subtitle="Configure SMB, NFS, and Time Machine shares. Connect to an SMB share with the address shown on its card."
     breadcrumbs={[{ label: 'Access' }, { label: 'Shares' }]}
   >
-    <Button slot="actions" on:click={newShare}>+ New Share</Button>
+    <div slot="actions" class="flex flex-wrap items-center gap-2">
+      <Button href="/files" variant="secondary">Browse files</Button>
+      <Button on:click={newShare}>+ New Share</Button>
+    </div>
   </PageHeader>
 
   {#if actionError}

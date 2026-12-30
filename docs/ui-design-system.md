@@ -276,6 +276,28 @@ without adjacent text. No emoji icons.
 | `$lib/actions/modal.ts` | `modal` action, `lockBodyScroll`, `unlockBodyScroll` |
 | `$lib/actions/drawer.ts` | `mobileDrawer` action (mobile navigation focus trap) |
 
+### Files browser
+
+`ui/src/routes/files/+page.svelte` composes the shared components for the file
+browser (`FR-FILE-15`): grouped-button sections (**Files**, **Trash**,
+**My links**), a dataset `<select>`, a labelled folder breadcrumb `<nav>`,
+`DataTable` for the table view and a `role="list"` grid for the grid view.
+Checkbox selection is explicit (no `aria-selected` on table rows), the header
+checkbox uses `indeterminate`, and arrow keys/Space/Enter/Escape work on the
+entry buttons while native checkboxes keep Space toggling selection. HTML and
+SVG files never open an inline preview; the preview dialog offers Download for
+them. Uploads show real byte progress in `role="progressbar"` with
+`aria-valuenow` from `ui/src/lib/files/uploadQueue.ts` (never fake progress),
+and the queue supports Pause/Resume/Cancel/Retry/Dismiss/Overwrite plus a
+reload-safe interrupted state that asks the user to reselect the file.
+
+The API client for `/api/files/*` and `/api/share-links/*` is isolated in
+`ui/src/lib/files/api.ts` (types, route helpers, preview safety helpers,
+`entryIcon`) so path/payload alignment with the backend stays in one module.
+Share-link creation shows the one-time URL in a labelled card and warns that
+it will not be shown again. One-time URL `code` blocks and progress bars both
+pass the axe scans in dark and light themes.
+
 ## State patterns
 
 1. Load with `loading = true`, clear the previous error, `await api(...)`, then
