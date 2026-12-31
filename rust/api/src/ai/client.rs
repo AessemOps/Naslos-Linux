@@ -248,17 +248,29 @@ impl<'a> ModelClient<'a> {
             if let Some(key) = self.api_key.filter(|key| !key.is_empty()) {
                 request = request.bearer_auth(key);
             }
-            let response = request.send().await.map_err(classify_transport)?;
+            let mut response = request.send().await.map_err(classify_transport)?;
             let status = response.status();
             if status.is_success() {
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|e| ClientError::Unreachable(e.to_string()))?;
-                if bytes.len() > MAX_RESPONSE_BYTES {
+                if response
+                    .content_length()
+                    .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+                {
                     return Err(ClientError::InvalidResponse(
                         "provider response is too large".to_string(),
                     ));
+                }
+                let mut bytes: Vec<u8> = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|e| ClientError::Unreachable(e.to_string()))?
+                {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                        return Err(ClientError::InvalidResponse(
+                            "provider response is too large".to_string(),
+                        ));
+                    }
+                    bytes.extend_from_slice(&chunk);
                 }
                 return serde_json::from_slice(&bytes)
                     .map_err(|e| ClientError::InvalidResponse(e.to_string()));

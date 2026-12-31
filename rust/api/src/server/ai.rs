@@ -155,7 +155,13 @@ pub async fn connection_post(
         Ok(validated) => validated,
         Err(message) => return err(StatusCode::BAD_REQUEST, message),
     };
-    let api_key = input.api_key_value();
+    let api_key = match input.api_key_value() {
+        Some(key) => match ai::validate_api_key(&key) {
+            Ok(key) => Some(key),
+            Err(message) => return err(StatusCode::BAD_REQUEST, message),
+        },
+        None => None,
+    };
     if api_key.is_some() {
         if let Some(response) = key_store_unavailable(&state) {
             return response;
@@ -171,7 +177,9 @@ pub async fn connection_post(
     settings.connections.push(connection.clone());
     if let Err(message) = state.node_settings.update_ai(settings) {
         if api_key.is_some() {
-            let _ = ai::delete_api_key(&state, &connection.id).await;
+            if let Err(cleanup) = ai::delete_api_key(&state, &connection.id).await {
+                tracing::warn!("could not roll back the AI API key Secret: {cleanup}");
+            }
         }
         return err(StatusCode::INTERNAL_SERVER_ERROR, message);
     }
@@ -212,7 +220,13 @@ pub async fn connection_put(
         Ok(validated) => validated,
         Err(message) => return err(StatusCode::BAD_REQUEST, message),
     };
-    let new_key = input.api_key_value();
+    let new_key = match input.api_key_value() {
+        Some(key) => match ai::validate_api_key(&key) {
+            Ok(key) => Some(key),
+            Err(message) => return err(StatusCode::BAD_REQUEST, message),
+        },
+        None => None,
+    };
     if input.clear_api_key && new_key.is_some() {
         return err(
             StatusCode::BAD_REQUEST,
@@ -229,19 +243,29 @@ pub async fn connection_put(
     } else {
         existing.has_api_key
     };
-    if let Some(key) = new_key.as_deref() {
-        if let Err(message) = ai::write_api_key(&state, &id, key).await {
-            return intern_key_error(message);
-        }
-    } else if input.clear_api_key {
-        if let Err(message) = ai::delete_api_key(&state, &id).await {
-            return intern_key_error(message);
-        }
-    }
+    let previous_settings = settings.clone();
     let connection = validated.into_connection(id.clone(), has_api_key);
     settings.connections[position] = connection.clone();
+    // Save metadata first, then mutate the Secret. If the Secret operation
+    // fails, restore the previous metadata so the hasApiKey flag and the
+    // Secret stay consistent.
     if let Err(message) = state.node_settings.update_ai(settings) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, message);
+    }
+    let key_result = if let Some(key) = new_key.as_deref() {
+        ai::write_api_key(&state, &id, key).await
+    } else if input.clear_api_key {
+        ai::delete_api_key(&state, &id).await
+    } else {
+        Ok(())
+    };
+    if let Err(message) = key_result {
+        if let Err(rollback) = state.node_settings.update_ai(previous_settings) {
+            tracing::warn!(
+                "could not restore AI connection metadata after a key store failure: {rollback}"
+            );
+        }
+        return intern_key_error(message);
     }
     json(
         StatusCode::OK,
@@ -297,7 +321,13 @@ pub async fn connection_test_draft(
         Ok(validated) => validated,
         Err(message) => return err(StatusCode::BAD_REQUEST, message),
     };
-    let mut api_key = input.connection.api_key_value();
+    let mut api_key = match input.connection.api_key_value() {
+        Some(key) => match ai::validate_api_key(&key) {
+            Ok(key) => Some(key),
+            Err(message) => return err(StatusCode::BAD_REQUEST, message),
+        },
+        None => None,
+    };
     if api_key.is_none() {
         if let Some(id) = input.id.as_deref().filter(|id| !id.is_empty()) {
             let settings = match load_settings(&state) {
@@ -496,6 +526,70 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn put_rolls_back_metadata_when_the_key_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("kubectl");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'simulated write failure' >&2\nexit 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = Arc::new(AppState {
+            kube: Some(Arc::new(crate::kube::Client::with_binary(
+                script.to_str().unwrap(),
+                "naslos-apps",
+            ))),
+            ..AppState::for_test("test-secret")
+        });
+        let app = crate::server::internal_router(state.clone());
+        let resp = app
+            .clone()
+            .oneshot(admin_request(
+                "POST",
+                "/api/ai/connections",
+                Some(&openai_body("")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let id = state.node_settings.ai().connections[0].id.clone();
+        let with_key = openai_body(r#","apiKey":"sk-write-fails""#);
+        let resp = app
+            .oneshot(admin_request(
+                "PUT",
+                &format!("/api/ai/connections/{id}"),
+                Some(&with_key),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!state.node_settings.ai().connections[0].has_api_key);
+    }
+
+    #[tokio::test]
+    async fn invalid_api_key_values_are_400_not_500() {
+        let (app, _) = app();
+        let body = r#"{"name":"x","provider":"openai","baseUrl":"https://api.openai.com/v1","embeddingModel":"m","embeddingDimension":3,"answerModel":"a","privateNetwork":false,"enabled":true,"apiKey":"line1\nline2"}"#;
+        let resp = app
+            .clone()
+            .oneshot(admin_request("POST", "/api/ai/connections", Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = app
+            .oneshot(admin_request(
+                "POST",
+                "/api/ai/connections/test",
+                Some(body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
