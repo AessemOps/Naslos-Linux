@@ -139,6 +139,10 @@ impl Client {
             let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
             if let Some(t) = total_timeout {
                 builder = builder.timeout(t);
+            } else {
+                // No total request timeout for streams, but a stalled/half-open
+                // broker connection still times out on read.
+                builder = builder.read_timeout(Duration::from_secs(120));
             }
             if let Some(cert) = &cert {
                 builder = builder

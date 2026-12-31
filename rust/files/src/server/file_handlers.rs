@@ -539,6 +539,30 @@ async fn cleanup_now_or_defer(
             }
         }
     }
+    // The worker path kept failing while the dataset is unlocked; fall back to
+    // the broker root (the same descriptor-relative helper used on resume), and
+    // if that also fails record it as deferred so it is never silently lost.
+    let root = state.datasets_root.clone();
+    let item = c.clone();
+    let root_res = tokio::task::spawn_blocking(move || -> Result<(), OpError> {
+        match item.kind.as_str() {
+            "part" => fsops::remove_part_root(&root, &item.dataset, &item.dir_path, &item.name),
+            _ => fsops::remove_staging(&root, &item.dataset, &item.dir_path, &item.name),
+        }
+    })
+    .await;
+    if matches!(root_res, Ok(Ok(()))) {
+        return;
+    }
+    let maintenance = state.maintenance.lock().await;
+    defer_cleanup(state, c.clone()).await;
+    drop(maintenance);
+    tracing::warn!(
+        dataset = %c.dataset,
+        kind = %c.kind,
+        name = %c.name,
+        "file cleanup failed; deferred for the next resume"
+    );
 }
 
 async fn defer_cleanup(state: &Arc<AppState>, c: DeferredCleanup) {
@@ -1868,6 +1892,37 @@ mod tests {
         }
         let server = file_server(dir.path().to_path_buf());
         (dir, server)
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_is_deferred_not_silently_dropped() {
+        let (_dir, server) = setup(&["tank/data"]);
+        let state = server.state.clone();
+        let identity = WorkerIdentity {
+            uid: "alice".into(),
+            uid_number: 10001,
+            gid_number: 10000,
+            primary_group: "users".into(),
+            groups: vec![],
+            supplementary_gids: vec![],
+            is_admin: false,
+        };
+        // An invalid part name fails validation on every attempt (not a 404),
+        // so both the worker retries and the root fallback fail; the cleanup
+        // must be persisted as deferred rather than abandoned.
+        let c = DeferredCleanup {
+            kind: "part".into(),
+            dataset: "tank/data".into(),
+            dir_path: String::new(),
+            name: "not-a-part-name".into(),
+        };
+        cleanup_now_or_defer(&state, &identity, &c).await;
+        let deferred = state.deferred_cleanup.lock().await;
+        let items = deferred
+            .get("tank/data")
+            .expect("deferred cleanup recorded");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "not-a-part-name");
     }
 
     #[test]

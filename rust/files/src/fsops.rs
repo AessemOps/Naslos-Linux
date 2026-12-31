@@ -844,9 +844,7 @@ fn copy_file_between(
     }
     if unsafe { libc::fsync(dst.as_raw_fd()) } != 0 {
         let err = io_errno(io::Error::last_os_error());
-        if err == libc::ENOSPC || err == libc::EDQUOT {
-            return Err(errno_error(err, "flushing copied file"));
-        }
+        return Err(errno_error(err, "flushing copied file"));
     }
     drop(dst);
     // Verify the destination by reading it back and comparing the SHA-256.

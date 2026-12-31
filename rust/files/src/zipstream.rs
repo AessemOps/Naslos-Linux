@@ -337,13 +337,23 @@ fn write_u64(out: &mut dyn Write, v: u64) -> io::Result<()> {
     out.write_all(&v.to_le_bytes())
 }
 
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// Convert unix seconds to DOS time/date (UTC; ZIP fields are 2-second units).
+/// Clamp the timestamp into the representable 1980-01-01..2107-12-31 range
+/// before decomposing so month/day always stay valid.
 fn dos_datetime(secs: i64) -> (u16, u16) {
-    let secs = if secs < 315_532_800 {
-        315_532_800
-    } else {
-        secs
-    };
+    let min_secs = days_from_civil(1980, 1, 1) * 86_400;
+    let max_secs = days_from_civil(2108, 1, 1) * 86_400 - 1;
+    let secs = secs.clamp(min_secs, max_secs);
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (h, m, s) = (
@@ -361,9 +371,8 @@ fn dos_datetime(secs: i64) -> (u16, u16) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u16;
     let mon = if mp < 10 { mp + 3 } else { mp - 9 } as u16;
     let y = if mon <= 2 { y + 1 } else { y } as u16;
-    let year = y.clamp(1980, 2107);
     let time = (h << 11) | (m << 5) | (s / 2);
-    let date = ((year - 1980) << 9) | (mon << 5) | d;
+    let date = ((y - 1980) << 9) | (mon << 5) | d;
     (time, date)
 }
 
@@ -395,4 +404,21 @@ pub fn crc32(data: &[u8]) -> u32 {
     let mut c = Crc32::new();
     c.update(data);
     c.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dos_datetime_clamps_without_invalid_dates() {
+        // 2108-02-29 would be invalid if only the year were clamped to 2107.
+        let secs = (days_from_civil(2108, 2, 29)) * 86_400;
+        let (_, date) = dos_datetime(secs);
+        assert_eq!(date, ((2107 - 1980) << 9) | (12 << 5) | 31);
+        let (_, before) = dos_datetime(i64::MIN);
+        assert_eq!(before, (1 << 5) | 1);
+        let (time, date) = dos_datetime(days_from_civil(2024, 2, 29) * 86_400);
+        assert_eq!((time, date), (0, ((2024 - 1980) << 9) | (2 << 5) | 29));
+    }
 }

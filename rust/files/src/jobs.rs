@@ -66,6 +66,7 @@ struct Entry {
     datasets: Vec<String>,
     cancel: Arc<CancelToken>,
     created: Instant,
+    finished: Option<Instant>,
 }
 
 pub struct FileJobManager {
@@ -101,13 +102,15 @@ impl FileJobManager {
     fn prune(jobs: &mut HashMap<String, Entry>) {
         const RETENTION: Duration = Duration::from_secs(3600);
         const MAX_FINISHED: usize = 500;
-        jobs.retain(|_, e| e.job.state == "running" || e.created.elapsed() < RETENTION);
+        jobs.retain(|_, e| {
+            e.job.state == "running" || e.finished.unwrap_or(e.created).elapsed() < RETENTION
+        });
         let finished = jobs.values().filter(|e| e.job.state != "running").count();
         if finished > MAX_FINISHED {
             let mut oldest: Vec<(String, Instant)> = jobs
                 .iter()
                 .filter(|(_, e)| e.job.state != "running")
-                .map(|(id, e)| (id.clone(), e.created))
+                .map(|(id, e)| (id.clone(), e.finished.unwrap_or(e.created)))
                 .collect();
             oldest.sort_by_key(|(_, created)| *created);
             for (id, _) in oldest.into_iter().take(finished - MAX_FINISHED) {
@@ -142,6 +145,7 @@ impl FileJobManager {
                 datasets,
                 cancel: cancel.clone(),
                 created: Instant::now(),
+                finished: None,
             },
         );
         (job, cancel)
@@ -177,6 +181,7 @@ impl FileJobManager {
         }
         entry.job.state = "cancelled".to_string();
         entry.job.error = Some("cancelled by the user".to_string());
+        entry.finished = Some(Instant::now());
         entry.cancel.cancel();
         true
     }
@@ -197,6 +202,7 @@ impl FileJobManager {
                 entry.job.error = Some(format!(
                     "stopped because dataset {dataset} is quiesced for maintenance"
                 ));
+                entry.finished = Some(Instant::now());
                 entry.cancel.cancel();
                 count += 1;
             }
@@ -225,6 +231,7 @@ impl FileJobManager {
             if entry.job.state == "cancelled" {
                 return;
             }
+            entry.finished = Some(Instant::now());
             match result {
                 Ok(progress) => {
                     entry.job.state = "succeeded".to_string();
@@ -285,6 +292,23 @@ mod tests {
         assert!(!tb.is_cancelled());
         assert_eq!(mgr.get(1, &a.id).await.unwrap().state, "cancelled");
         assert_eq!(mgr.get(1, &b.id).await.unwrap().state, "running");
+    }
+
+    #[tokio::test]
+    async fn retention_is_measured_from_completion_not_creation() {
+        let mgr = FileJobManager::new();
+        let (job, _) = mgr.create(1, "copy", vec![]).await;
+        // Simulate a job that ran for two hours before finishing.
+        {
+            let mut jobs = mgr.jobs.lock().await;
+            jobs.get_mut(&job.id).unwrap().created = Instant::now() - Duration::from_secs(2 * 3600);
+        }
+        mgr.finish(&job.id, Ok(None)).await;
+        let (_other, _) = mgr.create(1, "copy", vec![]).await;
+        assert!(
+            mgr.get(1, &job.id).await.is_some(),
+            "a just-finished long job must stay visible for the retention window"
+        );
     }
 
     #[tokio::test]
