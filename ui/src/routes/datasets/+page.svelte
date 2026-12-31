@@ -495,6 +495,7 @@
     breadcrumbs={[{ label: 'Storage' }, { label: 'Datasets' }]}
   >
     <div slot="actions" class="flex flex-wrap items-center gap-2">
+      <Button href="/search" variant="secondary">Search files</Button>
       <Button href="/files" variant="secondary">Browse files</Button>
     </div>
   </PageHeader>

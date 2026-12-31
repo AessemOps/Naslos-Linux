@@ -336,6 +336,7 @@ fn state_with_agent_and_kube(
         setup: Arc::new(naslos_api::server::setup::SetupState::for_test()),
         share_links: Arc::new(naslos_api::share_links::Store::for_test()),
         share_runtime: Arc::new(naslos_api::share_links::Runtime::for_test()),
+        search_runtime: Arc::new(naslos_api::search::SearchRuntime::for_test()),
     })
 }
 

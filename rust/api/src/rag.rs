@@ -333,6 +333,53 @@ pub fn consent_valid(
     })
 }
 
+/// Whether a cloud embedding connection may receive query/file text under the
+/// dataset's recorded FR-RAG-06 consent. Local connections never require cloud
+/// consent.
+pub fn connection_consent_ok(
+    settings: &DatasetIndexSettings,
+    connection: &AiConnection,
+    dataset_key: &str,
+    dataset_name: &str,
+) -> bool {
+    if connection_scope(connection) != "cloud" {
+        return true;
+    }
+    consent_valid(
+        settings.cloud_consent.as_ref(),
+        connection,
+        dataset_key,
+        dataset_name,
+    )
+}
+
+/// Whether a cloud answer provider may receive questions/passages under the
+/// dataset's FR-RAG-06 consent. A dedicated answer consent is recorded when the
+/// answer provider differs from the embedding provider (or embeddings stay
+/// local); an existing embedding consent naming the same provider + dataset is
+/// still accepted for backward compatibility. Local answers need no consent.
+pub fn answer_connection_consent_ok(
+    settings: &DatasetIndexSettings,
+    connection: &AiConnection,
+    dataset_key: &str,
+    dataset_name: &str,
+) -> bool {
+    if connection_scope(connection) != "cloud" {
+        return true;
+    }
+    consent_valid(
+        settings.answer_cloud_consent.as_ref(),
+        connection,
+        dataset_key,
+        dataset_name,
+    ) || consent_valid(
+        settings.cloud_consent.as_ref(),
+        connection,
+        dataset_key,
+        dataset_name,
+    )
+}
+
 pub fn effective_embedding_model(
     settings: &DatasetIndexSettings,
     connection: &AiConnection,

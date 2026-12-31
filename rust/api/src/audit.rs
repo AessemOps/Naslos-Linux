@@ -255,6 +255,74 @@ impl Pending {
         }
     }
 
+    /// An explicit user-initiated sub-event on an already-audited route (for
+    /// example `search.ask.question`). Only metadata supplied here is stored;
+    /// callers must never pass question/answer text. `params` still goes
+    /// through the redactor.
+    pub fn user_event(
+        user: &UserInfo,
+        context: Option<&RequestContext>,
+        fallback_route: &str,
+        action: &str,
+        target: Option<String>,
+        params: Value,
+    ) -> Self {
+        let mut params = params;
+        redact_value(&mut params);
+        let (request_id, source) = match context {
+            Some(context) => (
+                context.request_id.clone(),
+                Source {
+                    method: context.method.clone(),
+                    path: context.path.clone(),
+                    route: context.route.clone(),
+                    peer: context.peer.clone(),
+                    client: None,
+                    user_agent: context.user_agent.clone(),
+                },
+            ),
+            None => (
+                random_hex(16),
+                Source {
+                    method: "POST".to_string(),
+                    path: fallback_route.to_string(),
+                    route: fallback_route.to_string(),
+                    peer: None,
+                    client: None,
+                    user_agent: None,
+                },
+            ),
+        };
+        Self {
+            request_id,
+            actor: Actor {
+                kind: "user".to_string(),
+                id: None,
+                name: user.username.clone(),
+                role: Some(
+                    crate::rbac::role_for_groups(&user.groups)
+                        .as_str()
+                        .to_string(),
+                ),
+                groups: user.groups.clone(),
+                auth: "authelia".to_string(),
+            },
+            source,
+            action: Action {
+                name: action.to_string(),
+                target,
+                phase: String::new(),
+                params,
+            },
+            correlation: Correlation {
+                mcp_call_id: None,
+                job_id: None,
+                operation_id: None,
+            },
+            started: Instant::now(),
+        }
+    }
+
     /// A long-lived session (WebSocket terminal/VNC, Buddy receive stream).
     /// `kind` becomes `session.<kind>`; the target is the resolved resource.
     pub fn session(
@@ -1773,6 +1841,19 @@ fn should_audit(method: &Method, path: &str) -> bool {
     crate::rbac::is_unsafe(method) || is_security_read(method, path)
 }
 
+/// Correlation/source fields captured by the audit middleware for one HTTP
+/// request. Attached as a request extension so handler sub-events reuse the
+/// same request id, route template, peer and user agent as the route audit.
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    pub request_id: String,
+    pub method: String,
+    pub path: String,
+    pub route: String,
+    pub peer: Option<String>,
+    pub user_agent: Option<String>,
+}
+
 /// The request id attached by [`request_id_middleware`]. It is correlation
 /// only, never authorization.
 #[derive(Debug, Clone)]
@@ -1816,7 +1897,11 @@ fn valid_request_id(value: &str) -> bool {
 /// Audit middleware. It runs after `require_auth` and before `require_role`,
 /// so a denied mutation is still recorded with the authenticated actor; the
 /// end record wraps the role check and the handler.
-pub async fn middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+pub async fn middleware(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let request_id = req
@@ -1825,6 +1910,25 @@ pub async fn middleware(State(state): State<Arc<AppState>>, req: Request, next: 
         .map(|id| id.0.clone())
         .unwrap_or_else(|| request_id(&req));
     let audit = should_audit(&method, &path);
+    let template = crate::rbac::route_template(&method, &path);
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().to_string());
+    let user_agent = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| sanitize_text(value, 160));
+    let context = RequestContext {
+        request_id: request_id.clone(),
+        method: method.as_str().to_string(),
+        path: path.clone(),
+        route: template.to_string(),
+        peer: peer.clone(),
+        user_agent: user_agent.clone(),
+    };
+    req.extensions_mut().insert(context.clone());
 
     let pending = if audit {
         let Some(user) = crate::auth::user_from_request(&req) else {
@@ -1832,16 +1936,6 @@ pub async fn middleware(State(state): State<Arc<AppState>>, req: Request, next: 
             // router; do not invent an actor.
             return next.run(req).await;
         };
-        let template = crate::rbac::route_template(&method, &path);
-        let peer = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|info| info.0.ip().to_string());
-        let user_agent = req
-            .headers()
-            .get(header::USER_AGENT)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| sanitize_text(value, 160));
         Some(Pending::user(
             &user,
             &method,

@@ -725,7 +725,11 @@
   <PageHeader
     title="Files"
     subtitle="Browse your datasets, upload files, preview documents, manage the trash and share links."
-  />
+  >
+    <div slot="actions" class="flex flex-wrap items-center gap-2">
+      <Button href="/search" variant="secondary">Search files</Button>
+    </div>
+  </PageHeader>
 
   <div
     class="mb-4 inline-flex max-w-full flex-wrap rounded-lg border border-naslos-border bg-naslos-surface p-0.5"

@@ -1639,6 +1639,33 @@ pub fn remove_part_root(
     Ok(())
 }
 
+/// Check whether the calling worker identity can open `raw_path` as a regular
+/// file (FR-RAG C3 live permission check). The index is built as root, so every
+/// search hit is re-opened under the requesting user's credentials before its
+/// name or passage is returned. Symlinks, nested datasets and reserved paths
+/// are refused by the same confinement rules as user downloads. A denied or
+/// vanished entry is reported as `false`; the caller must treat it as hidden.
+pub fn check_readable(datasets_root: &Path, dataset: &str, raw_path: &str) -> OpResult<bool> {
+    let Ok(ds) = open_ds(datasets_root, dataset) else {
+        return Ok(false);
+    };
+    let Ok(rel) = normalize(raw_path) else {
+        return Ok(false);
+    };
+    if rel.is_empty() {
+        return Ok(false);
+    }
+    let fd = match path::open_beneath(ds.fd.as_raw_fd(), &rel, libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(fd) => fd,
+        Err(_) => return Ok(false),
+    };
+    let st = match fstat(fd.as_raw_fd()) {
+        Ok(st) => st,
+        Err(_) => return Ok(false),
+    };
+    Ok(is_regular(&st))
+}
+
 /// Open a regular file for streaming download. Returns the opened descriptor
 /// after the permission check; the caller streams exactly `len` bytes from
 /// `offset`.

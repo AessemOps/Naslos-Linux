@@ -37,6 +37,7 @@ pub mod rag;
 pub mod remote_access;
 pub mod replication;
 pub mod reports;
+pub mod search;
 pub mod setup;
 pub mod share_acl;
 pub mod share_links;
@@ -124,6 +125,12 @@ fn user_routes() -> Router<Arc<AppState>> {
             "/api/share-links/{id}",
             delete(share_links::share_link_delete),
         )
+        // Search and cited Ask (FR-RAG-16..21): signed-in baseline, MCP tokens
+        // refused in the handlers. Search hits are permission-checked live by
+        // the user's broker worker; Ask streams SSE and audits question
+        // metadata without question/answer text.
+        .route("/api/search", post(search::search_post))
+        .route("/api/search/ask", post(search::ask_post))
 }
 
 /// Admin-only owner routes. Handlers not in S1 answer 501. No auth layers for

@@ -153,6 +153,8 @@ pub struct AppState {
     pub share_links: Arc<crate::share_links::Store>,
     /// In-memory share-listener rate limits, password backoff and download cap.
     pub share_runtime: Arc<crate::share_links::Runtime>,
+    /// Per-user search/Ask rate limits (FR-RAG-17, C3).
+    pub search_runtime: Arc<crate::search::SearchRuntime>,
 }
 
 /// Holds the current catalog snapshot; refresh replaces it atomically.
@@ -439,6 +441,7 @@ impl AppState {
             setup: Arc::new(crate::server::setup::SetupState::new()?),
             share_links: Arc::new(crate::share_links::Store::from_env()),
             share_runtime: Arc::new(crate::share_links::Runtime::for_test()),
+            search_runtime: Arc::new(crate::search::SearchRuntime::from_env()),
         })
     }
 
@@ -516,6 +519,7 @@ impl AppState {
             setup: Arc::new(crate::server::setup::SetupState::for_test()),
             share_links: Arc::new(crate::share_links::Store::for_test()),
             share_runtime: Arc::new(crate::share_links::Runtime::for_test()),
+            search_runtime: Arc::new(crate::search::SearchRuntime::for_test()),
         }
     }
 }

@@ -399,24 +399,56 @@ impl reqwest::dns::Resolve for AiDns {
 /// Build the HTTP client for one endpoint: rustls with the compiled-in trust
 /// anchors, no proxy, no automatic redirects (the client validates each
 /// redirect explicitly) and the pinned resolver.
-pub fn http_client(
+fn total_timeout(streaming: bool) -> Option<std::time::Duration> {
+    if streaming {
+        // Streaming responses have no total deadline: an SSE answer may take
+        // longer than 30s. Connection setup and per-chunk idle time stay
+        // bounded by the client/reader.
+        None
+    } else {
+        Some(std::time::Duration::from_secs(30))
+    }
+}
+
+fn build_http_client(
     endpoint: &ValidatedEndpoint,
     config: &AiNetConfig,
+    streaming: bool,
 ) -> Result<reqwest::Client, String> {
     let dns = AiDns {
         endpoint: endpoint.clone(),
         config: config.clone(),
     };
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .https_only(!endpoint.plaintext)
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
         .pool_idle_timeout(std::time::Duration::from_secs(90))
-        .dns_resolver(std::sync::Arc::new(dns))
+        .dns_resolver(std::sync::Arc::new(dns));
+    if let Some(timeout) = total_timeout(streaming) {
+        builder = builder.timeout(timeout);
+    }
+    builder
         .build()
         .map_err(|e| format!("building the model HTTP client: {e}"))
+}
+
+pub fn http_client(
+    endpoint: &ValidatedEndpoint,
+    config: &AiNetConfig,
+) -> Result<reqwest::Client, String> {
+    build_http_client(endpoint, config, false)
+}
+
+/// Client for SSE `/chat/completions` requests: no total request timeout (so a
+/// long answer is not aborted at 30 seconds); `chat_stream` enforces a
+/// per-chunk idle timeout while reading.
+pub fn http_client_streaming(
+    endpoint: &ValidatedEndpoint,
+    config: &AiNetConfig,
+) -> Result<reqwest::Client, String> {
+    build_http_client(endpoint, config, true)
 }
 
 #[cfg(test)]
@@ -443,6 +475,19 @@ mod tests {
         private: bool,
     ) -> bool {
         cfg.address_allowed(host, &ip.parse().unwrap(), port, plain, private)
+    }
+
+    #[test]
+    fn streaming_client_builds_without_a_total_timeout() {
+        let cfg = cfg();
+        let endpoint = validate_url("https://api.openai.com/v1", false, &cfg).unwrap();
+        assert_eq!(total_timeout(true), None);
+        assert_eq!(
+            total_timeout(false),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert!(http_client_streaming(&endpoint, &cfg).is_ok());
+        assert!(http_client(&endpoint, &cfg).is_ok());
     }
 
     #[test]

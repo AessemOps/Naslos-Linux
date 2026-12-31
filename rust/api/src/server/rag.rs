@@ -101,7 +101,7 @@ async fn resolve_dataset(
     Err(err(StatusCode::NOT_FOUND, "dataset not found"))
 }
 
-fn settings_for(
+pub(crate) fn settings_for(
     ai: &crate::node_settings::AiSettings,
     key: &str,
     name: &str,
@@ -116,7 +116,7 @@ fn settings_for(
         })
 }
 
-fn display_name(state: &AppState, dataset: &crate::agent::Dataset) -> String {
+pub(crate) fn display_name(state: &AppState, dataset: &crate::agent::Dataset) -> String {
     let shares = state.shares.lock().unwrap().list();
     shares
         .iter()
@@ -138,6 +138,7 @@ fn connection_view_json(connection: &crate::node_settings::AiConnection) -> Valu
 fn settings_json(
     settings: &DatasetIndexSettings,
     connection: Option<&crate::node_settings::AiConnection>,
+    answer_connection: Option<&crate::node_settings::AiConnection>,
     dataset_name: &str,
     key: &str,
 ) -> Value {
@@ -154,6 +155,10 @@ fn settings_json(
         });
     let provider = connection.map(|c| c.provider);
     let provider_label = connection.map(|c| ai::preset_for(c.provider).label);
+    let answer_consent_required = settings.enabled
+        && answer_connection.is_some_and(|answer| {
+            !crate::rag::answer_connection_consent_ok(settings, answer, key, dataset_name)
+        });
     json!({
         "dataset": settings.dataset,
         "enabled": settings.enabled,
@@ -166,10 +171,12 @@ fn settings_json(
         "maxFileBytes": if settings.max_file_bytes == 0 { DEFAULT_INDEX_MAX_FILE_BYTES } else { settings.max_file_bytes },
         "monthlyTokenCap": settings.monthly_token_cap,
         "cloudConsent": settings.cloud_consent,
+        "answerCloudConsent": settings.answer_cloud_consent,
         "scope": scope,
         "provider": provider,
         "providerLabel": provider_label,
         "consentRequired": consent_required,
+        "answerConsentRequired": answer_consent_required,
     })
 }
 
@@ -184,6 +191,10 @@ async fn dataset_view(
         .connections
         .iter()
         .find(|connection| connection.id == settings.embedding_connection_id);
+    let answer_connection = ai_settings
+        .connections
+        .iter()
+        .find(|connection| connection.id == settings.answer_connection_id);
     let runtime = state.rag.get(&key);
     let (index, status_error) = match broker_status(state, &dataset.name).await {
         Ok(status) => (Some(status), None),
@@ -203,7 +214,7 @@ async fn dataset_view(
         "encrypted": encrypted,
         "encryptedWarning": if encrypted { Some(ENCRYPTED_WARNING) } else { None },
         "readOnly": read_only,
-        "settings": settings_json(&settings, connection, &dataset.name, &key),
+        "settings": settings_json(&settings, connection, answer_connection, &dataset.name, &key),
         "enabled": settings.enabled,
         "scope": connection.map(connection_scope),
         "runtime": runtime,
@@ -334,6 +345,7 @@ async fn record_consent_audit(
     dataset_name: &str,
     connection: &crate::node_settings::AiConnection,
     consent: &CloudConsent,
+    purpose: &str,
 ) -> Result<(), String> {
     let pending = crate::audit::Pending::system(
         "naslos-api",
@@ -344,6 +356,7 @@ async fn record_consent_audit(
             "connectionId": connection.id,
             "dataset": dataset_name,
             "datasetGuid": key,
+            "purpose": purpose,
             "acceptedAt": consent.accepted_at.map(|at| at.to_rfc3339()),
         }),
     );
@@ -410,6 +423,7 @@ pub async fn dataset_put(
         max_file_bytes: input.max_file_bytes,
         monthly_token_cap: input.monthly_token_cap,
         cloud_consent: None,
+        answer_cloud_consent: None,
     };
     candidate = match normalize_dataset_index_settings(candidate) {
         Ok(settings) => settings,
@@ -452,11 +466,12 @@ pub async fn dataset_put(
         candidate.embedding_model = effective_embedding_model(&candidate, connection);
     }
 
-    if !candidate.answer_connection_id.is_empty() {
+    let answer_connection = if !candidate.answer_connection_id.is_empty() {
         let Some(answer_connection) = ai_settings
             .connections
             .iter()
             .find(|connection| connection.id == candidate.answer_connection_id)
+            .cloned()
         else {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -478,16 +493,20 @@ pub async fn dataset_put(
                 "the selected answer connection has no answer model",
             );
         }
+        Some(answer_connection)
     } else {
         candidate.answer_model.clear();
-    }
+        None
+    };
 
     let scope = embedding_connection.as_ref().map(connection_scope);
+    let answer_scope = answer_connection.as_ref().map(connection_scope);
     let mut consent_changed = false;
+    let mut answer_consent_changed = false;
 
-    // Preserve an existing consent only while it still covers the currently
-    // selected provider and dataset; changing provider/locality clears it so
-    // the admin is asked again.
+    // Preserve an existing embedding consent only while it still covers the
+    // currently selected provider and dataset; changing provider/locality
+    // clears it so the admin is asked again.
     let mut consent = existing.cloud_consent.clone().filter(|consent| {
         embedding_connection
             .as_ref()
@@ -528,6 +547,63 @@ pub async fn dataset_put(
     }
     candidate.cloud_consent = consent;
 
+    // Answer provider consent is independent of the embedding provider.
+    // Reuse an existing embedding consent only when it already names the same
+    // answer provider + dataset (backward-compatible); otherwise ask and
+    // record a separate answer consent, clearing it when the answer provider
+    // changes or becomes local.
+    let mut answer_consent = existing
+        .answer_cloud_consent
+        .clone()
+        .filter(|consent| {
+            answer_connection.as_ref().is_some_and(|connection| {
+                consent_valid(Some(consent), connection, &key, &dataset.name)
+            })
+        })
+        .or_else(|| {
+            existing.cloud_consent.clone().filter(|consent| {
+                answer_connection.as_ref().is_some_and(|connection| {
+                    consent_valid(Some(consent), connection, &key, &dataset.name)
+                })
+            })
+        });
+    if candidate.enabled && answer_scope.as_deref() == Some("cloud") {
+        let connection = answer_connection.as_ref().expect("checked above");
+        if answer_consent.is_none() {
+            if !input.accept_cloud_consent {
+                let label = ai::preset_for(connection.provider).label;
+                return json(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!(
+                            "cloud consent is required to send questions and passages from {} to {} for answers",
+                            dataset.name, label
+                        ),
+                        "consentRequired": true,
+                        "provider": connection.provider,
+                        "providerLabel": label,
+                        "dataset": dataset.name,
+                        "datasetGuid": key,
+                        "answerConsentRequired": true,
+                        "answerProvider": connection.provider,
+                        "answerProviderLabel": label,
+                    }),
+                );
+            }
+            answer_consent = Some(CloudConsent {
+                provider: connection.provider,
+                connection_id: connection.id.clone(),
+                dataset: key.clone(),
+                dataset_name: dataset.name.clone(),
+                accepted_at: Some(chrono::Utc::now()),
+            });
+            answer_consent_changed = true;
+        }
+    } else if answer_scope.as_deref() != Some("cloud") || answer_connection.is_none() {
+        answer_consent = None;
+    }
+    candidate.answer_cloud_consent = answer_consent;
+
     // Read-only datasets are refused before enabling (FR-RAG-05).
     if input.enabled {
         match broker_status(&state, &dataset.name).await {
@@ -552,8 +628,28 @@ pub async fn dataset_put(
             embedding_connection.as_ref(),
             candidate.cloud_consent.as_ref(),
         ) {
+            if let Err(message) = record_consent_audit(
+                &state,
+                &key,
+                &dataset.name,
+                connection,
+                consent,
+                "embedding",
+            )
+            .await
+            {
+                return err(StatusCode::SERVICE_UNAVAILABLE, message);
+            }
+        }
+    }
+    if answer_consent_changed {
+        if let (Some(connection), Some(consent)) = (
+            answer_connection.as_ref(),
+            candidate.answer_cloud_consent.as_ref(),
+        ) {
             if let Err(message) =
-                record_consent_audit(&state, &key, &dataset.name, connection, consent).await
+                record_consent_audit(&state, &key, &dataset.name, connection, consent, "answer")
+                    .await
             {
                 return err(StatusCode::SERVICE_UNAVAILABLE, message);
             }
@@ -1854,5 +1950,132 @@ esac
         }));
         let resp = app.oneshot(request).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    fn dataset_update_body(
+        embedding_id: &str,
+        embedding_model: &str,
+        answer_id: &str,
+        accept_consent: bool,
+    ) -> String {
+        json!({
+            "enabled": true,
+            "embeddingConnectionId": embedding_id,
+            "embeddingModel": embedding_model,
+            "answerConnectionId": answer_id,
+            "answerModel": if answer_id.is_empty() { "" } else { "answer-model" },
+            "ocrLanguages": ["eng"],
+            "excludedFolders": [],
+            "maxFileBytes": 52428800,
+            "monthlyTokenCap": null,
+            "acceptCloudConsent": accept_consent,
+            "deleteIndex": false
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn answer_provider_consent_is_recorded_independently_of_embedding_consent() {
+        let agent = agent_with(dataset(), PoolHealth::default());
+        let broker = default_broker();
+        let (state, _broker_url, _provider_url) = state_with(agent, broker, None).await;
+        let ai = crate::node_settings::AiSettings {
+            connections: vec![
+                local_connection("aic-local", "http://127.0.0.1:9/v1"),
+                cloud_connection("aic-openai", AiProvider::Openai),
+                cloud_connection("aic-mistral", AiProvider::Mistral),
+            ],
+            datasets: Vec::new(),
+        };
+        state.node_settings.update_ai(ai).unwrap();
+        let app = crate::server::build_router(state.clone());
+
+        // Local embedding + cloud answer: the answer provider needs its own
+        // consent even though no embedding consent exists.
+        let body = dataset_update_body("aic-local", "embed", "aic-openai", false);
+        let resp = app
+            .clone()
+            .oneshot(admin_request("PUT", "/api/ai/datasets/g-docs", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let refusal = body_json(resp).await;
+        assert_eq!(refusal["consentRequired"], true);
+        assert_eq!(refusal["answerConsentRequired"], true);
+        assert_eq!(refusal["answerProvider"], "openai");
+        assert_eq!(state.node_settings.ai().datasets.len(), 0);
+
+        let body = dataset_update_body("aic-local", "embed", "aic-openai", true);
+        let resp = app
+            .clone()
+            .oneshot(admin_request("PUT", "/api/ai/datasets/g-docs", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let view = body_json(resp).await;
+        assert_eq!(view["settings"]["cloudConsent"], Value::Null);
+        assert_eq!(view["settings"]["answerCloudConsent"]["provider"], "openai");
+        assert_eq!(view["settings"]["answerConsentRequired"], false);
+        let records = state
+            .audit
+            .query(&crate::audit::AuditQuery::default())
+            .unwrap()
+            .records;
+        let consent_records: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["action"]["name"] == "ai.index.consent")
+            .collect();
+        assert!(consent_records.iter().any(|record| {
+            record["action"]["params"]["purpose"] == "answer"
+                && record["action"]["params"]["provider"] == "openai"
+        }));
+        assert!(!serde_json::to_string(&records).unwrap().contains("apiKey"));
+
+        // Changing the answer provider asks again and replaces the answer
+        // consent, leaving the (absent) embedding consent unchanged.
+        let body = dataset_update_body("aic-local", "embed", "aic-mistral", false);
+        let resp = app
+            .clone()
+            .oneshot(admin_request("PUT", "/api/ai/datasets/g-docs", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(resp).await["answerProvider"], "mistral");
+        let body = dataset_update_body("aic-local", "embed", "aic-mistral", true);
+        let resp = app
+            .clone()
+            .oneshot(admin_request("PUT", "/api/ai/datasets/g-docs", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let view = body_json(resp).await;
+        assert_eq!(
+            view["settings"]["answerCloudConsent"]["provider"],
+            "mistral"
+        );
+
+        // Cloud embedding A + cloud answer B stores two independent consents.
+        let body =
+            dataset_update_body("aic-openai", "text-embedding-3-small", "aic-mistral", false);
+        let resp = app
+            .clone()
+            .oneshot(admin_request("PUT", "/api/ai/datasets/g-docs", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(resp).await["provider"], "openai");
+        let body = dataset_update_body("aic-openai", "text-embedding-3-small", "aic-mistral", true);
+        let resp = app
+            .clone()
+            .oneshot(admin_request("PUT", "/api/ai/datasets/g-docs", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let view = body_json(resp).await;
+        assert_eq!(view["settings"]["cloudConsent"]["provider"], "openai");
+        assert_eq!(
+            view["settings"]["answerCloudConsent"]["provider"],
+            "mistral"
+        );
     }
 }

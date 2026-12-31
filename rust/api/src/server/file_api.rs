@@ -250,7 +250,10 @@ fn broker_meta(datasets: &[crate::agent::Dataset]) -> Vec<BrokerDatasetMeta> {
         .collect()
 }
 
-async fn visible_roots(state: &AppState, user: &UserInfo) -> Result<Vec<Value>, Response> {
+pub(crate) async fn visible_roots(
+    state: &AppState,
+    user: &UserInfo,
+) -> Result<Vec<Value>, Response> {
     let client = files_client(state)?;
     let datasets = list_datasets(state).await?;
     let buddy = buddy_receive_dataset(state, &datasets);
@@ -326,17 +329,57 @@ pub async fn roots_get(
                         .find(|connection| connection.id == settings.embedding_connection_id)
                 })
                 .map(crate::rag::connection_scope);
+            let indexing_enabled = index_settings.is_some_and(|settings| settings.enabled);
+            let (ask_available, ask_consent_required, ask_unavailable_reason) = if !indexing_enabled
+            {
+                (false, false, Some("indexing_disabled"))
+            } else {
+                match index_settings {
+                    None => (false, false, Some("no_answer_model")),
+                    Some(settings) if settings.answer_connection_id.trim().is_empty() => {
+                        (false, false, Some("no_answer_model"))
+                    }
+                    Some(settings) => match index
+                        .connections
+                        .iter()
+                        .find(|connection| connection.id == settings.answer_connection_id)
+                    {
+                        None => (false, false, Some("no_answer_model")),
+                        Some(connection) if !connection.enabled => {
+                            (false, false, Some("answer_provider_unavailable"))
+                        }
+                        Some(connection) => {
+                            let model = if settings.answer_model.trim().is_empty() {
+                                connection.answer_model.trim()
+                            } else {
+                                settings.answer_model.trim()
+                            };
+                            if model.is_empty() {
+                                (false, false, Some("no_answer_model"))
+                            } else if !crate::rag::answer_connection_consent_ok(
+                                settings, connection, &guid, &name,
+                            ) {
+                                (false, true, Some("consent_required"))
+                            } else {
+                                (true, false, None)
+                            }
+                        }
+                    },
+                }
+            };
             let mut root = j!({
                 "dataset": guid,
                 "name": display,
                 "datasetName": name,
                 "locked": locked,
                 "writable": accessible,
+                "indexingEnabled": indexing_enabled,
+                "askAvailable": ask_available,
+                "askConsentRequired": ask_consent_required,
+                "askUnavailableReason": ask_unavailable_reason,
             });
             if let Some(scope) = scope {
                 root["scope"] = Value::String(scope);
-                root["indexingEnabled"] =
-                    Value::Bool(index_settings.is_some_and(|settings| settings.enabled));
             }
             root
         })

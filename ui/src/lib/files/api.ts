@@ -18,6 +18,12 @@ export interface FileRoot {
   /** Cloud/Local indexing scope badge (FR-RAG-05), when indexing is configured. */
   scope?: 'cloud' | 'local';
   indexingEnabled?: boolean;
+  /** Whether an answer model is configured for this dataset (FR-RAG-18). */
+  askAvailable?: boolean;
+  /** True when Ask is blocked only by missing/mismatched cloud answer consent. */
+  askConsentRequired?: boolean;
+  /** Explicit disabled reason code: indexing_disabled | no_answer_model | answer_provider_unavailable | consent_required. */
+  askUnavailableReason?: string | null;
 }
 
 export interface FileEntry {
