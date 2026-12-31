@@ -990,12 +990,31 @@ mod tests {
         };
         assert_eq!(
             old_pack.talos_installer_image(),
-            "factory.talos.dev/installer/4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c:v1.14.7"
+            "factory.talos.dev/metal-installer/4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c:v1.14.7"
         );
         assert_eq!(
             new_pack.talos_installer_image(),
-            "factory.talos.dev/installer/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21:v1.14.8"
+            "factory.talos.dev/metal-installer/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21:v1.14.8"
         );
+    }
+
+    #[test]
+    fn talos_1_15_step_is_allowed_while_kubernetes_stays() {
+        let mut old = facts();
+        old.naslos_version = "0.9.0".into();
+        old.talos_version = "v1.14.8".into();
+        let mut c = candidate();
+        c.version = "0.9.1".into();
+        c.talos_version = "v1.15.0".into();
+        c.kubernetes_version = "v1.37.0".into();
+        assert!(stepping(&old, &c, "v1.14.8", "v1.37.0").allowed);
+
+        let mut f = old.clone();
+        f.naslos_version = "0.9.1".into();
+        f.talos_version = "v1.15.0".into();
+        assert!(candidate_stepping(&f, &c, "v1.14.8", "v1.37.0").allowed);
+        assert!(check_order("talos", &f, &c, "v1.14.8", "v1.37.0").is_ok());
+        assert!(check_order("kubernetes", &f, &c, "v1.15.0", "v1.37.0").is_err());
     }
 
     #[test]

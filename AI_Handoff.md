@@ -18,6 +18,11 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 
 ## Production instance (2026-12-30)
 
+- **Release 0.9.1 (Talos v1.15.0) is prepared on `master` and not yet tagged,
+  published or deployed:** the production node below is still the 0.7.90 deploy
+  on Talos v1.14.8. The rollout needs an etcd snapshot, a `volumestatus`
+  TPM-ready preflight and explicit operator approval; see the 0.9.1 rollout
+  notes in [docs/operations.md](docs/operations.md) and the open 1.0 drills.
 - **Hardware:** the production NAS is the bare-metal node `talos-zgr-9yg` at
   `192.168.1.38` (Talos v1.14.8, Kubernetes v1.37.0, control-plane Ready). The
   old `192.168.1.117` VM is powered off. The recovery bundle imported into
@@ -54,6 +59,25 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.9.1` (2026-12-31) — **Talos v1.15.0 upgrade, Kubernetes stays v1.37.0.**
+    Moves every Talos pin to v1.15.0 (Dockerfile `talosctl` v1.15.0 with the
+    new sha256, pack `talosVersion`, `values-vm.yaml` release facts) with the
+    **unchanged** schematic `e9b08940…0c21` (Image Factory now resolves
+    `zfs 2.4.5-v1.15.0` + `netbird 0.85.0`). Installer references move to the
+    platform path `factory.talos.dev/metal-installer/<schematic>:<version>` in
+    `build-install-pack.sh`, the VM patch, the installer template and both Rust
+    `talos_installer_image` helpers. Talos 1.15 rejects a legacy `cluster.etcd`
+    block alongside its generated `EtcdCAConfig`/`EtcdMemberConfig`, so both
+    machine-config patches migrate the LAN subnet pins to an `EtcdMemberConfig`
+    document. `make bootstrap-vm` now passes the pack's `--kubernetes-version`
+    (v1.37.0) so `gen config` does not default to 1.38.0. talosctl v1.15.0 is
+    built with go1.27.5 + x/net v0.64.0, so the talosctl x/net trivy ignores
+    are dropped (only kubectl/helm remain). Naslos-Installer must be rebuilt at
+    the same version with the v1.15.0 pins (lockstep). Merged on `master`;
+    **not yet tagged, published or deployed**; no live scratch-VM or production
+    drill has been run yet (drill plan in the local implementation plan /
+    `docs/operations.md`). Version is 0.9.1 because the untagged 0.9.0 wave is
+    included.
   - `0.9.0` (2026-12-31) — **File browser, share links, model connections and
     per-dataset search + cited Ask (1.0; A1–A3/B1/C1–C3).** The 1.0 wave in one
     release: `naslos-files` broker (A1: new image, chart wiring, LDAP identity
@@ -236,10 +260,12 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release candidate:** `v0.9.0` (2026-12-31), file browser, share
-  links, model connections and per-dataset search + cited Ask (the 1.0
-  A1–A3/B1/C1–C3 wave; supersedes the untagged 0.8.0 preparation), **merged on
-  `master` via PR #435 (release/0.9.0) and not yet tagged or deployed** (tag
+- **Latest release candidate:** `v0.9.1` (2026-12-31), the 0.9.0 wave (file
+  browser, share links, model connections and per-dataset search + cited Ask;
+  the 1.0 A1–A3/B1/C1–C3 wave) plus the **Talos v1.15.0** upgrade (schematic
+  `e9b08940…0c21`, `zfs 2.4.5-v1.15.0` + `netbird 0.85.0`, Kubernetes stays
+  v1.37.0, installer image `factory.talos.dev/metal-installer/...`).
+  **Merged/committed on `master` and not yet tagged or deployed** (tag
   creation, publishing, image pushes and deployment require explicit
   user/operator approval). The production node remains on
   `v0.7.90`: Helm revision 97 (2026-12-30 00:28 CET), every image on the
@@ -292,6 +318,32 @@ The 1.0.0 version bump/tag comes only after those gates. See
 
 ### Open items
 
+- **Follow-up release — Kubernetes 1.38.0 + Cilium 1.21 (gated on Cilium
+  1.21.0 GA):** only `v1.21.0-pre.*` exists (latest `pre.5`, 2026-12-03);
+  latest stable is 1.20.6 and Cilium 1.20 is not proven on K8s 1.38. When GA
+  exists: pin `KUBERNETES_VERSION=v1.38.0`, `kubectl v1.38.x` + sha256, keep
+  talosctl v1.15.x, regenerate `bootstrap/cilium/cilium.yaml` with the pinned
+  generator args and re-run `render-cilium.sh`/`render-installer-template.sh`,
+  update audit/docs/CREDITS. **Existing nodes keep the Cilium inline manifest
+  in their saved machine config** (`KubeInlineManifestConfig`), so the new
+  manifest must be applied with `talosctl apply-config --mode=no-reboot` (or
+  equivalent) before `talosctl upgrade-k8s --to v1.38.0`; `upgrade-k8s` has no
+  automatic rollback — dry-run first and take an etcd snapshot.
+- **Talos 1.15.0 rollout/drill (0.9.1) owed:** scratch-VM N-1→N web-upgrade,
+  rollback, and fresh-install drills from the 0.9.1 pack; then production
+  preflight (`talosctl etcd snapshot`, `get volumestatus` ready), optional
+  v1.14.9 checkpoint, `make install-vm` + `talosctl upgrade --image
+  factory.talos.dev/metal-installer/e9b08940…0c21:v1.15.0 --wait=true
+  --drain=false`, manual `machine.install.image` patch to the metal-installer
+  ref, and post-upgrade verification. **Naslos-Installer lockstep** at the
+  identical version (0.9.1): the installer repo checked on 2026-12-31 still
+  pins fallback Talos v1.14.1 (`cmd/naslos-install/main.go` `ExpectedTalosVersion`,
+  `Makefile`, `scripts/build-sidecar.sh`, `desktop/ui/src/lib/steps.ts`) and
+  `pkg/machinery` v1.14.8 in `go.mod`, and its repo-local
+  `installpack/metadata.json` is from 0.7.89. Refresh those plus the
+  `ExpectedSchematicID`/tests and machinery to v1.15.0 (explicit
+  `kubernetesVersion` v1.37.0, UIC strip, updated template) in the same-version
+  installer release before tagging 0.9.1.
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
   (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82
   and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
@@ -823,6 +875,37 @@ sh scripts/audit.sh
     shapes; the 0.7.87 build read an empty table, so an ATA result never
     finalized and sat `pending` until the 2-hour stale window (the fixture had
     used the wrong shape).
+26. **Talos 1.15: `cluster.etcd` cannot coexist with `EtcdCAConfig` +
+    `EtcdMemberConfig`.** `gen config` emits both documents; a patch carrying
+    `.cluster.etcd` fails validation. Put `advertisedSubnets`/`listenSubnets`
+    on an `EtcdMemberConfig` document (both bootstrap patches do; `audit.sh`
+    asserts it and that `cluster:` is gone).
+27. **Talos 1.15 installer image path is `factory.talos.dev/metal-installer/…`.**
+    The legacy `/installer/` registry path still resolves at v1.15.0 but is
+    deprecated. Every builder must move together: the
+    `build-install-pack.sh` gate, both machine-config patches, both Rust
+    `talos_installer_image` helpers and the docs. `talosctl upgrade --image` is
+    mutually exclusive with `--talos-version`/`--schematic-id`/`--secure-boot`.
+28. **Talos 1.15 `gen config` defaults changed.** `--kubernetes-version`
+    defaults to 1.38.0 (pass the pack pin v1.37.0 in `make bootstrap-vm` and
+    the installer engine) and `--install-image` defaults to its own stock
+    `metal-installer` reference (the template's `machine.install.image`
+    overrides it; the stock `UnattendedInstallConfig` must still be stripped).
+29. **Talos 1.15 upgrade mechanics.** Nodes ≥1.14 use the LifecycleService path:
+    it pulls+installs synchronously before issuing reboot (allow ample
+    `TALOS_TIMEOUT`; `--wait=false --drain=false` still accepted, `--force`/
+    `--preserve`/`--stage` are deprecated legacy flags). CRI waits for the TPM
+    lock (also in 1.14.9) — check `talosctl get volumestatus` is `ready` before
+    upgrading. Kubelet image GC defaults change to 75/65% on upgrade. New
+    1.15 configs enable `trustdCheckExtKeyUsage`, `DiskSMARTConfig` and
+    KubePrism readiness; upgraded configs keep 1.14 behavior unless patched.
+30. **Cilium's inline manifest lives in the saved machine config.** On an
+    existing node a new `bootstrap/cilium/cilium.yaml` is NOT picked up by a
+    Helm/chart upgrade or a Talos package swap: `KubeInlineManifestConfig` is
+    only re-applied from the machine config, so patching it requires
+    `talosctl apply-config --mode=no-reboot` (or `patch machineconfig`). This
+    blocks the deferred Kubernetes 1.38 / Cilium 1.21 upgrade until the new
+    manifest is applied.
 
 ## History
 

@@ -480,7 +480,7 @@ end of [`docs/README.md`](docs/README.md).
 
 ## Requirements
 
-- [talosctl](https://www.talos.dev/latest/talosctl/installation/) v1.14+
+- [talosctl](https://www.talos.dev/latest/talosctl/installation/) v1.15+
 - [kubectl](https://kubernetes.io/docs/tasks/tools/)
 - [helm](https://helm.sh/docs/intro/install/)
 - [docker](https://docs.docker.com/get-docker/) or [podman](https://podman.io/)

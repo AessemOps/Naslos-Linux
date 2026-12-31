@@ -14,7 +14,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const TALOS_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+// talosctl 1.15's LifecycleService upgrade path pulls and installs the
+// installer image synchronously before issuing the reboot (--wait=false only
+// skips tracking the reboot), so allow the talosctl default 30m for a slow pull.
+const TALOS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const HELM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const KUBECTL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10 * 60);

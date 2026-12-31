@@ -63,7 +63,7 @@ naslos-install-pack-<version>/
 | `naslosVersion` | product/app version (`Chart.yaml` `appVersion`) |
 | `chartVersion` | umbrella chart version |
 | `chartAppVersion` | umbrella chart `appVersion` |
-| `talosVersion` | Talos version the pack targets (e.g. `v1.14.8`) |
+| `talosVersion` | Talos version the pack targets (e.g. `v1.15.0`) |
 | `schematicId` | Image Factory schematic id for the ZFS + NetBird installer/ISO |
 | `kubernetesVersion` | (additive) the Kubernetes version the installer generates and the web upgrader targets (e.g. `v1.37.0`) |
 | `isoUrls` | `{"metal-amd64": "https://factory.talos.dev/image/<schematicId>/<talosVersion>/metal-amd64.iso"}` |
@@ -100,12 +100,18 @@ expose whole disks (the engine refuses a value that is not a whole device when
 it can identify one). Choosing the disk is the operator's decision: the engine
 does not infer it from the boot order.
 
-It pins the installer image to `factory.talos.dev/installer/<schematicId>:<talosVersion>`,
+It pins the installer image to
+`factory.talos.dev/metal-installer/<schematicId>:<talosVersion>` (the
+platform-specific Image Factory path; `/installer/` is legacy/deprecated),
 keeps the ZFS kernel module, disables flannel/kube-proxy, fixes host DNS and
-inlines Cilium (`cilium/cilium.yaml`). Talos v1.14 `gen config` also emits a
+inlines Cilium (`cilium/cilium.yaml`). Talos v1.15 `gen config` also emits a
 stock `UnattendedInstallConfig`; the engine MUST strip it so the template's
 `machine.install` stays authoritative (the Makefile `bootstrap-vm` target does
-the same with a Python one-liner).
+the same with a Python one-liner) and MUST pass `--kubernetes-version` v1.37.0
+explicitly (1.15 defaults to 1.38.0). The template carries an
+`EtcdMemberConfig` document for the LAN subnet pins; Talos 1.15 rejects a
+legacy `cluster.etcd` block alongside its generated `EtcdCAConfig` +
+`EtcdMemberConfig` documents.
 
 ### 1.2 Values the engine must set
 
@@ -282,10 +288,11 @@ still drives the wizard.
 ## 6. ISO
 
 For the pinned schematic (`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`,
-`zfs` + `netbird`) and Talos `v1.14.8` (amd64 only):
+`zfs` + `netbird`) and Talos `v1.15.0` (amd64 only; Image Factory resolves
+`zfs 2.4.5-v1.15.0` and `netbird 0.85.0`):
 
 ```
-https://factory.talos.dev/image/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21/v1.14.8/metal-amd64.iso
+https://factory.talos.dev/image/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21/v1.15.0/metal-amd64.iso
 ```
 
 The installer shows this link (and its checksum) and does not download or write
@@ -312,7 +319,7 @@ release:
   profile: installer
   naslosVersion: 0.3.0
   chartVersion: 0.3.0
-  talosVersion: v1.14.8
+  talosVersion: v1.15.0
   schematicId: e9b0…
   kubernetesVersion: v1.37.0
 ```
@@ -321,7 +328,18 @@ The chart renders them as `NASLOS_RELEASE_{PROFILE,VERSION,CHART_VERSION,TALOS_V
 The in-tree `values-installer.yaml` deliberately has no `release` block, so a
 local `helm install` is not upgradable. The installer engine passes the pack's
 `kubernetesVersion` explicitly to `generate.NewInput` (never the machinery
-default).
+default; Talos v1.15 machinery defaults to 1.38.0).
+
+**Cross-repo lockstep (same `X.Y.Z` release):** when this contract's Talos
+version, schematic, installer-image path or template changes, `Naslos-Installer`
+MUST update its fallback pins and machinery in the same-version release:
+`cmd/naslos-install/main.go`, the installer `Makefile`,
+`scripts/build-sidecar.sh`, `desktop/ui/src/lib/steps.ts` and its test
+fixtures, and `pkg/machinery` to Talos v1.15.0 (explicit
+`kubernetesVersion` v1.37.0, `UnattendedInstallConfig` strip, updated
+template). The installer MUST reject a version mismatch rather than publish
+it. Land the Naslos-Linux pack first, then build the installer at the identical
+version.
 
 ### 7.2 Source and verification
 
@@ -405,12 +423,16 @@ it survives API restarts and the Talos reboot.
 
 **`talos`** (allowed only when the running Talos is older than the release pin):
 preflight, etcd snapshot, then
-`talosctl upgrade --image factory.talos.dev/installer/<schematic>:<version>
---wait=false --drain=false`. The pod dies with the reboot. On retry, the
-operation re-reads `talosctl get version`: target reached → wait for the node
-Ready and the agent DaemonSet rollout (the agent is the pool-health source),
-patch `machine.install.image` to the new installer image, succeed; still the
-old version after a retry → the A/B slot rolled back → fail with the reason.
+`talosctl upgrade --image factory.talos.dev/metal-installer/<schematic>:<version>
+--wait=false --drain=false`. In talosctl 1.15 the LifecycleService path pulls
+and installs the image synchronously before issuing the reboot, so the
+operation timeout (`TALOS_TIMEOUT`) MUST cover a slow pull; `--image` is
+mutually exclusive with `--talos-version`/`--schematic-id`/`--secure-boot`.
+The pod dies with the reboot. On retry, the operation re-reads
+`talosctl get version`: target reached → wait for the node Ready and the agent
+DaemonSet rollout (the agent is the pool-health source), patch
+`machine.install.image` to the new installer image, succeed; still the old
+version after a retry → the A/B slot rolled back → fail with the reason.
 
 **`kubernetes`** (allowed only when Talos equals the release pin and the
 running Kubernetes is older): preflight, etcd snapshot,

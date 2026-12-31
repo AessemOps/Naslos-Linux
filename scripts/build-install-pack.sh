@@ -52,7 +52,7 @@ OVH_WEBHOOK_CHART_VERSION="0.9.17"
 OVH_WEBHOOK_CHART="bootstrap/cert-manager/cert-manager-webhook-ovh-${OVH_WEBHOOK_CHART_VERSION}.tgz"
 SCHEMATIC="bootstrap/schematic/naslos.yaml"
 
-TALOS_VERSION="v1.14.8"
+TALOS_VERSION="v1.15.0"
 SCHEMATIC_ID="e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21"
 # Kubernetes the pack pins. The installer generates the machine config with this
 # explicit version (not the machinery default) and the web upgrader targets it;
@@ -88,8 +88,8 @@ scripts/render-installer-template.sh --check >/dev/null
 # Gate: the template's machine.install image must match the pinned
 # schematic/Talos, or the pack's advertised ISO URL and the image the node
 # installs would silently disagree.
-expected_installer="factory.talos.dev/installer/${SCHEMATIC_ID}:${TALOS_VERSION}"
-published_installer=$(grep -m1 -E '^[[:space:]]*image:[[:space:]]*factory\.talos\.dev/installer/' "$TEMPLATE" | awk '{print $2}')
+expected_installer="factory.talos.dev/metal-installer/${SCHEMATIC_ID}:${TALOS_VERSION}"
+published_installer=$(grep -m1 -E '^[[:space:]]*image:[[:space:]]*factory\.talos\.dev/metal-installer/' "$TEMPLATE" | awk '{print $2}')
 if [ "$published_installer" != "$expected_installer" ]; then
     echo "build-install-pack: template installer image '$published_installer' != expected '$expected_installer'" >&2
     exit 1

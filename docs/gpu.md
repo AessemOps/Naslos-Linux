@@ -3,7 +3,7 @@
 **Status:** design spike, 2026-11-29. **No code exists.** There is no schematic
 change, no chart object, no API route, no UI surface and no test in this tree.
 This document is the design that a follow-up implementation plan builds on. It
-is written against Talos `v1.14.8` / Kubernetes `v1.37.0`, the versions the
+is written against Talos `v1.15.0` / Kubernetes `v1.37.0`, the versions the
 install pack pins (`docs/installer-contract.md` §1).
 
 Scope agreed with the owner:
@@ -117,23 +117,20 @@ by the Image Factory. Every row is `core` **except `siderolabs/zfs`, which is
 | `siderolabs/zfs` | extra | ZFS | already in the schematic |
 
 `<track>` is a branch, not a version ordering: `production` and `lts` are
-**parallel** long-lived branches (and `new-feature` exists only on some Talos
-lines). The three NVIDIA families also use different reference forms, so the
-full v1.14.8 pin is:
+**parallel** long-lived branches (`new-feature` is also published at v1.15.0).
+The NVIDIA families use different reference forms, so the full v1.15.0 pin is:
 
-| Extension family | Reference form | v1.14.8 (`production`) | v1.14.8 (`lts`) |
-| --- | --- | --- | --- |
-| `nvidia-open-gpu-kernel-modules-<track>` / `nonfree-kmod-nvidia-<track>` | `<driver>-<talos-release>` | `595.112.07-v1.14.8` | `580.196.07-v1.14.8` |
-| `nvidia-container-toolkit-<track>` | `<driver>-v<toolkit-version>` | `595.112.07-v1.19.1` | `580.196.07-v1.19.1` |
-| `nvidia-fabricmanager-<track>` | `<driver>` | `595.112.07` | `580.196.07` |
+| Extension family | Reference form | v1.15.0 (`production`) | v1.15.0 (`lts`) | v1.15.0 (`new-feature`) |
+| --- | --- | --- | --- | --- |
+| `nvidia-open-gpu-kernel-modules-<track>` / `nonfree-kmod-nvidia-<track>` | `<driver>-<talos-release>` | `595.112.13-v1.15.0` | `620.70.10-v1.15.0` | `615.71.10-v1.15.0` |
+| `nvidia-container-toolkit-<track>` | `<driver>` | `595.112.13` | `620.70.10` | `615.71.10` |
+| `nvidia-fabricmanager-<track>` | `<driver>` | `595.112.13` | `620.70.10` | `615.71.10` |
 
-There is **no `new-feature` track on v1.14.8** — the `nvidia-*-new-feature`
-extensions exist on `main`/v1.15 only, so an example lifted from `main` would
-name an extension the v1.14.8 schematic cannot install. Source:
-`https://factory.talos.dev/version/v1.14.8/extensions/official` (the same
-listing `talosctl image factory schematic render` resolves against). Note that
-`lts` here (580.x) is **older** than `production` (595.x); pick the branch the
-hardware needs, do not read it as "newest".
+Unlike v1.14, v1.15.0 publishes the `new-feature` track (`615.71.10-v1.15.0`);
+the source is `https://factory.talos.dev/version/v1.15.0/extensions/official`
+(the same listing `talosctl image factory schematic render` resolves against).
+Note that `production` (595.x) is **older** than `lts` (620.x) here; pick the
+branch the hardware needs, do not read it as "newest".
 
 **The kernel-module and toolkit extensions must be the same driver version and
 the same track.** Mixing tracks or driver versions across the three families is
@@ -195,7 +192,7 @@ customization:
       # - siderolabs/mei                # discrete Arc (Battlemage) only, not the iGPU
       # --- AMD GPU ---
       # - siderolabs/amdgpu
-      # --- NVIDIA (v1.14.8 has production + lts, no new-feature) ---
+      # --- NVIDIA (v1.15.0 has production + lts + new-feature) ---
       # - siderolabs/nvidia-open-gpu-kernel-modules-production
       # - siderolabs/nvidia-container-toolkit-production
 ```
@@ -217,7 +214,7 @@ track bump then forces an Intel node to reboot too.
 
 ### 3.3 Kernel module loading
 
-Talos v1.14 deprecates `.machine.kernel.modules` in favour of one
+Talos v1.15 deprecates `.machine.kernel.modules` (as 1.14 did) in favour of one
 `KernelModuleConfig` document per module, and the installer template still uses
 the legacy block for `zfs`. The GPU work should use the **new** documents so it
 does not pile onto a deprecated field:
@@ -252,57 +249,51 @@ Semantics that constrain the design:
   template/overlay path as everything else (`bootstrap/installer/…tmpl`,
   `bootstrap/vm/naslos-vm.yaml`) — not a one-off `kubectl`/`talosctl patch`
   (AGENTS "Every fix must be in a fresh install").
-- The NVIDIA path on `release-1.14` additionally needs
+- The NVIDIA path on `release-1.15` additionally needs
   `net.core.bpf_jit_harden=1` via a `SysctlConfig` document (see §6.2). It is a
   relaxation of a KSPP default and is therefore **NVIDIA-only**, never part of
   the base schematic.
 
 ### 3.4 NVIDIA runtime: RuntimeClass, not a default runtime
 
-Containerd on Talos 1.14 (`containerd 2.3.4`) is configured through
+Containerd on Talos 1.15 (`containerd 2.3.9`) is configured through
 `CRICustomizationConfig` documents; `/etc/cri/conf.d/20-customization.part` is
 the deprecated but supported equivalent.
 
-The design decision: **register the NVIDIA handler, do not make it the default
-runtime.** The node also runs the API, UI, Authelia, Traefik and the agent; a
-`default_runtime_name = "nvidia"` puts every pod through the NVIDIA runtime and
-is exactly the kind of global change that breaks unrelated workloads.
+The design decision on Talos v1.15: **do not make the NVIDIA runtime the
+default**, and do not configure a RuntimeClass. The node also runs the API, UI,
+Authelia, Traefik and the agent; a `default_runtime_name = "nvidia"` puts every
+pod through the NVIDIA runtime and breaks unrelated workloads.
 
-```yaml
-apiVersion: v1alpha1
-kind: CRICustomizationConfig
-name: nvidia-runtime
-content: |
-  [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.nvidia]
-    runtime_type = "io.containerd.runc.v2"
-    [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.nvidia.options]
-      BinaryName = "/usr/bin/nvidia-container-runtime"
+This is **version-bound and branch-specific**, and the answer changed with
+v1.15. On the Talos v1.14 line the `nvidia-container-toolkit` extension shipped
+the userspace libraries, `nvidia-persistenced` and `nvidia-container-runtime`,
+so a `CRICustomizationConfig` runtime handler plus a Kubernetes `RuntimeClass`
+worked (with the GPU Operator's driver and toolkit disabled). On the v1.15
+line (`release-1.15`), the extension "no longer includes the NVIDIA Container
+Toolkit": it ships only the driver userspace and `nvidia-persistenced`. The
+NVIDIA GPU Operator installs the toolkit under `/var/lib/nvidia` (writable,
+because `/etc` is read-only on Talos), registers it with containerd through
+NRI, and pods get CDI with **no RuntimeClass** and no `CRICustomizationConfig`
+runtime handler:
+
+```bash
+helm install gpu-operator gpu-operator \
+  --repo https://helm.ngc.nvidia.com/nvidia \
+  --namespace gpu-operator --create-namespace \
+  --set driver.enabled=false \
+  --set toolkit.enabled=true \
+  --set toolkit.installDir=/var/lib/nvidia \
+  --set cdi.enabled=true \
+  --set cdi.nriPluginEnabled=true \
+  --set hostPaths.driverInstallDir=/usr/local
 ```
 
-```yaml
-apiVersion: node.k8s.io/v1
-kind: RuntimeClass
-metadata:
-  name: nvidia
-handler: nvidia
-```
-
-This is **version-bound and branch-specific**. On the `release-1.14` branch the
-`nvidia-container-toolkit` extension ships the userspace libraries, the
-`nvidia-persistenced` service and a `nvidia-container-runtime` package (built
-from the `nvidia-container-toolkit` sources), so the RuntimeClass above works
-and the v1.14 guide says to disable both the driver and toolkit components of
-the GPU Operator. Upstream `main`/v1.15 moved the other way: the extension
-"no longer includes the NVIDIA Container Toolkit", the GPU Operator installs it
-under `/var/lib/nvidia`, registers it through NRI, and pods get CDI with no
-RuntimeClass. A Talos bump therefore changes this section's answer, and the
-schematic must re-read it rather than assume `nvidia-container-runtime` exists.
-
-Charts that need NVENC then set `runtimeClassName: nvidia` (or the platform
-injects it, §5.3). If a future release wants CDI instead of the runtime shim,
-it also needs `cdi_spec_dirs` pointing at a **writable** path (`/var/cdi/...`),
-because `/etc` is read-only on Talos — record that as an open question, not a
-default.
+Re-read the extension README when the Talos line moves
+(<https://github.com/siderolabs/extensions/blob/release-1.15/nvidia-gpu/nvidia-container-toolkit/README.md>)
+rather than assuming `nvidia-container-runtime` exists. Charts that need NVENC
+request a GPU through the device plugin (`nvidia.com/gpu` limits, §5.3) under
+CDI; they do not set `runtimeClassName`.
 
 ### 3.5 Delivery: schematic change ⇒ installer release, or nothing
 
@@ -319,7 +310,7 @@ Because the schematic id is part of the install pack contract:
 4. `docs/installer-contract.md` and `docs/bootstrap.md` must show the new id and
    URLs in the same change.
 5. Existing installer-profile nodes get the new image through the existing
-   **Talos** operation (`factory.talos.dev/installer/<schematic>:<version>`,
+   **Talos** operation (`factory.talos.dev/metal-installer/<schematic>:<version>`,
    `FR-UPD-05/§7.5`), which already snapshots etcd and reboots. A
    `make install-vm` node has no `release` block and needs a manual
    `talosctl upgrade --image …`; document that as an explicit install gap.
@@ -445,7 +436,7 @@ Mirror the existing preflight pattern (`GET /api/virt/capabilities` →
 {
   "available": true,
   "sampledAt": "2026-11-29T00:00:00Z",
-  "extensions": { "i915": "20261124-v1.14.8", "intel-ucode": "20261110" },
+  "extensions": { "i915": "20261124-v1.15.0", "intel-ucode": "20261110" },
   "schematic": "e9b0…",
   "drivers": [{ "kernelModule": "i915", "loaded": true }],
   "devices": [
@@ -594,7 +585,7 @@ contract is `gpu.enabled` + `gpu.resource` + `gpu.count` + `gpu.runtimeClassName
 
 ### 6.2 The `bpf_jit_harden` sysctl (NVIDIA-only, security-relevant)
 
-The `release-1.14` NVIDIA toolkit README states that `nvidia-container-cli`
+The `release-1.15` NVIDIA toolkit README states that `nvidia-container-cli`
 loads BPF programs and needs a relaxed setting:
 
 ```yaml
@@ -605,7 +596,7 @@ params:
 ```
 
 (`SysctlConfig` is a singleton document — unlike `KernelModuleConfig` it has no
-`name:` field in the v1.14 reference.)
+`name:` field in the v1.15 reference.)
 
 That weakens a KSPP hardening default (the upstream README itself warns about
 this). Consequences for the design:
@@ -848,9 +839,8 @@ verbatim. **None is implemented and `docs/spec.md` is not edited here.**
 4. **Device plugin or DRA?** Kubernetes 1.37 has DRA GA and an Intel DRA driver
    exists, but DRA on Talos needs writable CDI spec dirs and a driver deployment;
    device plugins are the conservative, documented path for this release.
-5. **NVIDIA track**: `production` (595.112.07) vs `lts` (580.196.07) on
-   v1.14.8 — parallel branches, with no `new-feature` track on this Talos line
-   (§3.1). Must be pinned per release and recorded in `CREDITS.md`.
+5. **NVIDIA track**: `production` (595.112.13) vs `lts` (620.70.10) vs
+   `new-feature` (615.71.10) on v1.15.0 — parallel branches (§3.1). Must be pinned per release and recorded in `CREDITS.md`.
 6. **Do we need DCGM/GPU metrics?** If yes, the GPU Operator trade-off (§4.2)
    reopens; otherwise `nvidia-smi`/`intel_gpu_top` remain drill-only.
 7. **Should the hardware card trigger a Talos upgrade prompt** when a GPU is
@@ -863,51 +853,49 @@ verbatim. **None is implemented and `docs/spec.md` is not edited here.**
 
 ## 13. Sources
 
-Talos (v1.14 docs, extensions, kernel):
+Talos (v1.15 docs, extensions, kernel):
 
-- NVIDIA GPU (OSS drivers), Talos v1.14:
-  <https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/hardware-and-drivers/nvidia-gpu>
-- NVIDIA GPU (proprietary drivers), Talos v1.14:
-  <https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/hardware-and-drivers/nvidia-gpu-proprietary>
+- NVIDIA GPU (OSS drivers), Talos v1.15:
+  <https://docs.siderolabs.com/talos/v1.15/configure-your-talos-cluster/hardware-and-drivers/nvidia-gpu>
+- NVIDIA GPU (proprietary drivers), Talos v1.15:
+  <https://docs.siderolabs.com/talos/v1.15/configure-your-talos-cluster/hardware-and-drivers/nvidia-gpu-proprietary>
 - NVIDIA Fabric Manager:
-  <https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/hardware-and-drivers/nvidia-fabricmanager>
+  <https://docs.siderolabs.com/talos/v1.15/configure-your-talos-cluster/hardware-and-drivers/nvidia-fabricmanager>
 - System extensions (install/upgrade semantics, catalog and tiers):
-  <https://docs.siderolabs.com/talos/v1.14/build-and-extend-talos/custom-images-and-development/system-extensions>
+  <https://docs.siderolabs.com/talos/v1.15/build-and-extend-talos/custom-images-and-development/system-extensions>
 - Boot assets / Image Factory schematics:
-  <https://docs.siderolabs.com/talos/v1.14/platform-specific-installations/boot-assets>
+  <https://docs.siderolabs.com/talos/v1.15/platform-specific-installations/boot-assets>
 - `KernelModuleConfig` reference:
-  <https://docs.siderolabs.com/talos/v1.14/reference/configuration/runtime/kernelmoduleconfig>
+  <https://docs.siderolabs.com/talos/v1.15/reference/configuration/runtime/kernelmoduleconfig>
 - Configuration document map (`.machine.kernel` → `KernelModuleConfig`):
-  <https://docs.siderolabs.com/talos/v1.14/reference/configuration/document-map>
+  <https://docs.siderolabs.com/talos/v1.15/reference/configuration/document-map>
 - Editing machine configuration (modules are never unloaded):
-  <https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/system-configuration/editing-machine-configuration>
+  <https://docs.siderolabs.com/talos/v1.15/configure-your-talos-cluster/system-configuration/editing-machine-configuration>
 - Containerd / `CRICustomizationConfig`:
-  <https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/images-container-runtime/containerd>
+  <https://docs.siderolabs.com/talos/v1.15/configure-your-talos-cluster/images-container-runtime/containerd>
 - `SysctlConfig` reference:
-  <https://docs.siderolabs.com/talos/v1.14/reference/configuration/runtime/sysctlconfig>
-- `nvidia-container-toolkit` extension README on the `release-1.14` branch
+  <https://docs.siderolabs.com/talos/v1.15/reference/configuration/runtime/sysctlconfig>
+- `nvidia-container-toolkit` extension README on the `release-1.15` branch
   (RuntimeClass, `nvidia-container-runtime` package, `bpf_jit_harden`):
-  <https://github.com/siderolabs/extensions/blob/release-1.14/nvidia-gpu/nvidia-container-toolkit/README.md>
+  <https://github.com/siderolabs/extensions/blob/release-1.15/nvidia-gpu/nvidia-container-toolkit/README.md>
 - `nvidia-container-toolkit` extension README on `main` (CDI/NRI, no toolkit,
   no RuntimeClass) — the v1.15 direction:
   <https://github.com/siderolabs/extensions/blob/main/nvidia-gpu/nvidia-container-toolkit/README.md>
 - Adding a kernel module (extension packaging, signed modules):
-  <https://docs.siderolabs.com/talos/v1.14/build-and-extend-talos/custom-images-and-development/kernel-module>
+  <https://docs.siderolabs.com/talos/v1.15/build-and-extend-talos/custom-images-and-development/kernel-module>
 - Talos extension catalog and per-extension packages/digests:
   <https://github.com/siderolabs/extensions>
   - `drm/i915`, `drm/xe`, `drm/amdgpu`, `drm/…`, `drivers/mei`
-  - `nvidia-gpu/nvidia-modules/{production,lts}` (v1.14.8; `new-feature` is
-    `main`-only)
+  - `nvidia-gpu/nvidia-modules/{production,lts,new-feature}` (v1.15.0)
   - `nvidia-gpu/nonfree/kmod-nvidia/{production,lts}`
-  - `nvidia-gpu/nvidia-container-toolkit/{production,lts}`
+  - `nvidia-gpu/nvidia-container-toolkit/{production,lts,new-feature}`
   - `firmware/intel-ucode`, `firmware/amd-ucode`
-- Image Factory's resolved extension listing for Talos v1.14.8 (authoritative
-  per-track NVIDIA pins, and proof that no `new-feature` track is published for
-  this release):
-  <https://factory.talos.dev/version/v1.14.8/extensions/official>
+- Image Factory's resolved extension listing for Talos v1.15.0 (authoritative
+  per-track NVIDIA pins, including the `new-feature` track):
+  <https://factory.talos.dev/version/v1.15.0/extensions/official>
 - Talos kernel build config (`CONFIG_DRM_I915=m`, `CONFIG_DRM_AMDGPU=m`,
   `CONFIG_DRM_XE=m`):
-  <https://github.com/siderolabs/pkgs/blob/release-1.14/kernel/build/config-amd64>
+  <https://github.com/siderolabs/pkgs/blob/release-1.15/kernel/build/config-amd64>
 - Extension names as node labels/annotations
   (`extensions.talos.dev/<name>`, `extensions.talos.dev/schematic`):
   <https://docs.siderolabs.com/talos/v1.8/getting-started/what's-new-in-talos>

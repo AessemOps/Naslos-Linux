@@ -7,7 +7,7 @@ For the end-user install, first-setup and recovery walkthrough, see the
 
 | Tool | Version |
 | --- | --- |
-| [talosctl](https://www.talos.dev/latest/talosctl/installation/) | 1.14+ |
+| [talosctl](https://www.talos.dev/latest/talosctl/installation/) | 1.15+ |
 | [kubectl](https://kubernetes.io/docs/tasks/tools/) | current |
 | [helm](https://helm.sh/docs/intro/install/) | current |
 | docker / podman | current |
@@ -570,10 +570,11 @@ REGISTRY=docker.io/myuser REGISTRY_HTTP_SECRET=mypassword IMAGE_TAG=latest \
 
 | Fix | Where | Why |
 | --- | --- | --- |
-| ZFS + NetBird installer `factory.talos.dev/installer/e9b08940…0c21:v1.14.8` in `machine.install` | `bootstrap/vm/naslos-vm.yaml` | This is the Image Factory image for `bootstrap/schematic/naslos.yaml` (the official `siderolabs/zfs` and `siderolabs/netbird` extensions; NetBird stays inert until configured). Pinned to v1.14.8 (the current release target; the node is upgraded from the web UI in the same release). Storage for Kubernetes PVCs is local-path; ZFS pools are agent-managed. |
-| `taints: $patch: delete` in `KubeNodeConfig` | `bootstrap/vm/naslos-vm.yaml` | Talos v1.14 default-applies `control-plane:NoSchedule` on a single-node cluster; with the taint, every workload without a toleration stays Pending. |
+| ZFS + NetBird installer `factory.talos.dev/metal-installer/e9b08940…0c21:v1.15.0` in `machine.install` | `bootstrap/vm/naslos-vm.yaml` | This is the Image Factory image for `bootstrap/schematic/naslos.yaml` (the official `siderolabs/zfs` and `siderolabs/netbird` extensions; NetBird stays inert until configured). Pinned to v1.15.0 (the current release target; the node is upgraded from the web UI in the same release). `metal-installer` is the platform-specific path; in 1.15 `gen config` defaults `--install-image` to its own stock schematic, so the patch still overrides it. Storage for Kubernetes PVCs is local-path; ZFS pools are agent-managed. |
+| `EtcdMemberConfig` carrying `advertisedSubnets`/`listenSubnets` instead of `cluster.etcd` | `bootstrap/vm/naslos-vm.yaml`, `bootstrap/installer/naslos-installer.yaml.tmpl` | Talos v1.15 emits `EtcdCAConfig` + `EtcdMemberConfig` and rejects a legacy `cluster.etcd` block alongside them. The pins keep `wt0` out of etcd peer URLs (FR-NB-12). |
+| `taints: $patch: delete` in `KubeNodeConfig` | `bootstrap/vm/naslos-vm.yaml` | Talos v1.15 default-applies `control-plane:NoSchedule` on a single-node cluster; with the taint, every workload without a toleration stays Pending. |
 | No VIP on `eth0` (plain DHCP + reservation) | `bootstrap/vm/naslos-vm.yaml` | VIP == DHCP address fights kubelet node-IP selection (`no suitable node IP found`). |
-| `UnattendedInstallConfig` strip after `gen config` | `Makefile` (`bootstrap-vm`) | v1.14 `gen config` emits a stock UIC doc that is mutually exclusive with `machine.install` — apply fails with "UnattendedInstallConfig config is incompatible with v1alpha1 config". |
+| `UnattendedInstallConfig` strip after `gen config` | `Makefile` (`bootstrap-vm`) | v1.15 `gen config` emits a stock UIC doc that is mutually exclusive with `machine.install` — apply fails with "UnattendedInstallConfig config is incompatible with v1alpha1 config". `bootstrap-vm` pins `--kubernetes-version` from `scripts/build-install-pack.sh` so the generated config stays on v1.37.0 instead of 1.15's 1.38.0 default. |
 | `pod-security.kubernetes.io/enforce=privileged` on `local-path-storage`, `naslos` **and** `naslos-privileged` | `scripts/deploy-vm.sh` | The local-path helper pod uses hostPath, and the API mounts hostPath volumes, so baseline PSA rejects them (`violates PodSecurity "baseline:latest": hostPath volumes`). The helper pod runs in the provisioner's namespace and the hostNetwork/privileged workloads live in `naslos-privileged`, so all three need the label. |
 | `local-path` patched as default StorageClass | `scripts/deploy-vm.sh` | Chart PVCs don't set `storageClassName`; without a default class they never bind. |
 | Helm ownership labels/annotations on the pre-created `naslos` namespace | `scripts/deploy-vm.sh`, `Makefile` (`--take-ownership`) | `helm --create-namespace` fails with "invalid ownership metadata" on an existing namespace; the namespaces and the old kubectl-created OpenLDAP Secrets are adopted into the release with `--take-ownership`. |
@@ -902,7 +903,7 @@ the stable interfaces ([installer-contract.md](installer-contract.md); spec
 `FR-INSTALL`):
 
 ```bash
-make install-pack            # dist/naslos-install-pack-0.9.0.tar.gz (+ .sha256)
+make install-pack            # dist/naslos-install-pack-0.9.1.tar.gz (+ .sha256)
 ```
 
 The pack bundles the umbrella chart (with vendored subcharts),
@@ -934,9 +935,9 @@ reference. `networkPolicy.publicIngressCIDR` comes from the packed
 Traefik. The CIDR override keys accept a single CIDR string (installer
 default) or a list of CIDRs; the chart's `networkPolicy.netbirdCIDR`
 (default `100.64.0.0/10`) is pack-owned and is not an installer override.
-The bootstrap patches also pin etcd `advertisedSubnets`/`listenSubnets`
-(FR-NB-12) so the NetBird `wt0` address is never advertised by the control
-plane.
+The bootstrap patches also pin etcd `advertisedSubnets`/`listenSubnets` on an
+`EtcdMemberConfig` document (FR-NB-12) so the NetBird `wt0` address is never
+advertised by the control plane.
 
 The installer creates **no** ZFS pool: after first login the `/setup` wizard
 plans or imports storage through the guided setup API (see

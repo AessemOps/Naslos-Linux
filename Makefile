@@ -17,6 +17,10 @@ VM_CONFIG_DIR := bootstrap/vm
 REGISTRY ?= ghcr.io/aessemops
 # Image tag defaults to the chart appVersion, not a stale literal.
 IMAGE_TAG ?= $(shell awk '/^appVersion:/ {gsub(/"/, "", $$2); print $$2; exit}' charts/naslos/Chart.yaml)
+# Kubernetes version baked into the generated machine config. Read from the
+# pack pin (single source) so `talosctl gen config` on Talos 1.15 does not fall
+# back to the 1.38.0 default and drift from the deployed cluster (v1.37.0).
+KUBERNETES_VERSION ?= $(shell sed -n 's/^KUBERNETES_VERSION="\([^"]*\)".*/\1/p' scripts/build-install-pack.sh)
 # Version of the install pack (defaults to the chart version when empty).
 PACK_VERSION ?=
 # Optional digest map for the install pack (FR-INSTALL-13): a JSON file
@@ -156,7 +160,10 @@ bootstrap:
 # existing talosconfig (bootstrap then fails with "certificate signed by
 # unknown authority"). If the node is already installed, keep the existing
 # talosconfig and just re-apply (see scripts/deploy-vm.sh fallback).
-# NOTE 2: v1.14 `gen config` emits a stock UnattendedInstallConfig doc that
+# NOTE 1b: requires talosctl v1.15.0 (the config/install pin). `gen config`
+# defaults its --kubernetes-version to 1.38.0 and its --install-image to the
+# stock metal-installer, so --kubernetes-version is pinned explicitly below.
+# NOTE 2: v1.15 `gen config` emits a stock UnattendedInstallConfig doc that
 # is mutually exclusive with our machine.install block — it is stripped
 # below so machine.install stays authoritative.
 bootstrap-vm:
@@ -178,6 +185,7 @@ bootstrap-vm:
 		--force \
 		--with-docs=false \
 		--with-examples=false \
+		--kubernetes-version $(KUBERNETES_VERSION) \
 		--config-patch @$(VM_PATCH)
 	@echo "VM bootstrap config written to $(VM_CONFIG_DIR)/controlplane.yaml (UnattendedInstallConfig stripped, machine.install wins)"
 	@python3 -c "import re,sys; p=sys.argv[1]; t=open(p).read(); d=re.split(r'(?m)^---\s*$$', t); open(p,'w').write('---'.join(x for x in d if 'kind: UnattendedInstallConfig' not in x))" $(VM_CONFIG_DIR)/controlplane.yaml

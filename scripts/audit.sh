@@ -790,10 +790,21 @@ check_talos_patch() {
   grep -q 'kind: KubeInlineManifestConfig' "$p" || return 1
   grep -q 'name: cilium' "$p" || return 1
   # FR-NB-12: etcd must not advertise/listen on the NetBird wt0 overlay.
+  # Talos v1.15 rejects a legacy `cluster.etcd` block alongside the generated
+  # EtcdCAConfig/EtcdMemberConfig documents, so the subnets live on an
+  # EtcdMemberConfig document in both patches and `cluster:` must stay gone.
+  grep -q 'kind: EtcdMemberConfig' "$p" || return 1
   grep -q 'advertisedSubnets:' "$p" || return 1
   grep -q 'listenSubnets:' "$p" || return 1
-  grep -q 'advertisedSubnets:' "$root/bootstrap/installer/naslos-installer.yaml.tmpl" || return 1
-  grep -q 'listenSubnets:' "$root/bootstrap/installer/naslos-installer.yaml.tmpl" || return 1
+  ! grep -q '^cluster:' "$p" || return 1
+  tmpl="$root/bootstrap/installer/naslos-installer.yaml.tmpl"
+  grep -q 'kind: EtcdMemberConfig' "$tmpl" || return 1
+  grep -q 'advertisedSubnets:' "$tmpl" || return 1
+  grep -q 'listenSubnets:' "$tmpl" || return 1
+  ! grep -q '^cluster:' "$tmpl" || return 1
+  # The installer image path is the platform-specific metal-installer (1.15).
+  grep -q 'factory.talos.dev/metal-installer/' "$p" || return 1
+  grep -q 'factory.talos.dev/metal-installer/' "$tmpl" || return 1
   # The spliced block must be exactly current with the checked-in manifest.
   "$root/scripts/render-cilium.sh" --check >/dev/null 2>&1 || return 1
   return 0
@@ -1249,7 +1260,7 @@ check_system_upgrade_render() {
     --set release.profile=installer \
     --set release.naslosVersion=0.3.0 \
     --set release.chartVersion=0.3.0 \
-    --set release.talosVersion=v1.14.8 \
+    --set release.talosVersion=v1.15.0 \
     --set release.schematicId=abc \
     --set release.kubernetesVersion=v1.37.0 >"$f" 2>/dev/null; then
     rm -f "$f"
@@ -1435,7 +1446,7 @@ PY
     --set release.profile=installer \
     --set release.naslosVersion=0.3.0 \
     --set release.chartVersion=0.3.0 \
-    --set release.talosVersion=v1.14.8 \
+    --set release.talosVersion=v1.15.0 \
     --set release.schematicId=abc \
     --set release.kubernetesVersion=v1.37.0 >"$f2" 2>/dev/null; then
     rm -f "$f2" "$kv"
@@ -1493,7 +1504,7 @@ PY
     --set release.profile=installer \
     --set release.naslosVersion=0.3.0 \
     --set release.chartVersion=0.3.0 \
-    --set release.talosVersion=v1.14.8 \
+    --set release.talosVersion=v1.15.0 \
     --set release.schematicId=abc \
     --set release.kubernetesVersion=v1.37.0 \
     --set system.updates.source="$src" >"$f3" 2>/dev/null; then

@@ -200,8 +200,8 @@ local preview with `cd ui && npm run test:mocked`; they skip in a bare live run.
 
 ## Environment facts
 
-- Production node: bare-metal `talos-zgr-9yg` at `192.168.1.38` (Talos v1.14.7,
-  k8s v1.37.0); the old `192.168.1.117` VM is powered off. UI
+- Production node: bare-metal `talos-zgr-9yg` at `192.168.1.38` (Talos v1.15.0
+  after the 0.9.1 rollout, k8s v1.37.0; the 0.7.90 deploy ran v1.14.8); the old `192.168.1.117` VM is powered off. UI
   `https://naslos.local` (the only listener; no NodePort), images from public
   GHCR only (the old private registry `192.168.1.2:30095` is retired),
   `TALOSCONFIG=bootstrap/vm/talosconfig` (historical path, endpoint `.38`).

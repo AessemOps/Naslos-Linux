@@ -50,19 +50,28 @@ make dev-cluster
 
 The pinned (factory-verified) schematic is
 `e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`, with
-`siderolabs/zfs` and `siderolabs/netbird` at Talos **v1.14.8** (amd64 only).
-The boot ISO the desktop installer points at is
+`siderolabs/zfs` and `siderolabs/netbird` at Talos **v1.15.0** (amd64 only).
+The schematic is a content hash of `bootstrap/schematic/naslos.yaml`, so it is
+unchanged from the 0.7.90 Talos v1.14.8 pin; Image Factory resolves the
+extensions per Talos version (at v1.15.0: `zfs 2.4.5-v1.15.0`,
+`netbird 0.85.0`). The boot ISO the desktop installer points at is
 
 ```
-https://factory.talos.dev/image/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21/v1.14.8/metal-amd64.iso
+https://factory.talos.dev/image/e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21/v1.15.0/metal-amd64.iso
 ```
 
 (likewise the installer image
-`factory.talos.dev/installer/<schematic>:v1.14.8`). Both are in the install
-pack's `metadata.json`; see [installer-contract.md](installer-contract.md).
-The Talos patch bump (v1.14.7 → v1.14.8) is paired with the schematic change
-because the web upgrader only installs a new schematic when the target Talos
-version is newer ([netbird.md](netbird.md#3-web-upgrader-cannot-move-to-a-new-schematic-at-the-same-talos-version--refuted)).
+`factory.talos.dev/metal-installer/<schematic>:v1.15.0` — the platform-specific
+Image Factory path; the legacy `/installer/` path still resolves but is
+deprecated). Both are in the install pack's `metadata.json`; see
+[installer-contract.md](installer-contract.md).
+The Talos upgrade (v1.14.8 → v1.15.0, release 0.9.1) keeps Kubernetes at
+v1.37.0 because the pinned Cilium 1.20.2 is not proven on Kubernetes 1.38.
+Upstream recommends passing through v1.14.9 first on a manually upgraded node.
+The 1.15 config contract moves the etcd subnet pins from `cluster.etcd` to an
+`EtcdMemberConfig` document (the two cannot be combined); both patches were
+migrated. Kubernetes 1.38.0 + Cilium 1.21 is a separate follow-up release
+gated on Cilium 1.21.0 GA ([AI_Handoff.md](AI_Handoff.md)).
 
 ## First boot sequence
 

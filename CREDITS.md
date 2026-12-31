@@ -26,21 +26,21 @@ It also lists the GitHub Actions used by the CI/release workflows.
 
 | Component | Version / Pin | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
-| Talos Linux | v1.14.8 | MPL-2.0 | https://github.com/siderolabs/talos |
+| Talos Linux | v1.15.0 | MPL-2.0 | https://github.com/siderolabs/talos |
 | Kubernetes | v1.37.x | Apache-2.0 | https://github.com/kubernetes/kubernetes |
 | Cilium | pinned manifest (`bootstrap/cilium/cilium.yaml`) | Apache-2.0 | https://github.com/cilium/cilium |
 | containerd | Talos-bundled | Apache-2.0 | https://github.com/containerd/containerd |
 | etcd | Talos-bundled | Apache-2.0 | https://github.com/etcd-io/etcd |
 | CoreDNS | Talos-bundled | Apache-2.0 | https://github.com/coredns/coredns |
-| OpenZFS | via `siderolabs/zfs` extension | CDDL-1.0 | https://github.com/openzfs/zfs |
+| OpenZFS | via `siderolabs/zfs` extension (2.4.5 at v1.15.0) | CDDL-1.0 | https://github.com/openzfs/zfs |
 | `siderolabs/zfs` system extension | `bootstrap/schematic/naslos.yaml` | MPL-2.0 | https://github.com/siderolabs/extensions |
 | `siderolabs/netbird` system extension | `bootstrap/schematic/naslos.yaml` | MPL-2.0 | https://github.com/siderolabs/extensions |
-| NetBird client (bundled in the `siderolabs/netbird` extension) | 0.82.0 | BSD-3-Clause | https://github.com/netbirdio/netbird |
+| NetBird client (bundled in the `siderolabs/netbird` extension) | 0.85.0 | BSD-3-Clause | https://github.com/netbirdio/netbird |
 | smartmontools (`smartctl`) | 7.5, static build, tarball sha256 `690b83ca331378da9ea0d9d61008c4b22dde391387b9bbad7f29387f2595f76e` | GPL-2.0-or-later | https://www.smartmontools.org/ |
 | Network UPS Tools (NUT) | protocol reference only (no code redistributed) | GPL-2.0-or-later | https://networkupstools.org/ |
 | Helm CLI (bundled in the API image) | v4.3.3 | Apache-2.0 | https://github.com/helm/helm |
 | kubectl (bundled in the API image) | v1.37.4 | Apache-2.0 | https://github.com/kubernetes/kubernetes |
-| talosctl (bundled in the API image) | v1.14.8 | MPL-2.0 | https://github.com/siderolabs/talos |
+| talosctl (bundled in the API image) | v1.15.0 | MPL-2.0 | https://github.com/siderolabs/talos |
 
 ## Base & build container images
 

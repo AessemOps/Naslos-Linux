@@ -10,10 +10,13 @@ with an exact drill in [Scratch VM drill plan](#scratch-vm-drill-plan). The
 [Scratch VM live drill results](#scratch-vm-live-drill-results-2026-12-27);
 findings 4 and 5 remain PARTIAL (no second peer was enrolled).
 
-**N1 status (2026-12-27):** N1 landed the NetBird extension in
-`bootstrap/schematic/naslos.yaml` and paired it with a Talos patch bump: the
-pack pin is now Talos **v1.14.8** with schematic
-**`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`**. The N0
+**N1 status (2026-12-27, pin updated 2026-12-31):** N1 landed the NetBird
+extension in `bootstrap/schematic/naslos.yaml` and paired it with a Talos patch
+bump: the pack pin was Talos **v1.14.8** with schematic
+**`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`**. Release
+0.9.1 moves the pin to Talos **v1.15.0** with the same schematic (Image Factory
+resolves `zfs 2.4.5-v1.15.0` and `netbird 0.85.0` at v1.15.0) and the installer
+image to `factory.talos.dev/metal-installer/<schematic>:v1.15.0`. The N0
 evidence below was gathered at `v1.14.7` with the earlier ZFS-only schematic
 `4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c`; those
 references are **historical** and kept as the spike record.
@@ -59,7 +62,7 @@ ZFS-only ID
 `4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c`
 (`scripts/build-install-pack.sh:56`, `charts/naslos/values-vm.yaml:277`,
 `docs/installer-contract.md:256-260`). N1 superseded both: the pack now pins
-Talos `v1.14.8` and schematic
+Talos `v1.14.8` (now `v1.15.0` since 0.9.1) and schematic
 `e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`.
 
 **Extension is listed for v1.14.7.** The Image Factory official extension list
@@ -69,8 +72,10 @@ at <https://factory.talos.dev/version/v1.14.7/extensions/official> reports:
 - `siderolabs/zfs` → `ghcr.io/siderolabs/zfs:2.4.4-v1.14.7`
 
 The same list at `v1.14.8` reports the same NetBird `0.82.0` (and ZFS
-`2.4.4-v1.14.8`). So the extension is available at the pin and survives the
-next 1.14 patch bump unchanged.
+`2.4.4-v1.14.8`). At v1.15.0 the list reports NetBird `0.85.0` and ZFS
+`2.4.5-v1.15.0`; the schematic ID is unchanged because it hashes only
+`bootstrap/schematic/naslos.yaml`. So the extension is available at the pin and
+survives Talos version bumps unchanged.
 
 The extension is documented to be configured through an
 `ExtensionServiceConfig` ([Extension Services](https://docs.siderolabs.com/talos/v1.14/build-and-extend-talos/custom-images-and-development/extension-services);
@@ -218,7 +223,7 @@ accepts hosts from 1.12.0 up to (not including) 1.16.0
 (`pkg/machinery/compatibility/talos114/talos114.go:15-19`), so a 1.14 host
 upgrading to the same 1.14 version passes preflight. That means a web-upgrader
 code change could explicitly run `talosctl upgrade --image
-factory.talos.dev/installer/<new-schematic>:<same-version>` (and must handle
+factory.talos.dev/metal-installer/<new-schematic>:<same-version>` (and must handle
 the A/B rollback detection carefully, because a retry would see the same
 version).
 
@@ -518,6 +523,9 @@ to them.
 **Landed (2026-12-27):** Talos pin `v1.14.8`, schematic
 `e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`; the
 bullet list below is the N0 plan and its old pin references are historical.
+**Updated (2026-12-31, 0.9.1):** Talos pin `v1.15.0` with the same schematic
+(`zfs 2.4.5-v1.15.0`, `netbird 0.85.0`) and the `metal-installer` image path;
+the `EtcdMemberConfig` document replaces `cluster.etcd` in both patches.
 
 - Add `siderolabs/netbird` to `bootstrap/schematic/naslos.yaml`; new ID
   **`e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21`**.
@@ -669,11 +677,13 @@ rescue path and Talos address pinning are in place:
   rules (no wildcard), so the raw-IP dashboard can complete login; only the
   certificate warning is accepted.
 - **Control-plane safety:** `bootstrap/vm/naslos-vm.yaml` and
-  `bootstrap/installer/naslos-installer.yaml.tmpl` now pin
-  `cluster.etcd.advertisedSubnets` and `listenSubnets` to the LAN subnet in
-  addition to the existing kubelet `nodeIP.validSubnets`; `scripts/audit.sh`
-  asserts both files keep them, so `wt0` is never advertised as an etcd peer
-  address and a later disconnect does not force an address re-pick.
+  `bootstrap/installer/naslos-installer.yaml.tmpl` pin etcd
+  `advertisedSubnets` and `listenSubnets` on an `EtcdMemberConfig` document
+  (required by Talos v1.15, which rejects a legacy `cluster.etcd` block) to the
+  LAN subnet in addition to the existing kubelet `nodeIP.validSubnets`;
+  `scripts/audit.sh` asserts both files keep them, so `wt0` is never advertised
+  as an etcd peer address and a later disconnect does not force an address
+  re-pick.
 - **Spec:** FR-NB-09 (management A record), FR-NB-10 (routes/allowlist/cookie),
   FR-NB-11 (no-domain rescue) and FR-NB-12 (Talos address pinning) in
   `docs/spec.md`; N4 builds Private app exposure on the same list-capable
@@ -1014,7 +1024,7 @@ this scratch VM only:
 ```bash
 # Script: yes — linear scratch-VM upgrade to the NetBird-enabled schematic
 $TC upgrade \
-  --image factory.talos.dev/installer/${NEW_SCHEMATIC}:v1.14.7 \
+  --image factory.talos.dev/metal-installer/${NEW_SCHEMATIC}:v1.14.7 \
   --drain=false --wait=true --timeout 20m \
   | tee /tmp/nb-drills/upgrade-same-version.txt
 
@@ -1053,7 +1063,7 @@ variant and continue on `v1.14.8`:
 ```bash
 # Script: no — conditional v1.14.8 deviation branch
 $TC upgrade \
-  --image factory.talos.dev/installer/${NEW_SCHEMATIC}:v1.14.8 \
+  --image factory.talos.dev/metal-installer/${NEW_SCHEMATIC}:v1.14.8 \
   --drain=false --wait=true --timeout 20m
 ```
 

@@ -1065,7 +1065,7 @@ pub fn approved_sha(candidate: &Candidate) -> String {
 
 /// Talos installer image for a pack (used by the `talos` operation).
 pub fn talos_installer_image(schematic: &str, version: &str) -> String {
-    format!("factory.talos.dev/installer/{schematic}:{version}")
+    format!("factory.talos.dev/metal-installer/{schematic}:{version}")
 }
 
 /// Pack component images as a map (for the post-upgrade digest check).

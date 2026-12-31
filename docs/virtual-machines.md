@@ -354,7 +354,7 @@ boots straight to SSH.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `virt.enabled` | `true` | Deploy the supervisor + wire the API client. |
-| `virt.image` | `ghcr.io/aessemops/naslos-vmd:0.9.0` | Tenth CI image (buddy-receiver is the eighth, `naslos-files` the ninth); one of the 9 digest-pinned chart images in released packs (FR-INSTALL-13). |
+| `virt.image` | `ghcr.io/aessemops/naslos-vmd:0.9.1` | Tenth CI image (buddy-receiver is the eighth, `naslos-files` the ninth); one of the 9 digest-pinned chart images in released packs (FR-INSTALL-13). |
 | `virt.tls.enabled` | `true` | Chart-generated vmd TLS + API CA pin. |
 | `virt.tokenSecret` | `""` | Bring-your-own Secret (needs a `token` key). |
 | `virt.vnc.firstDisplay` / `displays` | `1` / `16` | VNC display range (ports 5901..5916); bounds concurrent consoles. |
