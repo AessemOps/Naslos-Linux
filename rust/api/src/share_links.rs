@@ -164,11 +164,14 @@ struct Persisted {
     links: Vec<LinkRecord>,
     #[serde(default, rename = "publicDns", skip_serializing_if = "Option::is_none")]
     public_dns: Option<DnsState>,
+    #[serde(default, rename = "publicRoutePending")]
+    public_route_pending: bool,
 }
 
 struct Inner {
     links: Vec<LinkRecord>,
     public_dns: Option<DnsState>,
+    public_route_pending: bool,
 }
 
 /// Result of trying to count a download against a link's limit.
@@ -193,6 +196,7 @@ impl Store {
             inner: Mutex::new(Inner {
                 links: Vec::new(),
                 public_dns: None,
+                public_route_pending: false,
             }),
             loaded: AtomicBool::new(false),
             load_error: Mutex::new(None),
@@ -244,6 +248,7 @@ impl Store {
                 let mut inner = self.inner.lock().unwrap();
                 inner.links = p.links;
                 inner.public_dns = p.public_dns;
+                inner.public_route_pending = p.public_route_pending;
                 self.loaded.store(true, Ordering::SeqCst);
             }
             Err(e) => {
@@ -285,6 +290,7 @@ impl Store {
             version: 1,
             links: inner.links.clone(),
             public_dns: inner.public_dns.clone(),
+            public_route_pending: inner.public_route_pending,
         };
         let data = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| format!("marshaling the share-link store: {e}"))?;
@@ -342,6 +348,7 @@ impl Store {
         let mut candidate = Inner {
             links: inner.links.clone(),
             public_dns: inner.public_dns.clone(),
+            public_route_pending: inner.public_route_pending,
         };
         if candidate.links.len() >= 10_000 {
             return Err("too many share links exist; revoke an old link first".to_string());
@@ -418,6 +425,7 @@ impl Store {
                 .cloned()
                 .collect(),
             public_dns: inner.public_dns.clone(),
+            public_route_pending: inner.public_route_pending,
         };
         self.save_locked(&candidate)?;
         *inner = candidate;
@@ -439,6 +447,7 @@ impl Store {
         let mut candidate = Inner {
             links: inner.links.clone(),
             public_dns: inner.public_dns.clone(),
+            public_route_pending: inner.public_route_pending,
         };
         candidate.links[pos].downloads += 1;
         let count = candidate.links[pos].downloads;
@@ -466,6 +475,28 @@ impl Store {
         let candidate = Inner {
             links: inner.links.clone(),
             public_dns: dns,
+            public_route_pending: inner.public_route_pending,
+        };
+        self.save_locked(&candidate)?;
+        *inner = candidate;
+        Ok(())
+    }
+
+    /// Whether a public share route still needs deletion/retry.
+    pub fn public_route_pending(&self) -> bool {
+        self.inner.lock().unwrap().public_route_pending
+    }
+
+    pub fn set_public_route_pending(&self, pending: bool) -> Result<(), String> {
+        self.require_loaded()?;
+        let mut inner = self.inner.lock().unwrap();
+        if inner.public_route_pending == pending {
+            return Ok(());
+        }
+        let candidate = Inner {
+            links: inner.links.clone(),
+            public_dns: inner.public_dns.clone(),
+            public_route_pending: pending,
         };
         self.save_locked(&candidate)?;
         *inner = candidate;
@@ -719,6 +750,13 @@ impl PasswordBackoff {
     }
 }
 
+/// The latest counted download session for one link (FR-LINK-07): a cookie
+/// from an older counted download cannot be reused for Range continuations.
+pub struct DownloadSession {
+    pub cookie: String,
+    pub expires_at: Instant,
+}
+
 /// In-memory per-process limits for the share listener. None of this state is
 /// persisted: a restart resets limits and the concurrent cap (links remain).
 pub struct Runtime {
@@ -726,6 +764,7 @@ pub struct Runtime {
     pub link_limiter: RateLimiter,
     pub password_backoff: PasswordBackoff,
     pub downloads: std::sync::Arc<tokio::sync::Semaphore>,
+    pub download_sessions: Mutex<HashMap<String, DownloadSession>>,
 }
 
 impl Default for Runtime {
@@ -735,6 +774,7 @@ impl Default for Runtime {
             link_limiter: RateLimiter::per_minute(PER_LINK_PER_MINUTE),
             password_backoff: PasswordBackoff::new(),
             downloads: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+            download_sessions: Mutex::new(HashMap::new()),
         }
     }
 }

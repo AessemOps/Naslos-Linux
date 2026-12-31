@@ -311,9 +311,15 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
-        # Isolated share-link listener (FR-LINK-01): Traefik is the only
-        # caller; the LAN route ipAllowList and public route are enforced at
-        # the proxy, and the API owns the feature-off switch.
+    # Isolated share-link listener (FR-LINK-01): Traefik is the ONLY caller.
+    # The LAN route ipAllowList and public route are enforced at the proxy, and
+    # the API owns the feature-off switch; no UI/privileged/probe peer may
+    # bypass them by reaching :8081 directly.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
         - protocol: TCP
           port: 8081
 ---

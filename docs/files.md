@@ -48,7 +48,7 @@ and `/ready` are public probes.
 | `POST /api/v1/resume` | clear quiesce state and run deferred cleanup after unlock |
 | `POST /api/v1/naslos/ensure` | lazily create/verify `.naslos/` (`index` or `trash/<uid>`) |
 | `POST /api/v1/files/list` `/stat` `/mkdir` `/rename` `/move` `/copy` `/delete` | descriptor-relative file operations for one user |
-| `GET /api/v1/files/download` `/preview` | streamed file/folder ZIP64 download and safe preview (`Range`, `ETag`, CSP); `download`/`stat` include `device`/`inode` and accept optional `expectedInode`/`expectedDevice` for the share-link binding (a replaced entry fails as not found) |
+| `GET /api/v1/files/download` `/preview` | streamed file/folder ZIP64 download and safe preview (`Range`, `ETag`, CSP); `download`/`preview` accept optional `expectedInode`/`expectedDevice` for the share-link binding (a replaced entry fails as not found), and `stat`/`list` responses include `device`/`inode` |
 | `POST /api/v1/files/trash/list` `/restore` `/empty` `/purge` | per-user trash and the daily >30-day purge |
 | `POST /api/v1/files/upload/begin`, `PUT .../{id}/chunk`, `POST .../{id}/commit`, `DELETE .../{id}` | resumable upload sessions and stale-part sweep |
 | `GET /api/v1/files/jobs`, `GET/DELETE /api/v1/files/jobs/{id}` | cross-dataset move/copy job status and cancellation |
@@ -330,8 +330,8 @@ admin panel on `/files` → My links).
   overwritten; owned records are removed when public reach is disabled).
 - **Tokens and passwords**: 256 random bits rendered as 64 lowercase hex
   characters; only the SHA-256 hash is stored. The URL is shown once; a lost
-  link is replaced by creating a new one. Optional password is hashed with
-  Argon2id and verified by `POST /s/{token}` (form-encoded or JSON), which sets
+  link is replaced by creating a new one. Optional password (4–256 characters)
+  is hashed with Argon2id and verified by `POST /s/{token}` (form-encoded or JSON), which sets
   an HttpOnly/Secure/SameSite=Lax cookie scoped to `Path=/s/<token>` and
   signed with a key derived from the API proxy secret (never the token).
 - **Access lifecycle**: every access checks the feature switch, expiry,

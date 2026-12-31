@@ -1260,7 +1260,7 @@ failure semantics.
 | `/api/files/jobs/{id}` | GET, DELETE | Job status `{id, kind, state: "running"\|"succeeded"\|"failed"\|"cancelled", progress?, error?}` / cancellation |
 | `/api/v1/files/*` (internal broker) | POST, GET, PUT, DELETE | Broker-side operations under `FILES_TOKEN`; not exposed outside the cluster (`docs/files.md`) |
 | `/api/share-links` | GET | JSON array of the caller's links (admins see all): `{id, name, dataset, path, kind: "file"\|"folder", createdAt, expiresAt, downloads, maxDownloads?, hasPassword?, owner?}`; never includes a URL/token |
-| `/api/share-links` | POST | `{dataset, path, expiresInDays?, password?, maxDownloads?}` → `{link, url}`; the URL/token (256 bits, 64 lowercase hex) is returned once and never again (FR-LINK-04); default expiry 7 days, capped by the admin maximum (default 90), Argon2id password, optional download limit; `503` while share links are disabled or audit is unavailable |
+| `/api/share-links` | POST | `{dataset, path, expiresInDays?, password?, maxDownloads?}` → `{link, url}`; the URL/token (256 bits, 64 lowercase hex) is returned once and never again (FR-LINK-04); default expiry 7 days, capped by the admin maximum (default 90), Argon2id password (4–256 characters), optional download limit; `503` while share links are disabled or audit is unavailable |
 | `/api/share-links/{id}` | DELETE | Revokes one link (own link, or any link for an admin; otherwise `404`) |
 
 #### Share link listener (`/s/*`, port `:8081`)
@@ -1397,8 +1397,7 @@ rule, client configuration).
 | `SHARE_LINKS_LISTEN` | `:8081` | Isolated share-link listener address (only `/s/*`; FR-LINK-01) |
 | `SHARE_LINKS_PORT` | `8081` | API service port rendered into the public `share.<domain>` route |
 | `SHARE_LINKS_API_SERVICE` | `naslos-api` | API Service name rendered into the public share route |
-| `SHARE_LINKS_CONFIG` | `/var/lib/naslos/share-links.json` | Share-link records + owned public DNS state on the state volume (atomic write mode 0600; corrupt store backed up and failed closed) |
-| `SHARE_LINKS_API_SERVICE` | `naslos-api` | API Service name rendered into the public share route |
+| `SHARE_LINKS_CONFIG` | `/var/lib/naslos/share-links.json` | Share-link records + owned public DNS state on the state volume (atomic write mode 0600; corrupt store copied aside and failed closed) |
 | `ACCOUNT_PREFERENCES_PATH` | `/var/lib/naslos/account-preferences.json` | Per-user Easy/Advanced interface preference keyed by uid (FR-EASY-03); falls back to `setup.defaultMode` |
 | `NASLOS_BUDDY_POOL_HOST_ROOT` | `/var/mnt` | Host path of the ZFS pools root. A receive dataset must be a child of it |
 | `NASLOS_BUDDY_MOUNT_ROOT` | `/pools` | In-pod mount of that root (fixed read-write hostPath, `HostToContainer`); the API maps a validated dataset's mountpoint here and enforces the subpath. The pod also carries group 10000, so this mount can write every share dataset (accepted residual; docs/buddy-backup.md) |

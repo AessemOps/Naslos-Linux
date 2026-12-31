@@ -207,6 +207,15 @@ pub async fn share_links_post(
         None => None,
         Some("") => None,
         Some(raw) => {
+            if raw.chars().count() < crate::share_links::MIN_PASSWORD_LEN {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "password must be at least {} characters",
+                        crate::share_links::MIN_PASSWORD_LEN
+                    ),
+                );
+            }
             if raw.chars().count() > crate::share_links::MAX_PASSWORD_LEN {
                 return err(
                     StatusCode::BAD_REQUEST,
@@ -464,7 +473,10 @@ async fn apply_public_share_route(
 
 /// Reconcile the public `share.<domain>` route and CNAME from node settings.
 /// Disabling share links or public reach removes the owned route and CNAME.
+/// Runs under the remote-access reconcile lock so settings PUTs, the periodic
+/// reconciler and domain cleanup cannot race the owned state read/write.
 pub async fn reconcile_public_reach(state: &Arc<AppState>) -> Result<(), String> {
+    let _reconcile = state.remote_access.lock_reconcile().await;
     let settings = state.node_settings.share_links();
     let domain = if settings.enabled && settings.public_reach {
         select_public_share_domain(&state.domains.list())
@@ -475,44 +487,67 @@ pub async fn reconcile_public_reach(state: &Arc<AppState>) -> Result<(), String>
     let mut errors = Vec::new();
     match &domain {
         Some(domain) => {
-            if let Err(e) = apply_public_share_route(state, domain).await {
+            let route_ok = match apply_public_share_route(state, domain).await {
+                Ok(()) => true,
+                Err(e) => {
+                    errors.push(e);
+                    false
+                }
+            };
+            if let Err(e) = state.share_links.set_public_route_pending(!route_ok) {
                 errors.push(e);
             }
             let base = domain.base_domain.trim().to_ascii_lowercase();
             let host = public_share_host(domain);
             let next = state
                 .remote_access
-                .reconcile_share_public_dns(&base, &host, previous.as_ref())
+                .reconcile_share_public_dns_locked(&base, &host, previous.as_ref())
                 .await;
             if let Err(e) = state.share_links.set_public_dns(next) {
                 errors.push(e);
             }
         }
         None => {
-            if let Err(e) = delete_public_share_route(state).await {
+            let route_deleted = match delete_public_share_route(state).await {
+                Ok(()) => true,
+                Err(e) => {
+                    errors.push(e);
+                    false
+                }
+            };
+            if let Err(e) = state.share_links.set_public_route_pending(!route_deleted) {
                 errors.push(e);
             }
-            if let Some(mut prev) = previous {
-                let needs_cleanup =
-                    prev.owned || prev.pending_cleanup.is_some() || prev.refresh_pending;
-                if needs_cleanup {
-                    match state.remote_access.delete_share_public_dns(&mut prev).await {
-                        Ok(()) => {
-                            if let Err(e) = state.share_links.set_public_dns(None) {
-                                errors.push(e);
+            // Do not clear the DNS state when route deletion failed: the
+            // pending flag keeps the reconciler retrying, and the old DNS
+            // state must remain available for its cleanup too.
+            if route_deleted {
+                if let Some(mut prev) = previous {
+                    let needs_cleanup =
+                        prev.owned || prev.pending_cleanup.is_some() || prev.refresh_pending;
+                    if needs_cleanup {
+                        match state
+                            .remote_access
+                            .delete_share_public_dns_locked(&mut prev)
+                            .await
+                        {
+                            Ok(()) => {
+                                if let Err(e) = state.share_links.set_public_dns(None) {
+                                    errors.push(e);
+                                }
+                            }
+                            Err(e) => {
+                                prev.status = "error".to_string();
+                                prev.error = e;
+                                prev.updated_at = Some(chrono::Utc::now());
+                                if let Err(se) = state.share_links.set_public_dns(Some(prev)) {
+                                    errors.push(se);
+                                }
                             }
                         }
-                        Err(e) => {
-                            prev.status = "error".to_string();
-                            prev.error = e;
-                            prev.updated_at = Some(chrono::Utc::now());
-                            if let Err(se) = state.share_links.set_public_dns(Some(prev)) {
-                                errors.push(se);
-                            }
-                        }
+                    } else if let Err(e) = state.share_links.set_public_dns(None) {
+                        errors.push(e);
                     }
-                } else if let Err(e) = state.share_links.set_public_dns(None) {
-                    errors.push(e);
                 }
             }
         }
@@ -524,14 +559,74 @@ pub async fn reconcile_public_reach(state: &Arc<AppState>) -> Result<(), String>
     }
 }
 
+/// Remove the owned public share CNAME for a domain before its credentials are
+/// rewritten or the domain is deleted. The caller must hold the remote-access
+/// reconcile lock.
+pub(crate) async fn remove_share_public_dns_for_domain_locked(
+    state: &AppState,
+    base_domain: &str,
+) -> Result<(), String> {
+    let wanted = base_domain.trim().to_ascii_lowercase();
+    let host = format!("share.{wanted}");
+    let Some(mut previous) = state.share_links.public_dns() else {
+        return Ok(());
+    };
+    if !previous.base_domain.eq_ignore_ascii_case(&wanted)
+        && !previous.fqdn.eq_ignore_ascii_case(&host)
+    {
+        return Ok(());
+    }
+    let needs_cleanup =
+        previous.owned || previous.pending_cleanup.is_some() || previous.refresh_pending;
+    if needs_cleanup {
+        match state
+            .remote_access
+            .delete_share_public_dns_locked(&mut previous)
+            .await
+        {
+            Ok(()) => {
+                state.share_links.set_public_dns(None)?;
+            }
+            Err(e) => {
+                previous.status = "error".to_string();
+                previous.error = e.clone();
+                previous.updated_at = Some(chrono::Utc::now());
+                let _ = state.share_links.set_public_dns(Some(previous));
+                return Err(e);
+            }
+        }
+    } else {
+        state.share_links.set_public_dns(None)?;
+    }
+    Ok(())
+}
+
+/// Reconcile public reach after a domain add/update/delete when it is (or was)
+/// active. Domain handlers call this after releasing the reconcile lock.
+pub async fn reconcile_public_reach_after_domain_change(state: &Arc<AppState>) {
+    let settings = state.node_settings.share_links();
+    let active = (settings.enabled && settings.public_reach)
+        || state.share_links.public_dns().is_some()
+        || state.share_links.public_route_pending();
+    if active {
+        if let Err(e) = reconcile_public_reach(state).await {
+            tracing::warn!(
+                "share public reach reconcile after domain change failed: {}",
+                crate::logsafe::field(&e)
+            );
+        }
+    }
+}
+
 /// Startup + periodic reconcile for the public reach route/CNAME. Runs
 /// immediately, then every 5 minutes while public reach is on or a public DNS
 /// state is still queued for cleanup/retry.
 pub async fn run_public_reach_reconciler(state: Arc<AppState>) {
     loop {
         let settings = state.node_settings.share_links();
-        let active =
-            (settings.enabled && settings.public_reach) || state.share_links.public_dns().is_some();
+        let active = (settings.enabled && settings.public_reach)
+            || state.share_links.public_dns().is_some()
+            || state.share_links.public_route_pending();
         if active {
             if let Err(e) = reconcile_public_reach(&state).await {
                 tracing::warn!(
@@ -772,14 +867,35 @@ fn unlock_cookie_value(state: &AppState, link: &LinkRecord) -> String {
     )
 }
 
-fn session_cookie_value(state: &AppState, link: &LinkRecord) -> String {
+fn session_cookie_value(state: &AppState, link: &LinkRecord, nonce: &str) -> String {
     cookie_mac(
         cookie_secret(state),
         &format!(
-            "session:{}:{}:{}",
-            link.id, link.expires_at, link.token_hash
+            "session:{}:{}:{}:{}",
+            link.id, link.expires_at, link.token_hash, nonce
         ),
     )
+}
+
+/// Start a new counted download session for `link`, replacing any previous
+/// session so an old session cookie cannot be reused after a new count.
+fn new_download_session(state: &AppState, link: &LinkRecord) -> Option<String> {
+    let nonce = crate::share_links::generate_token().ok()?;
+    let cookie = session_cookie_value(state, link, &nonce);
+    let max_age = cookie_max_age(link);
+    let mut sessions = state.share_runtime.download_sessions.lock().unwrap();
+    if sessions.len() > 4096 {
+        let now = std::time::Instant::now();
+        sessions.retain(|_, session| session.expires_at > now);
+    }
+    sessions.insert(
+        link.id.clone(),
+        crate::share_links::DownloadSession {
+            cookie: cookie.clone(),
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(max_age),
+        },
+    );
+    Some(cookie)
 }
 
 fn unlock_valid(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> bool {
@@ -796,7 +912,11 @@ fn session_valid(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> bo
     let Some(provided) = cookie_from_headers(headers, SESSION_COOKIE) else {
         return false;
     };
-    constant_time_eq(provided, &session_cookie_value(state, link))
+    let sessions = state.share_runtime.download_sessions.lock().unwrap();
+    let Some(session) = sessions.get(&link.id) else {
+        return false;
+    };
+    session.expires_at > std::time::Instant::now() && constant_time_eq(provided, &session.cookie)
 }
 
 fn cookie_max_age(link: &LinkRecord) -> u64 {
@@ -867,6 +987,20 @@ fn percent_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse the start offset of a single-range `Range: bytes=start-end` header.
+/// Only a non-zero start counts as a continuation of an already-counted
+/// download; `bytes=0-` is treated as a fresh download that counts/limits.
+fn range_start(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(header::RANGE)?.to_str().ok()?.trim();
+    let spec = raw.strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let start = first.split_once('-')?.0.trim();
+    if start.is_empty() {
+        return None;
+    }
+    start.parse::<u64>().ok().filter(|start| *start > 0)
 }
 
 /// Every access re-resolves the dataset GUID, re-resolves the creator through
@@ -1034,9 +1168,9 @@ pub async fn share_download(
     if !unlock_valid(&state, &headers, &access.link) {
         return generic_not_found();
     }
-    let range_requested = headers.get(header::RANGE).is_some();
-    let session_ok = session_valid(&state, &headers, &access.link);
-    if access.link.download_limit_reached() && !(range_requested && session_ok) {
+    let continuation =
+        session_valid(&state, &headers, &access.link) && range_start(&headers).is_some();
+    if access.link.download_limit_reached() && !continuation {
         return generic_not_found();
     }
     let permit = match state.share_runtime.downloads.clone().try_acquire_owned() {
@@ -1076,6 +1210,18 @@ pub async fn share_download(
     };
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if !matches!(
+        status,
+        StatusCode::OK
+            | StatusCode::PARTIAL_CONTENT
+            | StatusCode::NOT_MODIFIED
+            | StatusCode::RANGE_NOT_SATISFIABLE
+    ) {
+        // Only the stream statuses the files client accepts are served; every
+        // other broker response is the same generic 404, and no failed
+        // response consumes a download.
+        return generic_not_found();
+    }
     let mut out = Response::new(Body::empty());
     *out.status_mut() = status;
     for name in [
@@ -1105,7 +1251,7 @@ pub async fn share_download(
         drop(permit);
         return out;
     }
-    let continuation = range_requested && session_ok;
+    let session_ok = session_valid(&state, &headers, &access.link);
     let mut counted = false;
     if !continuation {
         match state.share_links.count_download(&access.link.id) {
@@ -1116,14 +1262,13 @@ pub async fn share_download(
             Err(_) => return generic_not_found(),
         }
     }
-    if !session_ok || counted {
-        if let Some(cookie) = set_cookie_header(
-            SESSION_COOKIE,
-            &session_cookie_value(&state, &access.link),
-            &token,
-            cookie_max_age(&access.link),
-        ) {
-            out.headers_mut().append(header::SET_COOKIE, cookie);
+    if counted || !session_ok {
+        if let Some(value) = new_download_session(&state, &access.link) {
+            if let Some(cookie) =
+                set_cookie_header(SESSION_COOKIE, &value, &token, cookie_max_age(&access.link))
+            {
+                out.headers_mut().append(header::SET_COOKIE, cookie);
+            }
         }
     }
     if status != StatusCode::NOT_MODIFIED && status != StatusCode::RANGE_NOT_SATISFIABLE {
@@ -1150,10 +1295,10 @@ pub fn build_share_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/s/{token}", get(share_page).post(share_password_post))
         .route("/s/{token}/download", get(share_download))
-        .layer(middleware::from_fn(share_headers))
         .with_state(state)
         .fallback(share_not_found)
         .method_not_allowed_fallback(share_not_found)
+        .layer(middleware::from_fn(share_headers))
 }
 
 // Re-exported for the main listener wiring and tests.
@@ -1209,6 +1354,38 @@ mod tests {
             .unwrap()
             .contains("audit unavailable"));
         assert_eq!(state.share_links.count_all(), 0);
+    }
+
+    #[tokio::test]
+    async fn enabling_public_reach_is_refused_when_an_installed_app_uses_share() {
+        let mut record = crate::apps::Record {
+            name: "legacy-share".into(),
+            base_domain: "example.test".into(),
+            ..Default::default()
+        };
+        record.exposure.subdomain = "share".to_string();
+        let manager = crate::apps::test_manager_with_dns("", vec![record], None, None, None);
+        let mut state = AppState::for_test("test-secret");
+        state.app_manager = Some(Arc::new(manager));
+        let state = Arc::new(state);
+        let body = r#"{"shareLinks":{"enabled":true,"publicReach":true}}"#;
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/system/settings")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555u16))))
+            .header(crate::auth::PROXY_SECRET_HEADER, "test-secret")
+            .header("Remote-User", "admin")
+            .header("Remote-Groups", "naslos_admins")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = crate::server::build_router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(!state.node_settings.share_links().enabled);
+        assert!(!state.node_settings.share_links().public_reach);
     }
 
     #[test]

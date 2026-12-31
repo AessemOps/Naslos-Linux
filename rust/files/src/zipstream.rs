@@ -31,10 +31,21 @@ pub struct ZipEntry {
     pub source: Option<String>,
     /// In-memory content (the manifest).
     pub bytes: Option<Vec<u8>>,
+    /// Device/inode captured when the archive was prepared; verified on the
+    /// opened stream-time descriptor so a replaced file is never served.
+    pub device: u64,
+    pub inode: u64,
 }
 
 impl ZipEntry {
-    pub fn file(name: String, source: Option<String>, size: u64, mtime_secs: i64) -> Self {
+    pub fn file(
+        name: String,
+        source: Option<String>,
+        size: u64,
+        mtime_secs: i64,
+        device: u64,
+        inode: u64,
+    ) -> Self {
         Self {
             name,
             is_dir: false,
@@ -42,6 +53,8 @@ impl ZipEntry {
             mtime_secs,
             source,
             bytes: None,
+            device,
+            inode,
         }
     }
     pub fn memory(name: String, bytes: Vec<u8>, mtime_secs: i64) -> Self {
@@ -52,6 +65,8 @@ impl ZipEntry {
             mtime_secs,
             source: None,
             bytes: Some(bytes),
+            device: 0,
+            inode: 0,
         }
     }
     pub fn dir(name: String, mtime_secs: i64) -> Self {
@@ -66,6 +81,8 @@ impl ZipEntry {
             mtime_secs,
             source: None,
             bytes: None,
+            device: 0,
+            inode: 0,
         }
     }
 }
@@ -151,6 +168,19 @@ impl ZipStream {
             } else if let Some(source) = &entry.source {
                 let fd = path::open_beneath(root_fd, source, libc::O_RDONLY | libc::O_NONBLOCK)
                     .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+                if entry.inode != 0 || entry.device != 0 {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if st.st_ino != entry.inode || (entry.device != 0 && st.st_dev != entry.device)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "file changed while creating the archive",
+                        ));
+                    }
+                }
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut remaining = entry.size;
                 while remaining > 0 {

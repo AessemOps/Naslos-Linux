@@ -299,10 +299,14 @@ Disabling share links withdraws public reach and disables every link at once.
 
 Share-link state is `/var/lib/naslos/share-links.json` (mode `0600`, atomic
 write). It contains only token hashes and Argon2id password hashes, never the
-plaintext link URL. A corrupt or unreadable store is copied aside
-(`share-links.json.corrupt-*`) and fails closed: management writes and `/s/*`
-access are refused until repaired; restore the backup or move the bad file
-aside. Tokens are not recoverable — a lost URL is replaced by creating a new
+plaintext link URL. A JSON parse failure copies the corrupt bytes aside to
+`share-links.json.corrupt-*` (a diagnostic copy, **not** a valid restorable
+backup); a read I/O error is recorded without copying the file. Either way the
+store fails closed: management writes and `/s/*` access are refused until
+repaired. Repair or replace the file (move the bad file aside for a fresh empty
+store, or restore a known-good copy) and then **restart `naslos-api`** so the
+store reloads; replacing the file at runtime does not clear the recorded load
+error. Tokens are not recoverable — a lost URL is replaced by creating a new
 link.
 
 Node-settings schema v8 adds `shareLinks`. Rolling back to an N-1 build that

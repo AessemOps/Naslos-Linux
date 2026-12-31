@@ -371,6 +371,8 @@ pub async fn domain_detail_delete(
                 restore_app_dns(&state, &name).await;
                 drop(_reconcile);
                 crate::remote_access::reconcile_now(&state).await;
+                crate::server::share_links::reconcile_public_reach_after_domain_change(&state)
+                    .await;
                 return json(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({
@@ -396,12 +398,31 @@ pub async fn domain_detail_delete(
             drop(_reconcile);
             if management_gone {
                 crate::remote_access::reconcile_now(&state).await;
+                crate::server::share_links::reconcile_public_reach_after_domain_change(&state)
+                    .await;
             }
             return json(
                 StatusCode::BAD_GATEWAY,
                 serde_json::json!({
                     "error": format!(
                         "removing the managed remote-access DNS record for {name} failed: {e}"
+                    )
+                }),
+            );
+        }
+        if let Err(e) =
+            crate::server::share_links::remove_share_public_dns_for_domain_locked(&state, &name)
+                .await
+        {
+            restore_app_dns(&state, &name).await;
+            drop(_reconcile);
+            crate::remote_access::reconcile_now(&state).await;
+            crate::server::share_links::reconcile_public_reach_after_domain_change(&state).await;
+            return json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": format!(
+                        "removing the owned share public DNS record for {name} failed: {e}"
                     )
                 }),
             );
@@ -423,6 +444,8 @@ pub async fn domain_detail_delete(
                 restore_app_dns(&state, &name).await;
                 drop(_reconcile);
                 crate::remote_access::reconcile_now(&state).await;
+                crate::server::share_links::reconcile_public_reach_after_domain_change(&state)
+                    .await;
                 return json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }));
             }
         }
@@ -443,6 +466,7 @@ pub async fn domain_detail_delete(
             restore_app_dns(&state, &name).await;
             drop(_reconcile);
             crate::remote_access::reconcile_now(&state).await;
+            crate::server::share_links::reconcile_public_reach_after_domain_change(&state).await;
             return json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "error": e }),
@@ -458,6 +482,7 @@ pub async fn domain_detail_delete(
         }
     }
     crate::remote_access::reconcile_now(&state).await;
+    crate::server::share_links::reconcile_public_reach_after_domain_change(&state).await;
     json(
         StatusCode::OK,
         serde_json::json!({ "status": "domain removed", "name": name }),
@@ -514,6 +539,7 @@ pub async fn domain_sso_post(
         tracing::warn!("Authelia SSO sync failed: {e}");
     }
     crate::remote_access::reconcile_now(&state).await;
+    crate::server::share_links::reconcile_public_reach_after_domain_change(&state).await;
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -734,6 +760,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
                 restore_app_dns(state, &domain.base_domain).await;
                 drop(reconcile_guard);
                 crate::remote_access::reconcile_now(state).await;
+                crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
                 return json(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({
@@ -751,11 +778,31 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
             restore_app_dns(state, &domain.base_domain).await;
             drop(reconcile_guard);
             crate::remote_access::reconcile_now(state).await;
+            crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
             return json(
                 StatusCode::BAD_GATEWAY,
                 serde_json::json!({
                     "error": format!(
                         "removing the managed remote-access DNS record before changing the domain failed: {e}"
+                    )
+                }),
+            );
+        }
+        if let Err(e) = crate::server::share_links::remove_share_public_dns_for_domain_locked(
+            state,
+            &domain.base_domain,
+        )
+        .await
+        {
+            restore_app_dns(state, &domain.base_domain).await;
+            drop(reconcile_guard);
+            crate::remote_access::reconcile_now(state).await;
+            crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
+            return json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": format!(
+                        "removing the owned share public DNS record before changing the domain failed: {e}"
                     )
                 }),
             );
@@ -769,6 +816,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         drop(reconcile_guard);
         if cleanup_managed_dns {
             crate::remote_access::reconcile_now(state).await;
+            crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
         }
         return bad_request(&e);
     }
@@ -810,6 +858,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         drop(reconcile_guard);
         if cleanup_managed_dns {
             crate::remote_access::reconcile_now(state).await;
+            crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
         }
         return json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -821,6 +870,7 @@ async fn upsert_domain(state: &Arc<AppState>, req: DomainRequest, status: Status
         manager.reconcile_dns_for_domain(&domain.base_domain).await;
     }
     crate::remote_access::reconcile_now(state).await;
+    crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
     let mut value = domain_view(&domain);
     value["appRecordsSupported"] =
         serde_json::json!(crate::dnsrecords::provider_supported(&domain.dns_provider));

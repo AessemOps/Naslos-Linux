@@ -656,14 +656,16 @@ helm -n naslos rollback naslos          # previous release
 git revert <sha> && make install-vm VM_IP=<node-ip>
 ```
 
-Pools, datasets and the state PVC (shares, buddy identity, notifications,
-share links) are untouched by a rollback. The API exposes the isolated share
-listener on Service port `8081` (`share`), always rendered but off in node
-settings until an admin enables it; its `share-links.json` and `shareLinks`
-settings survive the rollback. A rollback from node-settings schema v8 to an
-N-1 build requires restoring the pre-migrate `node-settings.json` backup (or
-removing `shareLinks` and setting `version: 7`) before the older API starts —
-see [operations.md](operations.md#share-links-and-node-settings-schema-rollback).
+Pools, datasets and the state PVC (shares, buddy identity, notifications)
+are untouched by a rollback, and `share-links.json` survives it (older builds
+ignore it; links default off after upgrading again). The API exposes the
+isolated share listener on Service port `8081` (`share`), always rendered but
+off in node settings until an admin enables it. The `shareLinks` node-settings
+section itself does **not** survive a v8-to-v7 rollback: a rollback from
+schema v8 to an N-1 build requires restoring the pre-migrate
+`node-settings.json` backup (or removing `shareLinks` and setting `version: 7`)
+before the older API starts — see
+[operations.md](operations.md#share-links-and-node-settings-schema-rollback).
 
 **Operator locked out (lost the TOTP device, Authelia DB corruption, portal
 loop).** In order, least destructive first:

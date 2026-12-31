@@ -353,6 +353,11 @@ async fn management_create_list_revoke_audits_and_never_reveals_tokens() {
         })
         .unwrap();
 
+    // Passwords shorter than MIN_PASSWORD_LEN are refused before hashing.
+    let (status, body, _) = create_link(&state, "notes.txt", json!({"password": "abc"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(state.share_links.count_all(), 0);
+
     let (status, body, token) = create_link(
         &state,
         "notes.txt",
@@ -803,16 +808,18 @@ async fn download_counts_on_first_byte_and_range_continuations_do_not_recount() 
     let cont = share_get(
         &state,
         &format!("/s/{token}/download"),
-        &[("cookie", &session_cookie), ("range", "bytes=0-2")],
+        &[("cookie", &session_cookie), ("range", "bytes=2-")],
     )
     .await;
     assert_eq!(cont.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(&body_bytes(cont).await[..], b"hel");
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 1);
 
-    // A fresh download (no Range) counts again, hitting the limit of 2.
+    // A fresh download (no Range) counts again, hitting the limit of 2 and
+    // starting a new counted session (the old session cookie is retired).
     let second = share_get(&state, &format!("/s/{token}/download"), &[]).await;
     assert_eq!(second.status(), StatusCode::OK);
+    let session_cookie = cookie_pair(&second);
     let _ = body_bytes(second).await;
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 2);
 
@@ -824,11 +831,23 @@ async fn download_counts_on_first_byte_and_range_continuations_do_not_recount() 
     let cont_after = share_get(
         &state,
         &format!("/s/{token}/download"),
-        &[("cookie", &session_cookie), ("range", "bytes=0-2")],
+        &[("cookie", &session_cookie), ("range", "bytes=2-")],
     )
     .await;
     assert_eq!(cont_after.status(), StatusCode::PARTIAL_CONTENT);
     let _ = body_bytes(cont_after).await;
+    assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 2);
+
+    // Repeating Range: bytes=0- with the session cookie is a fresh download
+    // (not a continuation) and is refused once the limit is reached.
+    let restart = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("cookie", &session_cookie), ("range", "bytes=0-")],
+    )
+    .await;
+    assert_eq!(restart.status(), StatusCode::NOT_FOUND);
+    let _ = body_bytes(restart).await;
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 2);
 }
 
@@ -909,10 +928,34 @@ async fn share_router_mounts_only_s_routes_without_api_or_auth() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store", "{uri}");
+        assert_eq!(
+            resp.headers()[header::REFERRER_POLICY],
+            "no-referrer",
+            "{uri}"
+        );
+        assert_eq!(resp.headers()["x-robots-tag"], "noindex, nofollow", "{uri}");
         let bytes = body_bytes(resp).await;
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("Not found"), "{uri}: {text}");
     }
+    let wrong_method = share
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/s/abc")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), StatusCode::NOT_FOUND);
+    assert_eq!(wrong_method.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        wrong_method.headers()[header::REFERRER_POLICY],
+        "no-referrer"
+    );
     // The main router still has its normal public health probe and auth gate.
     let main = build_router(state.clone());
     let resp = main

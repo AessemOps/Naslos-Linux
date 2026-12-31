@@ -984,6 +984,7 @@ test('admin share-link controls save enable, public reach and max expiry', async
   await enabled.uncheck();
   await expect(publicReach).toBeDisabled();
   await admin.getByRole('button', { name: 'Save share link settings' }).click();
+  await expect.poll(() => mock.shareSettingsPuts.length).toBe(2);
   expect(mock.shareSettingsPuts[1]).toEqual({
     shareLinks: { enabled: false, publicReach: false, maxExpiryDays: 30 }
   });

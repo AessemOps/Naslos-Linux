@@ -869,7 +869,7 @@ assert srule["services"][0]["name"] == "naslos-api" and srule["services"][0]["po
 ipallow = next((d for d in docs if d.get("kind") == "Middleware" and d["metadata"]["name"] == "naslos-share-lan-ipallowlist"), None)
 assert ipallow is not None, "missing share LAN ipAllowList middleware"
 ranges = set(ipallow["spec"]["ipAllowList"]["sourceRange"])
-assert {"192.168.1.0/24", "100.64.0.0/10"} <= ranges, ranges
+assert ranges == {"192.168.1.0/24", "100.64.0.0/10"}, ranges
 ui_route = next((d for d in docs if d.get("kind") == "IngressRoute" and d["metadata"]["name"] == "naslos-ui"), None)
 assert ui_route is not None, "missing naslos-ui route"
 ui_match = ui_route["spec"]["routes"][0]["match"]
@@ -879,6 +879,10 @@ api_policy = nps.get("naslos-api-ingress")
 assert api_policy is not None, "missing naslos-api-ingress policy"
 api_ports = {p.get("port") for r in api_policy["spec"].get("ingress", []) for p in r.get("ports", [])}
 assert {8080, 8081} <= api_ports, api_ports
+share_rules = [r for r in api_policy["spec"].get("ingress", []) if any(p.get("port") == 8081 for p in r.get("ports", []))]
+assert len(share_rules) == 1, api_policy["spec"]["ingress"]
+share_peers = share_rules[0].get("from", [])
+assert len(share_peers) == 1 and share_peers[0].get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/name") == "traefik", share_peers
 
 # FR-NB-10: Traefik's NetworkPolicy admits the NetBird overlay range even on
 # a LAN-only profile; the route allowlist and Authelia still apply.

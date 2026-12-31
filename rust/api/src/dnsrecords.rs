@@ -5078,12 +5078,57 @@ mod private_exposure_tests {
         assert_eq!(failed.status, "error");
         assert_eq!(conflict.api.snapshot()[0].2, "elsewhere.example.net");
 
-        // Deleting the owned record removes it and leaves adopted/foreign ones.
+        // Deleting the owned record removes it.
         let mut owned = state;
         <DnsService as ManagementDns>::delete_public_cname(&fixture.service, &mut owned)
             .await
             .unwrap();
         assert!(!owned.owned);
         assert!(fixture.api.snapshot().is_empty());
+
+        // Deleting on a foreign/conflict record leaves it intact.
+        let mut foreign_state = failed;
+        <DnsService as ManagementDns>::delete_public_cname(&conflict.service, &mut foreign_state)
+            .await
+            .unwrap();
+        assert_eq!(
+            conflict.api.snapshot()[0].2,
+            "elsewhere.example.net",
+            "a foreign CNAME must never be deleted"
+        );
+
+        // An existing exact-target CNAME is adopted (owned=false); deleting an
+        // adopted record also leaves the third-party record intact.
+        let adopted_fixture = make_fixture(
+            vec![domain("example.test", Some("naslos"))],
+            vec![ddns_entry()],
+            active_context(),
+        );
+        adopted_fixture.api.records.lock().unwrap().push((
+            "share.example.test".into(),
+            ZoneRecord {
+                id: "adopted-id".into(),
+                record_type: "CNAME".into(),
+                target: "naslos.example.net".into(),
+            },
+        ));
+        let mut adopted = <DnsService as ManagementDns>::reconcile_public_cname(
+            &adopted_fixture.service,
+            "example.test",
+            "share.example.test",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!adopted.owned, "an existing matching record is adopted");
+        assert_eq!(adopted.status, "ok");
+        <DnsService as ManagementDns>::delete_public_cname(&adopted_fixture.service, &mut adopted)
+            .await
+            .unwrap();
+        assert_eq!(
+            adopted_fixture.api.snapshot()[0].2,
+            "naslos.example.net",
+            "an adopted CNAME must never be deleted"
+        );
     }
 }

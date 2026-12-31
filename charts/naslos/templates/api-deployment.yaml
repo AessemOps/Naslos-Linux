@@ -979,7 +979,8 @@ spec:
   selector:
     app.kubernetes.io/name: naslos-api
   ports:
-    - port: {{ .Values.api.service.port }}
+    - name: http
+      port: {{ .Values.api.service.port }}
       targetPort: 8080
     # Isolated share-link listener (FR-LINK-01); the LAN/NetBird route and the
     # runtime public route both target this port.

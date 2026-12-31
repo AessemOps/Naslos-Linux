@@ -1152,12 +1152,30 @@ async fn handle_stream(
     if let Err(resp) = check_op_quiesced(&state, &stat_op).await {
         return resp;
     }
-    let expected_inode = query
-        .get("expectedInode")
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let expected_device = query
-        .get("expectedDevice")
-        .and_then(|v| v.trim().parse::<u64>().ok());
+    let expected_inode = match query.get("expectedInode") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "expectedInode must be a non-negative integer",
+                )
+            }
+        },
+    };
+    let expected_device = match query.get("expectedDevice") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "expectedDevice must be a non-negative integer",
+                )
+            }
+        },
+    };
     let entry = match exec_json(&state, &identity, stat_op).await {
         Ok(value) => match parse_entry(value) {
             Ok(e) => e,

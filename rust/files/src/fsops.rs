@@ -1818,8 +1818,26 @@ pub fn prepare_zip_expected(
         if is_symlink(&st) {
             skipped.push((rel.clone(), "symlink".into()));
         } else if is_dir(&st) {
-            let dir_fd = open_dir_rel(&ds, &rel)?;
-            dirs.push(ZipEntry::dir(base_name.clone(), st.st_mtime as i64));
+            // Open the directory descriptor and re-verify the binding on the
+            // opened fd (not just the path stat) so a swap between stat and
+            // open/time does not expose a replacement folder (FR-LINK-05).
+            let dir_fd = path::open_beneath(
+                parent_fd.as_raw_fd(),
+                &name,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+            .map_err(map_path_err)?;
+            let dir_st = fstat(dir_fd.as_raw_fd())?;
+            ensure_same_device(&ds, &dir_st)?;
+            if expected_inode.is_some() || expected_device.is_some() {
+                check_expected_binding(&dir_st, expected_inode, expected_device)?;
+                if dir_st.st_ino != st.st_ino || dir_st.st_dev != st.st_dev {
+                    return Err(OpError::not_found(
+                        "entry no longer matches the shared link",
+                    ));
+                }
+            }
+            dirs.push(ZipEntry::dir(base_name.clone(), dir_st.st_mtime as i64));
             collect_zip_tree(
                 &ds,
                 dir_fd.as_raw_fd(),
@@ -1836,9 +1854,11 @@ pub fn prepare_zip_expected(
                 &name,
                 &base_name,
                 &rel,
+                expected_inode,
+                expected_device,
                 &mut files,
                 &mut skipped,
-            );
+            )?;
         } else {
             skipped.push((rel.clone(), "unsupported file type".into()));
         }
@@ -1943,7 +1963,17 @@ fn collect_zip_tree(
             continue;
         }
         if is_regular(&st) {
-            collect_zip_file(ds, dirfd, name, &zip_path, &source_rel, files_out, skipped);
+            let _ = collect_zip_file(
+                ds,
+                dirfd,
+                name,
+                &zip_path,
+                &source_rel,
+                None,
+                None,
+                files_out,
+                skipped,
+            );
             continue;
         }
         skipped.push((zip_path, "unsupported file type".to_string()));
@@ -1958,36 +1988,46 @@ fn collect_zip_file(
     name: &str,
     zip_path: &str,
     source_rel: &str,
+    expected_inode: Option<u64>,
+    expected_device: Option<u64>,
     files_out: &mut Vec<ZipEntry>,
     skipped: &mut Vec<(String, String)>,
-) {
+) -> OpResult<()> {
     // Preflight readability as the user so the manifest can list skips; the
-    // archive writer re-opens and streams the file later.
+    // archive writer re-opens and streams the file later (and re-verifies the
+    // captured device/inode before sending any bytes).
     match path::open_beneath(dirfd, name, libc::O_RDONLY | libc::O_NONBLOCK) {
         Ok(fd) => {
             let st = match fstat(fd.as_raw_fd()) {
                 Ok(st) => st,
                 Err(e) => {
                     skipped.push((zip_path.to_string(), e.error));
-                    return;
+                    return Ok(());
                 }
             };
             if !is_regular(&st) {
                 skipped.push((zip_path.to_string(), "not a regular file".into()));
-                return;
+                return Ok(());
             }
+            check_expected_binding(&st, expected_inode, expected_device)?;
             files_out.push(ZipEntry::file(
                 zip_path.to_string(),
                 Some(source_rel.to_string()),
                 st.st_size.max(0) as u64,
                 st.st_mtime as i64,
+                st.st_dev,
+                st.st_ino,
             ));
         }
         Err(e) => {
+            if expected_inode.is_some() || expected_device.is_some() {
+                return Err(map_path_err(e));
+            }
             let msg = map_path_err(e);
             skipped.push((zip_path.to_string(), msg.error));
         }
     }
+    Ok(())
 }
 
 /// Purge trash items older than `max_age_days` in one dataset. Called from the
