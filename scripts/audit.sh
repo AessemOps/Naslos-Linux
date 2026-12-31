@@ -1560,8 +1560,11 @@ check_image_digest_render() {
   for repo in naslos-api naslos-agent naslos-ui naslos-samba naslos-nfs naslos-terminal naslos-vmd naslos-files naslos-openldap; do
     grep -qF "ghcr.io/aessemops/${repo}@sha256:${hex}" "$f" || ok=0
   done
-  # The digest must win over the tag: the installer profile's tag must be gone.
-  grep -qF "ghcr.io/aessemops/naslos-api:0.1.0" "$f" && ok=0
+  # The digest must win over the tag: no chart image may keep a `:tag` form,
+  # independent of the current release version.
+  if grep -qE 'ghcr\.io/aessemops/naslos-(api|agent|ui|samba|nfs|terminal|vmd|files|openldap):[^ @"]' "$f"; then
+    ok=0
+  fi
   rm -f "$f"
   [ "$ok" -eq 1 ]
 }

@@ -284,6 +284,28 @@ naslos-install --resume --node-ip <node> --domain <domain> --admin-user <uid> \
 pack's, which is the path from a 0.2.x node to the first web-upgradable release.
 The admin password is only required while the `admin` step is still pending.
 
+### 0.8.0 rollout notes
+
+The 0.8.0 wave adds the `naslos-files` broker and `/api/files/*`, the `/files`
+UI, download-only share links (off by default) and admin-only AI model
+connections with no Helm toggle. Before an approved release or deployment:
+
+- make the `ghcr.io/aessemops/naslos-files` GHCR package **public** like the
+  other 8 chart packages, and confirm `INSTALLER_DISPATCH_TOKEN` is configured;
+- cut/publish with the same-version `naslos-v0.8.0` installer (never an
+  installer-only patch); the release workflow attaches the pack and dispatches
+  the installer rebuild, but does not deploy;
+- take an etcd snapshot and back up `/var/lib/naslos` (and the Buddy KEK) first;
+- rotate `naslos-openldap-tls` before upgrading an older node so its SAN
+  includes the cross-namespace `naslos-files` FQDN ([files.md](files.md));
+- after deploy, verify `deploy/naslos-files` readiness, `/api/health`, and the
+  Files/Share links/Model connections flows. Share links stay off and model
+  connections have no keys until an admin configures them.
+
+Node-settings schema v8 adds the `shareLinks` and `ai` sections and writes a
+pre-migration backup; see the rollback notes below before returning to an
+older API.
+
 ### Share links and node-settings schema rollback
 
 Share links are off after an upgrade until an admin enables them in **Settings
@@ -948,12 +970,13 @@ local-path provisioner in `local-path-storage` and a
 previous behaviour. The dataset selector is separate: it controls the app's
 media/data claim, not its persistence PVCs.
 
-## File broker (`naslos-files`, FR-FILE A1/A2)
+## File broker (`naslos-files`, FR-FILE A1/A2/A3; FR-LINK B1)
 
-The file broker and the `/api/files/*` API routes are implemented (A2) and the
-web UI (A3) uses them; the production node deploys the broker only after a
-release carrying these images is cut. See [files.md](files.md) for the full
-architecture, API and failure semantics.
+The file broker, the `/api/files/*` API routes, the `/files` web UI and
+download-only share links are implemented for the 0.8.0 release; the production
+node deploys the broker only after an approved release carrying these images is
+deployed. See [files.md](files.md) for the full architecture, API and failure
+semantics.
 
 - Pod: `deploy/naslos-files` in `naslos-privileged` (pod-network, never
   `hostNetwork`), Service `naslos-files:9092`, root with minimum caps and a

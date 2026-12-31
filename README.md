@@ -364,7 +364,7 @@ samba/       Samba image + config
 nfs/         NFS-Ganesha image + config
 terminal/    web-terminal image
 vmd/         naslos-vmd image (QEMU supervisor runtime)
-files/       naslos-files image (broker + unprivileged extractor sidecar: Tesseract/Poppler/sqlite-vec)
+files/       naslos-files image (broker + unprivileged extractor sidecar/index: Tesseract/Poppler/sqlite-vec; FR-FILE/FR-LINK/FR-RAG C2)
 openldap/    OpenLDAP SSO image (identity store; the workloads live in charts/naslos)
 bootstrap/   schematic (ZFS + NetBird) + ISO generator, Cilium manifest, VM + installer machine-config patches
 scripts/     deploy-vm.sh, render-cilium.sh, build-install-pack.sh, audit.sh

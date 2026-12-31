@@ -36,9 +36,9 @@ order for the full picture, or jump to the topic you need.
 | [external-directory.md](external-directory.md) | Optional external LDAP source (FR-EXT): phase-1 configuration, TLS, search bases, uid/gid mapping, AD/Kerberos roadmap | New |
 | [rbac-audit.md](rbac-audit.md) | Read-only/operator/admin role model, route classification, append-only hash-chained audit log (FR-RBAC/FR-AUD) | Phase 2 + audit v1 implemented; delegation/auth/UI phases open |
 | [shares.md](shares.md) | SMB / NFS / Time-Machine share model, generated configs | New |
-| [files.md](files.md) | File broker (`naslos-files`, FR-FILE): A1 skeleton + A2 file API (routes, worker isolation, openat2 confinement, downloads/ZIP64, preview safety, resumable uploads, trash/purge, jobs, quiesce), B1 share links (FR-LINK: isolated `/s` listener, tokens/passwords/limits, LAN + public reach) and deployment; RAG indexing/search remain `[OPEN]` (C1 model connections in [search.md](search.md)) | A1+A2+B1 implemented (C2/C3 `[OPEN]`) |
+| [files.md](files.md) | File broker (`naslos-files`, FR-FILE): A1 broker + A2 file API (routes, worker isolation, openat2 confinement, downloads/ZIP64, preview safety, resumable uploads, trash/purge, jobs, quiesce), A3 `/files` UI, B1 share links (FR-LINK: isolated `/s` listener, tokens/passwords/limits, LAN + public reach) and deployment; RAG indexing/search remain `[OPEN]` (C1 model connections in [search.md](search.md)) | A1+A2+A3+B1 implemented (C2/C3 `[OPEN]`) |
 | [search.md](search.md) | Per-dataset search and cited answers (`FR-RAG`): C1 model connections/presets/egress, `naslos-keys` key custody, node-settings v8 rollback, API/UI/tests; C2 indexing and C3 search/ask remain open | C1 implemented; C2/C3 `[OPEN]` |
-| [file-browser-rag-spike.md](file-browser-rag-spike.md) | A0 spec/spikes for the file browser, share links and per-dataset RAG (`FR-FILE`/`FR-LINK`/`FR-RAG`, broker/API `[OPEN]`, `FR-FILE-15` UI implemented): worker identity + POSIX ACLs, `openat2`, immutable `.naslos/`, SQLite snapshot/rollback, `sqlite-vec` benchmark/chunk cap, node CPU/RAM | Spike; `/files` UI implemented against the planned API |
+| [file-browser-rag-spike.md](file-browser-rag-spike.md) | A0 spec/spikes for the file browser, share links and per-dataset RAG (`FR-FILE`/`FR-LINK`/`FR-RAG`): worker identity + POSIX ACLs, `openat2`, immutable `.naslos/`, SQLite snapshot/rollback, `sqlite-vec` benchmark/chunk cap, node CPU/RAM | A0 spike; A1–A3/B1/C1 implemented, C2/C3 `[OPEN]` |
 | [easy-mode.md](easy-mode.md) | Easy mode: setup state/shell and redirect, the `/setup` first-run wizard and storage consent, Easy Home health cards, Easy Apps curated grid, folder picker and plain-language exposure, composed Folders (dataset/share/ACL/schedule, transactional create, typed-confirmation delete), and the shared Remote access page / wizard step 7 (FR-EASY, FR-SETUP, N5); the walkthrough is in [user-guide.md](user-guide.md) | E1–E5 implemented |
 | [nfsv3.md](nfsv3.md) | Why NFSv3 is not served, and what would be required | Current |
 | [acl.md](acl.md) | Dataset/share ACL decision spike: POSIX presets vs NFSv4 + Samba mapping, migration fallout, recommendation | New |
@@ -96,7 +96,7 @@ For setting up and running a node, start with the
 - "Talos" always refers to stock Talos Linux; "Naslos" is the integration layer
   on top (schematic, chart, agents).
 - Authenticated services run in the `naslos` namespace; hostNetwork and
-  privileged workloads (agent, samba, nfs, terminal) run in `naslos-privileged`
+  privileged workloads (agent, samba, nfs, terminal, naslos-files) run in `naslos-privileged`
   (AUDIT-M6). Installed apps run in `naslos-apps` (PSA `baseline`); apps that
   declare `privileged: true` (VPN sidecars) run in `naslos-apps-priv` (PSA
   `privileged`). Documents name the namespace where it matters.

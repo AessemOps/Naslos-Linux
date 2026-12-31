@@ -25,13 +25,19 @@ A released pack pins every chart image by digest from the **public** registry
 images first, then rewrites the packed `values-installer.yaml` so each renders
 `repository@sha256:…` (a digest wins over a tag). The in-tree
 `values-installer.yaml` keeps tag placeholders, so a local `make install-pack`
-(or `audit.sh`) is tag-only; only a released pack is digest-pinned. The
-provisioned node has no `imagePullSecret`, so the packages must be **public**.
+(or `audit.sh`) is tag-only; only a released pack is digest-pinned. The nine
+chart images are `api`, `agent`, `ui`, `samba`, `nfs`, `terminal`, `openldap`,
+`vmd` and `files`; the pack build fails closed unless every one is present in
+the digest map (the release guard separately requires every chart tag to match
+`appVersion`). The provisioned node has no `imagePullSecret`, so the packages
+must be **public**.
 
 After attaching the pack, the `release` workflow sends a
 `repository_dispatch` (`naslos-release`) to `AessemOps/Naslos-Installer`, so
 publishing a pack rebuilds and republishes the installer against it (requires
-the `INSTALLER_DISPATCH_TOKEN` secret in this repo).
+the `INSTALLER_DISPATCH_TOKEN` secret in this repo). The installer release
+version MUST equal the Naslos version (`vX.Y.Z` ↔ `naslos-vX.Y.Z`, app and
+engine `X.Y.Z`); never publish an installer-only patch.
 
 `naslos-install-pack-<version>.tar.gz`:
 
@@ -159,7 +165,7 @@ uninstall).
 | `secret/naslos-openldap` (`admin-password`, `service-password`, `authelia-password`) | `naslos` | chart-generated LDAP credentials; `service-password` is the API write bind, `authelia-password` the read-only Authelia bind (FR-IDN-17) |
 | `secret/naslos-openldap-tls` (`ca.crt`, `ldap.crt`, `ldap.key`) | `naslos` | chart-generated LDAP TLS |
 | `deploy/naslos-api`, `secret/naslos-talosconfig` | `naslos` | health + node management |
-| `deploy/naslos-files` (pod-network Service :9092), `secret/naslos-files` (`token`), `secret/naslos-files-tls-ca` (`ca.crt`), `secret/naslos-files-ldap` (`service-password`/`ca.crt` workload copy) | `naslos-privileged` / `naslos` | file broker (FR-FILE, A1/A2); secret/tls Secrets exist in both namespaces. The `ghcr.io/aessemops/naslos-files` GHCR package MUST be made **public** before a release (operator step, like the other chart images) |
+| `deploy/naslos-files` (pod-network Service :9092), `secret/naslos-files` (`token`), `secret/naslos-files-tls` (`ca.crt`/`tls.crt`/`tls.key`), `secret/naslos-files-tls-ca` (`ca.crt`), `secret/naslos-files-ldap` (`service-password`/`ca.crt` workload copy) | `naslos-privileged` / `naslos` | file broker (FR-FILE, A1/A2/A3; share links B1); the token exists in both namespaces, server TLS (including its CA) and the LDAP copy in `naslos-privileged`, CA-only `naslos-files-tls-ca` in `naslos`. The `ghcr.io/aessemops/naslos-files` GHCR package MUST be made **public** before a release (operator step, like the other chart images) |
 
 ### 2.1 cert-manager and the OVH webhook
 
