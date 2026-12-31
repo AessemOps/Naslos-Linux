@@ -2795,7 +2795,6 @@ async fn apply_domains(
                 drop(reconcile_guard);
                 crate::remote_access::reconcile_now(state).await;
                 crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
-                crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
                 plan.outcome = Outcome::Failed(format!(
                     "removing the owned share public DNS record before changing the imported domain: {e}"
                 ));

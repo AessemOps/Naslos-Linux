@@ -913,38 +913,59 @@ fn unlock_valid(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> boo
     constant_time_eq(provided, &unlock_cookie_value(state, link))
 }
 
-fn session_next_start(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> Option<u64> {
-    let provided = cookie_from_headers(headers, SESSION_COOKIE)?;
-    let sessions = state.share_runtime.download_sessions.lock().unwrap();
-    let session = sessions.get(&link.id)?;
-    if session.expires_at > std::time::Instant::now() && constant_time_eq(provided, &session.cookie)
-    {
-        session.next_start
-    } else {
-        None
-    }
+/// A Range continuation claimed atomically under the sessions lock. The
+/// expected offset is cleared while the request is in flight so a concurrent
+/// request with the same Range cannot also skip counting/limits.
+struct ClaimedContinuation {
+    cookie: String,
+    previous: u64,
 }
 
-fn session_is_continuation(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> bool {
-    let Some(expected) = session_next_start(state, headers, link) else {
-        return false;
-    };
-    range_start(headers) == Some(expected)
-}
-
-fn advance_session(
+fn claim_continuation(
     state: &AppState,
     headers: &HeaderMap,
     link: &LinkRecord,
+) -> Option<ClaimedContinuation> {
+    let provided = cookie_from_headers(headers, SESSION_COOKIE)?;
+    let start = range_start(headers)?;
+    let mut sessions = state.share_runtime.download_sessions.lock().unwrap();
+    let session = sessions.get_mut(&link.id)?;
+    if session.expires_at <= std::time::Instant::now()
+        || !constant_time_eq(provided, &session.cookie)
+        || session.next_start != Some(start)
+    {
+        return None;
+    }
+    session.next_start = None;
+    Some(ClaimedContinuation {
+        cookie: provided.to_string(),
+        previous: start,
+    })
+}
+
+/// Finish a claimed continuation and set the next expected offset (derived
+/// from the broker's Content-Range). Only touches the same session cookie.
+fn finish_continuation(
+    state: &AppState,
+    link: &LinkRecord,
+    claim: &ClaimedContinuation,
     next_start: Option<u64>,
 ) {
-    let Some(provided) = cookie_from_headers(headers, SESSION_COOKIE) else {
-        return;
-    };
     let mut sessions = state.share_runtime.download_sessions.lock().unwrap();
     if let Some(session) = sessions.get_mut(&link.id) {
-        if constant_time_eq(provided, &session.cookie) {
+        if constant_time_eq(&claim.cookie, &session.cookie) {
             session.next_start = next_start;
+        }
+    }
+}
+
+/// Roll back a claimed continuation when the upstream request fails, so the
+/// client can retry the same expected range.
+fn rollback_continuation(state: &AppState, link: &LinkRecord, claim: &ClaimedContinuation) {
+    let mut sessions = state.share_runtime.download_sessions.lock().unwrap();
+    if let Some(session) = sessions.get_mut(&link.id) {
+        if constant_time_eq(&claim.cookie, &session.cookie) && session.next_start.is_none() {
+            session.next_start = Some(claim.previous);
         }
     }
 }
@@ -1215,17 +1236,23 @@ pub async fn share_download(
     if !unlock_valid(&state, &headers, &access.link) {
         return generic_not_found();
     }
-    let continuation = session_is_continuation(&state, &headers, &access.link);
-    if access.link.download_limit_reached() && !continuation {
+    let claimed = claim_continuation(&state, &headers, &access.link);
+    if access.link.download_limit_reached() && claimed.is_none() {
         return generic_not_found();
     }
     let permit = match state.share_runtime.downloads.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return too_many_requests(5, "Too many downloads are running. Try again shortly.")
+            if let Some(claim) = &claimed {
+                rollback_continuation(&state, &access.link, claim);
+            }
+            return too_many_requests(5, "Too many downloads are running. Try again shortly.");
         }
     };
     let Some(client) = state.files.as_ref().cloned() else {
+        if let Some(claim) = &claimed {
+            rollback_continuation(&state, &access.link, claim);
+        }
         return generic_not_found();
     };
     let url_path = format!(
@@ -1252,7 +1279,12 @@ pub async fn share_download(
     }
     let upstream = match client.stream_get(&url_path, &forward).await {
         Ok(resp) => resp,
-        Err(_) => return generic_not_found(),
+        Err(_) => {
+            if let Some(claim) = &claimed {
+                rollback_continuation(&state, &access.link, claim);
+            }
+            return generic_not_found();
+        }
     };
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -1266,6 +1298,9 @@ pub async fn share_download(
         // Only the stream statuses the files client accepts are served; every
         // other broker response is the same generic 404, and no failed
         // response consumes a download.
+        if let Some(claim) = &claimed {
+            rollback_continuation(&state, &access.link, claim);
+        }
         return generic_not_found();
     }
     let mut out = Response::new(Body::empty());
@@ -1294,13 +1329,16 @@ pub async fn share_download(
     {
         // Neither a HEAD nor 304/416 serves a body first byte, so none counts
         // as a download.
+        if let Some(claim) = &claimed {
+            rollback_continuation(&state, &access.link, claim);
+        }
         drop(permit);
         return out;
     }
     let next_start = next_offset_from_response(status, upstream.headers());
     let mut counted = false;
-    if continuation {
-        advance_session(&state, &headers, &access.link, next_start);
+    if let Some(claim) = &claimed {
+        finish_continuation(&state, &access.link, claim, next_start);
     } else {
         match state.share_links.count_download(&access.link.id) {
             Ok(DownloadStart::Counted(_)) => counted = true,

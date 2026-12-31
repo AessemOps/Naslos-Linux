@@ -14,7 +14,7 @@ use naslos_api::state::AppState;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
@@ -30,6 +30,7 @@ struct BrokerState {
     denied_paths: Arc<Mutex<HashSet<String>>>,
     stat_calls: Arc<Mutex<Vec<Value>>>,
     download_calls: Arc<Mutex<Vec<Value>>>,
+    delay_ms: Arc<AtomicU64>,
 }
 
 async fn spawn_router(router: Router) -> String {
@@ -135,6 +136,10 @@ async fn mock_broker(state: BrokerState) -> String {
                         "query": query,
                         "range": range,
                     }));
+                    let delay = state.delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
                     if query.get("path").map(String::as_str) == Some("replaced.txt")
                         && state.replaced.load(Ordering::SeqCst)
                         && query
@@ -1204,4 +1209,46 @@ async fn link_management_is_unavailable_when_the_files_service_is_down() {
         .as_str()
         .unwrap()
         .contains("files service is unavailable"));
+}
+
+#[tokio::test]
+async fn concurrent_range_continuations_cannot_both_skip_the_limit() {
+    let agent = mock_agent(AgentState::default()).await;
+    let broker_state = BrokerState::default();
+    let broker = mock_broker(broker_state.clone()).await;
+    let state = state_with(&agent, &broker, None, true).await;
+    let (status, body, token) = create_link(&state, "notes.txt", json!({"maxDownloads": 1})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["link"]["id"].as_str().unwrap().to_string();
+
+    let first = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("range", "bytes=0-0")],
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
+    let cookie = cookie_pair(&first);
+    let _ = body_bytes(first).await;
+    assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 1);
+
+    // Slow the broker so the two continuation requests overlap in flight. Only
+    // one may claim the expected offset; the other is treated as a fresh
+    // download and refused by maxDownloads=1.
+    broker_state.delay_ms.store(150, Ordering::SeqCst);
+    let range_headers = [("cookie", cookie.as_str()), ("range", "bytes=1-")];
+    let uri = format!("/s/{token}/download");
+    let (a, b) = tokio::join!(
+        share_get(&state, &uri, &range_headers),
+        share_get(&state, &uri, &range_headers),
+    );
+    let statuses = [a.status(), b.status()];
+    assert!(
+        statuses.contains(&StatusCode::PARTIAL_CONTENT),
+        "{statuses:?}"
+    );
+    assert!(statuses.contains(&StatusCode::NOT_FOUND), "{statuses:?}");
+    let _ = body_bytes(a).await;
+    let _ = body_bytes(b).await;
+    assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 1);
 }
