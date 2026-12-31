@@ -284,25 +284,41 @@ naslos-install --resume --node-ip <node> --domain <domain> --admin-user <uid> \
 pack's, which is the path from a 0.2.x node to the first web-upgradable release.
 The admin password is only required while the `admin` step is still pending.
 
-### 0.8.0 rollout notes
+### 0.9.0 rollout notes
 
-The 0.8.0 wave adds the `naslos-files` broker and `/api/files/*`, the `/files`
-UI, download-only share links (off by default) and admin-only AI model
-connections with no Helm toggle. Before an approved release or deployment:
+The 0.9.0 wave adds the `naslos-files` broker and `/api/files/*`, the `/files`
+UI, download-only share links (off by default), admin-only AI model
+connections with no Helm toggle, per-dataset extraction/indexing (C2, off by
+default) and permission-checked `/search` plus streamed cited Ask (C3). The
+release branch is prepared only: **nothing is tagged, published, or deployed
+until explicit user/operator approval.** Before an approved release or
+deployment:
 
 - make the `ghcr.io/aessemops/naslos-files` GHCR package **public** like the
-  other 8 chart packages, and confirm `INSTALLER_DISPATCH_TOKEN` is configured;
-- cut/publish with the same-version `naslos-v0.8.0` installer (never an
+  other 8 chart packages (9 chart packages total), and confirm
+  `INSTALLER_DISPATCH_TOKEN` is configured;
+- cut/publish with the same-version `naslos-v0.9.0` installer (never an
   installer-only patch); the release workflow attaches the pack and dispatches
   the installer rebuild, but does not deploy;
 - take an etcd snapshot and back up `/var/lib/naslos` (and the Buddy KEK) first;
 - rotate `naslos-openldap-tls` before upgrading an older node so its SAN
   includes the cross-namespace `naslos-files` FQDN ([files.md](files.md));
+- plan the operator-supplied model connection: Naslos bundles no model runtime
+  or GPU, so configure either cloud API keys (OpenAI, Mistral, Gemini,
+  OpenRouter) or a local Ollama/OpenAI-compatible server reachable from the
+  API (LAN `nodeCIDR` or an app-namespace Service with the explicit
+  private-network opt-in);
 - after deploy, verify `deploy/naslos-files` readiness, `/api/health`, and the
-  Files/Share links/Model connections flows. Share links stay off and model
-  connections have no keys until an admin configures them.
+  Files/Share links/Model connections/Dataset indexing/Search flows. Share
+  links and indexing stay off, and connections need operator keys, until an
+  admin configures them; enabling indexing or Ask against a cloud provider
+  requires a dry scan, explicit provider+dataset consent (including the
+  separate cloud answer consent), and honours the optional monthly token cap
+  and the chunk cap. Encrypted datasets show the "text leaves the encrypted
+  boundary" warning.
 
-Node-settings schema v8 adds the `shareLinks` and `ai` sections and writes a
+Node-settings schema v9 adds `ai.datasets[]` (indexing settings and cloud
+consent) on top of v8's `shareLinks` and `ai` sections and writes a
 pre-migration backup; see the rollback notes below before returning to an
 older API.
 
@@ -973,10 +989,10 @@ media/data claim, not its persistence PVCs.
 ## File broker (`naslos-files`, FR-FILE A1/A2/A3; FR-LINK B1)
 
 The file broker, the `/api/files/*` API routes, the `/files` web UI and
-download-only share links are implemented for the 0.8.0 release; the production
-node deploys the broker only after an approved release carrying these images is
-deployed. See [files.md](files.md) for the full architecture, API and failure
-semantics.
+download-only share links are implemented for the 0.9.0 release (prepared on
+the release branch, not deployed); the production node deploys the broker only
+after an approved release carrying these images is deployed. See
+[files.md](files.md) for the full architecture, API and failure semantics.
 
 - Pod: `deploy/naslos-files` in `naslos-privileged` (pod-network, never
   `hostNetwork`), Service `naslos-files:9092`, root with minimum caps and a
@@ -997,13 +1013,16 @@ semantics.
   it is hidden in the browser and vetoed in Samba. Never delete it manually on
   a live dataset; if the immutable flag is unavailable ownership is checked on
   open and a bad folder is rebuilt.
-- First release: make the `ghcr.io/aessemops/naslos-files` GHCR package public
+- 0.9.0 release: make the `ghcr.io/aessemops/naslos-files` GHCR package public
   before deploying, like the other chart images.
 
 ## AI model connections (FR-RAG C1)
 
 Settings → **Model connections** (admin-only, both Easy and Advanced) manages
-OpenAI-compatible embeddings/answer providers. API keys are write-only in
+OpenAI-compatible embeddings/answer providers. Naslos runs no model runtime on
+the NAS: an operator supplies cloud API keys or points at a local Ollama or
+other OpenAI-compatible server (LAN `nodeCIDR` or an app-namespace Service,
+with the explicit private-network opt-in). API keys are write-only in
 `naslos-keys` Secrets (`naslos-ai-*`); they never appear in API responses, logs,
 audit records or config exports. The chart always renders
 `naslos-api-ai-egress` and the API enforces the connect-time policy (see

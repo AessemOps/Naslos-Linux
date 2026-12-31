@@ -54,18 +54,38 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.9.0` (2026-12-31) — **File browser, share links, model connections and
+    per-dataset search + cited Ask (1.0; A1–A3/B1/C1–C3).** The 1.0 wave in one
+    release: `naslos-files` broker (A1: new image, chart wiring, LDAP identity
+    resolution, worker isolation, dataset visibility, `.naslos/` state and
+    quiesce hooks) plus `/api/files/*` operations (A2), the `/files` UI and
+    role-filtered navigation (A3), download-only share links (B1: isolated
+    `:8081` `/s` listener, hashed tokens/Argon2id passwords, LAN+NetBird
+    allowlist, admin-opted-in public `share.<domain>` reach, Settings → Share
+    links), AI model connections (C1: OpenAI-compatible providers, write-only
+    keys in `naslos-keys`, always-rendered `naslos-api-ai-egress`),
+    per-dataset extraction/index (C2: unprivileged extractor sidecar in the
+    `naslos-files` image with Tesseract + 9 OCR language packs and Poppler,
+    DOCX/XLSX/PPTX/ODF/EPUB parsers, SQLite FTS5 + `sqlite-vec` 0.1.9 index,
+    dry scan, provider+dataset cloud consent, monthly token and chunk caps)
+    and permission-checked search + streamed cited Ask (C3). Admin routes are
+    `/api/ai/*`; user routes are `POST /api/search` and `POST /api/search/ask`
+    with the `/search` page. Naslos runs no model runtime: the operator
+    supplies cloud API keys or a reachable local Ollama/OpenAI-compatible
+    server. The release carries 9 chart images (including `naslos-files`).
+    Release branch only — **not yet tagged or deployed**; tag creation,
+    publishing, image pushes and deployment require explicit user/operator
+    approval, and the production node remains on 0.7.90.
   - `0.8.0` (2026-12-31) — **File browser, share links and model connections
-    (1.0; #424–#431).** `naslos-files` broker (A1: new image, chart wiring,
-    LDAP identity resolution, worker isolation, dataset visibility, `.naslos/`
-    state and quiesce hooks) plus `/api/files/*` operations (A2), the `/files`
-    UI and role-filtered navigation (A3), download-only share links (B1:
-    isolated `:8081` `/s` listener, hashed tokens/Argon2id passwords,
-    LAN+NetBird allowlist, admin-opted-in public `share.<domain>` reach,
-    Settings → Share links) and AI model connections (C1: OpenAI-compatible
-    providers, write-only keys in `naslos-keys`, always-rendered
-    `naslos-api-ai-egress`). The release carries 9 chart images; per-dataset
-    indexing/search (C2/C3) remains `[OPEN]`. Release branch only — **not yet
-    tagged or deployed**; the production node remains on 0.7.90.
+    (1.0; #424–#431).** Prepared the A1–A3/B1/C1 wave: `naslos-files` broker
+    and chart wiring, `/api/files/*`, the `/files` UI and role-filtered
+    navigation, download-only share links (isolated `:8081` `/s` listener,
+    hashed tokens/Argon2id passwords, LAN+NetBird allowlist, admin-opted-in
+    public reach) and AI model connections (OpenAI-compatible providers,
+    write-only keys in `naslos-keys`, always-rendered
+    `naslos-api-ai-egress`). The release branch was merged to `master` but
+    never tagged or deployed; it is superseded by `0.9.0`, which adds
+    per-dataset indexing/search (C2/C3).
   - `0.7.90` (2026-12-28) — **Easy mode, NetBird remote access and the 1.0
     docs (E1–E6, N1–N6; #387–#419).** Easy mode: per-user Easy/Advanced
     toggle, the `/setup` first-run wizard with the storage planner (consent
@@ -213,10 +233,12 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release candidate:** `v0.8.0` (2026-12-31), file browser, share
-  links and model connections (the 1.0 A1–A3/B1/C1 wave), **prepared on the
-  release branch and not yet tagged or deployed** (tag creation, publishing and
-  deployment require operator/user approval). The production node remains on
+- **Latest release candidate:** `v0.9.0` (2026-12-31), file browser, share
+  links, model connections and per-dataset search + cited Ask (the 1.0
+  A1–A3/B1/C1–C3 wave; supersedes the untagged 0.8.0 preparation), **prepared
+  on the `release/0.9.0` branch and not yet tagged or deployed** (tag creation,
+  publishing, image pushes and deployment require explicit user/operator
+  approval). The production node remains on
   `v0.7.90`: Helm revision 97 (2026-12-30 00:28 CET), every image on the
   pinned 0.7.90 digest (api `b64e3836…`, ui `9d5a5509…`, agent `a08a3e1e…`,
   vmd `e8ed45c8…`, samba `f9f12c5c…`, nfs `8977da8a…`, terminal `28591855…`,
@@ -232,25 +254,33 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   caught only after `:0.7.83` images published — the guard now refuses that
   before pushing).
 
-### File browser, share links and model connections (0.8.0 — merged, not deployed)
+### File browser, share links, model connections and search (0.9.0 — release branch, not deployed)
 
-The 1.0 wave is merged on `master` and prepared in `release/0.8.0`:
+The 1.0 wave is merged on `master` and prepared in `release/0.9.0`:
 `rust/files/` + `rust/identity/` and the `naslos-files` image/chart wiring
 (9th chart image, digest maps, audit and pack updated) with LDAP identity
 resolution, worker isolation, dataset visibility, `.naslos/` state and the
 quiesce hooks (A1); the `/api/files/*` operations and `/files` UI with
 role-filtered navigation (A2/A3); download-only share links on the isolated
 `:8081` `/s` listener with admin-owned settings and opt-in public reach (B1);
-and AI model connections with write-only `naslos-keys` Secrets and the
-always-rendered `naslos-api-ai-egress` policy (C1). Per-dataset indexing/search
-(C2/C3) remains `[OPEN]`.
+AI model connections with write-only `naslos-keys` Secrets and the
+always-rendered `naslos-api-ai-egress` policy (C1); per-dataset extraction and
+indexing in the `naslos-files` extractor sidecar (Tesseract + 9 OCR language
+packs, Poppler, Office/EPUB parsers, SQLite FTS5 + `sqlite-vec` 0.1.9, dry scan,
+provider+dataset cloud consent, monthly token and chunk caps) (C2); and
+permission-checked `POST /api/search` plus streamed cited `POST /api/search/ask`
+with the `/search` page (C3). Naslos runs no model runtime: the operator
+supplies either cloud API keys or a reachable local Ollama/OpenAI-compatible
+server, and indexing/search stay off until an admin configures them.
 
 It is **not deployed**: the production node stays on revision 97 and the
 0.7.90 image digests above. Before publishing or deploying, the operator must
-make the new `ghcr.io/aessemops/naslos-files` GHCR package **public** (9 chart
-packages total), publish a same-version `naslos-v0.8.0` installer, and take a
-backup/snapshot first. See [docs/files.md](docs/files.md) and
-[docs/deployment.md](docs/deployment.md).
+make the `ghcr.io/aessemops/naslos-files` GHCR package **public** (9 chart
+packages total), publish a same-version `naslos-v0.9.0` installer (never an
+installer-only patch), configure model providers/keys and cloud consent where
+search is wanted, and take a backup/snapshot first. The 0.9.0 live drills and
+soak are still pending explicit approval. See [docs/files.md](docs/files.md),
+[docs/search.md](docs/search.md) and [docs/deployment.md](docs/deployment.md).
 
 ### Open items
 

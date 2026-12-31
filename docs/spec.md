@@ -78,7 +78,7 @@ unmodified Talos installation, administered through a web UI.
 | --- | --- | --- |
 | `naslos-api` | Deployment | The brain: Talos API + K8s API + ZFS orchestration + HTTP API for the UI |
 | `naslos-agent` | privileged DaemonSet (hostNetwork) | Executes `zpool`/`zfs` via `chroot /host`, and is the only writer of the rendered share configuration on the host (`/var/lib/naslos/shares`) |
-| `naslos-files` | Deployment in `naslos-privileged` (planned, FR-FILE `[OPEN]`) | Privileged root broker + per-user worker plus an unprivileged extractor sidecar for the file browser and dataset scan; API-pod ingress only, no Internet egress |
+| `naslos-files` | Deployment in `naslos-privileged` (FR-FILE) | Privileged root broker + per-user worker plus an unprivileged extractor sidecar for the file browser and dataset scan; API-pod ingress only, no Internet egress |
 | `naslos-ui` | Deployment (nginx, static SvelteKit) | Dashboard, wizards, terminal, admin pages |
 | `naslos-samba` | DaemonSet (hostNetwork) | Serves SMB on the node's :445, reloads on config change, imports the account mirror, advertises via mDNS/WSD |
 | `naslos-openldap` | StatefulSet | Identity store (users, groups, password hashes) |
@@ -170,7 +170,7 @@ unmodified Talos installation, administered through a web UI.
   and subject to per-IP/per-link rate limits, password backoff and a global
   concurrent-download cap; responses MUST be `no-store`,
   `Referrer-Policy: no-referrer` and `noindex`.
-- **SEC-22** — The `naslos-files` file service (FR-FILE, `[OPEN]`) MUST be
+- **SEC-22** — The `naslos-files` file service (FR-FILE) MUST be
   reachable only from the API pod on a pod-network Service (never
   `hostNetwork`), have no Internet egress, and keep a read-only root
   filesystem with only `/var/mnt` writable (`HostToContainer`). Its root
@@ -235,9 +235,9 @@ Browser → Traefik (TLS, IngressRoute) → forwardAuth (Authelia → OpenLDAP)
 Link recipient → Traefik → naslos-api :8081 (share routes only, SEC-21)
 ```
 
-The planned file service also runs an extractor sidecar that receives file
-bytes over a Unix socket and has no data mounts; the API alone talks to model
-providers (FR-FILE, FR-LINK, FR-RAG, `[OPEN]`).
+The file service also runs an extractor sidecar that receives file bytes over
+a Unix socket and has no data mounts; the API alone talks to model providers
+(FR-FILE, FR-LINK, FR-RAG).
 
 ---
 
@@ -5090,7 +5090,7 @@ Home/Apps (E5) compose those APIs without changing them.
   *(tests: `ui/tests/remote-access.spec.ts`, `ui/tests/setup-wizard.spec.ts`,
   `ui/tests/easy-home.spec.ts`)*
 
-### 3.21 File browser (`FR-FILE`) — broker/API `[OPEN]`; UI (`FR-FILE-15`) implemented
+### 3.21 File browser (`FR-FILE`) — implemented
 
 This section supersedes roadmap decision **D5** ("file manager: a catalog app").
 The file browser, share links and per-dataset search are core for 1.0.0 and
@@ -5101,7 +5101,7 @@ speed and node CPU/RAM) is in
 §3.21–§3.23 reserve stable IDs; executable tests ship with the implementation
 packages.
 
-- **FR-FILE-01** — **[OPEN]** The file broker MUST be a new `naslos-files`
+- **FR-FILE-01** — The file broker MUST be a new `naslos-files`
   service (crate `rust/files/`, image `naslos-files`, in `naslos-privileged`)
   on a pod-network Service (never `hostNetwork`). It MUST copy the vmd pattern
   for the bearer token, pinned TLS and CA copy (`vmd-token.yaml`,
@@ -5110,7 +5110,7 @@ packages.
   root filesystem and `/var/mnt` read-write with `HostToContainer`; its
   ingress MUST be allowed only from the API pod, and it MUST have no Internet
   egress. *(A1 tests: `server::tests::health_and_ready_are_public`, `server::tests::every_api_route_requires_the_token`, `server::tests::tls_path_installs_a_process_crypto_provider`, `api::files::tests::quiesce_posts_the_dataset_and_operation_with_the_token`, `scripts/audit.sh` files chart assertions; broker endpoints/tests in `rust/files/`)*
-- **FR-FILE-02** — **[OPEN]** Each user request MUST run in a worker process
+- **FR-FILE-02** — Each user request MUST run in a worker process
   for that identity (one process per identity, never switching identity per
   thread inside the broker). Before touching any user path the worker MUST
   call `setgroups`, `setresgid` and `setresuid` for the user's primary gid/uid
@@ -5119,7 +5119,7 @@ packages.
   match Samba. A worker MUST NOT touch a user path until its effective
   uid/gid, supplementary groups, capability sets and `NoNewPrivs` match that
   identity. *(A1 tests: `worker::tests::accepts_the_a0_dropped_identity_status`, `worker::tests::rejects_any_residual_capability_or_wrong_identity`, `worker::tests::identity_drop_sequence_mentions_every_required_call_in_order`)*
-- **FR-FILE-03** — **[OPEN]** Identity MUST be resolved per request from LDAP
+- **FR-FILE-03** — Identity MUST be resolved per request from LDAP
   with a cache of at most 60 s using `get_posix_ids`, `get_person().groups`
   and `group_gid()`; the primary-group logic MUST be shared with
   `render_group` so the web and Samba cannot drift. `Person.enabled` MUST be
@@ -5129,7 +5129,7 @@ packages.
   The known residual that the first LDAP user can share uid 10001 with the
   app/share service account already applies over SMB and MUST be documented,
   not changed. *(A1 tests: `identity::tests::resolves_primary_group_like_the_samba_render`, `identity::tests::cache_ttl_is_capped_at_sixty_seconds`, `identity::tests::caches_within_ttl_and_refreshes_after_expiry`, `identity::tests::refuses_disabled_accounts_and_bad_ids`, `identity::tests::ldap_failure_fails_closed_even_with_a_stale_cache_entry`, `shares::smbusers::tests::web_and_worker_primary_group_resolution_matches_render_group`)*
-- **FR-FILE-04** — **[OPEN]** Requests MUST carry a dataset GUID and a
+- **FR-FILE-04** — Requests MUST carry a dataset GUID and a
   relative path. Resolution MUST be relative to the dataset root with
   `openat2` using
   `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`.
@@ -5140,12 +5140,12 @@ packages.
   that resolves inside the root is harmless to `openat2` but MUST be
   normalised before recording or authorizing so the stored and audited path
   is unambiguous. *(A1 tests: `path::tests::normalizes_dot_segments_and_refuses_escapes`, `path::tests::refuses_absolute_reserved_and_control_paths`, `path::tests::open_beneath_confines_paths_on_linux`, `fsops::tests::path_attacks_are_refused_and_symlinks_are_never_followed`, `fsops::tests::odd_and_non_utf8_names_are_skipped_or_refused_without_panicking`, `fsops::tests::hard_links_are_supported_without_escape`)*
-- **FR-FILE-05** — **[OPEN]** Visible datasets MUST hide the Buddy receive
+- **FR-FILE-05** — Visible datasets MUST hide the Buddy receive
   dataset, `<pool>/vms`, app storage (`<pool>/apps`), zvols and `.zfs`; a pool
   root MUST be listed only when it is the target of a share. Locked datasets
   MUST be shown as locked; unknown lock state means no access. Non-admins
   MUST see only datasets whose root their worker can open. *(A1 tests: `dataset::tests::hides_reserved_zvol_and_dot_zfs_datasets`, `dataset::tests::pool_root_is_only_listed_when_it_is_a_share_target`, `dataset::tests::locked_is_shown_locked_and_unknown_has_no_access`, `dataset::tests::non_admins_only_see_roots_their_worker_can_open_and_admins_see_flags`, `dataset::tests::nested_datasets_are_separate_roots`, `server::file_api::tests::file_api_maps_guid_proxies_streams_and_audits_upload_events`)*
-- **FR-FILE-06** — **[OPEN]** Each dataset's internal state MUST live in a
+- **FR-FILE-06** — Each dataset's internal state MUST live in a
   root-owned `.naslos/` folder at the dataset root, holding `index/` (`0700`)
   and `trash/<uid>/` (`0700`, owned by the user). It inherits the dataset's
   encryption and lock state, is created only when the dataset first uses
@@ -5157,45 +5157,45 @@ packages.
   open and the folder recreated and rebuilt. `.naslos/` MUST be hidden in the
   browser and vetoed in Samba, and the docs MUST state that it appears over
   NFS and is included in snapshots, replication and backups. *(A1 tests: `naslos::tests::creates_index_tree_and_verifies_ownership`, `naslos::tests::creates_trash_subdir_owned_by_the_user`, `naslos::tests::rejects_symlink_naslos_and_refuses_uid_zero_trash`, `shares::render::tests::every_samba_share_vetoes_the_naslos_state_directory`, `fsops::tests::mkdir_rename_move_copy_and_delete_behavior`, `fsops::tests::trash_purge_removes_only_items_older_than_thirty_days`; NFS visibility and snapshot/backup inclusion documented in `docs/files.md`)*
-- **FR-FILE-07** — **[OPEN]** Quiesce hook: before lock, unmount, rollback,
+- **FR-FILE-07** — Quiesce hook: before lock, unmount, rollback,
   destroy, promote or pool export, the API MUST tell the broker to stop jobs,
   end workers and close files for that dataset. Rollback and other maintenance
   MUST NOT proceed while a worker holds index files open (the A0 spike showed
   `zfs rollback` succeeding with an open SQLite handle and leaving old and new
   readers on different data); `.part` cleanup and any deferred rebuild MUST
   run after unlock. *(A1 tests: `server::handlers::tests::quiesce_and_resume_track_state`, `api::files::tests::quiesce_posts_the_dataset_and_operation_with_the_token`, `worker::tests::job_tracker_stops_dataset_jobs`, `server::files::tests::unreachable_broker_fails_closed_with_503`, `server::files::tests::broker_quiesce_is_called_before_the_operation`, `server::file_handlers::tests::quiesce_mid_upload_fails_clear_and_cleans_part_after_resume`, `server::file_handlers::tests::cross_dataset_copy_is_a_job_and_quiesce_cancels_it`; hooks wired in `rust/api/src/server/zfs.rs`)*
-- **FR-FILE-08** — **[OPEN]** Routes under `/api/files/*` MUST cover roots,
+- **FR-FILE-08** — Routes under `/api/files/*` MUST cover roots,
   paged list, stat, download, preview, mkdir, rename, move, copy, delete,
   trash (list, restore, empty), upload sessions and jobs. Each MUST be declared
   in `rbac.rs` at the signed-in baseline tier, and MCP tokens (which have no
   POSIX identity) MUST be refused. *(A2 tests: `rbac::tests::file_routes_are_baseline_and_actions_are_stable`, `server::file_api::tests::mcp_tokens_are_refused_on_file_routes`, `server::file_api::tests::file_api_maps_guid_proxies_streams_and_audits_upload_events`, `server::file_handlers::tests::file_routes_round_trip_upload_list_delete_restore_and_empty`, route inventory in `rust/api/src/server/mod.rs`)*
-- **FR-FILE-09** — **[OPEN]** Downloads MUST stream with `Range`, `ETag` and
+- **FR-FILE-09** — Downloads MUST stream with `Range`, `ETag` and
   backpressure. Folder downloads MUST stream a ZIP64 archive with no staging
   on disk; unreadable entries MUST be skipped and listed in a manifest inside
   the zip. *(A2 tests: `fsops::tests::zip_manifest_lists_skipped_entries_and_is_zip64`, `server::file_handlers::tests::download_range_etag_preview_safety_and_zip_manifest`)*
-- **FR-FILE-10** — **[OPEN]** Uploads MUST be resumable sessions: begin, 8 MiB
+- **FR-FILE-10** — Uploads MUST be resumable sessions: begin, 8 MiB
   chunks at an explicit offset, commit and cancel. A session MUST survive a
   page reload. The broker MUST write a hidden `.part` file **in the destination
   folder** as the user so setgid, default ACLs and quotas apply; commit MUST
   fsync and rename without replacing, and overwrite needs explicit
   confirmation. Stale parts MUST be removed after 24 h. A failed or full
   upload MUST remove the partial data and leave any original untouched. *(A2 tests: `fsops::tests::uploads_create_hidden_part_resume_write_commit_and_overwrite`, `server::file_handlers::tests::file_routes_round_trip_upload_list_delete_restore_and_empty`, `tests/permissions.rs::new_file_and_directory_inherit_owner_group_mode_and_default_acl`, `tests/permissions.rs::permission_denied_blocks_write_and_read_without_bypassing_posix`)*
-- **FR-FILE-11** — **[OPEN]** The existing tight binary body exemption at the
+- **FR-FILE-11** — The existing tight binary body exemption at the
   auth content-type guard (`rust/api/src/auth.rs:275`, currently
   `/api/virt/images/upload` for FR-VMT) MUST remain; the same single-route
   exemption MUST be extended to the FR-FILE upload chunk route, and no other
   route added. Audit MUST record upload begin, commit and cancel, not each
   chunk; every other file mutation MUST be audited, and an unavailable audit
   log MUST refuse mutations (fail closed). *(A2 tests: `auth::tests::files_upload_chunk_is_the_only_extra_binary_body_exemption`, `server::file_api::tests::file_api_maps_guid_proxies_streams_and_audits_upload_events`, `server::file_api::tests::degraded_audit_refuses_file_mutations_fail_closed`)*
-- **FR-FILE-12** — **[OPEN]** Moves and copies: same-dataset moves MUST be a
+- **FR-FILE-12** — Moves and copies: same-dataset moves MUST be a
   rename. Cross-dataset moves MUST be cancellable jobs that delete the source
   only after a verified copy; cross-dataset copies MUST also be cancellable
   jobs and MUST NOT modify the source. *(A2 tests: `fsops::tests::cross_dataset_copy_verifies_and_move_deletes_only_after_copy`, `server::file_handlers::tests::cross_dataset_copy_is_a_job_and_quiesce_cancels_it`, `jobs::tests::jobs_are_owner_scoped_and_cancellable`, `jobs::tests::quiesce_cancels_jobs_touching_the_dataset`, `jobs::tests::finish_records_progress_and_failure`)*
-- **FR-FILE-13** — **[OPEN]** Trash MUST rename the entry into
+- **FR-FILE-13** — Trash MUST rename the entry into
   `trash/<uid>/` with its original path recorded; if a rename to trash is not
   permitted the operation MUST return the error and NEVER fall back to
   permanent deletion. A daily purge MUST remove items older than 30 days. *(A2 tests: `fsops::tests::mkdir_rename_move_copy_and_delete_behavior`, `fsops::tests::trash_failure_returns_error_never_permanent_delete`, `fsops::tests::trash_purge_removes_only_items_older_than_thirty_days`, `server::file_handlers::tests::file_routes_round_trip_upload_list_delete_restore_and_empty`)*
-- **FR-FILE-14** — **[OPEN]** Preview safety: user files share the admin UI's
+- **FR-FILE-14** — Preview safety: user files share the admin UI's
   origin. Inline serving MUST be allowed only for raster images, audio, video,
   PDF and text served as `text/plain`; HTML and SVG MUST always download. File
   responses MUST carry `nosniff` and a sandboxing CSP. *(A2 tests: `fsops::tests::preview_classification_never_inlines_html_or_svg`, `server::file_handlers::tests::download_range_etag_preview_safety_and_zip_manifest`)*
@@ -5207,18 +5207,18 @@ packages.
   `ui/tests/files.spec.ts`; the API client is isolated in
   `ui/src/lib/files/api.ts` against the planned `/api/files/*` and
   `/api/share-links/*` contract in [api.md](api.md).)*
-- **FR-FILE-16** — **[OPEN]** The extractor MUST be a sidecar from the same
+- **FR-FILE-16** — The extractor MUST be a sidecar from the same
   image with no data mounts, dropped capabilities and CPU, memory, time and
   output limits. The broker MUST pass file bytes over a Unix socket; hostile
   documents MUST NEVER be parsed as root. *(C2 tests: `extract::tests::unix_socket_roundtrip_and_limits`, `extract::tests::size_pixels_ratio_pages_and_time_guards_return_reasons`, `scripts/audit.sh` rendered extractor-sidecar assertions: same image, no data mounts, non-root, dropped ALL caps, CPU/memory limits, socket-only shared volume; `files/Dockerfile` pinned tooling check)*
-- **FR-FILE-17** — **[OPEN]** Failure semantics: when `naslos-files` is down,
+- **FR-FILE-17** — Failure semantics: when `naslos-files` is down,
   files, links and search MUST show unavailable while SMB/NFS and the rest of
   the UI are unaffected; when LDAP is down, file access MUST be refused; when
   audit is unavailable, mutations (including link creation) MUST be refused;
   a dataset locked mid-transfer MUST end the transfer with a clear error and
   run `.part` cleanup after unlock; a full pool or quota MUST fail the upload,
   remove partial data and leave the original untouched. *(A2 tests: `server::file_handlers::tests::quiesce_mid_upload_fails_clear_and_cleans_part_after_resume`, `server::file_api::tests::broker_outage_is_a_clear_503_for_files_only`, `server::file_api::tests::degraded_audit_refuses_file_mutations_fail_closed`, `tests/permissions.rs::permission_denied_blocks_write_and_read_without_bypassing_posix`)*
-- **FR-FILE-18** — **[OPEN]** Upgrades and rollback: upgrades MUST add no Helm
+- **FR-FILE-18** — Upgrades and rollback: upgrades MUST add no Helm
   keys to the eight preserved installer keys; all toggles live in node
   settings. The browser is on after upgrade; share links, public reach and
   indexing are off until an admin enables them. `.naslos/` is created only
@@ -5314,7 +5314,7 @@ reach is LAN and NetBird only.
   `share_links::tests::corrupt_store_refuses_mutations_and_is_backed_up`,
   `share_links::tests::atomic_save_leaves_no_temp_files_and_preserves_public_dns`)*
 
-### 3.23 Search and cited answers (`FR-RAG`) — all `[OPEN]`
+### 3.23 Search and cited answers (`FR-RAG`) — implemented
 
 Per-dataset search and optional cited answers are implemented across the
 broker, the extractor, the API and an admin UI; the operator supplies cloud
@@ -5323,7 +5323,7 @@ for 1.0: model runtime or GPU on the NAS, anonymous uploads, chat history,
 user-supplied API keys, audio/video transcription, in-browser editing, file
 access through MCP, and browsing ZFS snapshots.
 
-- **FR-RAG-01** — **[OPEN]** Model connections MUST use one OpenAI-compatible
+- **FR-RAG-01** — Model connections MUST use one OpenAI-compatible
   client for `/embeddings` and `/chat/completions`, with presets for OpenAI,
   Mistral, Gemini, OpenRouter, Ollama and Custom; each preset's current API
   MUST be verified before shipping. A provider without embeddings MAY be used
@@ -5332,13 +5332,13 @@ access through MCP, and browsing ZFS snapshots.
   `rust/api/src/ai/client.rs` request/response tests,
   `ui/tests/ai-settings.spec.ts`; presets verified 2026-12-31 in
   `docs/search.md`.)*
-- **FR-RAG-02** — **[OPEN]** Model connection metadata MUST live in a new `ai`
+- **FR-RAG-02** — Model connection metadata MUST live in a new `ai`
   section of `node_settings` (schema bumped); keys MUST live in Kubernetes
   Secrets in `naslos-keys` and MUST NEVER be returned, logged or exported.
   *(C1 tests: `node_settings::tests::ai_section_migrates_from_v7_roundtrips_without_keys_and_preserves_rollback_backup`,
   `server::ai::tests::api_key_is_written_to_a_secret_and_never_returned_or_exported`,
   `config_export`/`config_import` AI round-trip tests.)*
-- **FR-RAG-03** — **[OPEN]** Provider URLs MUST reuse the connect-time pinned
+- **FR-RAG-03** — Provider URLs MUST reuse the connect-time pinned
   resolver from `cloud/net.rs`: cloud endpoints MUST use HTTPS on 443 to
   public addresses only; an own server MUST require an explicit "private
   network" opt-in limited to `nodeCIDR` or a Service in a Naslos app namespace
@@ -5350,49 +5350,49 @@ access through MCP, and browsing ZFS snapshots.
   *(C1 tests: `ai::egress::tests::*` URL/resolver/redirect matrix and
   `scripts/audit.sh` `check_security_rendering` chart assertions for
   `naslos-api-ai-egress` and the `AI_*` resolver env.)*
-- **FR-RAG-04** — **[OPEN]** "Test connection" MUST check the embedding
+- **FR-RAG-04** — "Test connection" MUST check the embedding
   dimension and, when configured, a short answer.
   *(C1 tests: `ai::tests::test_connection_*` mapping tests and
   `ui/tests/ai-settings.spec.ts` success/dimension-mismatch UI coverage.)*
-- **FR-RAG-05** — **[OPEN]** Each dataset's indexing MUST be admin-controlled:
+- **FR-RAG-05** — Each dataset's indexing MUST be admin-controlled:
   enable, embedding connection/model, optional answer connection/model, OCR
   languages, excluded folders, maximum file size and optional monthly token
   cap. Users MUST see a Cloud/Local badge for the dataset. Read-only datasets
   MUST be refused. *(C2 tests: `server::rag::tests::admin_settings_dry_scan_consent_read_only_disabled_and_delete_flow`, `node_settings::tests::dataset_index_settings_are_normalized_validated_and_persisted_with_consent`, `rag::tests::consent_matches_provider_and_dataset_and_rejects_provider_change`, `ui/tests/ai-indexing.spec.ts`, `ui/tests/files.spec.ts` badge; API/UI routes `server::rag`, `ui/src/routes/settings/ai/+page.svelte`)*
-- **FR-RAG-06** — **[OPEN]** Before enabling, a dry scan MUST show file count,
+- **FR-RAG-06** — Before enabling, a dry scan MUST show file count,
   size and estimated tokens (never a price). Cloud consent MUST name the
   provider and dataset and be recorded in the audit log; changing to a
   different provider MUST ask again; encrypted datasets MUST get an extra
   warning that text leaves the encrypted boundary. Disabling MUST offer to
   delete the index. *(C2 tests: `server::rag::tests::admin_settings_dry_scan_consent_read_only_disabled_and_delete_flow`, `rag::tests::encrypted_dataset_detection_and_warning_text`, `ui/tests/ai-indexing.spec.ts` dry scan/consent/encrypted/disable-delete; C3 tests: `server::search::tests::cloud_embedding_and_answer_require_matching_consent`, `server::search::tests::cloud_embedding_consent_does_not_cover_a_different_cloud_answer_provider`, `server::rag::tests::answer_provider_consent_is_recorded_independently_of_embedding_consent`)*
-- **FR-RAG-07** — **[OPEN]** The index MUST be one SQLite file per dataset with
+- **FR-RAG-07** — The index MUST be one SQLite file per dataset with
   FTS5 and `sqlite-vec` pinned to stable `0.1.9` (not the alpha `0.1.10`),
   behind a `VectorStore` trait, and MUST always be rebuildable from the files.
   *(C2 tests: `index::store::tests::sqlite_vec_is_pinned_to_stable_0_1_9_and_fts5_works`, `index::store::tests::signature_dimension_mismatch_is_refused_and_clear_resets`, `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`, `scripts/audit.sh` `check_files_extractor_tooling`)*
-- **FR-RAG-08** — **[OPEN]** The pipeline MUST be: broker scans and stores;
+- **FR-RAG-08** — The pipeline MUST be: broker scans and stores;
   extractor produces text; API requests embeddings and returns vectors. API
   keys MUST NEVER reach the root pod. *(C2 tests: `extract::tests::unix_socket_roundtrip_and_limits`, `server::rag::tests::pipeline_embeds_with_api_key_never_sent_to_broker_and_resumes_after_failure`, `scripts/audit.sh` extractor-sidecar chart assertions)*
-- **FR-RAG-09** — **[OPEN]** Change detection MUST use inode, size, mtime and
+- **FR-RAG-09** — Change detection MUST use inode, size, mtime and
   ctime, then a content hash to skip re-embedding; deleted files MUST be
   removed from the index. *(C2 tests: `index::scan::tests::change_detection_hashes_skips_reembedding_and_removes_deleted`)*
-- **FR-RAG-10** — **[OPEN]** Indexed formats MUST include text, Markdown, code,
+- **FR-RAG-10** — Indexed formats MUST include text, Markdown, code,
   CSV, HTML, PDF, DOCX/XLSX/PPTX, ODT/ODS/ODP and EPUB. Tesseract MUST be used
   for images and for PDF pages with no text layer. All other files are
   searchable by name only. *(C2 tests: `extract::tests::text_html_csv_and_code_extract_under_output_limit`, `extract::tests::office_odf_and_epub_documents_extract_text`, `extract::tests::pdf_text_layer_and_ocr_fallback_use_languages`)*
-- **FR-RAG-11** — **[OPEN]** OCR languages shipped MUST be English, Ukrainian,
+- **FR-RAG-11** — OCR languages shipped MUST be English, Ukrainian,
   French, German, Spanish, Italian, Portuguese, Polish and Dutch; an admin
   picks them per dataset with English as the default. *(C2 tests: `extract::tests::pdf_text_layer_and_ocr_fallback_use_languages`, `node_settings::tests::dataset_index_settings_are_normalized_validated_and_persisted_with_consent`, `files/Dockerfile` pinned language-pack check in `scripts/audit.sh`; `ui/tests/ai-indexing.spec.ts` OCR language selection)*
-- **FR-RAG-12** — **[OPEN]** Extraction MUST enforce limits on size, pages,
+- **FR-RAG-12** — Extraction MUST enforce limits on size, pages,
   pixels, decompression ratio and time. One bad file MUST be recorded with a
   reason and MUST NEVER stop the job; parsing runs in the unprivileged
   extractor (FR-FILE-16), never as root. *(C2 tests: `extract::tests::size_pixels_ratio_pages_and_time_guards_return_reasons`, `extract::tests::corrupt_documents_fail_with_a_reason_and_name_only_is_no_text`, `index::scan::tests::one_bad_file_is_recorded_and_does_not_stop_the_job`)*
-- **FR-RAG-13** — **[OPEN]** Indexing load control: one dataset at a time, low
+- **FR-RAG-13** — Indexing load control: one dataset at a time, low
   CPU/IO priority, bounded batches, provider backoff, paused during scrub or
   resilver, resumable after restart, stopped when pool free space is low or
   the token cap is reached. Indexing covers one dataset, never its child
   datasets. Rescan is hourly by default and immediate for changes made in the
   browser. *(C2 tests: `rag::tests::load_control_pauses_for_scrub_resilver_and_low_free_space`, `rag::tests::browser_change_marks_dirty_and_notifies`, `server::rag::tests::load_control_pauses_during_scrub_without_embedding`, `server::rag::tests::token_cap_stops_embeddings_and_cap_chunk_status_pauses`, `index::scan::tests::read_only_dataset_is_refused_by_dry_scan_and_sync`, `files` `EXTRACTOR_*`/`RAG_*` env vars)*
-- **FR-RAG-14** — **[OPEN]** Vector search is a linear scan, so each dataset
+- **FR-RAG-14** — Vector search is a linear scan, so each dataset
   MUST have a chunk cap derived from the A0 benchmark:
   `max_chunks = min(100_000, floor(38_400_000 / embedding_dimension))`
   (100,000 chunks at 384 dims, 50,000 at 768, 25,000 at 1536 — about 146 MiB
@@ -5400,37 +5400,37 @@ access through MCP, and browsing ZFS snapshots.
   ~275 ms p95 for a k=10 query on the 4 vCPU / 8 GiB scratch VM). At the cap,
   name and keyword search MUST stay available and the UI MUST show a warning.
   *(C2 tests: `index::tests::chunk_cap_matches_the_a0_benchmark_formula`, `index::scan::tests::chunk_cap_stops_embeddings_but_keeps_names_searchable`, `ui/tests/ai-indexing.spec.ts` chunk-cap warning)*
-- **FR-RAG-15** — **[OPEN]** Changing the embedding model MUST build a new
+- **FR-RAG-15** — Changing the embedding model MUST build a new
   index alongside the old one and then swap. If the provider is down, search
   MUST fall back to keywords and say so. *(C2 tests: `index::scan::tests::model_change_builds_alongside_then_swaps`, `server::rag::tests::model_change_builds_alongside_and_swaps`, `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`; C3 tests: `index::scan::rrf_tests::raw_search_uses_rrf_and_falls_back_to_keyword_on_dimension_mismatch`, `server::search::tests::search_embeds_query_falls_back_to_keywords_when_provider_is_down`, `server::search::tests::search_reports_disabled_missing_corrupt_cap_and_model_mismatch`, `ui/tests/search.spec.ts` fallback notices)*
-- **FR-RAG-16** — **[OPEN]** `POST /api/search` MUST search one dataset or all
+- **FR-RAG-16** — `POST /api/search` MUST search one dataset or all
   datasets the user can read, merging keyword and vector results with
   reciprocal rank fusion per dataset (vectors from different models are not
   comparable).
   *(C3 tests: `index::scan::rrf_tests::reciprocal_rank_fusion_merges_per_dataset_and_marks_hybrid`, `server::search::tests::search_all_readable_scope_interleaves_datasets_and_skips_locked`, `server::search::tests::all_readable_search_embeds_the_query_once_per_model`, `server::search::tests::explicit_dataset_requires_a_readable_root_for_search_and_ask`, `server::search::tests::search_embeds_query_falls_back_to_keywords_when_provider_is_down`, `ui/tests/search.spec.ts`)*
-- **FR-RAG-17** — **[OPEN]** Permission check: the index is built as root, so
+- **FR-RAG-17** — Permission check: the index is built as root, so
   every hit MUST be opened by the **user's worker** before its name, passage
   or count is returned. The search MUST fetch more candidates until the page
   is full and MUST NEVER reveal a hidden-hit count. A repeat after an ACL
   change without re-indexing MUST obey the live check.
   *(C3 tests: `server::index_handlers::tests::search_hides_acl_denied_hits_and_fills_the_page_from_more_candidates`, `server::index_handlers::tests::search_refuses_disabled_users_without_results`, `server::index_handlers::tests::group_change_takes_effect_without_reindexing`, `server::index_handlers::tests::symlinks_nested_paths_and_odd_names_are_confined`, `server::index_handlers::tests::search_pages_permitted_hits_without_leaking_hidden_counts`, `server::index_handlers::tests::search_dedupes_chunks_before_limiting_and_still_fills_the_page`, `server::index_handlers::tests::search_rejects_paging_beyond_aligned_limits`, `server::search::tests::explicit_dataset_requires_a_readable_root_for_search_and_ask`, `ui/tests/search.spec.ts` non-admin scope)*
-- **FR-RAG-18** — **[OPEN]** `POST /api/search/ask` MUST stream an answer for
+- **FR-RAG-18** — `POST /api/search/ask` MUST stream an answer for
   **one** dataset; only passages that passed the permission check MAY be sent
   to the model. Citations MUST link to the file. Prior turns live in the
   browser only (no saved chat history). If the passages do not support an
   answer, the answer MUST say so. Ask MUST be unavailable when no answer model
   is configured.
   *(C3 tests: `server::search::tests::ask_streams_cited_answer_with_untrusted_passages_and_metadata_audit`, `server::search::tests::ask_requires_an_answer_model_and_validates_limits`, `server::search::tests::ask_handles_provider_errors_without_leaking_details_and_says_when_no_passages`, `server::search::tests::ask_clamps_long_question_for_retrieval_but_keeps_it_for_the_model`, `server::search::tests::all_readable_search_embeds_the_query_once_per_model`, `server::search::tests::cloud_embedding_and_answer_require_matching_consent`, `ai::client::tests::chat_stream_delivers_sse_deltas_and_accepts_json_fallback`, `ai::client::tests::chat_stream_stops_when_the_receiver_cancels`, `ai::client::tests::chat_stream_times_out_waiting_for_headers`, `ai::egress::tests::streaming_client_builds_without_a_total_timeout`, `ui/tests/search.spec.ts` streamed answer/history/citations/disabled Ask/long-history clamp/selector disabled while streaming)*
-- **FR-RAG-19** — **[OPEN]** Prompt injection: passages are untrusted and the
+- **FR-RAG-19** — Prompt injection: passages are untrusted and the
   model has no tools. Rendered passages MUST be sanitised text with no images
   or external links (the UI's CSP allows remote images and could leak data);
   links MUST come only from Naslos-built citations.
   *(C3 tests: `search::tests::prompt_treats_passages_as_untrusted_data_without_tools`, `ai::client::tests::chat_messages_body_has_roles_stream_flag_and_no_tools`, `server::search::tests::ask_streams_cited_answer_with_untrusted_passages_and_metadata_audit`, `ui/tests/search.spec.ts` injection/HTML escaping and no external image/links)*
-- **FR-RAG-20** — **[OPEN]** Search and Ask MUST apply per-user rate limits and
+- **FR-RAG-20** — Search and Ask MUST apply per-user rate limits and
   audit that a question was asked, the dataset and the provider, but NOT the
   question or answer text.
   *(C3 tests: `search::tests::rate_limit_is_per_user_and_bucket`, `server::search::tests::search_validation_rate_limit_and_mcp_refusal`, `server::search::tests::ask_has_its_own_per_user_rate_limit`, `server::search::tests::ask_streams_cited_answer_with_untrusted_passages_and_metadata_audit` audit metadata/no text + request correlation)*
-- **FR-RAG-21** — **[OPEN]** Failure semantics: a corrupt index MUST be moved
+- **FR-RAG-21** — Failure semantics: a corrupt index MUST be moved
   aside and rebuilt, with keyword/semantic search unavailable meanwhile; a
   provider error or bad key MUST pause indexing with a reason and an alert
   while keyword search continues; a provider outage during search MUST fall
@@ -5567,11 +5567,11 @@ access through MCP, and browsing ZFS snapshots.
 | `/api/mcp/tokens` | POST | Create a scoped bearer token; the plaintext is shown once (§3.14, SEC-17) |
 | `/api/mcp/tokens/{id}` | DELETE | Revoke a token |
 | `/mcp` | POST, GET | The MCP endpoint itself: Streamable HTTP, bearer-token guarded, no Authelia (§3.14) |
-| `/api/files/*` | GET, POST, PUT, DELETE | File browser (FR-FILE; A2 implemented, RAG remains `[OPEN]`): roots, paged list, stat, download/preview, mkdir/rename/move/copy/delete, trash list/restore/empty, upload sessions, jobs; baseline, MCP refused |
+| `/api/files/*` | GET, POST, PUT, DELETE | File browser (FR-FILE; A2/C2/C3 implemented): roots, paged list, stat, download/preview, mkdir/rename/move/copy/delete, trash list/restore/empty, upload sessions, jobs; baseline, MCP refused |
 | `/api/share-links/*` | GET, POST, DELETE | Share links (FR-LINK; B1 implemented): users manage their own, admins see/revoke all; audited; never returns a lost token |
-| `/api/search` | POST | Search one dataset or all readable datasets (FR-RAG; `[OPEN]`) |
-| `/api/search/ask` | POST | Streamed cited answer for one dataset (FR-RAG; `[OPEN]`) |
-| `/api/ai/*` | GET, PUT, POST | Model connections and per-dataset indexing settings, admin-only, audited; keys write-only (FR-RAG; `[OPEN]`) |
+| `/api/search` | POST | Search one dataset or all readable datasets (FR-RAG) |
+| `/api/search/ask` | POST | Streamed cited answer for one dataset (FR-RAG) |
+| `/api/ai/*` | GET, PUT, POST | Model connections and per-dataset indexing settings, admin-only, audited; keys write-only (FR-RAG) |
 | `/s/*` on `:8081` | GET, POST | Share-link pages on the isolated listener, no Authelia (FR-LINK, SEC-21; B1 implemented) |
 | `/api/ws/logs` `/api/ws/exec` | WS | Streams (§3.6) |
 | `/*` | GET | UI static assets (legacy `/var/naslos/ui` path; the served UI is the `naslos-ui` deployment) |
@@ -5596,8 +5596,8 @@ the new routes' tiers are:
 
 The `/files` UI is implemented in `ui/src/lib/files/api.ts` against the
 request shapes in [api.md](api.md#file-browser-and-share-links-fr-filefr-link);
-the `/api/files/*` handlers are implemented (A2) and
-`/api/share-links/*` remains `[OPEN]`.
+the `/api/files/*` handlers (A2), `/api/share-links/*` (B1),
+`/api/ai/*` (C1/C2) and `/api/search` + `/api/search/ask` (C3) are implemented.
 
 ### 4.3 `naslos-agent` routes (host-level)
 
