@@ -565,7 +565,6 @@ fn is_action_verb(segment: &str) -> bool {
         "apply"
             | "attach"
             | "begin"
-            | "cancel"
             | "commit"
             | "copy"
             | "delete"

@@ -125,36 +125,21 @@ impl ZipStream {
         let flags = FLAG_DATA_DESCRIPTOR | FLAG_UTF8;
         let (dos_time, dos_date) = dos_datetime(entry.mtime_secs);
         let large = entry.size >= ZIP64_LIMIT;
-        let local_extra = if large {
-            let mut extra = Vec::new();
-            extra.extend_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
-            extra.extend_from_slice(&16u16.to_le_bytes());
-            extra.extend_from_slice(&entry.size.to_le_bytes());
-            extra.extend_from_slice(&entry.size.to_le_bytes());
-            extra
-        } else {
-            Vec::new()
-        };
         write_u32(out, LOCAL_SIG)?;
         write_u16(out, VERSION_ZIP64)?;
         write_u16(out, flags)?;
         write_u16(out, 0)?; // stored
         write_u16(out, dos_time)?;
         write_u16(out, dos_date)?;
-        write_u32(out, 0)?; // crc in descriptor
-        if large {
-            write_u32(out, 0xFFFF_FFFF)?;
-            write_u32(out, 0xFFFF_FFFF)?;
-        } else {
-            write_u32(out, entry.size as u32)?;
-            write_u32(out, entry.size as u32)?;
-        }
+        // APPNOTE 4.4.4: with bit 3 (data descriptor) set, CRC and both size
+        // fields in the local header are zero; actual values follow the data.
+        write_u32(out, 0)?;
+        write_u32(out, 0)?;
+        write_u32(out, 0)?;
         write_u16(out, name.len() as u16)?;
-        write_u16(out, local_extra.len() as u16)?;
+        write_u16(out, 0)?; // no local extra; sizes come from the descriptor
         out.write_all(name)?;
-        out.write_all(&local_extra)?;
-        *offset += 30 + name.len() as u64 + local_extra.len() as u64;
-        let _ = root_fd;
+        *offset += 30 + name.len() as u64;
 
         let mut crc = Crc32::new();
         let mut written: u64 = 0;
@@ -164,16 +149,14 @@ impl ZipStream {
                 out.write_all(bytes)?;
                 written = bytes.len() as u64;
             } else if let Some(source) = &entry.source {
-                let fd = path::open_beneath(root_fd, source, libc::O_RDONLY)
+                let fd = path::open_beneath(root_fd, source, libc::O_RDONLY | libc::O_NONBLOCK)
                     .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
                 let mut buf = vec![0u8; 64 * 1024];
-                loop {
+                let mut remaining = entry.size;
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
                     let n = unsafe {
-                        libc::read(
-                            fd.as_raw_fd(),
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                        )
+                        libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, want)
                     };
                     if n < 0 {
                         let err = io::Error::last_os_error();
@@ -183,12 +166,37 @@ impl ZipStream {
                         return Err(err);
                     }
                     if n == 0 {
-                        break;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "file shrank while creating the archive",
+                        ));
                     }
                     let chunk = &buf[..n as usize];
                     crc.update(chunk);
                     out.write_all(chunk)?;
                     written += n as u64;
+                    remaining -= n as u64;
+                }
+                // Reject a file that grew after the preflight size was read.
+                let mut probe = [0u8; 1];
+                loop {
+                    let n = unsafe {
+                        libc::read(fd.as_raw_fd(), probe.as_mut_ptr() as *mut libc::c_void, 1)
+                    };
+                    if n < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if n > 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "file grew while creating the archive",
+                        ));
+                    }
+                    break;
                 }
             }
             if written != entry.size {

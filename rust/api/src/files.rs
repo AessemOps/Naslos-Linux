@@ -66,6 +66,9 @@ pub struct Client {
     base_url: String,
     token: String,
     http: reqwest::Client,
+    /// Separate client without a total request timeout for streamed downloads,
+    /// ZIP archives and upload chunks.
+    stream_http: reqwest::Client,
 }
 
 impl Client {
@@ -122,25 +125,37 @@ impl Client {
                     .to_string(),
             );
         }
-        let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
-        builder = builder.timeout(DEFAULT_TIMEOUT);
-        if !ca_file.is_empty() {
+        let cert = if !ca_file.is_empty() {
             let pem = std::fs::read(ca_file)
                 .map_err(|e| format!("reading the files broker CA {ca_file}: {e}"))?;
             let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| {
                 format!("the files broker CA {ca_file} contains no usable certificate: {e}")
             })?;
-            builder = builder
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(cert);
-        }
-        let http = builder
-            .build()
-            .map_err(|e| format!("building the files broker HTTP client: {e}"))?;
+            Some(cert)
+        } else {
+            None
+        };
+        let build = |total_timeout: Option<Duration>| -> Result<reqwest::Client, String> {
+            let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
+            if let Some(t) = total_timeout {
+                builder = builder.timeout(t);
+            }
+            if let Some(cert) = &cert {
+                builder = builder
+                    .tls_built_in_root_certs(false)
+                    .add_root_certificate(cert.clone());
+            }
+            builder
+                .build()
+                .map_err(|e| format!("building the files broker HTTP client: {e}"))
+        };
+        let http = build(Some(DEFAULT_TIMEOUT))?;
+        let stream_http = build(None)?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             token: token.to_string(),
             http,
+            stream_http,
         })
     }
 
@@ -277,7 +292,7 @@ impl Client {
         path: &str,
         headers: &[(&str, &str)],
     ) -> Result<reqwest::Response, FilesError> {
-        let mut rb = self.http.get(self.url(path));
+        let mut rb = self.stream_http.get(self.url(path));
         if !self.token.is_empty() {
             rb = rb.bearer_auth(&self.token);
         }
@@ -289,7 +304,7 @@ impl Client {
             message: format!("contacting the files broker at {}: {e}", self.base_url),
         })?;
         let status = resp.status().as_u16();
-        if status == 200 || status == 206 || status == 304 {
+        if status == 200 || status == 206 || status == 304 || status == 416 {
             return Ok(resp);
         }
         let body = resp.bytes().await.unwrap_or_default();
@@ -303,7 +318,7 @@ impl Client {
         body: reqwest::Body,
     ) -> Result<serde_json::Value, FilesError> {
         let mut rb = self
-            .http
+            .stream_http
             .put(self.url(path))
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(body);

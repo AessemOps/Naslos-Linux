@@ -15,7 +15,6 @@ use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Upload chunk size (FR-FILE-10).
@@ -406,22 +405,33 @@ pub fn classify_preview(name: &str) -> PreviewClass {
     }
 }
 
-fn readlink_target(dirfd: RawFd, name: &str) -> Option<String> {
+fn readlink_raw(dirfd: RawFd, name: &str) -> Option<Vec<u8>> {
     let c = CString::new(name).ok()?;
-    let mut buf = vec![0u8; 4096];
-    let n = unsafe {
-        libc::readlinkat(
-            dirfd,
-            c.as_ptr(),
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-        )
-    };
-    if n < 0 {
-        return None;
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let n = unsafe {
+            libc::readlinkat(
+                dirfd,
+                c.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return None;
+        }
+        let n = n as usize;
+        if n < cap || cap >= 65536 {
+            buf.truncate(n);
+            return Some(buf);
+        }
+        cap = (cap * 2).min(65536);
     }
-    buf.truncate(n as usize);
-    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn readlink_target(dirfd: RawFd, name: &str) -> Option<String> {
+    readlink_raw(dirfd, name).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 fn entry_from_stat(
@@ -724,12 +734,14 @@ fn openat2_child(parent: RawFd, name: &str, flags: i32, mode: u32) -> OpResult<O
 
 /// Recursively remove one entry relative to `parent`, never following
 /// symlinks and working with raw (possibly non-UTF-8) directory entry names.
+/// Children on a different device (nested datasets / mountpoints) are skipped.
 fn remove_tree_at(parent: RawFd, name: &str) -> OpResult<()> {
     let c = CString::new(name).map_err(|_| OpError::bad_request("name contains NUL"))?;
-    remove_tree_cstr(parent, &c)
+    let parent_st = fstat(parent)?;
+    remove_tree_cstr(parent, &c, parent_st.st_dev)
 }
 
-fn remove_tree_cstr(parent: RawFd, name: &CStr) -> OpResult<()> {
+fn remove_tree_cstr(parent: RawFd, name: &CStr, root_dev: u64) -> OpResult<()> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstatat(parent, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
     if rc != 0 {
@@ -738,6 +750,10 @@ fn remove_tree_cstr(parent: RawFd, name: &CStr) -> OpResult<()> {
             return Ok(());
         }
         return Err(errno_error(err, "stat entry for removal"));
+    }
+    if st.st_dev != root_dev {
+        // Never descend into or delete across a nested dataset/mountpoint.
+        return Ok(());
     }
     if is_dir(&st) {
         let child = unsafe {
@@ -759,7 +775,7 @@ fn remove_tree_cstr(parent: RawFd, name: &CStr) -> OpResult<()> {
             let Ok(child_name) = CString::new(raw) else {
                 continue;
             };
-            remove_tree_cstr(dirfd.as_raw_fd(), &child_name)?;
+            remove_tree_cstr(dirfd.as_raw_fd(), &child_name, root_dev)?;
         }
         drop(dirfd);
         if unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
@@ -787,7 +803,7 @@ fn copy_file_between(
     dst_parent: RawFd,
     dst_name: &str,
 ) -> OpResult<u64> {
-    let src = openat2_child(src_parent, src_name, libc::O_RDONLY, 0)?;
+    let src = openat2_child(src_parent, src_name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
     let st = fstat(src.as_raw_fd())?;
     if !is_regular(&st) {
         return Err(OpError::bad_request(format!(
@@ -903,7 +919,7 @@ fn copy_node(
             Ok(())
         }
         libc::S_IFLNK => {
-            let target = readlink_target(src_parent, src_name)
+            let target = readlink_raw(src_parent, src_name)
                 .ok_or_else(|| OpError::internal("cannot read symlink target"))?;
             let ct =
                 CString::new(target).map_err(|_| OpError::bad_request("symlink target NUL"))?;
@@ -977,14 +993,10 @@ pub fn copy_within_dataset(
             "a folder cannot be copied inside itself",
         ));
     }
-    // Deterministic-but-unique staging name in destination folder.
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let staging = format!(
-        "{}{:x}-{:x}",
-        STAGING_PREFIX,
-        now_unix() as u64,
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
+    // Random staging name in the destination folder so two per-identity
+    // workers (or two users in a shared folder) can never collide or clean
+    // each other's in-progress copy.
+    let staging = format!("{}{}", STAGING_PREFIX, random_id());
     let result = (|| -> OpResult<CopyResult> {
         let mut stats = CopyResult::default();
         copy_node(
@@ -1113,16 +1125,51 @@ fn open_user_trash(ds: &Ds, uid: u32) -> OpResult<Option<OwnedFd>> {
     }
 }
 
-fn random_id() -> String {
-    let mut bytes = [0u8; 16];
-    let rc = unsafe { libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len(), 0) };
-    if rc != bytes.len() as isize {
+/// Fill `out` from the kernel CSPRNG; on failure or a short read, fill every
+/// remaining byte from a mixed fallback (never leaving zeroed tail bytes).
+pub fn fill_random(out: &mut [u8]) {
+    let mut filled = 0usize;
+    while filled < out.len() {
+        let n = unsafe {
+            libc::getrandom(
+                out[filled..].as_mut_ptr() as *mut libc::c_void,
+                out.len() - filled,
+                0,
+            )
+        };
+        if n > 0 {
+            filled += n as usize;
+            continue;
+        }
+        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+    if filled < out.len() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
+            .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        bytes[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+        let mut state = nanos
+            ^ ((std::process::id() as u64) << 32)
+            ^ (unsafe { libc::getpid() as u64 }.rotate_left(17))
+            ^ (&out as *const _ as u64);
+        for byte in &mut out[filled..] {
+            // splitmix64 step
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            *byte = z as u8;
+        }
     }
+}
+
+fn random_id() -> String {
+    let mut bytes = [0u8; 16];
+    fill_random(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1132,7 +1179,12 @@ fn write_all_file_at(dirfd: RawFd, name: &str, bytes: &[u8], mode: u32) -> OpRes
         libc::openat(
             dirfd,
             c.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_EXCL
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
             mode,
         )
     };
@@ -1152,7 +1204,7 @@ fn read_file_at(dirfd: RawFd, name: &str, limit: usize) -> OpResult<Vec<u8>> {
         libc::openat(
             dirfd,
             c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -1344,12 +1396,13 @@ pub fn empty_trash(datasets_root: &Path, dataset: &str) -> OpResult<usize> {
     let Some(trash) = open_user_trash(&ds, uid)? else {
         return Ok(0);
     };
+    let trash_st = fstat(trash.as_raw_fd())?;
     let mut removed = 0;
     for raw in read_dir_names(trash.as_raw_fd())? {
         let Ok(name) = CString::new(raw) else {
             continue;
         };
-        remove_tree_cstr(trash.as_raw_fd(), &name)?;
+        remove_tree_cstr(trash.as_raw_fd(), &name, trash_st.st_dev)?;
         removed += 1;
     }
     Ok(removed)
@@ -1403,7 +1456,12 @@ pub fn upload_resume(
     let ds = open_ds(datasets_root, dataset)?;
     let dir = normalize(raw_dir)?;
     let dir_fd = open_parent(&ds, &dir)?;
-    let fd = openat2_child(dir_fd.as_raw_fd(), part_name, libc::O_RDONLY, 0)?;
+    let fd = openat2_child(
+        dir_fd.as_raw_fd(),
+        part_name,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    )?;
     let st = fstat(fd.as_raw_fd())?;
     if !is_regular(&st) {
         return Err(OpError::conflict("upload part is not a regular file"));
@@ -1430,7 +1488,12 @@ pub fn upload_write(
     let ds = open_ds(datasets_root, dataset)?;
     let dir = normalize(raw_dir)?;
     let dir_fd = open_parent(&ds, &dir)?;
-    let fd = openat2_child(dir_fd.as_raw_fd(), part_name, libc::O_WRONLY, 0)?;
+    let fd = openat2_child(
+        dir_fd.as_raw_fd(),
+        part_name,
+        libc::O_WRONLY | libc::O_NONBLOCK,
+        0,
+    )?;
     let st = fstat(fd.as_raw_fd())?;
     if !is_regular(&st) {
         return Err(OpError::conflict("upload part is not a regular file"));
@@ -1499,7 +1562,12 @@ pub fn upload_commit(
     let ds = open_ds(datasets_root, dataset)?;
     let dir = normalize(raw_dir)?;
     let dir_fd = open_parent(&ds, &dir)?;
-    let fd = openat2_child(dir_fd.as_raw_fd(), part_name, libc::O_RDWR, 0)?;
+    let fd = openat2_child(
+        dir_fd.as_raw_fd(),
+        part_name,
+        libc::O_RDWR | libc::O_NONBLOCK,
+        0,
+    )?;
     let st = fstat(fd.as_raw_fd())?;
     if !is_regular(&st) {
         return Err(OpError::conflict("upload part is not a regular file"));
@@ -1579,14 +1647,15 @@ pub fn open_download(
     if rel.is_empty() {
         return Err(OpError::bad_request("a file path is required"));
     }
-    let fd = path::open_beneath(ds.fd.as_raw_fd(), &rel, libc::O_RDONLY).map_err(|e| {
-        let mapped = map_path_err(e);
-        if mapped.status == 400 && mapped.error.contains("symlink") {
-            OpError::bad_request("symlinks cannot be downloaded as files")
-        } else {
-            mapped
-        }
-    })?;
+    let fd = path::open_beneath(ds.fd.as_raw_fd(), &rel, libc::O_RDONLY | libc::O_NONBLOCK)
+        .map_err(|e| {
+            let mapped = map_path_err(e);
+            if mapped.status == 400 && mapped.error.contains("symlink") {
+                OpError::bad_request("symlinks cannot be downloaded as files")
+            } else {
+                mapped
+            }
+        })?;
     let st = fstat(fd.as_raw_fd())?;
     if !is_regular(&st) {
         return Err(OpError::bad_request("only regular files can be streamed"));
@@ -1675,6 +1744,7 @@ pub fn prepare_zip(datasets_root: &Path, dataset: &str, raw_path: &str) -> OpRes
             &ds,
             ds.fd.as_raw_fd(),
             "",
+            "",
             &mut dirs,
             &mut files,
             &mut skipped,
@@ -1693,6 +1763,7 @@ pub fn prepare_zip(datasets_root: &Path, dataset: &str, raw_path: &str) -> OpRes
                 &ds,
                 dir_fd.as_raw_fd(),
                 &base_name,
+                &rel,
                 &mut dirs,
                 &mut files,
                 &mut skipped,
@@ -1756,7 +1827,8 @@ fn sanitize_line(s: &str) -> String {
 fn collect_zip_tree(
     ds: &Ds,
     dirfd: RawFd,
-    prefix: &str,
+    zip_prefix: &str,
+    source_prefix: &str,
     dirs_out: &mut Vec<ZipEntry>,
     files_out: &mut Vec<ZipEntry>,
     skipped: &mut Vec<(String, String)>,
@@ -1766,7 +1838,7 @@ fn collect_zip_tree(
     for raw in raw_names {
         let Ok(name) = std::str::from_utf8(&raw) else {
             skipped.push((
-                format!("{prefix}<non-UTF-8>"),
+                format!("{zip_prefix}<non-UTF-8>"),
                 "non-UTF-8 filename".to_string(),
             ));
             continue;
@@ -1774,44 +1846,46 @@ fn collect_zip_tree(
         if name == ".zfs" || name == ".naslos" {
             continue;
         }
-        let child_rel = join_path(prefix, name);
+        let zip_path = join_path(zip_prefix, name);
+        let source_rel = join_path(source_prefix, name);
         let st = match fstatat_nofollow(dirfd, name) {
             Ok(st) => st,
             Err(e) => {
-                skipped.push((child_rel, e.error));
+                skipped.push((zip_path, e.error));
                 continue;
             }
         };
-        if st.st_dev != ds.dev {
-            skipped.push((child_rel, "nested dataset".to_string()));
+        if st.st_dev as u64 != ds.dev {
+            skipped.push((zip_path, "nested dataset".to_string()));
             continue;
         }
         if is_symlink(&st) {
-            skipped.push((child_rel, "symlink".to_string()));
+            skipped.push((zip_path, "symlink".to_string()));
             continue;
         }
         if is_dir(&st) {
-            dirs_out.push(ZipEntry::dir(child_rel.clone(), st.st_mtime as i64));
+            dirs_out.push(ZipEntry::dir(zip_path.clone(), st.st_mtime as i64));
             match openat2_child(dirfd, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
                 Ok(child) => {
                     collect_zip_tree(
                         ds,
                         child.as_raw_fd(),
-                        &child_rel,
+                        &zip_path,
+                        &source_rel,
                         dirs_out,
                         files_out,
                         skipped,
                     )?;
                 }
-                Err(e) => skipped.push((child_rel, e.error)),
+                Err(e) => skipped.push((zip_path, e.error)),
             }
             continue;
         }
         if is_regular(&st) {
-            collect_zip_file(ds, dirfd, name, &child_rel, &child_rel, files_out, skipped);
+            collect_zip_file(ds, dirfd, name, &zip_path, &source_rel, files_out, skipped);
             continue;
         }
-        skipped.push((child_rel, "unsupported file type".to_string()));
+        skipped.push((zip_path, "unsupported file type".to_string()));
     }
     Ok(())
 }
@@ -1828,7 +1902,7 @@ fn collect_zip_file(
 ) {
     // Preflight readability as the user so the manifest can list skips; the
     // archive writer re-opens and streams the file later.
-    match path::open_beneath(dirfd, name, libc::O_RDONLY) {
+    match path::open_beneath(dirfd, name, libc::O_RDONLY | libc::O_NONBLOCK) {
         Ok(fd) => {
             let st = match fstat(fd.as_raw_fd()) {
                 Ok(st) => st,
@@ -1878,7 +1952,8 @@ pub fn purge_trash(
         }) => return Ok(0),
         Err(e) => return Err(map_path_err(e)),
     };
-    let cutoff = now_unix_secs.saturating_sub((max_age_days as i64).saturating_mul(86_400));
+    let days = i64::try_from(max_age_days).unwrap_or(i64::MAX);
+    let cutoff = now_unix_secs.saturating_sub(days.saturating_mul(86_400));
     let mut removed = 0;
     for raw_uid in read_dir_names(trash.as_raw_fd())? {
         let Ok(uid_name) = std::str::from_utf8(&raw_uid) else {
@@ -2258,6 +2333,34 @@ mod tests {
             zip_bytes.windows(4).any(|w| w == b"PK\x06\x06"),
             "ZIP64 end-of-central-directory record present"
         );
+    }
+
+    #[test]
+    fn zip_of_nested_folder_streams_files_relative_to_dataset_root() {
+        let (_dir, root, dsroot) = setup("tank/data");
+        fs::create_dir_all(root.join("top/sub")).unwrap();
+        fs::write(root.join("top/sub/nested.txt"), b"nested-content").unwrap();
+        let mut bytes = Vec::new();
+        stream_zip(&dsroot, "tank/data", "top/sub", &mut bytes).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("nested.zip");
+        fs::write(&zip_path, &bytes).unwrap();
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(sorted(z.namelist())); print(z.read('sub/nested.txt').decode())",
+            )
+            .arg(&zip_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("sub/nested.txt"), "{text}");
+        assert!(text.contains("nested-content"), "{text}");
     }
 
     #[test]

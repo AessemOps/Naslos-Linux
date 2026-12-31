@@ -51,6 +51,12 @@ pub struct DeferredCleanup {
     pub name: String,
 }
 
+fn datasets_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|r| r.starts_with('/'))
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -498,18 +504,40 @@ async fn cleanup_now_or_defer(
             staging_name: c.name.clone(),
         },
     };
-    let quiesced = {
-        let q = state.quiesced.lock().await;
-        super::dataset_quiesced(&q, &c.dataset)
-    };
-    if quiesced {
-        defer_cleanup(state, c.clone()).await;
-        return;
-    }
-    match exec_json(state, identity, op).await {
-        Ok(_) => {}
-        Err(e) if e.status == 404 => {}
-        Err(_) => defer_cleanup(state, c.clone()).await,
+    for _attempt in 0..3 {
+        {
+            // The maintenance lock makes the quiesce check + deferral atomic
+            // with resume (which drains the deferred map under the same lock).
+            let maintenance = state.maintenance.lock().await;
+            let quiesced = {
+                let q = state.quiesced.lock().await;
+                super::dataset_quiesced(&q, &c.dataset)
+            };
+            if quiesced {
+                defer_cleanup(state, c.clone()).await;
+                drop(maintenance);
+                return;
+            }
+        }
+        match exec_json(state, identity, op.clone()).await {
+            Ok(_) => return,
+            Err(e) if e.status == 404 => return,
+            Err(_) => {
+                let maintenance = state.maintenance.lock().await;
+                let quiesced = {
+                    let q = state.quiesced.lock().await;
+                    super::dataset_quiesced(&q, &c.dataset)
+                };
+                if quiesced {
+                    defer_cleanup(state, c.clone()).await;
+                    drop(maintenance);
+                    return;
+                }
+                drop(maintenance);
+                // A concurrent quiesce+resume can make the cleanup fail once;
+                // retry while the dataset is unlocked.
+            }
+        }
     }
 }
 
@@ -796,37 +824,49 @@ pub async fn trash_purge(State(state): State<Arc<AppState>>, body: Body) -> Resp
 // Preview / download streaming
 // ---------------------------------------------------------------------------
 
-fn parse_range(value: &str, size: u64) -> Result<(u64, u64), ()> {
-    if size == 0 {
-        return Err(());
-    }
-    let spec = value.strip_prefix("bytes=").ok_or(())?.trim();
+/// Parse a single `bytes=` range. `Ok(None)` means the header is absent or
+/// syntactically invalid/multi-range (serve the full representation); `Err`
+/// means a syntactically valid range is unsatisfiable (416).
+fn parse_range(value: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = value.strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    let spec = spec.trim();
     if spec.contains(',') {
-        return Err(());
+        return Ok(None);
     }
-    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return Ok(None);
+    };
     if start_s.is_empty() {
-        let suffix: u64 = end_s.parse().map_err(|_| ())?;
-        if suffix == 0 {
+        let suffix: u64 = match end_s.parse() {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        if size == 0 || suffix == 0 {
             return Err(());
         }
         let len = suffix.min(size);
-        return Ok((size - len, len));
+        return Ok(Some((size - len, len)));
     }
-    let start: u64 = start_s.parse().map_err(|_| ())?;
-    if start >= size {
+    let start: u64 = match start_s.parse() {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let end = if end_s.is_empty() {
+        size.saturating_sub(1)
+    } else {
+        match end_s.parse::<u64>() {
+            Ok(end) if end >= start => end,
+            Ok(_) => return Ok(None),
+            Err(_) => return Ok(None),
+        }
+    };
+    if size == 0 || start >= size {
         return Err(());
     }
-    let end = if end_s.is_empty() {
-        size - 1
-    } else {
-        let end: u64 = end_s.parse().map_err(|_| ())?;
-        if end < start {
-            return Err(());
-        }
-        end.min(size - 1)
-    };
-    Ok((start, end - start + 1))
+    let end = end.min(size - 1);
+    Ok(Some((start, end - start + 1)))
 }
 
 fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -937,7 +977,7 @@ async fn stream_file_response(
         .unwrap_or(true);
     let range = match range_header {
         Some(r) if if_range_ok => match parse_range(&r, size) {
-            Ok(r) => Some(r),
+            Ok(r) => r,
             Err(()) => {
                 let mut resp = json_error(
                     StatusCode::RANGE_NOT_SATISFIABLE,
@@ -1115,14 +1155,7 @@ pub async fn preview(
 
 fn new_session_id() -> String {
     let mut bytes = [0u8; 16];
-    let rc = unsafe { libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len(), 0) };
-    if rc != bytes.len() as isize {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        bytes[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
-    }
+    fsops::fill_random(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1286,23 +1319,25 @@ pub async fn upload_begin(State(state): State<Arc<AppState>>, body: Body) -> Res
         overwrite: req.overwrite,
         created_at: existing.map(|s| s.created_at).unwrap_or(now),
     };
-    // Close the quiesce race: a quiesce between creating the `.part` and
-    // recording the session must not leave an orphan part.
-    if ensure_not_quiesced(&state, &session.dataset).await.is_err() {
-        let cleanup = DeferredCleanup {
-            kind: "part".into(),
-            dataset: session.dataset.clone(),
-            dir_path: session.dir_path.clone(),
-            name: session.part_name.clone(),
+    // Close the quiesce race: the maintenance lock makes the final check and
+    // `uploads.insert` atomic with `quiesce_dataset_files` scanning uploads.
+    {
+        let maintenance = state.maintenance.lock().await;
+        let quiesced = {
+            let q = state.quiesced.lock().await;
+            super::dataset_quiesced(&q, &session.dataset)
         };
-        defer_cleanup(&state, cleanup).await;
-        return handle_quiesced_upload(&state, &session).await;
+        if quiesced {
+            drop(maintenance);
+            return handle_quiesced_upload(&state, &session).await;
+        }
+        state
+            .uploads
+            .lock()
+            .await
+            .insert(session_id.clone(), session.clone());
+        drop(maintenance);
     }
-    state
-        .uploads
-        .lock()
-        .await
-        .insert(session_id.clone(), session.clone());
     json_response(
         StatusCode::OK,
         &json!({
@@ -1315,14 +1350,28 @@ pub async fn upload_begin(State(state): State<Arc<AppState>>, body: Body) -> Res
 }
 
 async fn handle_quiesced_upload(state: &Arc<AppState>, session: &UploadSession) -> Response {
-    state.uploads.lock().await.remove(&session.id);
     let cleanup = DeferredCleanup {
         kind: "part".into(),
         dataset: session.dataset.clone(),
         dir_path: session.dir_path.clone(),
         name: session.part_name.clone(),
     };
-    defer_cleanup(state, cleanup).await;
+    let quiesced = {
+        let maintenance = state.maintenance.lock().await;
+        state.uploads.lock().await.remove(&session.id);
+        let quiesced = {
+            let q = state.quiesced.lock().await;
+            super::dataset_quiesced(&q, &session.dataset)
+        };
+        if quiesced {
+            defer_cleanup(state, cleanup.clone()).await;
+        }
+        drop(maintenance);
+        quiesced
+    };
+    if !quiesced {
+        cleanup_now_or_defer(state, &session.identity, &cleanup).await;
+    }
     json_error(
         StatusCode::CONFLICT,
         format!(
@@ -1645,11 +1694,7 @@ pub(crate) async fn quiesce_dataset_files(state: &Arc<AppState>, dataset: &str) 
         let mut uploads = state.uploads.lock().await;
         let ids: Vec<String> = uploads
             .iter()
-            .filter(|(_, s)| {
-                s.dataset == dataset
-                    || s.dataset.starts_with(&format!("{dataset}/"))
-                    || dataset.starts_with(&format!("{}/", s.dataset))
-            })
+            .filter(|(_, s)| datasets_overlap(&s.dataset, dataset))
             .map(|(id, _)| id.clone())
             .collect();
         ids.into_iter()
@@ -1676,19 +1721,26 @@ pub(crate) async fn quiesce_dataset_files(state: &Arc<AppState>, dataset: &str) 
     jobs_stopped
 }
 
-/// Run deferred `.part`/staging cleanup for a dataset after unlock.
+/// Run deferred `.part`/staging cleanup for a dataset after unlock. Quiesce
+/// matches ancestor/descendant datasets, so resume does the same.
 pub(crate) async fn resume_dataset_files(state: &Arc<AppState>, dataset: &str) -> usize {
-    let items = state
-        .deferred_cleanup
-        .lock()
-        .await
-        .remove(dataset)
-        .unwrap_or_default();
+    let items: Vec<DeferredCleanup> = {
+        let mut deferred = state.deferred_cleanup.lock().await;
+        let keys: Vec<String> = deferred
+            .keys()
+            .filter(|k| datasets_overlap(k, dataset))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| deferred.remove(&k))
+            .flatten()
+            .collect()
+    };
     state
         .interrupted_uploads
         .lock()
         .await
-        .retain(|_, ds| ds != dataset);
+        .retain(|_, ds| !datasets_overlap(ds, dataset));
     let mut cleaned = 0usize;
     for item in items {
         let root = state.datasets_root.clone();
@@ -1816,6 +1868,22 @@ mod tests {
         }
         let server = file_server(dir.path().to_path_buf());
         (dir, server)
+    }
+
+    #[test]
+    fn range_parse_ignores_malformed_and_only_416s_unsatisfiable() {
+        assert_eq!(parse_range("bytes=0-3", 10), Ok(Some((0, 4))));
+        assert_eq!(parse_range("bytes=5-", 10), Ok(Some((5, 5))));
+        assert_eq!(parse_range("bytes=-3", 10), Ok(Some((7, 3))));
+        // Malformed or multi-range headers are ignored (full 200).
+        assert_eq!(parse_range("bytes=abc", 10), Ok(None));
+        assert_eq!(parse_range("bytes=5-3", 10), Ok(None));
+        assert_eq!(parse_range("bytes=0-1,4-5", 10), Ok(None));
+        assert_eq!(parse_range("items=0-1", 10), Ok(None));
+        // Syntactically valid but unsatisfiable ranges produce 416.
+        assert_eq!(parse_range("bytes=10-12", 10), Err(()));
+        assert_eq!(parse_range("bytes=-0", 10), Err(()));
+        assert!(parse_range("bytes=0-", 0).is_err());
     }
 
     #[tokio::test]

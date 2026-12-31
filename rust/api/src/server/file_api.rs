@@ -717,8 +717,11 @@ pub async fn trash_empty_post(
         Err(resp) => return resp,
     };
     let mut names = Vec::new();
-    match req.dataset.filter(|d| !d.trim().is_empty()) {
+    match req.dataset {
         Some(id) => {
+            if id.trim().is_empty() {
+                return bad_request("dataset must not be empty");
+            }
             let dataset = match resolve_dataset(&state, &id).await {
                 Ok(d) => d,
                 Err(resp) => return resp,
@@ -831,6 +834,9 @@ pub async fn upload_chunk_put(
     if let Err(resp) = check_user(&user) {
         return resp;
     }
+    if !valid_path_id(&session_id) {
+        return bad_request("invalid upload session id");
+    }
     let offset = match query
         .get("offset")
         .map(|v| v.trim())
@@ -861,13 +867,23 @@ pub async fn upload_chunk_put(
 fn percent_encode_component(value: &str) -> String {
     let mut out = String::new();
     for b in value.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'.' | b'_' | b'~' | b':') {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'~' | b':') {
             out.push(*b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
     }
     out
+}
+
+/// Validate a path parameter (upload session id / job id) before inserting
+/// it into a broker URL so dot segments or slashes cannot escape the route.
+fn valid_path_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(Default, Deserialize)]
@@ -884,6 +900,9 @@ pub async fn upload_commit_post(
 ) -> Response {
     if let Err(resp) = check_user(&user) {
         return resp;
+    }
+    if !valid_path_id(&session_id) {
+        return bad_request("invalid upload session id");
     }
     let req: UploadCommitRequest = match read_json(body).await {
         Ok(r) => r,
@@ -914,6 +933,9 @@ pub async fn upload_cancel_delete(
 ) -> Response {
     if let Err(resp) = check_user(&user) {
         return resp;
+    }
+    if !valid_path_id(&session_id) {
+        return bad_request("invalid upload session id");
     }
     let client = match files_client(&state) {
         Ok(c) => c,
@@ -963,6 +985,9 @@ pub async fn job_get(
     if let Err(resp) = check_user(&user) {
         return resp;
     }
+    if !valid_path_id(&id) {
+        return bad_request("invalid job id");
+    }
     let client = match files_client(&state) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -985,6 +1010,9 @@ pub async fn job_delete(
 ) -> Response {
     if let Err(resp) = check_user(&user) {
         return resp;
+    }
+    if !valid_path_id(&id) {
+        return bad_request("invalid job id");
     }
     let client = match files_client(&state) {
         Ok(c) => c,
@@ -1234,6 +1262,21 @@ mod tests {
                                 "range": headers.get("range").and_then(|v| v.to_str().ok()),
                             }),
                         );
+                        if query.get("path").map(String::as_str) == Some("big.txt") {
+                            let mut resp = Response::new(Body::from(
+                                "{\"error\":\"requested range is not satisfiable\"}",
+                            ));
+                            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                            resp.headers_mut().insert(
+                                header::CONTENT_RANGE,
+                                HeaderValue::from_static("bytes */100"),
+                            );
+                            resp.headers_mut().insert(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            );
+                            return resp;
+                        }
                         let mut resp = Response::new(Body::from("234"));
                         *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
                         resp.headers_mut().insert(
@@ -1441,6 +1484,47 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(log.last("download")["range"], "bytes=0-2");
+
+        // Broker 416 keeps its Content-Range header.
+        let resp = app
+            .clone()
+            .oneshot(signed(
+                "GET",
+                "/api/files/download?dataset=g-1&path=big.txt",
+                None,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes */100");
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+
+        // A blank explicit dataset must not widen trash-empty to every root.
+        let resp = app
+            .clone()
+            .oneshot(signed(
+                "POST",
+                "/api/files/trash/empty",
+                Some("application/json"),
+                r#"{"dataset":""}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid/dot-only session ids are rejected before hitting the broker.
+        let resp = app
+            .clone()
+            .oneshot(signed(
+                "PUT",
+                "/api/files/upload/..%2Fbad/chunk?offset=0",
+                Some("application/octet-stream"),
+                "abc",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // Upload begin/chunk/commit; the chunk bypasses the JSON audit trail.
         let resp = app

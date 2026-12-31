@@ -28,6 +28,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, Mutex};
@@ -823,33 +824,70 @@ impl WorkerManager {
         identity: &WorkerIdentity,
         op: &WorkerOp,
     ) -> OpResult<mpsc::Receiver<Result<Vec<u8>, String>>> {
-        self.check_quiesced_for(op).await?;
         let key = Self::key(identity);
-        let (pid, process) = self.worker_for(identity).await.map_err(OpError::internal)?;
+        let (pid, process) = {
+            // Hold the lifecycle gate across the quiesce check and worker
+            // acquisition so a quiesce cannot drain workers and then observe a
+            // new worker spawned for the quiesced dataset.
+            let _lifecycle = self.lifecycle.lock().await;
+            self.check_quiesced_for(op).await?;
+            self.worker_for(identity).await.map_err(OpError::internal)?
+        };
         let mut guard = process.clone().lock_owned().await;
+        let mut cancel_guard = StreamCancelGuard {
+            manager: self.clone(),
+            key: key.clone(),
+            pid,
+            armed: true,
+        };
         let line = serde_json::to_string(op).map_err(|e| OpError::internal(e.to_string()))?;
         if let Err(e) = guard.stdin.write_all(format!("{line}\n").as_bytes()).await {
             let _ = guard.child.kill().await;
             drop(guard);
+            cancel_guard.armed = false;
             self.evict_key(&key, pid).await;
+            if self.check_quiesced_for(op).await.is_err() {
+                return Err(OpError::conflict(format!(
+                    "dataset {} is quiesced for maintenance",
+                    op.datasets().first().copied().unwrap_or("")
+                )));
+            }
             return Err(OpError::internal(format!("writing to worker: {e}")));
         }
         if let Err(e) = guard.stdin.flush().await {
             let _ = guard.child.kill().await;
             drop(guard);
+            cancel_guard.armed = false;
             self.evict_key(&key, pid).await;
+            if self.check_quiesced_for(op).await.is_err() {
+                return Err(OpError::conflict(format!(
+                    "dataset {} is quiesced for maintenance",
+                    op.datasets().first().copied().unwrap_or("")
+                )));
+            }
             return Err(OpError::internal(format!("flushing worker request: {e}")));
         }
+        // From here on, dropping this future while awaiting the header kills
+        // and evicts the worker via StreamCancelGuard so it cannot write a
+        // stale response into the next operation.
         let response = match read_json_line(&mut guard.stdout).await {
             Ok(response) => response,
             Err(e) => {
                 let _ = guard.child.kill().await;
                 drop(guard);
+                cancel_guard.armed = false;
                 self.evict_key(&key, pid).await;
+                if self.check_quiesced_for(op).await.is_err() {
+                    return Err(OpError::conflict(format!(
+                        "dataset {} is quiesced for maintenance",
+                        op.datasets().first().copied().unwrap_or("")
+                    )));
+                }
                 return Err(OpError::internal(e));
             }
         };
         if !response.ok {
+            cancel_guard.armed = false;
             drop(guard);
             return Err(OpError::new(
                 response.status.unwrap_or(500),
@@ -858,16 +896,19 @@ impl WorkerManager {
                     .unwrap_or_else(|| "stream preparation failed".into()),
             ));
         }
+        cancel_guard.armed = false;
         let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>(4);
         let manager = self.clone();
         tokio::spawn(async move {
             let mut healthy = true;
+            let mut failure: Option<String> = None;
             loop {
                 let mut lenbuf = [0u8; 4];
                 match guard.stdout.read_exact(&mut lenbuf).await {
                     Ok(_) => {}
-                    Err(_) => {
+                    Err(e) => {
                         healthy = false;
+                        failure = Some(format!("worker stream ended unexpectedly: {e}"));
                         break;
                     }
                 }
@@ -877,19 +918,27 @@ impl WorkerManager {
                 }
                 if len > MAX_STREAM_FRAME {
                     healthy = false;
+                    failure = Some(format!(
+                        "worker sent an oversized stream frame ({len} bytes)"
+                    ));
                     break;
                 }
                 let mut buf = vec![0u8; len];
-                if guard.stdout.read_exact(&mut buf).await.is_err() {
+                if let Err(e) = guard.stdout.read_exact(&mut buf).await {
                     healthy = false;
+                    failure = Some(format!("worker stream frame was truncated: {e}"));
                     break;
                 }
                 if tx.send(Ok(buf)).await.is_err() {
                     // Client went away; kill the worker so it is not wedged on
                     // the pipe and cannot leak into the next request.
                     healthy = false;
+                    failure = None;
                     break;
                 }
+            }
+            if let Some(msg) = failure {
+                let _ = tx.send(Err(msg)).await;
             }
             if healthy {
                 let _ = guard.stdin.flush().await;
@@ -948,68 +997,49 @@ impl WorkerManager {
             workers.drain().map(|(_, v)| v).collect()
         };
         let count = processes.len();
-        for (pid, _process) in processes {
+        for (pid, process) in processes {
             Self::kill_pid(pid);
+            if let Ok(mut guard) =
+                tokio::time::timeout(Duration::from_secs(5), process.lock_owned()).await
+            {
+                let _ = guard.child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), guard.child.wait()).await;
+            }
         }
         count
+    }
+}
+
+/// Drop guard for `open_stream`: if the request future is cancelled while the
+/// worker header is pending, kill the worker and evict it so its late response
+/// cannot desynchronize the next operation.
+struct StreamCancelGuard {
+    manager: Arc<WorkerManager>,
+    key: String,
+    pid: u32,
+    armed: bool,
+}
+
+impl Drop for StreamCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            WorkerManager::kill_pid(self.pid);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let manager = self.manager.clone();
+                let key = self.key.clone();
+                let pid = self.pid;
+                handle.spawn(async move {
+                    manager.evict_key(&key, pid).await;
+                });
+            }
+        }
     }
 }
 
 #[async_trait]
 impl RootProbe for WorkerManager {
     async fn can_open(&self, identity: &WorkerIdentity, dataset: &str) -> Result<bool, String> {
-        // `probe_root` takes `&Arc<Self>`; visibility uses a direct run by
-        // cloning through an internal Arc-free helper.
-        let _lifecycle = self.lifecycle.lock().await;
-        if Self::dataset_is_quiesced(&*self.quiesced.lock().await, dataset) {
-            return Err(format!("dataset {dataset} is quiesced for maintenance"));
-        }
-        let key = Self::key(identity);
-        let worker = {
-            let workers = self.workers.lock().await;
-            workers.get(&key).map(|(pid, w)| (*pid, w.clone()))
-        };
-        let (_, process) = match worker {
-            Some(w) => w,
-            None => {
-                let (pid, process) = self.spawn_worker(identity).await?;
-                let process = Arc::new(Mutex::new(process));
-                let mut workers = self.workers.lock().await;
-                if let Some((existing_pid, existing)) = workers.get(&key) {
-                    let result = (*existing_pid, existing.clone());
-                    let _ = process.lock().await.child.kill().await;
-                    result
-                } else {
-                    workers.insert(key, (pid, process.clone()));
-                    (pid, process)
-                }
-            }
-        };
-        let mut guard = process.lock().await;
-        let op = WorkerOp::ProbeRoot {
-            dataset: dataset.to_string(),
-        };
-        let line = serde_json::to_string(&op).map_err(|e| e.to_string())?;
-        guard
-            .stdin
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .map_err(|e| format!("writing to worker: {e}"))?;
-        guard
-            .stdin
-            .flush()
-            .await
-            .map_err(|e| format!("flushing worker request: {e}"))?;
-        let response = read_json_line(&mut guard.stdout).await?;
-        if !response.ok {
-            return Err(response
-                .error
-                .unwrap_or_else(|| "worker probe failed".into()));
-        }
-        Ok(response
-            .data
-            .and_then(|d| d.get("accessible").and_then(Value::as_bool))
-            .unwrap_or(false))
+        self.probe_root(identity, dataset).await
     }
 }
 

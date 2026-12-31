@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,6 +65,7 @@ struct Entry {
     uid: u32,
     datasets: Vec<String>,
     cancel: Arc<CancelToken>,
+    created: Instant,
 }
 
 pub struct FileJobManager {
@@ -85,18 +87,33 @@ impl FileJobManager {
         }
     }
 
-    fn new_id(seq: u64) -> String {
+    fn new_id(_seq: u64) -> String {
         let mut bytes = [0u8; 12];
-        let rc =
-            unsafe { libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len(), 0) };
-        if rc != bytes.len() as isize {
-            bytes[..8].copy_from_slice(&seq.to_le_bytes());
-        }
+        crate::fsops::fill_random(&mut bytes);
         let mut out = String::from("j-");
         for b in bytes {
             out.push_str(&format!("{b:02x}"));
         }
         out
+    }
+
+    /// Prune finished jobs after a retention window and cap the retained map.
+    fn prune(jobs: &mut HashMap<String, Entry>) {
+        const RETENTION: Duration = Duration::from_secs(3600);
+        const MAX_FINISHED: usize = 500;
+        jobs.retain(|_, e| e.job.state == "running" || e.created.elapsed() < RETENTION);
+        let finished = jobs.values().filter(|e| e.job.state != "running").count();
+        if finished > MAX_FINISHED {
+            let mut oldest: Vec<(String, Instant)> = jobs
+                .iter()
+                .filter(|(_, e)| e.job.state != "running")
+                .map(|(id, e)| (id.clone(), e.created))
+                .collect();
+            oldest.sort_by_key(|(_, created)| *created);
+            for (id, _) in oldest.into_iter().take(finished - MAX_FINISHED) {
+                jobs.remove(&id);
+            }
+        }
     }
 
     pub async fn create(
@@ -115,13 +132,16 @@ impl FileJobManager {
             error: None,
         };
         let cancel = Arc::new(CancelToken::new());
-        self.jobs.lock().await.insert(
+        let mut jobs = self.jobs.lock().await;
+        Self::prune(&mut jobs);
+        jobs.insert(
             id,
             Entry {
                 job: job.clone(),
                 uid,
                 datasets,
                 cancel: cancel.clone(),
+                created: Instant::now(),
             },
         );
         (job, cancel)
