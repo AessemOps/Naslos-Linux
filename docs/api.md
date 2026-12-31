@@ -1249,7 +1249,7 @@ failure semantics.
 
 | Route | Methods | Notes |
 | --- | --- | --- |
-| `/api/files/roots` | GET | Visible readable datasets as a JSON array: `{dataset, name, datasetName?, locked?, writable?, scope?: "cloud"\|"local", indexingEnabled?}` (`dataset` is the dataset GUID used by every file route, FR-FILE-04/05; `scope` drives the FR-RAG-05 Cloud/Local badge) |
+| `/api/files/roots` | GET | Visible readable datasets as a JSON array: `{dataset, name, datasetName?, locked?, writable?, scope?: "cloud"\|"local", indexingEnabled, askAvailable}` (`dataset` is the dataset GUID used by every file route, FR-FILE-04/05; `scope` drives the FR-RAG-05 Cloud/Local badge; `askAvailable` is true only when indexing is enabled and an enabled answer connection/model is configured for that dataset, FR-RAG-18) |
 | `/api/files/list` | GET | Paged list: `?dataset=&path=&offset=&limit=` → `{entries, total, offset, limit}`; each entry is `{name, path, kind: "file"\|"dir"\|"symlink"\|"other", size, mtime, mime?, previewable?, target?}` |
 | `/api/files/stat` | GET | `?dataset=&path=` → one entry object |
 | `/api/files/download` | GET | `?dataset=&path=`; streams a file, or a ZIP64 archive for a folder, with `Range`, `ETag` and backpressure (FR-FILE-09) |
@@ -1268,7 +1268,7 @@ failure semantics.
 | `/api/files/jobs` | GET | Caller's move/copy jobs |
 | `/api/files/jobs/{id}` | GET, DELETE | Job status `{id, kind, state: "running"\|"succeeded"\|"failed"\|"cancelled", progress?, error?}` / cancellation |
 | `/api/v1/files/*` (internal broker) | POST, GET, PUT, DELETE | Broker-side operations under `FILES_TOKEN`; not exposed outside the cluster (`docs/files.md`) |
-| `/api/v1/index/*` (internal broker) | POST | Per-dataset dry-scan, sync, pending chunks, vectors, status, internal search, delete and model-change build/start/swap/discard under `FILES_TOKEN`; never exposed outside the cluster (`docs/files.md`) |
+| `/api/v1/index/*` (internal broker) | POST | Per-dataset dry-scan, sync, pending chunks, vectors, status, internal search, delete and model-change build/start/swap/discard under `FILES_TOKEN`; `/search` requires `uid`, fuses keyword/vector results per dataset with RRF, and re-opens every hit in that user's worker before returning it; never exposed outside the cluster (`docs/files.md`) |
 | `/api/share-links` | GET | JSON array of the caller's links (admins see all): `{id, name, dataset, path, kind: "file"\|"folder", createdAt, expiresAt, downloads, maxDownloads?, hasPassword?, owner?}`; never includes a URL/token |
 | `/api/share-links` | POST | `{dataset, path, expiresInDays?, password?, maxDownloads?}` → `{link, url}`; the URL/token (256 bits, 64 lowercase hex) is returned once and never again (FR-LINK-04); default expiry 7 days, capped by the admin maximum (default 90), Argon2id password (4–256 characters), optional download limit; `503` while share links are disabled or audit is unavailable |
 | `/api/share-links/{id}` | DELETE | Revokes one link (own link, or any link for an admin; otherwise `404`) |
@@ -1393,6 +1393,26 @@ again. `index` mirrors the internal status (counts, `chunkCap`, `capReached`,
 `/api/v1/index/*` are **not** public API; only `naslos-api` calls them under
 `FILES_TOKEN`.
 
+
+### Search and cited Ask (FR-RAG-16…21, C3)
+
+Signed-in baseline (`naslos_users`, operators, read-only, admins); MCP tokens
+are refused with `403` (no POSIX identity). Full behavior, prompt-injection
+hardening and UI contract: [search.md](search.md#c3-status-search-permissions-and-cited-ask).
+
+| Route | Notes |
+| --- | --- |
+| `POST /api/search` | Body `{query, dataset?, limit?, offset?}` (unknown fields rejected; 16 KiB max). `dataset` empty/omitted = all readable datasets. `query` 1–512 chars; `dataset` ≤256 chars; `limit` 1–50 (default 10); `offset` 0–400. Returns `{query, scope:"dataset"\|"all", hits:[…], datasets:[…], notices:[…], offset, limit, hasMore}`; hits contain `{dataset, datasetName, displayName, scope?, path, kind:"keyword"\|"name"\|"semantic"\|"hybrid", snippet, score}`. Every hit was re-opened by the caller's broker worker; hidden hits are skipped and no hidden-hit count/total is returned. Per-dataset RRF merges keyword and vector results; all-readable scope interleaves per-dataset rankings. Notices: `indexing_disabled`, `index_not_built`, `index_corrupt`, `index_rebuilding`, `cap_reached`, `model_mismatch`, `provider_unavailable`, `semantic_unavailable`, `index_unavailable`. Provider outage returns keyword hits + `provider_unavailable`. Validation `400`; malformed body `400`; rate limit `429` with `Retry-After: 60`; broker/identity failure propagates `403`/`503`. |
+| `POST /api/search/ask` | One dataset only. Body `{dataset, question, history?: [{role:"user"\|"assistant", content}]}` (unknown fields rejected; 64 KiB max; question 1–2000 chars; ≤10 history turns, each ≤4000 chars, total ≤20 000). Returns `text/event-stream` (`Cache-Control: no-store`, `X-Accel-Buffering: no`): `event: meta` (`{dataset, datasetName, displayName, provider, providerLabel, connectionId, model, scope?, citations:[{index, dataset, datasetName, displayName, path, kind, snippet, scope?}], notices}`), `event: delta` (`{text}` chunks), `event: done` (`{finishReason:"stop"}`), or `event: error` (`{code, error}` generic, no key/provider body). Only worker-permitted passages from the 5-hit retrieval are sent to the model; no server chat history; zero passages streams a fixed "documents do not contain enough information" answer without calling the model. `409 {error, code:"no_answer_model"}` when no answer model is configured; `409 {code:"indexing_disabled"}` when indexing is off; `503 {code:"provider_unavailable"}` for invalid/unavailable provider/key; `503 {code:"audit_unavailable"}` when the question audit record cannot be written. |
+
+Both routes are audited by the generic middleware (`search.create`,
+`search.ask.create`); Ask also writes an explicit `search.ask.question` record
+with dataset, provider, connection id, model and scope — never the question,
+answer, history or passages. Rate limits are per-user process-local buckets:
+`SEARCH_RATE_LIMIT_PER_MINUTE` (default 60) and
+`SEARCH_ASK_RATE_LIMIT_PER_MINUTE` (default 20); over-limit returns `429` with
+`Retry-After: 60`. Validation runs before the rate limit.
+
 ### Audit trail (admin-only)
 
 | Method | Path | Description |
@@ -1503,6 +1523,8 @@ rule, client configuration).
 | `AI_APP_NAMESPACES` | shared/privileged/isolated app namespaces | Naslos app namespaces whose Service hostnames are accepted on the private model path |
 | `AI_CLUSTER_DOMAIN` | `cluster.local` | Cluster DNS suffix accepted for Service FQDNs (`svc.ns.svc.<domain>`) |
 | `RAG_RESCAN_INTERVAL_SECS` | `3600` | Default hourly per-dataset indexing rescan interval; browser mutations trigger an immediate wake |
+| `SEARCH_RATE_LIMIT_PER_MINUTE` | `60` | Per-user per-minute search rate limit (FR-RAG-20); over-limit `429` with `Retry-After: 60` |
+| `SEARCH_ASK_RATE_LIMIT_PER_MINUTE` | `20` | Per-user per-minute Ask rate limit (independent bucket; FR-RAG-20) |
 | `RAG_MIN_POOL_FREE_BYTES` | `1073741824` | Pause indexing when the dataset's pool free space falls below this threshold |
 | `EXTRACTOR_SOCKET` | `/run/naslos-extract/extract.sock` | Unix socket of the unprivileged extractor sidecar (broker) |
 | `EXTRACTOR_CLIENT_TIMEOUT_MS` | `90000` | Broker-side timeout for one extractor request |

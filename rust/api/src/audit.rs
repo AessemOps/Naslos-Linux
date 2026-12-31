@@ -255,6 +255,56 @@ impl Pending {
         }
     }
 
+    /// An explicit user-initiated sub-event on an already-audited route (for
+    /// example `search.ask.question`). Only metadata supplied here is stored;
+    /// callers must never pass question/answer text. `params` still goes
+    /// through the redactor.
+    pub fn user_event(
+        user: &UserInfo,
+        route: &str,
+        action: &str,
+        target: Option<String>,
+        params: Value,
+    ) -> Self {
+        let mut params = params;
+        redact_value(&mut params);
+        Self {
+            request_id: random_hex(16),
+            actor: Actor {
+                kind: "user".to_string(),
+                id: None,
+                name: user.username.clone(),
+                role: Some(
+                    crate::rbac::role_for_groups(&user.groups)
+                        .as_str()
+                        .to_string(),
+                ),
+                groups: user.groups.clone(),
+                auth: "authelia".to_string(),
+            },
+            source: Source {
+                method: "POST".to_string(),
+                path: route.to_string(),
+                route: route.to_string(),
+                peer: None,
+                client: None,
+                user_agent: None,
+            },
+            action: Action {
+                name: action.to_string(),
+                target,
+                phase: String::new(),
+                params,
+            },
+            correlation: Correlation {
+                mcp_call_id: None,
+                job_id: None,
+                operation_id: None,
+            },
+            started: Instant::now(),
+        }
+    }
+
     /// A long-lived session (WebSocket terminal/VNC, Buddy receive stream).
     /// `kind` becomes `session.<kind>`; the target is the resolved resource.
     pub fn session(

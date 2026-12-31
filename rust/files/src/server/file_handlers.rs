@@ -73,7 +73,10 @@ fn op_error(e: OpError) -> Response {
     write_error(status, e.error)
 }
 
-async fn resolve_identity(state: &Arc<AppState>, uid: &str) -> Result<WorkerIdentity, Response> {
+pub(super) async fn resolve_identity(
+    state: &Arc<AppState>,
+    uid: &str,
+) -> Result<WorkerIdentity, Response> {
     if uid.trim().is_empty() {
         return Err(json_error(StatusCode::BAD_REQUEST, "uid is required"));
     }
@@ -105,7 +108,7 @@ async fn check_op_quiesced(state: &AppState, op: &WorkerOp) -> Result<(), Respon
     Ok(())
 }
 
-async fn exec_json(
+pub(super) async fn exec_json(
     state: &Arc<AppState>,
     identity: &WorkerIdentity,
     op: WorkerOp,

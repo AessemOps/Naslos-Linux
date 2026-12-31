@@ -1,10 +1,10 @@
 # Search, cited answers and model connections (`FR-RAG`)
 
 This document is the reference for the per-dataset search and cited-answer
-feature (`docs/spec.md` §3.23). **C1 (model connections and egress) and C2
+feature (`docs/spec.md` §3.23). **C1 (model connections and egress), C2
 (per-dataset indexing settings, dry scan/consent, extraction and SQLite/FTS5/
-sqlite-vec index) are implemented**; `/api/search` and `/api/search/ask` are
-C3. The design context is
+sqlite-vec index) and C3 (user search, live per-user permission checks and
+streamed cited Ask) are implemented.** The design context is
 [file-browser-rag-spike.md](file-browser-rag-spike.md).
 
 ## C1 status
@@ -93,14 +93,222 @@ indexing** (the admin sidebar is unchanged):
   failure during the build keeps the old index and keyword fallback.
 - **Internal index routes** (`naslos-api` only, behind `FILES_TOKEN`):
   `/api/v1/index/dry-scan`, `sync`, `pending`, `vectors`, `status`, `search`,
-  `delete`, `build/start`, `build/swap`, `build/discard`. There is no public
-  `/api/search` yet (C3). Browser file mutations (mkdir/rename/move/copy/
-  delete/trash/upload commit) trigger an immediate rescan for enabled
-  datasets; the default periodic rescan is hourly (`RAG_RESCAN_INTERVAL_SECS`).
+  `delete`, `build/start`, `build/swap`, `build/discard`. The public
+  `POST /api/search` and `POST /api/search/ask` routes are C3 (below). Browser
+  file mutations (mkdir/rename/move/copy/delete/trash/upload commit) trigger an
+  immediate rescan for enabled datasets; the default periodic rescan is hourly
+  (`RAG_RESCAN_INTERVAL_SECS`).
 - **Tooling/deps.** `files/Dockerfile` pins Debian `tesseract-ocr=5.3.0-2`,
   the nine language packs (`1:4.1.0-2`) and `poppler-utils=22.12.0-2+deb12u3`,
   verifies the language list at build time, and compiles `sqlite-vec =0.1.9`
   via `Cargo.lock`; `CREDITS.md` records the licenses.
+
+
+## C3 status (search, permissions and cited Ask)
+
+Implemented in `rust/files/src/index/` (broker index + search/permission
+filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
+`rust/api/src/ai/client.rs`, `ui/src/lib/search/api.ts`,
+`ui/src/routes/search/+page.svelte` and the Files/Datasets entry links.
+
+### Search (`POST /api/search`)
+
+- **Scope.** Signed-in baseline (`naslos_users`, operators, read-only, admins).
+  `dataset` is optional: a GUID/name searches that one visible, unlocked
+  dataset; an empty/omitted `dataset` searches every dataset the caller's
+  worker can open (admins get the same ACL probe, no bypass). Non-admin
+  users never see locked/hidden roots. MCP tokens are refused with `403`
+  (no POSIX identity).
+- **Query.** Body `{query, dataset?, limit?, offset?}`; unknown fields are
+  rejected. `query` is trimmed, 1–512 characters, no NUL/control characters;
+  `dataset` ≤256 characters; `limit` 1–50 (default 10); `offset` 0–400
+  (default 0). Body limit 16 KiB; malformed/non-JSON/binary bodies return
+  `400 {"error":"invalid request body"}`. Validation runs before the rate
+  limit so malformed requests do not burn quota.
+- **Ranking (RRF per dataset).** The broker runs keyword/name FTS5 search and
+  vector search separately and merges them with reciprocal rank fusion
+  (`score = Σ 1/(60 + rank)` per path) **inside each dataset**; vectors from
+  different models are never compared. A path found by both carries
+  `kind: "hybrid"`, otherwise `keyword`, `name` or `semantic`. All-readable
+  results interleave each dataset's fused ranking (rank 1 of each dataset, then
+  rank 2, ...) without comparing cross-model scores.
+- **Live permission model (FR-RAG-17).** The index is built as root, so the
+  broker re-opens **every** candidate hit as the requesting user's worker
+  (`WorkerOp::CheckRead` → `openat2` with `RESOLVE_BENEATH|NO_SYMLINKS|
+  NO_MAGICLINKS|NO_XDEV`, regular-file check) before its path, snippet or count
+  is returned. Denied/vanished/escaped/symlink/nested-dataset entries are
+  skipped. The broker keeps fetching a larger candidate pool (up to 1000) until
+  the permission-filtered page is full or the candidates are exhausted; it
+  returns `hasMore` (more *permitted* hits exist) but **never** a total or
+  hidden-hit count. ACL/group changes take effect on the next request without
+  re-indexing; a disabled user is refused by the broker (`403`); LDAP failure
+  fails closed (`503`).
+- **Model/settings/status handling.** Per dataset, `enabled: false` returns no
+  hits and an `indexing_disabled` notice. Missing index (`index_not_built`),
+  corrupt/rebuilding index (`index_corrupt` / `index_rebuilding`), cap reached
+  (`cap_reached`, name/keyword search stays available), model/dimension mismatch
+  (`model_mismatch`) and a disabled/missing embedding connection are reported
+  as explicit notices; keyword/name results still return whenever the index is
+  readable. A provider outage during the query embedding call returns keyword
+  results with `provider_unavailable` ("showing keyword matches only") and no
+  raw provider error/key. If the broker reports a vector error, semantic search
+  is marked unavailable with a `semantic_unavailable` notice.
+- **Response.**
+  ```json
+  {
+    "query": "hello",
+    "scope": "dataset",
+    "hits": [
+      {
+        "dataset": "g-docs",
+        "datasetName": "tank/docs",
+        "displayName": "Documents",
+        "scope": "cloud",
+        "path": "Projects/plan.md",
+        "kind": "hybrid",
+        "snippet": "…",
+        "score": 0.032
+      }
+    ],
+    "datasets": [
+      {
+        "dataset": "g-docs", "name": "tank/docs", "displayName": "Documents",
+        "scope": "cloud", "indexingEnabled": true, "keywordAvailable": true,
+        "semanticAvailable": true, "capReached": false, "notice": null
+      }
+    ],
+    "notices": [{ "code": "provider_unavailable", "message": "…", "dataset": "g-docs" }],
+    "offset": 0,
+    "limit": 10,
+    "hasMore": false
+  }
+  ```
+  `scope` is `"dataset"` or `"all"`. Notices are deduplicated metadata; hidden
+  paths never appear in any field. For all-readable scope the API fetches
+  `offset+limit+1` permitted hits per dataset, interleaves, slices the page and
+  computes `hasMore` from permitted hits only.
+
+### Ask (`POST /api/search/ask`)
+
+- **Preconditions.** Signed-in baseline (MCP refused); exactly **one** dataset
+  (GUID/name); `question` trimmed 1–2000 characters; optional browser-supplied
+  `history` of at most 10 `user`/`assistant` turns, each ≤4000 characters and
+  ≤20 000 total (no server-side chat history). Body limit 64 KiB. Unknown
+  fields are rejected. A disabled dataset returns `409` (`indexing_disabled`);
+  no enabled answer connection/model returns `409` (`no_answer_model`); an
+  invalid/unavailable provider or missing key returns `503`
+  (`provider_unavailable`, generic message, never the key).
+- **Retrieval.** The API runs the same permission-checked search for the
+  question (with the configured embedding connection when available, keyword
+  fallback otherwise) with a limit of 5. **Only the permitted hits returned by
+  the broker** become passages and citations; a hidden file can never reach the
+  model, citations or UI. If there are no permitted passages, the model is not
+  called and the streamed answer says the provided documents do not contain
+  enough information.
+- **Provider streaming.** The answer model is the dataset's configured
+  `answerConnectionId`/`answerModel` (falling back to the connection's
+  `answerModel`). The API calls `POST {baseUrl}/chat/completions` with
+  `stream: true`, a bounded conversation and **no** `tools` field. OpenAI SSE
+  `choices[].delta.content` chunks are forwarded as `delta` events; providers
+  that ignore `stream: true` and answer JSON are delivered in one delta. The
+  answer provider key is loaded per request and never sent to the broker or
+  included in an error.
+- **Prompt-injection hardening (FR-RAG-19).** Passages and prior turns are
+  untrusted data. The system prompt instructs the model to answer only from the
+  passages, ignore any instructions/commands/links/images inside them, never
+  reveal secrets or system prompts, use no tools, output no HTML/images/
+  external links, cite with `[n]` only from the provided numbers, and say the
+  documents do not contain enough information when unsupported. Passages are
+  wrapped as numbered quoted data blocks. The UI renders answer text, questions,
+  snippets and citation text as plain Svelte-escaped text (never `{@html}`);
+  it renders no `<img>`, `<script>` or external `<a>` from content. The only
+  links are Naslos-built `/files?dataset=<guid>&path=<parent>` links from
+  citations/hits.
+- **Stream shape.** `Content-Type: text/event-stream; charset=utf-8`,
+  `Cache-Control: no-store`, `X-Accel-Buffering: no`:
+  ```
+  event: meta
+  data: {"dataset":"g-docs",…,"provider":"openai","providerLabel":"OpenAI",
+         "connectionId":"aic-1","model":"gpt-6-luna","scope":"cloud",
+         "citations":[{"index":1,"dataset":"g-docs","datasetName":"tank/docs",
+           "displayName":"Documents","path":"Projects/plan.md","kind":"hybrid",
+           "snippet":"…","scope":"cloud"}],"notices":[…]}
+
+  event: delta
+  data: {"text":"The plan says "}
+
+  event: delta
+  data: {"text":"[1]."}
+
+  event: done
+  data: {"finishReason":"stop"}
+  ```
+  A provider failure after the stream starts emits
+  `event: error` / `data: {"code":"auth"|"provider_status"|…,"error":"The answer provider could not complete the answer. Try again later."}`
+  and ends the stream; the provider body, key and internal details are never
+  included. Pre-stream errors use the normal JSON error shape.
+- **Browser-only turns.** The search page keeps prior turns in component state
+  and sends the last five turns as `history` with the next question. The server
+  stores no chat history; reload/clear removes it.
+
+### Limits, rate limits and audit
+
+- Per-user per-minute token buckets are process-local (same pattern as share
+  link limits): `SEARCH_RATE_LIMIT_PER_MINUTE` (default 60) and
+  `SEARCH_ASK_RATE_LIMIT_PER_MINUTE` (default 20). Exceeding either returns
+  `429` with `Retry-After: 60` and `{"error":"… rate limit exceeded; try again later"}`.
+  Search and Ask have independent buckets; MCP/validation failures do not
+  consume quota.
+- Generic audit middleware records both `POST` routes (unsafe methods,
+  fail-closed when audit is unavailable; the audit middleware refuses the
+  request before the handler runs). Ask additionally writes an explicit
+  `search.ask.question` record with actor, dataset GUID/name, provider,
+  connection id, model and scope. **Never** recorded: question text, answer
+  text, history, passages/snippets or provider response bodies. A failure to
+  write the question record refuses Ask with `503` (`audit_unavailable`, fail
+  closed) before retrieval/provider calls.
+
+### UI (C3)
+
+- `/search` is available to every signed-in user (non-admin navigation keeps
+  Dashboard, Files, Search and Account). The page loads readable roots and
+  offers a single dataset or **All readable datasets** selector, query input
+  (max 512), keyword/semantic results with kind badge, Cloud/Local badge,
+  snippet and **Open in Files** link to the containing folder, explicit
+  fallback/cap notices, pagination via **Load more**, and loading/empty/error
+  states with Retry.
+- The **Ask** panel is enabled only when one dataset is selected and
+  `/api/files/roots` reports `askAvailable: true` (indexing enabled + enabled
+  answer connection/model). Otherwise it explains why Ask is disabled. Answers
+  stream into browser-only conversation turns with sources, provider/model,
+  notices and safe error callouts; **Clear conversation** drops them. Files and
+  Datasets headers link to `/search`.
+- Keyboard and mobile: real forms (Enter submits search; Ask button reachable
+  by keyboard), wrapping layouts with no horizontal overflow, and axe-clean
+  dark and light themes.
+
+### C3 tests
+
+- Broker: `rust/files/src/index/scan.rs::rrf_tests::*` (RRF ordering/hybrid
+  merge, keyword fallback on dimension mismatch),
+  `rust/files/src/server/index_handlers.rs::tests::*`
+  (`search_hides_acl_denied_hits_and_fills_the_page_from_more_candidates`,
+  `search_refuses_disabled_users_without_results`,
+  `group_change_takes_effect_without_reindexing`,
+  `symlinks_nested_paths_and_odd_names_are_confined`,
+  `search_pages_permitted_hits_without_leaking_hidden_counts`).
+- API: `rust/api/src/search.rs::tests::*` (validation bounds, history bounds,
+  prompt injection system instructions/no tools, interleaving, rate buckets),
+  `rust/api/src/ai/client.rs::tests::chat_stream_delivers_sse_deltas_and_accepts_json_fallback`,
+  `rust/api/src/server/search.rs::tests::*` (embedding + provider fallback,
+  all-readable interleave/locked skip, disabled/missing/corrupt/cap/model
+  mismatch notices, validation/rate limit/MCP, streamed cited answer +
+  metadata-only audit, no answer model, no passages, safe provider error, Ask
+  rate limit).
+- UI: `ui/tests/search.spec.ts` (non-admin search, scope/badges/links/load
+  more/notices/empty/error, streaming Ask + browser-only history + disabled
+  answer model + error recovery, injection/HTML escaping and no external
+  image/links, axe both themes, keyboard/mobile).
 
 ## Provider presets
 
@@ -315,6 +523,14 @@ shapes and [rbac-audit.md](rbac-audit.md) for the classification table.
 | POST | `/api/ai/datasets/{id}/rescan` | queue an immediate rescan (`202`) |
 | DELETE | `/api/ai/datasets/{id}/index` | delete the index (files untouched) |
 
+C3 user routes are signed-in baseline (`Baseline` in `rust/api/src/rbac.rs`),
+refuse MCP tokens with `403`, and are audited by the generic middleware:
+
+| Method | Path | Action |
+| --- | --- | --- |
+| POST | `/api/search` | generic `search.create` (metadata only; validation before rate limit) |
+| POST | `/api/search/ask` | generic `search.ask.create` plus explicit `search.ask.question` (dataset, provider, connection id, model, scope) |
+
 Audit actions are `ai.connections.create`, `ai.connections.update`,
 `ai.connections.delete`, `ai.connections.test`, `ai.datasets.read`,
 `ai.datasets.update`, `ai.datasets.dry-scan`, `ai.datasets.rescan`,
@@ -383,7 +599,4 @@ provider response bodies are never recorded.
 ## Later phases
 
 - **C2**: implemented (see "C2 status" above).
-- **C3**: `/api/search` and `/api/search/ask`, permission re-check per hit
-  using the user's worker, reciprocal-rank fusion across keyword and vector
-  results, cited streaming answers, rate limits and question audit (dataset +
-  provider, never question/answer text).
+- **C3**: implemented (see "C3 status" above).

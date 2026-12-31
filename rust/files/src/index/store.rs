@@ -669,7 +669,7 @@ impl VectorStore for SqliteVectorStore {
                         path,
                         chunk_id: Some(chunk_id),
                         kind: "keyword".to_string(),
-                        snippet: snippet(&text, 280),
+                        snippet: snippet(&text, 800),
                         score: bm25,
                     });
                 }
@@ -700,7 +700,7 @@ impl VectorStore for SqliteVectorStore {
                         path,
                         chunk_id: None,
                         kind: "name".to_string(),
-                        snippet: snippet(&text, 280),
+                        snippet: snippet(&text, 800),
                         score: 0.0,
                     });
                 }
@@ -750,7 +750,7 @@ impl VectorStore for SqliteVectorStore {
                     path,
                     chunk_id: Some(chunk_id),
                     kind: "semantic".to_string(),
-                    snippet: snippet(&text, 280),
+                    snippet: snippet(&text, 800),
                     score: distance,
                 });
             }

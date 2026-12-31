@@ -49,6 +49,7 @@ pub mod remote_access;
 pub mod reporting;
 pub mod routing;
 pub mod schedule;
+pub mod search;
 pub mod semver;
 pub mod server;
 pub mod setup;

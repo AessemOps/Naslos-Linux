@@ -108,6 +108,9 @@ pub static ROUTES: &[RouteRule] = &[
     // File browser (FR-FILE-08): signed-in baseline; every file route is also
     // refused for MCP tokens in the handlers (they have no POSIX identity).
     route!("GET", "/api/files/roots", BASELINE),
+    // User-facing search and cited Ask (FR-RAG-16/18): signed-in baseline.
+    route!("POST", "/api/search", BASELINE),
+    route!("POST", "/api/search/ask", BASELINE),
     route!("GET", "/api/files/list", BASELINE),
     route!("GET", "/api/files/stat", BASELINE),
     route!("GET", "/api/files/download", BASELINE),

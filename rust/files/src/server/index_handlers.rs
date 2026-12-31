@@ -5,18 +5,21 @@
 //! quiesce gate and runs the blocking SQLite/walk work off the async runtime.
 
 use super::error::{json_response, read_json, write_error, MAX_JSON_BODY_BYTES};
+use super::file_handlers::{exec_json, resolve_identity};
 use super::AppState;
 use crate::index::manager::IndexManager;
 use crate::index::scan::{
     apply_vectors, dry_scan as run_dry_scan, pending_chunks, search as run_search, sync_dataset,
     DryScanRequest, PendingRequest, SearchRequest, SyncRequest, VectorsRequest,
 };
-use crate::index::DatasetIndexStatus;
+use crate::index::{DatasetIndexStatus, SearchHit};
+use crate::ops::WorkerOp;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -219,21 +222,119 @@ pub async fn status(State(state): State<Arc<AppState>>, body: Body) -> Response 
     }
 }
 
+const MAX_SEARCH_PAGE: usize = 1000;
+const MAX_SEARCH_OFFSET: usize = 5000;
+const MAX_SEARCH_CANDIDATES: usize = 1000;
+
+async fn hit_readable(
+    state: &Arc<AppState>,
+    identity: &crate::identity::WorkerIdentity,
+    dataset: &str,
+    path: &str,
+) -> Result<bool, Response> {
+    #[cfg(test)]
+    if let Some(check) = &state.readable_override {
+        return Ok(check(identity, dataset, path));
+    }
+    let op = WorkerOp::CheckRead {
+        dataset: dataset.to_string(),
+        path: path.to_string(),
+    };
+    match exec_json(state, identity, op).await {
+        Ok(value) => Ok(value
+            .get("readable")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)),
+        // The entry is unreadable, vanished, crossed a dataset boundary or is a
+        // symlink: treat it as hidden, never as an error that reveals it exists.
+        Err(e) if matches!(e.status, 400 | 403 | 404 | 409) => Ok(false),
+        Err(e) => Err(write_error(
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
+            e.error,
+        )),
+    }
+}
+
+/// `POST /api/v1/index/search` — merged keyword/vector search (RRF per
+/// dataset) with a live per-user worker permission check on every hit before
+/// its name, passage or count is returned. The page fills from further
+/// candidates when hits are hidden; hidden-hit counts are never exposed.
 pub async fn search(State(state): State<Arc<AppState>>, body: Body) -> Response {
     let req: SearchRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    if let Err(resp) = validate_dataset(&req.dataset) {
-        return resp;
+    let dataset = match validate_dataset(&req.dataset) {
+        Ok(dataset) => dataset,
+        Err(resp) => return resp,
+    };
+    if req.uid.trim().is_empty() {
+        return write_error(StatusCode::BAD_REQUEST, "uid is required");
     }
-    match blocking(state.index.clone(), move |manager| {
-        run_search(manager, &req)
-    })
-    .await
-    {
-        Ok(response) => json_response(StatusCode::OK, &response),
-        Err(resp) => resp,
+    if req.query.chars().count() > 1024 {
+        return write_error(StatusCode::BAD_REQUEST, "query is too long");
+    }
+    let identity = match resolve_identity(&state, &req.uid).await {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
+    let offset = req.offset.min(MAX_SEARCH_OFFSET);
+    let limit = req.limit.unwrap_or(10).clamp(1, MAX_SEARCH_PAGE);
+    let target = offset.saturating_add(limit).saturating_add(1);
+    let mut candidate_limit = offset
+        .saturating_add(limit)
+        .saturating_mul(4)
+        .clamp(50, MAX_SEARCH_CANDIDATES);
+    let mut decisions: HashMap<String, bool> = HashMap::new();
+    loop {
+        let raw_request = SearchRequest {
+            dataset: dataset.clone(),
+            query: req.query.clone(),
+            vector: req.vector.clone(),
+            limit: Some(candidate_limit),
+            offset: 0,
+            uid: String::new(),
+        };
+        let mut response = match blocking(state.index.clone(), move |manager| {
+            run_search(manager, &raw_request)
+        })
+        .await
+        {
+            Ok(response) => response,
+            Err(resp) => return resp,
+        };
+        let fetched = response.hits.len();
+        let mut permitted: Vec<SearchHit> = Vec::new();
+        for hit in &response.hits {
+            let allowed = match decisions.get(&hit.path) {
+                Some(allowed) => *allowed,
+                None => match hit_readable(&state, &identity, &dataset, &hit.path).await {
+                    Ok(allowed) => {
+                        decisions.insert(hit.path.clone(), allowed);
+                        allowed
+                    }
+                    Err(resp) => return resp,
+                },
+            };
+            if allowed {
+                permitted.push(hit.clone());
+                if permitted.len() >= target {
+                    break;
+                }
+            }
+        }
+        let exhausted = fetched < candidate_limit || candidate_limit >= MAX_SEARCH_CANDIDATES;
+        if permitted.len() >= target || exhausted {
+            let has_more = permitted.len() > offset.saturating_add(limit);
+            response.has_more = has_more;
+            response.hits = if offset >= permitted.len() {
+                Vec::new()
+            } else {
+                permitted.into_iter().skip(offset).take(limit).collect()
+            };
+            return json_response(StatusCode::OK, &response);
+        }
+        candidate_limit = (candidate_limit.saturating_mul(2)).min(MAX_SEARCH_CANDIDATES);
     }
 }
 
@@ -400,5 +501,289 @@ mod tests {
             !index.is_active("tank/docs"),
             "cancelling the sync future must clear the active marker"
         );
+    }
+
+    use crate::identity::{IdentityBackend, IdentityResolver};
+    use crate::index::{FileRecord, SqliteVectorStore, VectorStore};
+    use crate::server::ReadableOverride;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    struct TestIdentity {
+        enabled: bool,
+        ids: (i32, i32),
+        groups: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IdentityBackend for TestIdentity {
+        async fn posix_ids(&self, _uid: &str) -> Result<(i32, i32), String> {
+            Ok(self.ids)
+        }
+        async fn person(&self, uid: &str) -> Result<naslos_identity::Person, String> {
+            Ok(naslos_identity::Person {
+                uid: uid.to_string(),
+                display_name: uid.to_string(),
+                enabled: self.enabled,
+                groups: self.groups.lock().unwrap().clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn test_identity(enabled: bool) -> Arc<TestIdentity> {
+        Arc::new(TestIdentity {
+            enabled,
+            ids: (10042, 10000),
+            groups: StdMutex::new(Vec::new()),
+        })
+    }
+
+    fn test_server(root: &std::path::Path, identity: Arc<TestIdentity>, ttl: Duration) -> Server {
+        let resolver = IdentityResolver::new(identity, ttl);
+        Server::new(
+            "127.0.0.1:0",
+            Options {
+                auth_token: "token".into(),
+                datasets_root: root.to_path_buf(),
+                identity: Arc::new(resolver),
+                in_process_ops: true,
+                index_owner: Some((unsafe { libc::geteuid() }, unsafe { libc::getegid() })),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn seed_index(
+        manager: &IndexManager,
+        root: &std::path::Path,
+        dataset: &str,
+        files: &[(&str, &str)],
+    ) {
+        let ds_root = root.join(dataset);
+        std::fs::create_dir_all(&ds_root).unwrap();
+        let paths = manager.ensure_index_dir(dataset).unwrap();
+        let mut store = SqliteVectorStore::open(&paths.index_dir.join("index.sqlite"), 3).unwrap();
+        store.set_signature("m:model:3", 3).unwrap();
+        for (rel, text) in files {
+            let path = ds_root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            if !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                std::fs::write(&path, text).unwrap();
+            }
+            let id = store
+                .upsert_file(&FileRecord {
+                    path: (*rel).to_string(),
+                    inode: 1,
+                    size: text.len() as i64,
+                    mtime: 1,
+                    ctime: 1,
+                    content_hash: format!("hash-{rel}"),
+                    kind: "text".into(),
+                    status: "indexed".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .replace_chunks(id, rel, &[((*text).to_string(), 1)])
+                .unwrap();
+        }
+        store.flush().unwrap();
+    }
+
+    async fn broker_search(
+        server: &Server,
+        uid: &str,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/index/search")
+            .header("authorization", "Bearer token")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "dataset": "tank/docs",
+                    "uid": uid,
+                    "query": query,
+                    "limit": limit,
+                    "offset": offset
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = server.router().oneshot(request).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn search_hides_acl_denied_hits_and_fills_the_page_from_more_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = test_identity(true);
+        let server = test_server(dir.path(), identity, Duration::from_secs(60));
+        let index = server.index_manager();
+        seed_index(
+            &index,
+            dir.path(),
+            "tank/docs",
+            &[
+                ("a-secret.txt", "needle hidden one"),
+                ("b-secret.txt", "needle hidden two"),
+                ("c-public.txt", "needle visible"),
+            ],
+        );
+        let secret_a = dir.path().join("tank/docs/a-secret.txt");
+        let secret_b = dir.path().join("tank/docs/b-secret.txt");
+        std::fs::set_permissions(&secret_a, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&secret_b, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Direct ACL change: the index is untouched, but hidden hits are skipped
+        // and the page still fills from the next readable candidate.
+        let (status, body) = broker_search(&server, "alice", "needle", 1, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(body["hits"][0]["path"], "c-public.txt");
+        assert_eq!(body["hasMore"], false);
+        let text = body.to_string();
+        assert!(!text.contains("secret"), "hidden names leaked: {text}");
+        assert!(
+            body.get("total").is_none(),
+            "hidden-hit count must never be returned"
+        );
+
+        // Restoring the ACL makes the files visible again without reindexing.
+        std::fs::set_permissions(&secret_a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&secret_b, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (status, body) = broker_search(&server, "alice", "needle", 10, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["hits"].as_array().unwrap().len(), 3);
+        assert_eq!(body["hasMore"], false);
+    }
+
+    #[tokio::test]
+    async fn search_refuses_disabled_users_without_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path(), test_identity(false), Duration::from_secs(60));
+        let index = server.index_manager();
+        seed_index(&index, dir.path(), "tank/docs", &[("a.txt", "needle")]);
+        let (status, body) = broker_search(&server, "alice", "needle", 10, 0).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.to_string().contains("a.txt"));
+        assert!(body.get("hits").is_none());
+    }
+
+    #[tokio::test]
+    async fn group_change_takes_effect_without_reindexing() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = test_identity(true);
+        let server = test_server(dir.path(), identity.clone(), Duration::from_millis(5));
+        let index = server.index_manager();
+        seed_index(
+            &index,
+            dir.path(),
+            "tank/docs",
+            &[("team.txt", "needle team")],
+        );
+        let mut server = server;
+        let target_gid = naslos_identity::canonical_group_gid("group10042") as u32;
+        let readable_override: ReadableOverride = Arc::new(move |identity, _dataset, _path| {
+            identity.supplementary_gids.contains(&target_gid)
+        });
+        // Test hook is only compiled into test builds.
+        Arc::get_mut(&mut server.state)
+            .expect("unique state")
+            .readable_override = Some(readable_override);
+
+        let (status, body) = broker_search(&server, "alice", "needle", 10, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["hits"].as_array().unwrap().len(), 0);
+
+        identity
+            .groups
+            .lock()
+            .unwrap()
+            .push("group10042".to_string());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (status, body) = broker_search(&server, "alice", "needle", 10, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(body["hits"][0]["path"], "team.txt");
+    }
+
+    #[tokio::test]
+    async fn symlinks_nested_paths_and_odd_names_are_confined() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path(), test_identity(true), Duration::from_secs(60));
+        let index = server.index_manager();
+        let odd = "odd name (1) [x] — ü.txt";
+        seed_index(
+            &index,
+            dir.path(),
+            "tank/docs",
+            &[
+                (odd, "needle odd file"),
+                ("link.txt", "needle symlink hit"),
+                ("child/secret.txt", "needle nested"),
+                ("../escape.txt", "needle escape"),
+            ],
+        );
+        let ds = dir.path().join("tank/docs");
+        // The symlink path is in the index by hand; the worker must refuse it.
+        let _ = std::fs::remove_file(ds.join("link.txt"));
+        std::os::unix::fs::symlink(ds.join(odd), ds.join("link.txt")).unwrap();
+        // A nested dataset path is never reachable through the parent worker.
+        let child = ds.join("child");
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let (status, body) = broker_search(&server, "alice", "needle", 10, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        let hits = body["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{body}");
+        assert_eq!(hits[0]["path"], odd);
+        let text = body.to_string();
+        assert!(!text.contains("link.txt"));
+        assert!(!text.contains("secret.txt"));
+        assert!(!text.contains("escape.txt"));
+        let _ = std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[tokio::test]
+    async fn search_pages_permitted_hits_without_leaking_hidden_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path(), test_identity(true), Duration::from_secs(60));
+        let index = server.index_manager();
+        seed_index(
+            &index,
+            dir.path(),
+            "tank/docs",
+            &[
+                ("a.txt", "needle one"),
+                ("b.txt", "needle two"),
+                ("c.txt", "needle three"),
+            ],
+        );
+        let (status, first) = broker_search(&server, "alice", "needle", 2, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["hits"].as_array().unwrap().len(), 2);
+        assert_eq!(first["hasMore"], true);
+        let (status, second) = broker_search(&server, "alice", "needle", 2, 2).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(second["hasMore"], false);
     }
 }

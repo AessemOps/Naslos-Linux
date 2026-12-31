@@ -1,15 +1,15 @@
 # File browser, share links and per-dataset search (`FR-FILE`)
 
-Status: **A1 broker skeleton, A2 file API, B1 share links and C2
-extraction/index implemented; C3 search/ask remains `[OPEN]`.**
+Status: **A1 broker skeleton, A2 file API, B1 share links, C2
+extraction/index and C3 search/cited Ask are implemented.**
 
 A0 proved the security primitives and SQLite/RAG costs on a scratch VM
 ([file-browser-rag-spike.md](file-browser-rag-spike.md)); the requirements are
 `FR-FILE` in [spec.md](spec.md) §3.21–§3.23. This document describes the
 broker, its API routes and deployment. The browser UI (A3) is implemented
 against the `/api/files/*` and `/api/share-links/*` contracts; share links are
-implemented (B1, FR-LINK); per-dataset extraction/index storage (C2) is
-implemented and the public search/ask endpoints remain C3.
+implemented (B1, FR-LINK); per-dataset extraction/index storage (C2) and the
+public search/cited Ask endpoints (C3) are implemented.
 
 ## Architecture
 
@@ -58,7 +58,7 @@ and `/ready` are public probes.
 | `POST /api/v1/index/dry-scan` | count files/bytes/estimated tokens, excludes and size limits (never writes `.naslos/` or a price) |
 | `POST /api/v1/index/sync` | one bounded dataset scan pass: change detection, extractor calls, chunk storage, deletions, chunk cap |
 | `POST /api/v1/index/pending` `/vectors` | read unembedded chunks / accept vectors + token usage from the API (the broker never sees an API key) |
-| `POST /api/v1/index/status` `/search` | per-dataset status/fallback flags and the internal keyword+vector search used by C3/tests |
+| `POST /api/v1/index/status` `/search` | per-dataset status/fallback flags; `/search` requires `uid`, runs keyword/name + vector search, fuses them with reciprocal rank fusion **per dataset**, and re-opens every candidate hit in that user's worker (`checkRead`) before returning a paginated, permission-filtered page (`hasMore` only; never a hidden-hit count) |
 | `POST /api/v1/index/delete` | delete this dataset's index files (never user files) |
 | `POST /api/v1/index/build/start` `/swap` `/discard` | build a new index alongside the current one for an embedding-model change, then swap or discard |
 
@@ -73,7 +73,7 @@ request and runs the operation in that user's worker.
 
 | Route | Methods | Behavior |
 | --- | --- | --- |
-| `/api/files/roots` | GET | Visible readable roots as a JSON array: `{dataset: guid, name, datasetName, locked, writable}`; when indexing is configured the entry also carries `scope: "cloud"\|"local"` and `indexingEnabled` (FR-RAG-05 badge data) |
+| `/api/files/roots` | GET | Visible readable roots as a JSON array: `{dataset: guid, name, datasetName, locked, writable, indexingEnabled, askAvailable}`; when indexing is configured the entry also carries `scope: "cloud"\|"local"` (FR-RAG-05 badge data) and `askAvailable` (indexing enabled + enabled answer connection/model, FR-RAG-18) |
 | `/api/files/list` | GET | `?dataset=<guid>&path=&offset=&limit=` → `{entries, total, offset, limit}`; paged listing (limit clamped 1..=1000) |
 | `/api/files/stat` | GET | `?dataset=<guid>&path=` → one entry `{name, path, kind, size, mtime, mime?, previewable?, target?, etag?}` |
 | `/api/files/download` | GET | Streams a file with single-range `Range`, `206`/`416`, `ETag`/`If-None-Match`/`If-Range`, or a folder as a streamed ZIP64 (no disk staging) |
@@ -250,6 +250,45 @@ request and runs the operation in that user's worker.
   bad file, Unix socket), `rust/api/src/rag.rs`, `rust/api/src/server/rag.rs`,
   `ui/tests/ai-indexing.spec.ts`, `ui/tests/files.spec.ts`, and the rendered
   chart/tooling assertions in `scripts/audit.sh`.
+
+
+## Public search and cited Ask (C3, FR-RAG-16…21)
+
+- **Routes.** `POST /api/search` (one dataset or all readable datasets) and
+  `POST /api/search/ask` (one dataset, SSE answer) are signed-in baseline in
+  `rust/api/src/rbac.rs`, refuse MCP tokens (`403`), and are documented with
+  their request/response/SSE shapes in [api.md](api.md#search-and-cited-ask-fr-rag-1621-c3)
+  and [search.md](search.md#c3-status-search-permissions-and-cited-ask).
+- **Permission check per hit (FR-RAG-17).** The index is built as root, so the
+  broker's `/api/v1/index/search` requires the requesting `uid`, resolves the
+  identity (disabled accounts refused, LDAP failure fail-closed), and opens
+  **every** candidate path in that user's worker via `WorkerOp::CheckRead`
+  (`openat2` `BENEATH|NO_SYMLINKS|NO_MAGICLINKS|NO_XDEV`, regular file only)
+  before its name, snippet or count is returned. Unreadable, vanished, escaped,
+  symlinked and nested-dataset paths are skipped; the handler keeps fetching
+  larger candidate sets (up to 1000) until the page is full or candidates are
+  exhausted. `hasMore` reports only whether more permitted hits exist; no total
+  or hidden-hit count is returned. ACL and supplementary-group changes take
+  effect on the next request without re-indexing (identity cache ≤60 s, new
+  groups get a new worker identity).
+- **All-readable scope.** The API asks `/api/v1/datasets/visible` for the roots
+  the user's worker can open (admins get the same probe; locked/inaccessible
+  roots skipped), searches each with its own model/settings, and interleaves
+  the per-dataset RRF rankings rather than comparing vectors from different
+  models.
+- **Ask.** Retrieves at most 5 permission-checked hits, builds citations from
+  those hits only, and streams the configured answer model's response as SSE
+  (`meta`, `delta`, `done`, `error`) with no tools and untrusted-data prompt
+  instructions. Prior turns are browser-only. No answer model -> `409`; hidden
+  files never reach the model or citations. Provider/key errors are generic and
+  never include secrets or provider bodies.
+- **Tests.** `rust/files/src/index/scan.rs::rrf_tests::*`,
+  `rust/files/src/server/index_handlers.rs::tests::*` (direct ACL change,
+  disabled user, group change without reindex, nested path/symlink/odd names,
+  hidden-hit pagination; `check_readable` in `rust/files/src/fsops.rs`),
+  `rust/api/src/search.rs::tests::*`,
+  `rust/api/src/ai/client.rs::tests::chat_stream_*`,
+  `rust/api/src/server/search.rs::tests::*`, and `ui/tests/search.spec.ts`.
 
 ## Security
 

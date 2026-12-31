@@ -250,7 +250,10 @@ fn broker_meta(datasets: &[crate::agent::Dataset]) -> Vec<BrokerDatasetMeta> {
         .collect()
 }
 
-async fn visible_roots(state: &AppState, user: &UserInfo) -> Result<Vec<Value>, Response> {
+pub(crate) async fn visible_roots(
+    state: &AppState,
+    user: &UserInfo,
+) -> Result<Vec<Value>, Response> {
     let client = files_client(state)?;
     let datasets = list_datasets(state).await?;
     let buddy = buddy_receive_dataset(state, &datasets);
@@ -326,17 +329,38 @@ pub async fn roots_get(
                         .find(|connection| connection.id == settings.embedding_connection_id)
                 })
                 .map(crate::rag::connection_scope);
+            let indexing_enabled = index_settings.is_some_and(|settings| settings.enabled);
+            let ask_available = indexing_enabled
+                && index_settings.is_some_and(|settings| {
+                    if settings.answer_connection_id.trim().is_empty() {
+                        return false;
+                    }
+                    let Some(connection) = index
+                        .connections
+                        .iter()
+                        .find(|connection| connection.id == settings.answer_connection_id)
+                        .filter(|connection| connection.enabled)
+                    else {
+                        return false;
+                    };
+                    let model = if settings.answer_model.trim().is_empty() {
+                        connection.answer_model.trim()
+                    } else {
+                        settings.answer_model.trim()
+                    };
+                    !model.is_empty()
+                });
             let mut root = j!({
                 "dataset": guid,
                 "name": display,
                 "datasetName": name,
                 "locked": locked,
                 "writable": accessible,
+                "indexingEnabled": indexing_enabled,
+                "askAvailable": ask_available,
             });
             if let Some(scope) = scope {
                 root["scope"] = Value::String(scope);
-                root["indexingEnabled"] =
-                    Value::Bool(index_settings.is_some_and(|settings| settings.enabled));
             }
             root
         })

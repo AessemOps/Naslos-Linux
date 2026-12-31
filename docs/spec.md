@@ -5402,34 +5402,39 @@ access through MCP, and browsing ZFS snapshots.
   *(C2 tests: `index::tests::chunk_cap_matches_the_a0_benchmark_formula`, `index::scan::tests::chunk_cap_stops_embeddings_but_keeps_names_searchable`, `ui/tests/ai-indexing.spec.ts` chunk-cap warning)*
 - **FR-RAG-15** — **[OPEN]** Changing the embedding model MUST build a new
   index alongside the old one and then swap. If the provider is down, search
-  MUST fall back to keywords and say so. *(C2 tests: `index::scan::tests::model_change_builds_alongside_then_swaps`, `server::rag::tests::model_change_builds_alongside_and_swaps`, `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`)*
+  MUST fall back to keywords and say so. *(C2 tests: `index::scan::tests::model_change_builds_alongside_then_swaps`, `server::rag::tests::model_change_builds_alongside_and_swaps`, `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`; C3 tests: `index::scan::rrf_tests::raw_search_uses_rrf_and_falls_back_to_keyword_on_dimension_mismatch`, `server::search::tests::search_embeds_query_falls_back_to_keywords_when_provider_is_down`, `server::search::tests::search_reports_disabled_missing_corrupt_cap_and_model_mismatch`, `ui/tests/search.spec.ts` fallback notices)*
 - **FR-RAG-16** — **[OPEN]** `POST /api/search` MUST search one dataset or all
   datasets the user can read, merging keyword and vector results with
   reciprocal rank fusion per dataset (vectors from different models are not
   comparable).
+  *(C3 tests: `index::scan::rrf_tests::reciprocal_rank_fusion_merges_per_dataset_and_marks_hybrid`, `server::search::tests::search_all_readable_scope_interleaves_datasets_and_skips_locked`, `server::search::tests::search_embeds_query_falls_back_to_keywords_when_provider_is_down`, `ui/tests/search.spec.ts`)*
 - **FR-RAG-17** — **[OPEN]** Permission check: the index is built as root, so
   every hit MUST be opened by the **user's worker** before its name, passage
   or count is returned. The search MUST fetch more candidates until the page
   is full and MUST NEVER reveal a hidden-hit count. A repeat after an ACL
   change without re-indexing MUST obey the live check.
+  *(C3 tests: `server::index_handlers::tests::search_hides_acl_denied_hits_and_fills_the_page_from_more_candidates`, `server::index_handlers::tests::search_refuses_disabled_users_without_results`, `server::index_handlers::tests::group_change_takes_effect_without_reindexing`, `server::index_handlers::tests::symlinks_nested_paths_and_odd_names_are_confined`, `server::index_handlers::tests::search_pages_permitted_hits_without_leaking_hidden_counts`, `ui/tests/search.spec.ts` non-admin scope)*
 - **FR-RAG-18** — **[OPEN]** `POST /api/search/ask` MUST stream an answer for
   **one** dataset; only passages that passed the permission check MAY be sent
   to the model. Citations MUST link to the file. Prior turns live in the
   browser only (no saved chat history). If the passages do not support an
   answer, the answer MUST say so. Ask MUST be unavailable when no answer model
   is configured.
+  *(C3 tests: `server::search::tests::ask_streams_cited_answer_with_untrusted_passages_and_metadata_audit`, `server::search::tests::ask_requires_an_answer_model_and_validates_limits`, `server::search::tests::ask_handles_provider_errors_without_leaking_details_and_says_when_no_passages`, `ai::client::tests::chat_stream_delivers_sse_deltas_and_accepts_json_fallback`, `ui/tests/search.spec.ts` streamed answer/history/citations/disabled Ask)*
 - **FR-RAG-19** — **[OPEN]** Prompt injection: passages are untrusted and the
   model has no tools. Rendered passages MUST be sanitised text with no images
   or external links (the UI's CSP allows remote images and could leak data);
   links MUST come only from Naslos-built citations.
+  *(C3 tests: `search::tests::prompt_treats_passages_as_untrusted_data_without_tools`, `ai::client::tests::chat_messages_body_has_roles_stream_flag_and_no_tools`, `server::search::tests::ask_streams_cited_answer_with_untrusted_passages_and_metadata_audit`, `ui/tests/search.spec.ts` injection/HTML escaping and no external image/links)*
 - **FR-RAG-20** — **[OPEN]** Search and Ask MUST apply per-user rate limits and
   audit that a question was asked, the dataset and the provider, but NOT the
   question or answer text.
+  *(C3 tests: `search::tests::rate_limit_is_per_user_and_bucket`, `server::search::tests::search_validation_rate_limit_and_mcp_refusal`, `server::search::tests::ask_has_its_own_per_user_rate_limit`, `server::search::tests::ask_streams_cited_answer_with_untrusted_passages_and_metadata_audit` audit metadata/no text)*
 - **FR-RAG-21** — **[OPEN]** Failure semantics: a corrupt index MUST be moved
   aside and rebuilt, with keyword/semantic search unavailable meanwhile; a
   provider error or bad key MUST pause indexing with a reason and an alert
   while keyword search continues; a provider outage during search MUST fall
-  back to keywords and say so. *(C2 tests: `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`, `server::rag::tests::pipeline_embeds_with_api_key_never_sent_to_broker_and_resumes_after_failure`, `extract::tests::corrupt_documents_fail_with_a_reason_and_name_only_is_no_text`)*
+  back to keywords and say so. *(C2 tests: `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`, `server::rag::tests::pipeline_embeds_with_api_key_never_sent_to_broker_and_resumes_after_failure`, `extract::tests::corrupt_documents_fail_with_a_reason_and_name_only_is_no_text`; C3 tests: `server::search::tests::search_embeds_query_falls_back_to_keywords_when_provider_is_down`, `server::search::tests::search_reports_disabled_missing_corrupt_cap_and_model_mismatch`, `server::search::tests::ask_handles_provider_errors_without_leaking_details_and_says_when_no_passages`)*
 
 ## 4. API contracts (normative)
 

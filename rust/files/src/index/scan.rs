@@ -146,12 +146,19 @@ pub struct VectorsResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SearchRequest {
     pub dataset: String,
+    /// Requesting user whose worker re-opens every hit (required on the HTTP
+    /// route; direct unit calls may leave it empty to test raw index search).
+    #[serde(default)]
+    pub uid: String,
     #[serde(default)]
     pub query: String,
     #[serde(default)]
     pub vector: Option<Vec<f32>>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Permission-filtered page offset, applied by the broker handler.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -162,6 +169,9 @@ pub struct SearchResponse {
     pub semantic_available: bool,
     pub fallback: Option<String>,
     pub reason: Option<String>,
+    /// More permitted hits exist after this page (never a hidden-hit count).
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1096,8 +1106,102 @@ pub fn apply_vectors(
     })
 }
 
+/// Reciprocal-rank fusion used to merge keyword/name and vector results **per
+/// dataset** (vectors from different models are never compared). Duplicate
+/// paths from the semantic list keep the first (closest) chunk; a path found by
+/// both modalities carries `kind = "hybrid"`, otherwise the source kind.
+pub fn reciprocal_rank_fusion(
+    keyword: &[SearchHit],
+    semantic: &[SearchHit],
+    limit: usize,
+) -> Vec<SearchHit> {
+    const RANK_K: f64 = 60.0;
+    struct Fused {
+        hit: SearchHit,
+        score: f64,
+        keyword: bool,
+        semantic: bool,
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut by_path: HashMap<String, Fused> = HashMap::new();
+
+    for (rank, hit) in keyword.iter().enumerate() {
+        let contribution = 1.0 / (RANK_K + (rank + 1) as f64);
+        if let Some(existing) = by_path.get_mut(&hit.path) {
+            existing.score += contribution;
+            existing.keyword = true;
+        } else {
+            order.push(hit.path.clone());
+            by_path.insert(
+                hit.path.clone(),
+                Fused {
+                    hit: hit.clone(),
+                    score: contribution,
+                    keyword: true,
+                    semantic: false,
+                },
+            );
+        }
+    }
+
+    let mut semantic_seen: HashSet<String> = HashSet::new();
+    let mut semantic_rank = 0usize;
+    for hit in semantic {
+        if !semantic_seen.insert(hit.path.clone()) {
+            continue;
+        }
+        semantic_rank += 1;
+        let contribution = 1.0 / (RANK_K + semantic_rank as f64);
+        if let Some(existing) = by_path.get_mut(&hit.path) {
+            existing.score += contribution;
+            existing.semantic = true;
+            if existing.hit.snippet.trim().is_empty() && !hit.snippet.trim().is_empty() {
+                existing.hit.snippet = hit.snippet.clone();
+            }
+            if existing.hit.chunk_id.is_none() {
+                existing.hit.chunk_id = hit.chunk_id;
+            }
+        } else {
+            order.push(hit.path.clone());
+            by_path.insert(
+                hit.path.clone(),
+                Fused {
+                    hit: hit.clone(),
+                    score: contribution,
+                    keyword: false,
+                    semantic: true,
+                },
+            );
+        }
+    }
+
+    let mut fused: Vec<Fused> = order
+        .into_iter()
+        .filter_map(|path| by_path.remove(&path))
+        .collect();
+    for item in &mut fused {
+        item.hit.kind = match (item.keyword, item.semantic) {
+            (true, true) => "hybrid".to_string(),
+            (true, false) => item.hit.kind.clone(),
+            (false, true) => "semantic".to_string(),
+            (false, false) => item.hit.kind.clone(),
+        };
+        item.hit.score = item.score;
+    }
+    fused.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.hit.path.cmp(&b.hit.path))
+    });
+    fused.truncate(limit.max(1));
+    fused.into_iter().map(|item| item.hit).collect()
+}
+
 /// Internal search route used by C3 and by store/fallback tests. It keeps the
-/// read-only/degraded semantics: a corrupt or rebuilding index says why.
+/// read-only/degraded semantics: a corrupt or rebuilding index says why, and
+/// keyword/name hits stay available while semantic search is unavailable.
+/// Permission filtering happens in the broker handler, not here.
 pub fn search(manager: &IndexManager, request: &SearchRequest) -> Result<SearchResponse, String> {
     let dataset = request.dataset.clone();
     if manager.is_quiesced(&dataset) {
@@ -1107,47 +1211,61 @@ pub fn search(manager: &IndexManager, request: &SearchRequest) -> Result<SearchR
             semantic_available: false,
             fallback: None,
             reason: Some("dataset is quiesced for maintenance".to_string()),
+            has_more: false,
         });
     }
-    let Some(index_dir) = manager.index_dir_if_exists(&dataset)? else {
+    let status = manager.status(&dataset)?;
+    if !status.exists {
         return Ok(SearchResponse {
             hits: Vec::new(),
             keyword_available: false,
             semantic_available: false,
             fallback: None,
             reason: Some("index not built".to_string()),
-        });
-    };
-    if !index_dir.join("index.sqlite").exists() {
-        return Ok(SearchResponse {
-            hits: Vec::new(),
-            keyword_available: false,
-            semantic_available: false,
-            fallback: None,
-            reason: Some("index not built".to_string()),
+            has_more: false,
         });
     }
-    let limit = request.limit.unwrap_or(10).clamp(1, 100);
-    manager.with_store(&dataset, None, 0, |store| {
-        let needs_rebuild = store.get_meta("needs_rebuild")?.as_deref() == Some("1");
-        let status = crate::index::store::status_from_store(&dataset, store, 0)?;
-        let keyword_available = !needs_rebuild;
-        let mut semantic_available = !needs_rebuild && status.dimension > 0;
-        let mut fallback = if status.building.is_some() {
-            Some("rebuilding the index for a new embedding model; semantic search unavailable until the swap".to_string())
-        } else if needs_rebuild {
-            Some("index corrupt or awaiting rebuild; keyword and semantic search unavailable".to_string())
+    let limit = request.limit.unwrap_or(10).clamp(1, 1000);
+    let keyword_available = status.keyword_available;
+    let mut semantic_available = status.semantic_available;
+    let mut fallback = status.fallback.clone();
+    if status.cap_reached && fallback.is_none() {
+        fallback =
+            Some("index chunk cap reached; newer files remain searchable by name only".to_string());
+    }
+    if status.needs_rebuild
+        && !fallback
+            .as_deref()
+            .is_some_and(|message| message.contains("rebuild"))
+    {
+        fallback = Some(
+            "index corrupt or awaiting rebuild; keyword and semantic search unavailable"
+                .to_string(),
+        );
+    }
+    if status.building.is_some() && fallback.is_none() {
+        fallback = Some(
+            "rebuilding the index for a new embedding model; semantic search unavailable until the swap"
+                .to_string(),
+        );
+    }
+    let query = request.query.trim().to_string();
+    let vector = request.vector.clone();
+    let mut semantic_used = false;
+    let hits = manager.with_store(&dataset, None, 0, |store| {
+        let keyword_hits = if keyword_available && !query.is_empty() {
+            store.search_keyword(&query, limit)?
         } else {
-            None
+            Vec::new()
         };
-        let mut hits = Vec::new();
-        if keyword_available && !request.query.trim().is_empty() {
-            hits.extend(store.search_keyword(&request.query, limit)?);
-        }
+        let mut semantic_hits = Vec::new();
         if semantic_available {
-            if let Some(vector) = &request.vector {
+            if let Some(vector) = vector.as_ref() {
                 match store.search_vector(vector, limit) {
-                    Ok(mut semantic) => hits.append(&mut semantic),
+                    Ok(mut semantic) => {
+                        semantic_used = true;
+                        semantic_hits.append(&mut semantic);
+                    }
                     Err(e) => {
                         semantic_available = false;
                         fallback = Some(format!("semantic search unavailable: {e}"));
@@ -1155,15 +1273,16 @@ pub fn search(manager: &IndexManager, request: &SearchRequest) -> Result<SearchR
                 }
             }
         }
-        hits.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
-        hits.truncate(limit);
-        Ok(SearchResponse {
-            hits,
-            keyword_available,
-            semantic_available,
-            fallback,
-            reason: None,
-        })
+        Ok(reciprocal_rank_fusion(&keyword_hits, &semantic_hits, limit))
+    })?;
+    let _ = semantic_used;
+    Ok(SearchResponse {
+        hits,
+        keyword_available,
+        semantic_available,
+        fallback,
+        reason: None,
+        has_more: false,
     })
 }
 
@@ -1386,6 +1505,7 @@ mod tests {
                 query: "changed".into(),
                 vector: None,
                 limit: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1510,6 +1630,7 @@ mod tests {
                 query: "new".into(),
                 vector: None,
                 limit: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2020,6 +2141,7 @@ mod tests {
                 query: "hello".into(),
                 vector: None,
                 limit: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2189,5 +2311,120 @@ mod tests {
     #[tokio::test]
     async fn low_priority_helper_does_not_panic() {
         lower_thread_priority();
+    }
+}
+
+#[cfg(test)]
+mod rrf_tests {
+    use super::*;
+    use crate::index::{FileRecord, SqliteVectorStore, VectorRecord, VectorStore};
+
+    fn hit(path: &str, kind: &str, score: f64) -> SearchHit {
+        SearchHit {
+            path: path.to_string(),
+            chunk_id: None,
+            kind: kind.to_string(),
+            snippet: format!("snippet for {path}"),
+            score,
+        }
+    }
+
+    #[test]
+    fn reciprocal_rank_fusion_merges_per_dataset_and_marks_hybrid() {
+        let keyword = vec![hit("a.txt", "keyword", -1.0), hit("b.txt", "keyword", -2.0)];
+        let semantic = vec![
+            hit("b.txt", "semantic", 0.1),
+            hit("b.txt", "semantic", 0.2),
+            hit("c.txt", "semantic", 0.3),
+        ];
+        let fused = reciprocal_rank_fusion(&keyword, &semantic, 10);
+        let paths: Vec<&str> = fused.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths, vec!["b.txt", "a.txt", "c.txt"]);
+        assert_eq!(fused[0].kind, "hybrid");
+        assert_eq!(fused[1].kind, "keyword");
+        assert_eq!(fused[2].kind, "semantic");
+        assert!(fused[0].score > fused[1].score);
+        assert_eq!(reciprocal_rank_fusion(&keyword, &semantic, 2).len(), 2);
+    }
+
+    #[test]
+    fn raw_search_uses_rrf_and_falls_back_to_keyword_on_dimension_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let dataset_dir = dir.path().join("tank/docs");
+        std::fs::create_dir_all(&dataset_dir).unwrap();
+        let manager = test_manager(dir.path());
+        let paths = manager.ensure_index_dir("tank/docs").unwrap();
+        let mut store = SqliteVectorStore::open(&paths.index_dir.join("index.sqlite"), 3).unwrap();
+        store.set_signature("m:model:3", 3).unwrap();
+        for (path, text) in [
+            ("a.txt", "alpha keyword"),
+            ("b.txt", "alpha shared"),
+            ("c.txt", "gamma semantic"),
+        ] {
+            let id = store
+                .upsert_file(&FileRecord {
+                    path: path.into(),
+                    content_hash: format!("h-{path}"),
+                    kind: "text".into(),
+                    status: "indexed".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .replace_chunks(id, path, &[(text.to_string(), 1)])
+                .unwrap();
+        }
+        let chunks = store.pending_chunks(10).unwrap();
+        let mut vectors = Vec::new();
+        for chunk in chunks {
+            let vector = match chunk.path.as_str() {
+                "b.txt" => vec![1.0, 0.0, 0.0],
+                _ => vec![0.4, 0.9, 0.0],
+            };
+            vectors.push(VectorRecord {
+                id: chunk.id,
+                vector,
+            });
+        }
+        store.apply_vectors(&vectors).unwrap();
+        store.flush().unwrap();
+        drop(store);
+
+        let response = search(
+            &manager,
+            &SearchRequest {
+                dataset: "tank/docs".into(),
+                query: "alpha".into(),
+                vector: Some(vec![1.0, 0.0, 0.0]),
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(response.keyword_available);
+        assert!(response.semantic_available);
+        assert_eq!(response.hits[0].path, "b.txt");
+        assert_eq!(response.hits[0].kind, "hybrid");
+        assert!(response.hits.iter().any(|hit| hit.path == "a.txt"));
+        assert!(response.hits.iter().any(|hit| hit.path == "c.txt"));
+
+        let mismatch = search(
+            &manager,
+            &SearchRequest {
+                dataset: "tank/docs".into(),
+                query: "alpha".into(),
+                vector: Some(vec![1.0, 2.0]),
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!mismatch.semantic_available);
+        assert!(mismatch
+            .fallback
+            .as_deref()
+            .is_some_and(|m| m.contains("semantic search unavailable")));
+        assert!(mismatch.hits.iter().any(|hit| hit.path == "a.txt"));
+        assert!(mismatch.hits.iter().all(|hit| hit.kind != "semantic"));
     }
 }

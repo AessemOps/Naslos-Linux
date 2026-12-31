@@ -101,7 +101,7 @@ async fn resolve_dataset(
     Err(err(StatusCode::NOT_FOUND, "dataset not found"))
 }
 
-fn settings_for(
+pub(crate) fn settings_for(
     ai: &crate::node_settings::AiSettings,
     key: &str,
     name: &str,
@@ -116,7 +116,7 @@ fn settings_for(
         })
 }
 
-fn display_name(state: &AppState, dataset: &crate::agent::Dataset) -> String {
+pub(crate) fn display_name(state: &AppState, dataset: &crate::agent::Dataset) -> String {
     let shares = state.shares.lock().unwrap().list();
     shares
         .iter()

@@ -22,6 +22,12 @@ pub enum WorkerOp {
         dataset: String,
         path: String,
     },
+    /// Re-open one indexed path under the user's worker before a search hit is
+    /// returned (FR-RAG C3 live permission check).
+    CheckRead {
+        dataset: String,
+        path: String,
+    },
     Mkdir {
         dataset: String,
         path: String,
@@ -131,6 +137,7 @@ impl WorkerOp {
             WorkerOp::ProbeRoot { dataset }
             | WorkerOp::List { dataset, .. }
             | WorkerOp::Stat { dataset, .. }
+            | WorkerOp::CheckRead { dataset, .. }
             | WorkerOp::Mkdir { dataset, .. }
             | WorkerOp::Rename { dataset, .. }
             | WorkerOp::Move { dataset, .. }
@@ -178,6 +185,10 @@ pub fn execute_json(datasets_root: &Path, op: &WorkerOp, body: &[u8]) -> OpResul
         } => to_value(&fsops::list(datasets_root, dataset, path, *offset, *limit)?),
         WorkerOp::Stat { dataset, path } => {
             to_value(&fsops::stat_entry(datasets_root, dataset, path)?)
+        }
+        WorkerOp::CheckRead { dataset, path } => {
+            let readable = fsops::check_readable(datasets_root, dataset, path)?;
+            Ok(json!({ "readable": readable }))
         }
         WorkerOp::Mkdir {
             dataset,

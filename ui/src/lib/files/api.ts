@@ -18,6 +18,8 @@ export interface FileRoot {
   /** Cloud/Local indexing scope badge (FR-RAG-05), when indexing is configured. */
   scope?: 'cloud' | 'local';
   indexingEnabled?: boolean;
+  /** Whether an answer model is configured for this dataset (FR-RAG-18). */
+  askAvailable?: boolean;
 }
 
 export interface FileEntry {

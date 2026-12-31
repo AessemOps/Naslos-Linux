@@ -40,6 +40,11 @@ impl RootProbe for DenyAllProbe {
 }
 
 /// Shared state for every handler.
+/// Test-only permission hook for deterministic group-membership tests.
+#[cfg(test)]
+pub(crate) type ReadableOverride =
+    Arc<dyn Fn(&crate::identity::WorkerIdentity, &str, &str) -> bool + Send + Sync>;
+
 pub struct AppState {
     pub auth_token: String,
     pub datasets_root: PathBuf,
@@ -65,6 +70,11 @@ pub struct AppState {
     /// process can be spawned (unprivileged CI). Production always uses
     /// `workers: Some(..)`.
     pub in_process_ops: bool,
+    /// Test-only permission override for deterministic group-membership tests
+    /// (the in-process executor has one fixed OS identity). Never compiled in
+    /// production builds.
+    #[cfg(test)]
+    pub readable_override: Option<ReadableOverride>,
     /// Per-dataset SQLite/FTS5/sqlite-vec index handles (FR-RAG-07/21).
     pub index: Arc<IndexManager>,
     /// Client for the unprivileged extractor sidecar (FR-RAG-08/10).
@@ -179,6 +189,8 @@ impl Server {
                 deferred_cleanup: Mutex::new(HashMap::new()),
                 interrupted_uploads: Mutex::new(HashMap::new()),
                 in_process_ops: opts_in_process,
+                #[cfg(test)]
+                readable_override: None,
                 index,
                 extractor,
             }),

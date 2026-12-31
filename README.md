@@ -231,8 +231,14 @@ extensions). Nothing is forked.
   index (C2) is implemented with an unprivileged extractor sidecar
   (Tesseract OCR in nine languages, PDF/DOCX/XLSX/PPTX/ODF/EPUB parsers), a
   SQLite FTS5 + `sqlite-vec` 0.1.9 index per dataset, change detection, load
-  control, dry scan/cloud consent and an admin **Dataset indexing** section;
-  `/api/search` and `/api/search/ask` remain C3. Model connections (OpenAI,
+  control, dry scan/cloud consent and an admin **Dataset indexing** section.
+  Search and cited Ask (C3) are implemented: `POST /api/search` searches one or
+  all readable datasets with per-dataset reciprocal-rank fusion and a live
+  per-user worker permission check on every hit, `POST /api/search/ask` streams
+  cited answers over SSE from permission-checked passages, and the `/search`
+  page (available to non-admins) provides keyword/semantic results, fallback
+  notices, paging and browser-only Ask turns with prompt-injection-safe plain
+  text rendering and Naslos-built file links. Model connections (OpenAI,
   Mistral, Gemini, OpenRouter, Ollama or a custom OpenAI-compatible endpoint)
   are implemented with write-only keys and a chart-enforced egress policy; see
   [docs/search.md](docs/search.md).
@@ -257,7 +263,8 @@ extensions). Nothing is forked.
   against the `/api/files/*` contract in
   [`docs/api.md`](docs/api.md#file-browser-and-share-links-fr-filefr-link)
   with a fully mocked Playwright suite (`ui/tests/files.spec.ts`); the file
-  API/broker (A2) and the share-link backend (B1, FR-LINK) are implemented.
+  API/broker (A2), the share-link backend (B1, FR-LINK) and the Search/Ask UI
+  (`ui/tests/search.spec.ts`) are implemented.
 - **Easy mode and first-run setup.** A per-user Easy/Advanced toggle in the
   sidebar footer switches between a short household navigation (Home, Files,
   Search, Folders, Apps, Remote access, Backup, Users, Settings for admins; non-admins
@@ -337,8 +344,9 @@ extensions). Nothing is forked.
   always-rendered `naslos-api-ai-egress` NetworkPolicy. Settings → Model
   connections includes a "Test connection" that checks the embedding dimension
   and a short answer, plus the **Dataset indexing** controls (settings, dry
-  scan, cloud consent, Cloud/Local badge, index status/delete) for C2; see
-  [docs/search.md](docs/search.md) (`/api/search` and Ask remain C3).
+  scan, cloud consent, Cloud/Local badge, index status/delete) for C2, plus
+  the C3 Search page and streamed cited Ask; see
+  [docs/search.md](docs/search.md).
 - **Web upgrades.** Installer-provisioned nodes update Naslos, then Talos, then
   Kubernetes from Settings → System: verified release packs, one operation at a
   time, etcd snapshots, Helm rollback, A/B rollback detection, and a progress

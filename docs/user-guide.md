@@ -302,9 +302,42 @@ stays visible but cannot be entered until an administrator unlocks it.
   an optional download limit; the URL is shown once and must be copied then.
   A lost link can only be replaced by creating a new one.
 
-The file browser UI is implemented against the planned `/api/files/*` and
-`/api/share-links/*` contract; the Search page is the placeholder route linked
-for non-admins until per-dataset indexing is enabled.
+The file browser UI is implemented against the `/api/files/*` and
+`/api/share-links/*` API; **Files** and **Datasets** also link to the
+**Search** page.
+
+### Search and Ask
+
+**Search** (`/search`) is available in both Easy and Advanced modes for every
+signed-in user, including non-admin accounts (they see Dashboard, Files,
+Search and Account). It only shows files your account can read — the same
+live POSIX/ACL permission check as opening the file in the file browser.
+
+- **Search.** Choose **All readable datasets** or one dataset, type a query
+  (up to 512 characters) and press **Search**. Results include keyword and
+  file-name matches plus semantic matches when an embedding model is
+  configured for the dataset; the kind badge says keyword, name, semantic or
+  keyword + semantic, and the Cloud/Local badge shows where indexing runs.
+  Each result shows a snippet, its dataset/path and an **Open in Files** link
+  to the containing folder.
+- **Notices and paging.** If semantic search is unavailable (index not built
+  yet, indexing disabled, rebuild in progress, corrupt index, model changed)
+  or the embedding provider is down, the page keeps keyword/name results and
+  shows an explicit notice (for example "The embedding provider is
+  unavailable; showing keyword matches only."). A chunk-cap warning explains
+  that newer files are searchable by name only. Use **Load more** to fetch the
+  next page; loading, empty and error states (with **Retry**) are explicit.
+- **Ask.** Select one dataset with an answer model configured, type a question
+  (up to 2000 characters) and choose **Ask**. The answer streams in with a
+  **Sources** list; each citation links to the file's folder in **Files**.
+  Only passages your account can read are sent to the answer model, the
+  model has no tools, and passages are treated as untrusted data. If the
+  documents do not support an answer, the answer says so. Answers, questions
+  and snippets are rendered as plain text (no images, raw HTML or external
+  links). Prior turns are kept only in the browser tab — reloading or choosing
+  **Clear conversation** removes them. **Ask** is disabled with an explanation
+  when no answer model is configured for the selected dataset. Search and Ask
+  have per-user rate limits; an over-limit request shows a retry-later error.
 
 ### Home
 

@@ -212,6 +212,7 @@ fn state_with_agent(base_url: &str) -> Arc<AppState> {
         setup: Arc::new(naslos_api::server::setup::SetupState::for_test()),
         share_links: Arc::new(naslos_api::share_links::Store::for_test()),
         share_runtime: Arc::new(naslos_api::share_links::Runtime::for_test()),
+        search_runtime: Arc::new(naslos_api::search::SearchRuntime::for_test()),
     })
 }
 
@@ -421,6 +422,7 @@ async fn no_agent_configured_is_502() {
         setup: Arc::new(naslos_api::server::setup::SetupState::for_test()),
         share_links: Arc::new(naslos_api::share_links::Store::for_test()),
         share_runtime: Arc::new(naslos_api::share_links::Runtime::for_test()),
+        search_runtime: Arc::new(naslos_api::search::SearchRuntime::for_test()),
     });
     let (status, _b) = call(state, "GET", "/api/volumes/zfs", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -1694,6 +1696,7 @@ async fn zvols_without_an_agent_are_502() {
         setup: Arc::new(naslos_api::server::setup::SetupState::for_test()),
         share_links: Arc::new(naslos_api::share_links::Store::for_test()),
         share_runtime: Arc::new(naslos_api::share_links::Runtime::for_test()),
+        search_runtime: Arc::new(naslos_api::search::SearchRuntime::for_test()),
     });
     let (status, _b) = call(state, "GET", "/api/zvols", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
