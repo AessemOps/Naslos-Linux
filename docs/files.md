@@ -213,7 +213,10 @@ request and runs the operation in that user's worker.
   triggers, pauses during pool scrub/resilver or low pool free space, pauses
   with exponential provider backoff + alert on provider errors, stops at the
   monthly token cap or chunk cap, and resumes unfinished files/pending chunks
-  after restart.
+  after restart. Unchanged failed files wait for a retry backoff
+  (`RAG_FAILED_RETRY_BACKOFF_SECS`, default 300 s) and share a separate bounded
+  per-pass retry budget, so many bad files cannot consume the changed-file
+  batch or make a pass grow quadratically.
 - **Chunk cap.** `max_chunks = min(100_000, floor(38_400_000 / dimension))`
   (100k@384, 50k@768, 25k@1536). At the cap embeddings stop and newly seen
   files remain name-only; name/keyword search stays available and the admin

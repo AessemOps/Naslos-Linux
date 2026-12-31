@@ -81,7 +81,10 @@ indexing** (the admin sidebar is unchanged):
   and a `job_failure` alert while keyword search stays available. Indexing
   runs one dataset at a time, low CPU priority, bounded batches, pauses during
   scrub/resilver and when pool free space is low, resumes unfinished work
-  after restart, and stores per-file status/reason.
+  after restart, and stores per-file status/reason. Failed files are retried
+  only after `RAG_FAILED_RETRY_BACKOFF_SECS` (default 300 s) and within a
+  bounded per-pass retry budget, so many bad files or a down sidecar cannot
+  starve later files or grow a pass quadratically.
 - **Chunk cap.** `max_chunks = min(100_000, floor(38_400_000 /
   embedding_dimension))` (100k@384, 50k@768, 25k@1536). At the cap embeddings
   stop; name/keyword search stays available and the UI shows the warning.

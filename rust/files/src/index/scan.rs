@@ -521,6 +521,20 @@ fn plan_deletions(
     to_remove
 }
 
+/// Backoff before retrying a metadata-unchanged failed file; bounded retry
+/// budget per pass keeps a pass from growing quadratically with bad files.
+fn failed_retry_backoff_secs() -> i64 {
+    std::env::var("RAG_FAILED_RETRY_BACKOFF_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value >= 0)
+        .unwrap_or(300)
+}
+
+fn failed_retry_budget(batch: usize) -> usize {
+    (batch / 4).max(1)
+}
+
 /// Run one bounded sync pass over a dataset: detect changes, remove deleted
 /// files, extract changed files through the sidecar and store chunks.
 pub async fn sync_dataset(
@@ -627,6 +641,39 @@ pub async fn sync_dataset(
     })?;
     let (_start_counts, _tokens_used, needs_rebuild) = cap_state;
     let walk_incomplete = !walk.errors.is_empty();
+
+    // Unchanged failed files retry only after a backoff, within a separate
+    // bounded budget (oldest failures first) so they never accumulate into a
+    // quadratic pass or block changed files.
+    let retry_backoff = failed_retry_backoff_secs();
+    let now_ts = chrono::Utc::now().timestamp();
+    let retry_budget = failed_retry_budget(batch);
+    let mut due_failed: Vec<(i64, String)> = walk
+        .files
+        .iter()
+        .filter(|file| {
+            file.size.max(0) as u64 <= max_file_bytes
+                && file.kind.extractable()
+                && existing_by_path.get(&file.path).is_some_and(|record| {
+                    metadata_matches(record, file)
+                        && record.status == "failed"
+                        && now_ts.saturating_sub(record.updated_at) >= retry_backoff
+                })
+        })
+        .map(|file| {
+            let updated = existing_by_path
+                .get(&file.path)
+                .map(|record| record.updated_at)
+                .unwrap_or(0);
+            (updated, file.path.clone())
+        })
+        .collect();
+    due_failed.sort();
+    let retry_allowed: HashSet<String> = due_failed
+        .into_iter()
+        .take(retry_budget)
+        .map(|(_, path)| path)
+        .collect();
 
     let mut report = SyncReport {
         dataset: dataset.clone(),
@@ -755,10 +802,14 @@ pub async fn sync_dataset(
             continue;
         }
         // Retrying an unchanged failed file is useful for transient sidecar or
-        // provider problems, but it must not consume the changed-file batch or
-        // set `more`; otherwise >batch bad files loop forever in the API.
+        // provider problems, but only after the backoff and within the bounded
+        // retry budget; it never consumes the changed-file batch or sets `more`.
         let unchanged_failed = existing
             .is_some_and(|record| metadata_matches(record, file) && record.status == "failed");
+        if unchanged_failed && !retry_allowed.contains(&file.path) {
+            report.unchanged += 1;
+            continue;
+        }
         if !unchanged_failed {
             if changed_processed >= batch {
                 more = true;
@@ -1554,7 +1605,7 @@ mod tests {
         assert_eq!(report.failed, 1);
         assert_eq!(report.extracted, 0);
 
-        // A failed file is retried even when metadata is unchanged.
+        // Unchanged failed files stay in backoff on an immediate pass.
         let report = sync_dataset(
             &manager,
             &extractor,
@@ -1566,8 +1617,33 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report.failed, 1, "failed files must be retried");
+        assert_eq!(report.failed, 0, "failed files wait for retry backoff");
         assert_eq!(report.too_large, 1);
+
+        // After backoff they are retried even with unchanged metadata.
+        let mut aged = manager
+            .with_store("tank/docs", None, 4, |store| store.file_by_path("bad.docx"))
+            .unwrap()
+            .unwrap();
+        aged.updated_at -= 10_000;
+        manager
+            .with_store("tank/docs", None, 4, |store| {
+                store.upsert_file(&aged)?;
+                Ok(())
+            })
+            .unwrap();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 1, "failed files retry after backoff");
 
         // Raising maxFileBytes re-processes the previously too-large file.
         cfg.max_file_bytes = 1000;
@@ -1756,8 +1832,8 @@ mod tests {
         assert_eq!(report.failed, 16);
         assert!(report.more);
 
-        // The next pass retries the failed files without counting them toward
-        // the batch and processes the remaining four new files; it converges.
+        // The next pass does not re-extract the backoff-protected failures; it
+        // processes the remaining four new files and converges.
         let report = sync_dataset(
             &manager,
             &extractor,
@@ -1770,12 +1846,57 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report.failed, 20);
+        assert_eq!(report.failed, 4);
         assert!(!report.more, "failed retries must not keep `more` true");
         assert_eq!(report.changed, 4);
         assert_eq!(report.extracted, 0);
         let status = manager.status("tank/docs").unwrap();
         assert_eq!(status.counts.failed_files, 20);
+
+        // After backoff expires only the bounded retry budget is retried per
+        // pass, oldest first, not all 20 failed files.
+        for index in 0..20 {
+            let path = format!("f{index:02}.txt");
+            let mut record = manager
+                .with_store("tank/docs", None, 4, |store| store.file_by_path(&path))
+                .unwrap()
+                .unwrap();
+            record.updated_at -= 10_000;
+            manager
+                .with_store("tank/docs", None, 4, |store| {
+                    store.upsert_file(&record)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                batch: Some(16),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 4, "bounded retry budget per pass");
+        assert!(!report.more);
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                batch: Some(16),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 4, "next oldest failed files rotate in");
+        assert!(!report.more);
     }
 
     #[tokio::test]
@@ -1820,6 +1941,7 @@ mod tests {
         }
         assert!(!report.more, "sync must converge ({passes} passes)");
         assert!(passes <= 2, "failed retries must not add passes: {passes}");
+        assert_eq!(report.failed, 4);
         let good = manager
             .with_store("tank/docs", None, 4, |store| {
                 store.file_by_path("z-good.txt")
