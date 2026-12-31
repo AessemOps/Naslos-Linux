@@ -127,6 +127,11 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/files/jobs", BASELINE),
     route!("GET", "/api/files/jobs/{id}", BASELINE),
     route!("DELETE", "/api/files/jobs/{id}", BASELINE),
+    // Share links (FR-LINK-08): signed-in baseline; ownership is enforced in
+    // the handlers (admins see/revoke all).
+    route!("GET", "/api/share-links", BASELINE),
+    route!("POST", "/api/share-links", BASELINE),
+    route!("DELETE", "/api/share-links/{id}", BASELINE),
     route!("PUT", "/api/setup/steps/{step}", ADMIN),
     route!("POST", "/api/setup/complete", ADMIN),
     route!("POST", "/api/setup/rerun", ADMIN),
@@ -931,6 +936,33 @@ mod tests {
         assert_eq!(
             route_template(&Method::POST, "/api/files/upload/begin"),
             "/api/files/upload/begin"
+        );
+    }
+    #[test]
+    fn share_link_routes_are_baseline_and_actions_are_stable() {
+        for (method, path) in [
+            (Method::GET, "/api/share-links"),
+            (Method::POST, "/api/share-links"),
+            (Method::DELETE, "/api/share-links/link-1"),
+        ] {
+            assert_eq!(
+                minimum_role(&method, path),
+                Role::Baseline,
+                "{method} {path}"
+            );
+            assert!(is_explicitly_classified(&method, path), "{method} {path}");
+        }
+        assert_eq!(
+            action_name(&Method::POST, "/api/share-links"),
+            "share-links.create"
+        );
+        assert_eq!(
+            action_name(&Method::DELETE, "/api/share-links/{id}"),
+            "share-links.delete"
+        );
+        assert_eq!(
+            action_target("/api/share-links/{id}", "/api/share-links/link-1"),
+            Some("link-1".to_string())
         );
     }
 }

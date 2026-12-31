@@ -107,11 +107,12 @@
         disabled={saving}
       />
     </FormField>
-    <FormField label="Password (optional)" id="link-password" hint="Required before download.">
+    <FormField label="Password (optional)" id="link-password" hint="Required before download (at least 4 characters).">
       <input
         id="link-password"
         class="input w-full"
         type="password"
+        minlength="4"
         autocomplete="new-password"
         bind:value={password}
         disabled={saving}

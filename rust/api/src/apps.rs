@@ -5882,7 +5882,19 @@ fn ensure_not_installed(store: &Store, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Reserved host labels (FR-LINK-02). `share` is the public share-link host
+/// (`share.<domain>`) and no app may claim it.
+pub const RESERVED_SUBDOMAINS: [&str; 1] = ["share"];
+
 pub fn validate_subdomain(subdomain: &str) -> Result<(), String> {
+    if subdomain
+        .trim()
+        .eq_ignore_ascii_case(crate::apps::RESERVED_SUBDOMAINS[0])
+    {
+        return Err(format!(
+            "subdomain {subdomain:?} is reserved for the share-link listener"
+        ));
+    }
     if subdomain.is_empty() || is_dns1123_label(subdomain) {
         Ok(())
     } else {
@@ -5890,6 +5902,22 @@ pub fn validate_subdomain(subdomain: &str) -> Result<(), String> {
             "subdomain {subdomain:?} must be a lowercase DNS-1123 label"
         ))
     }
+}
+
+/// Whether any installed app record (or its effective host) uses the reserved
+/// `share` host label (FR-LINK-02).
+pub fn share_label_owner(records: &[Record]) -> Option<String> {
+    for rec in records {
+        if rec
+            .exposure
+            .subdomain
+            .trim()
+            .eq_ignore_ascii_case(RESERVED_SUBDOMAINS[0])
+        {
+            return Some(rec.name.clone());
+        }
+    }
+    None
 }
 
 /// Every host an exposure effectively claims: the local host plus, for a
@@ -5948,6 +5976,18 @@ pub fn host_owner_for_hosts<'a>(
 ) -> Option<(String, &'a str)> {
     if hosts.is_empty() {
         return None;
+    }
+    // The reserved `share.<domain>` host is always claimed by the share-link
+    // listener, so host-claim checks treat it as occupied.
+    for host in hosts {
+        if !host.is_empty()
+            && host
+                .split('.')
+                .next()
+                .is_some_and(|label| label.eq_ignore_ascii_case(RESERVED_SUBDOMAINS[0]))
+        {
+            return Some((host.clone(), "share-link listener"));
+        }
     }
     for rec in records {
         if rec.name == name {
@@ -6586,6 +6626,53 @@ mod tests {
         assert!(validate_subdomain("").is_ok());
         assert!(validate_subdomain("media").is_ok());
         assert!(validate_subdomain("Bad").is_err());
+        assert!(validate_subdomain("share").is_err());
+        assert!(validate_subdomain("SHARE").is_err());
+        assert!(validate_subdomain("share-links").is_ok());
+    }
+
+    #[test]
+    fn share_host_label_is_reserved_in_host_claims_and_detected_on_records() {
+        let rec = Record {
+            name: "blog".into(),
+            exposure: Exposure {
+                subdomain: "blog".into(),
+                ..Exposure::default()
+            },
+            base_domain: "example.test".into(),
+            ..Record::default()
+        };
+        let records = [rec.clone()];
+        // No installed app claims share.example.test -> no owner.
+        assert!(host_owner_for_hosts(
+            records.iter(),
+            "newapp",
+            &["newapp.example.test".into()],
+            "example.test",
+            ""
+        )
+        .is_none());
+        // A host claim for the reserved share label is refused even when no
+        // app record exists.
+        let (host, owner) = host_owner_for_hosts(
+            records.iter(),
+            "newapp",
+            &["share.example.test".into()],
+            "example.test",
+            "",
+        )
+        .expect("share host must be reserved");
+        assert_eq!(host, "share.example.test");
+        assert!(owner.contains("share"));
+        // An existing app on the share label is reported for the settings guard.
+        let mut legacy = rec.clone();
+        legacy.name = "legacy-share".into();
+        legacy.exposure.subdomain = "share".into();
+        assert_eq!(
+            share_label_owner(&[legacy]),
+            Some("legacy-share".to_string())
+        );
+        assert!(share_label_owner(&[rec]).is_none());
     }
 
     #[test]

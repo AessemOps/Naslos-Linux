@@ -12,6 +12,9 @@ struct Cli {
     /// HTTP listen address.
     #[arg(long, default_value = ":8080")]
     listen: String,
+    /// Isolated share-link listener address (serves only `/s/*`, FR-LINK-01).
+    #[arg(long, default_value = ":8081", env = "SHARE_LINKS_LISTEN")]
+    share_listen: String,
 }
 
 #[tokio::main]
@@ -297,6 +300,15 @@ async fn main() {
         tokio::spawn(async move { naslos_api::server::virt::run_vm_watcher(watcher_state).await });
     }
 
+    // Public share reach (FR-LINK-02): reconcile the runtime route + CNAME at
+    // startup and retry on the reconciler cadence.
+    {
+        let share_state = state.clone();
+        tokio::spawn(async move {
+            naslos_api::server::share_links::run_public_reach_reconciler(share_state).await;
+        });
+    }
+
     let app = build_router(state.clone());
 
     let addr = match parse_addr(&cli.listen) {
@@ -306,12 +318,38 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let share_addr = match parse_addr(&cli.share_listen) {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("invalid --share-listen {:?}: {e}", cli.share_listen);
+            std::process::exit(1);
+        }
+    };
     tracing::info!("naslos-api listening on {addr}");
     let mut server = axum_server::bind(addr);
     let builder = server.http_builder();
     let mut http1 = builder.http1();
     http1.timer(hyper_util::rt::TokioTimer::new());
     http1.header_read_timeout(std::time::Duration::from_secs(10));
+
+    // The isolated share-link listener (FR-LINK-01/SEC-21) mounts only /s/*;
+    // it has no auth middleware, no /api routes and no SPA.
+    let share_app = naslos_api::server::share_links::build_share_router(state.clone());
+    let mut share_server = axum_server::bind(share_addr);
+    let share_builder = share_server.http_builder();
+    let mut share_http1 = share_builder.http1();
+    share_http1.timer(hyper_util::rt::TokioTimer::new());
+    share_http1.header_read_timeout(std::time::Duration::from_secs(10));
+    tracing::info!("naslos-api share listener listening on {share_addr}");
+    tokio::spawn(async move {
+        if let Err(e) = share_server
+            .serve(share_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+        {
+            eprintln!("share listener error: {e}");
+            std::process::exit(1);
+        }
+    });
 
     tokio::select! {
         res = server.serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>()) => {

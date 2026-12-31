@@ -70,6 +70,65 @@ spec:
       name: naslos-tls
 {{- end }}
 ---
+{{- $shareLan := include "naslos.cidrList" (.Values.networkPolicy.ingressPluginsCIDR | default "192.168.1.0/24") | fromJsonArray }}
+{{- $shareNetbird := include "naslos.cidrList" (.Values.networkPolicy.netbirdCIDR | default "100.64.0.0/10") | fromJsonArray }}
+{{- $shareSources := concat $shareLan $shareNetbird | uniq }}
+# Share-link LAN/NetBird route (FR-LINK-02/SEC-21). No forwardAuth and no
+# Authelia bypass is added to the /api rules: this is a dedicated /s route to
+# the isolated :8081 listener with an ipAllowList of LAN + NetBird CIDRs,
+# client identity headers stripped and the share security headers applied.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: naslos-share-lan-ipallowlist
+  namespace: {{ .Release.Namespace }}
+spec:
+  ipAllowList:
+    sourceRange:
+      {{- range $shareSources }}
+      - {{ . | quote }}
+      {{- end }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: naslos-share-security-headers
+  namespace: {{ .Release.Namespace }}
+spec:
+  headers:
+    browserXssFilter: true
+    contentTypeNosniff: true
+    frameDeny: true
+    customFrameOptionsValue: DENY
+    referrerPolicy: no-referrer
+    stsSeconds: 31536000
+    customResponseHeaders:
+      X-Robots-Tag: "noindex, nofollow"
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: naslos-share-lan
+  namespace: {{ .Release.Namespace }}
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`{{ .Values.domain }}`) && (Path(`/s`) || PathPrefix(`/s/`))
+      kind: Rule
+      priority: 30
+      middlewares:
+        - name: naslos-share-lan-ipallowlist
+        - name: strip-client-identity
+        - name: naslos-share-security-headers
+      services:
+        - name: naslos-api
+          port: 8081
+  tls:
+    secretName: {{ .Values.ingress.tls.secretName | default "naslos-tls" }}
+    options:
+      name: naslos-tls
+---
 # Authelia portal IngressRoute.
 #
 # Must NOT have the forwardAuth middleware or the portal would challenge

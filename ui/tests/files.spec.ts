@@ -123,6 +123,13 @@ interface MockOptions {
   returnMoveJob?: boolean;
   initialTrash?: TrashItem[];
   initialLinks?: ShareLinkFixture[];
+  initialShareSettings?: {
+    enabled: boolean;
+    publicReach: boolean;
+    maxExpiryDays: number;
+    publicUrl?: string | null;
+    publicDomain?: string | null;
+  };
 }
 
 function deferred() {
@@ -155,6 +162,17 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
   let rootsFailures = options.rootsFailures ?? 0;
   let trash: TrashItem[] = structuredClone(options.initialTrash ?? []);
   let links: ShareLinkFixture[] = structuredClone(options.initialLinks ?? []);
+  let shareSettings = {
+    enabled: true,
+    publicReach: false,
+    maxExpiryDays: 90,
+    publicUrl: null as string | null,
+    publicDomain: null as string | null,
+    publicDns: null as unknown,
+    publicDnsError: null as string | null,
+    ...structuredClone(options.initialShareSettings ?? {})
+  };
+  const shareSettingsPuts: any[] = [];
   const sessions = new Map<string, UploadSession>();
   const jobs = new Map<string, { id: string; kind: string; state: string }>();
   const requests: Array<{ method: string; path: string }> = [];
@@ -449,6 +467,27 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
       return json(route, jobs.get(id) ?? { id, kind: 'move', state: 'failed', error: 'unknown job' });
     }
 
+    if (pathName === '/api/system/settings' && method === 'GET') {
+      return json(route, { shareLinks: shareSettings });
+    }
+
+    if (pathName === '/api/system/settings' && method === 'PUT') {
+      const body = request.postDataJSON() as { shareLinks?: any };
+      shareSettingsPuts.push(body);
+      const next = body.shareLinks ?? {};
+      shareSettings = {
+        ...shareSettings,
+        ...next,
+        publicUrl:
+          next.publicReach && shareSettings.publicUrl
+            ? shareSettings.publicUrl
+            : next.publicReach
+              ? 'https://share.example.test/s/'
+              : null
+      };
+      return json(route, { shareLinks: shareSettings });
+    }
+
     if (pathName === '/api/share-links' && method === 'GET') {
       return json(route, links.map(({ url, ...rest }) => rest));
     }
@@ -508,6 +547,10 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
     deleteBodies,
     createLinkBodies,
     revokedLinks,
+    shareSettingsPuts,
+    get shareSettings() {
+      return shareSettings;
+    },
     get rootsFailures() {
       return rootsFailures;
     }
@@ -909,6 +952,42 @@ test('My links creates a link with a one-time URL, lists it and revokes it', asy
   await expect(page.getByTestId('share-link')).toHaveCount(1);
   await expect(page.getByRole('button', { name: 'Revoke link notes.txt' })).toHaveCount(0);
   expect(mock.revokedLinks).toEqual(['link-new-1']);
+});
+
+test('admin share-link controls save enable, public reach and max expiry', async ({ page }) => {
+  const mock = await mockFiles(page, {
+    initialShareSettings: {
+      enabled: true,
+      publicReach: false,
+      maxExpiryDays: 90
+    }
+  });
+  await page.goto('/files');
+  await page.getByRole('button', { name: 'My links' }).click();
+  const admin = page.getByTestId('share-links-admin');
+  await expect(admin.getByRole('heading', { name: 'Share link settings' })).toBeVisible();
+  const enabled = admin.getByLabel('Enable share links');
+  const publicReach = admin.getByLabel('Public share reach');
+  const maxDays = admin.getByLabel('Maximum link lifetime (days)');
+  await expect(enabled).toBeChecked();
+  await expect(publicReach).not.toBeChecked();
+  await expect(publicReach).toBeEnabled();
+  await publicReach.check();
+  await maxDays.fill('30');
+  await admin.getByRole('button', { name: 'Save share link settings' }).click();
+  await expect(admin.getByRole('status')).toContainText('Share link settings saved');
+  expect(mock.shareSettingsPuts).toEqual([
+    { shareLinks: { enabled: true, publicReach: true, maxExpiryDays: 30 } }
+  ]);
+  await expect(admin.getByText('https://share.example.test/s/')).toBeVisible();
+
+  await enabled.uncheck();
+  await expect(publicReach).toBeDisabled();
+  await admin.getByRole('button', { name: 'Save share link settings' }).click();
+  await expect.poll(() => mock.shareSettingsPuts.length).toBe(2);
+  expect(mock.shareSettingsPuts[1]).toEqual({
+    shareLinks: { enabled: false, publicReach: false, maxExpiryDays: 30 }
+  });
 });
 
 test('non-admin sidebar shows only Dashboard, Files, Search and Account in both modes', async ({

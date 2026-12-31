@@ -38,6 +38,7 @@ pub mod replication;
 pub mod reports;
 pub mod setup;
 pub mod share_acl;
+pub mod share_links;
 pub mod shares;
 pub mod storage_schedules;
 pub mod system;
@@ -110,6 +111,17 @@ fn user_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/files/jobs/{id}",
             get(file_api::job_get).delete(file_api::job_delete),
+        )
+        // Share links (FR-LINK-08): signed-in baseline; users list/revoke their
+        // own links and admins see/revoke all. MCP tokens are refused in the
+        // handlers. Creation/revocation are audited by the generic middleware.
+        .route(
+            "/api/share-links",
+            get(share_links::share_links_get).post(share_links::share_links_post),
+        )
+        .route(
+            "/api/share-links/{id}",
+            delete(share_links::share_link_delete),
         )
 }
 

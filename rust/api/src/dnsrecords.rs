@@ -1276,18 +1276,30 @@ impl DnsService {
     /// cleanup of any owned record left by a level/domain/provider move.
     async fn reconcile_public(&self, rec: &Record, base: &str) -> Option<DnsState> {
         let previous = rec.dns.as_ref();
-        let base = base.to_string();
+        let base = base.trim();
         let subdomain = rec.exposure.subdomain.trim();
         let desired_fqdn = if subdomain.is_empty() || base.is_empty() {
             String::new()
         } else {
             format!("{subdomain}.{base}")
         };
+        self.reconcile_public_host(&desired_fqdn, base, previous)
+            .await
+    }
 
-        // Not desired: remove a record this platform owns.
-        if desired_fqdn.is_empty() {
+    /// FR-DNS-09 CNAME reconcile for an arbitrary public host (used by app
+    /// exposure and by the public `share.<domain>` route, FR-LINK-02).
+    async fn reconcile_public_host(
+        &self,
+        desired_fqdn: &str,
+        base: &str,
+        previous: Option<&DnsState>,
+    ) -> Option<DnsState> {
+        if desired_fqdn.is_empty() || base.is_empty() {
             return self.reconcile_no_record(previous).await;
         }
+        let desired_fqdn = desired_fqdn.to_string();
+        let base = base.to_string();
 
         let domain = match self.domains.get(&base) {
             Ok(domain) => domain,
@@ -1609,6 +1621,17 @@ pub trait ManagementDns: Send + Sync {
     /// Pending cleanup entries that succeed are dropped from `state`; failed
     /// entries remain queued.
     async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String>;
+    /// Reconcile a public CNAME that follows the domain's public app records
+    /// (its `appRecordsDdnsEntry` target), with the same FR-DNS-09 ownership
+    /// and conflict rules. Used for `share.<domain>` (FR-LINK-02).
+    async fn reconcile_public_cname(
+        &self,
+        base_domain: &str,
+        fqdn: &str,
+        previous: Option<&DnsState>,
+    ) -> Option<DnsState>;
+    /// Delete an owned public CNAME; adopted/foreign records are untouched.
+    async fn delete_public_cname(&self, state: &mut DnsState) -> Result<(), String>;
 }
 
 impl DnsService {
@@ -1786,6 +1809,24 @@ impl ManagementDns for DnsService {
             }
         }
         state.with_pending_cleanup(remaining)
+    }
+
+    async fn reconcile_public_cname(
+        &self,
+        base_domain: &str,
+        fqdn: &str,
+        previous: Option<&DnsState>,
+    ) -> Option<DnsState> {
+        let base = base_domain.trim().to_ascii_lowercase();
+        let fqdn = fqdn.trim().to_ascii_lowercase();
+        if base.is_empty() || fqdn.is_empty() {
+            return self.reconcile_no_record(previous).await;
+        }
+        self.reconcile_public_host(&fqdn, &base, previous).await
+    }
+
+    async fn delete_public_cname(&self, state: &mut DnsState) -> Result<(), String> {
+        self.delete_management_record(state).await
     }
 
     async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String> {
@@ -4982,6 +5023,112 @@ mod private_exposure_tests {
                 .filter(|w| w.starts_with("DELETE"))
                 .count(),
             1
+        );
+    }
+    #[tokio::test]
+    async fn public_share_cname_follows_public_app_records_with_fr_dns_09_rules() {
+        let fixture = make_fixture(
+            vec![domain("example.test", Some("naslos"))],
+            vec![ddns_entry()],
+            active_context(),
+        );
+        let state = <DnsService as ManagementDns>::reconcile_public_cname(
+            &fixture.service,
+            "example.test",
+            "share.example.test",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, "ok");
+        assert!(state.owned);
+        assert_eq!(state.fqdn, "share.example.test");
+        assert_eq!(state.target, "naslos.example.net");
+        assert_eq!(
+            fixture.api.snapshot(),
+            vec![(
+                "share.example.test".to_string(),
+                "CNAME".to_string(),
+                "naslos.example.net".to_string()
+            )]
+        );
+
+        // A foreign CNAME is a conflict and is never overwritten.
+        let conflict = make_fixture(
+            vec![domain("example.test", Some("naslos"))],
+            vec![ddns_entry()],
+            active_context(),
+        );
+        conflict.api.records.lock().unwrap().push((
+            "share.example.test".into(),
+            ZoneRecord {
+                id: "foreign".into(),
+                record_type: "CNAME".into(),
+                target: "elsewhere.example.net".into(),
+            },
+        ));
+        let failed = <DnsService as ManagementDns>::reconcile_public_cname(
+            &conflict.service,
+            "example.test",
+            "share.example.test",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed.status, "error");
+        assert_eq!(conflict.api.snapshot()[0].2, "elsewhere.example.net");
+
+        // Deleting the owned record removes it.
+        let mut owned = state;
+        <DnsService as ManagementDns>::delete_public_cname(&fixture.service, &mut owned)
+            .await
+            .unwrap();
+        assert!(!owned.owned);
+        assert!(fixture.api.snapshot().is_empty());
+
+        // Deleting on a foreign/conflict record leaves it intact.
+        let mut foreign_state = failed;
+        <DnsService as ManagementDns>::delete_public_cname(&conflict.service, &mut foreign_state)
+            .await
+            .unwrap();
+        assert_eq!(
+            conflict.api.snapshot()[0].2,
+            "elsewhere.example.net",
+            "a foreign CNAME must never be deleted"
+        );
+
+        // An existing exact-target CNAME is adopted (owned=false); deleting an
+        // adopted record also leaves the third-party record intact.
+        let adopted_fixture = make_fixture(
+            vec![domain("example.test", Some("naslos"))],
+            vec![ddns_entry()],
+            active_context(),
+        );
+        adopted_fixture.api.records.lock().unwrap().push((
+            "share.example.test".into(),
+            ZoneRecord {
+                id: "adopted-id".into(),
+                record_type: "CNAME".into(),
+                target: "naslos.example.net".into(),
+            },
+        ));
+        let mut adopted = <DnsService as ManagementDns>::reconcile_public_cname(
+            &adopted_fixture.service,
+            "example.test",
+            "share.example.test",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!adopted.owned, "an existing matching record is adopted");
+        assert_eq!(adopted.status, "ok");
+        <DnsService as ManagementDns>::delete_public_cname(&adopted_fixture.service, &mut adopted)
+            .await
+            .unwrap();
+        assert_eq!(
+            adopted_fixture.api.snapshot()[0].2,
+            "naslos.example.net",
+            "an adopted CNAME must never be deleted"
         );
     }
 }

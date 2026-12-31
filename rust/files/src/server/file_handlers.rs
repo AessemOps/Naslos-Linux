@@ -971,6 +971,7 @@ fn parse_entry(value: Value) -> Result<Entry, OpError> {
     serde_json::from_value(value).map_err(|e| OpError::internal(format!("decoding stat: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_file_response(
     state: &Arc<AppState>,
     identity: &WorkerIdentity,
@@ -979,6 +980,8 @@ async fn stream_file_response(
     path: &str,
     entry: &Entry,
     preview: bool,
+    expected_inode: Option<u64>,
+    expected_device: Option<u64>,
 ) -> Response {
     let inline = preview && fsops::classify_preview(&entry.name) != PreviewClass::Download;
     let class = fsops::classify_preview(&entry.name);
@@ -1044,6 +1047,8 @@ async fn stream_file_response(
         path: path.to_string(),
         offset,
         length: len,
+        expected_inode,
+        expected_device,
     };
     let source = match exec_stream(state, identity, op).await {
         Ok(source) => source,
@@ -1076,6 +1081,7 @@ async fn stream_file_response(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_zip_response(
     state: &Arc<AppState>,
     identity: &WorkerIdentity,
@@ -1083,6 +1089,8 @@ async fn stream_zip_response(
     dataset: &str,
     path: &str,
     entry: &Entry,
+    expected_inode: Option<u64>,
+    expected_device: Option<u64>,
 ) -> Response {
     let mut headers = file_headers();
     if let Some(etag) = &entry.etag {
@@ -1109,6 +1117,8 @@ async fn stream_zip_response(
     let op = WorkerOp::Zip {
         dataset: dataset.to_string(),
         path: path.to_string(),
+        expected_inode,
+        expected_device,
     };
     let source = match exec_stream(state, identity, op).await {
         Ok(source) => source,
@@ -1142,6 +1152,30 @@ async fn handle_stream(
     if let Err(resp) = check_op_quiesced(&state, &stat_op).await {
         return resp;
     }
+    let expected_inode = match query.get("expectedInode") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "expectedInode must be a non-negative integer",
+                )
+            }
+        },
+    };
+    let expected_device = match query.get("expectedDevice") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "expectedDevice must be a non-negative integer",
+                )
+            }
+        },
+    };
     let entry = match exec_json(&state, &identity, stat_op).await {
         Ok(value) => match parse_entry(value) {
             Ok(e) => e,
@@ -1161,14 +1195,40 @@ async fn handle_stream(
             "this entry type cannot be downloaded or previewed",
         );
     }
+    if expected_inode.is_some_and(|inode| entry.inode != inode)
+        || expected_device.is_some_and(|device| entry.device != device)
+    {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "entry no longer matches the shared link",
+        );
+    }
     if entry.kind == "dir" {
         if preview {
             return json_error(StatusCode::BAD_REQUEST, "folders cannot be previewed");
         }
-        return stream_zip_response(&state, &identity, &headers, &dataset, &path, &entry).await;
+        return stream_zip_response(
+            &state,
+            &identity,
+            &headers,
+            &dataset,
+            &path,
+            &entry,
+            expected_inode,
+            expected_device,
+        )
+        .await;
     }
     stream_file_response(
-        &state, &identity, &headers, &dataset, &path, &entry, preview,
+        &state,
+        &identity,
+        &headers,
+        &dataset,
+        &path,
+        &entry,
+        preview,
+        expected_inode,
+        expected_device,
     )
     .await
 }

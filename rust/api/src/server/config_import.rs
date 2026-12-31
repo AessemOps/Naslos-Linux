@@ -2760,6 +2760,8 @@ async fn apply_domains(
                     }
                     drop(reconcile_guard);
                     crate::remote_access::reconcile_now(state).await;
+                    crate::server::share_links::reconcile_public_reach_after_domain_change(state)
+                        .await;
                     plan.outcome = Outcome::Failed(format!(
                         "removing the owned app DNS records before changing the imported domain: {e}"
                     ));
@@ -2775,8 +2777,26 @@ async fn apply_domains(
                 }
                 drop(reconcile_guard);
                 crate::remote_access::reconcile_now(state).await;
+                crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
                 plan.outcome = Outcome::Failed(format!(
                     "removing the managed remote-access DNS record before changing the imported domain: {e}"
+                ));
+                continue;
+            }
+            if let Err(e) = crate::server::share_links::remove_share_public_dns_for_domain_locked(
+                state,
+                &base_domain,
+            )
+            .await
+            {
+                if let Some(manager) = &state.app_manager {
+                    manager.reconcile_dns_for_domain(&base_domain).await;
+                }
+                drop(reconcile_guard);
+                crate::remote_access::reconcile_now(state).await;
+                crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
+                plan.outcome = Outcome::Failed(format!(
+                    "removing the owned share public DNS record before changing the imported domain: {e}"
                 ));
                 continue;
             }
@@ -2795,6 +2815,7 @@ async fn apply_domains(
             }
             drop(reconcile_guard);
             crate::remote_access::reconcile_now(state).await;
+            crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
             plan.outcome = Outcome::Failed(format!("saving the domain: {e}"));
             continue;
         }
@@ -2834,6 +2855,7 @@ async fn apply_domains(
                 }
                 drop(reconcile_guard);
                 crate::remote_access::reconcile_now(state).await;
+                crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
                 plan.outcome = match rollback {
                     Ok(()) => Outcome::Failed(format!(
                         "saving the domain: the imported sso value was rejected: {detail}"
@@ -2870,6 +2892,7 @@ async fn apply_domains(
             manager.reconcile_dns_for_domain(&base_domain).await;
         }
         crate::remote_access::reconcile_now(state).await;
+        crate::server::share_links::reconcile_public_reach_after_domain_change(state).await;
         plan.outcome = match &plan.existing {
             None => Outcome::Created(None),
             Some(_) => Outcome::Updated(None, changes),

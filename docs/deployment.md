@@ -665,8 +665,16 @@ helm -n naslos rollback naslos          # previous release
 git revert <sha> && make install-vm VM_IP=<node-ip>
 ```
 
-Pools, datasets and the state PVC (shares, buddy identity, notifications) are
-untouched by a rollback.
+Pools, datasets and the state PVC (shares, buddy identity, notifications)
+are untouched by a rollback, and `share-links.json` survives it (older builds
+ignore it; links default off after upgrading again). The API exposes the
+isolated share listener on Service port `8081` (`share`), always rendered but
+off in node settings until an admin enables it. The `shareLinks` node-settings
+section itself does **not** survive a v8-to-v7 rollback: a rollback from
+schema v8 to an N-1 build requires restoring the pre-migrate
+`node-settings.json` backup (or removing `shareLinks` and setting `version: 7`)
+before the older API starts — see
+[operations.md](operations.md#share-links-and-node-settings-schema-rollback).
 
 **Operator locked out (lost the TOTP device, Authelia DB corruption, portal
 loop).** In order, least destructive first:
@@ -740,6 +748,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 | `ui.*` | enabled, 1 replica, port 80 | ClusterIP service |
 | `agent.*` | privileged, host mounts | DaemonSet per node; `agent.smartctl.*` bundles the static SMART reader and mounts `/sys` read-only |
 | `files.*` | enabled, image `ghcr.io/aessemops/naslos-files`, TLS on, token generated | file broker in `naslos-privileged` (FR-FILE, A1/A2): pod-network Service :9092, `/var/mnt` RW HostToContainer, read-only rootfs, min caps incl. `LINUX_IMMUTABLE`, token/TLS secrets + workload copy `naslos-files-ldap` (LDAP password+CA), ingress from API only, no Internet egress and excluded from shared workload egress; see [files.md](files.md) |
+| share links | no Helm toggle (API-owned node settings, off by default) | `naslos-api` container/Service port `8081` (`SHARE_LINKS_LISTEN`, `SHARE_LINKS_PORT`, `SHARE_LINKS_API_SERVICE`), `SHARE_LINKS_CONFIG=/var/lib/naslos/share-links.json` on the state PVC; chart renders the LAN/NetBird `/s` route with `ipAllowList` + share security/identity strip; public `share.<domain>` route + CNAME rendered at runtime in `naslos-apps` when an admin enables `shareLinks.publicReach`; see [files.md](files.md#share-links-b1-fr-link) |
 | `diskHealth.*` | enabled, 55 °C, 80 % | per-disk SMART/ZFS notification thresholds |
 | `shares.*` | SMB/NFS on, AFP off | see [shares.md](shares.md) |
 | `traefik.*` | web :80, websecure :443 | LoadBalancer service, dashboard API on with `basePath: /traefik`; `values-vm` adds `ports.*.hostPort` |

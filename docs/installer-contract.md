@@ -459,6 +459,16 @@ name through the agent, so a custom `zfs set mountpoint` is not misread.
 The eight keys above are therefore the only Helm-owned state, and
 `KEYS`/`Overrides` MUST NOT grow to carry an API-owned setting.
 
+Share links (FR-LINK, B1) follow the same rule: there is no installer/Helm
+toggle. `node-settings.json` gains an API-owned `shareLinks` section (schema
+v8) whose `enabled` and `publicReach` default `false` after upgrade, and the
+API listener/Service port `8081` is always rendered. Share-link records and
+the owned public DNS state live in `/var/lib/naslos/share-links.json` (mode
+`0600`, atomic). Rolling back to an N-1 schema-v7 build requires restoring the
+pre-migrate `node-settings.json` backup (or removing `shareLinks` and setting
+`version: 7`) before the older API starts; user files and `share-links.json`
+are untouched.
+
 ### 7.7 API surface
 
 | Route | Methods | Notes |

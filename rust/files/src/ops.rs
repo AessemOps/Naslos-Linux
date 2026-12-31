@@ -104,10 +104,18 @@ pub enum WorkerOp {
         path: String,
         offset: u64,
         length: u64,
+        #[serde(default)]
+        expected_inode: Option<u64>,
+        #[serde(default)]
+        expected_device: Option<u64>,
     },
     Zip {
         dataset: String,
         path: String,
+        #[serde(default)]
+        expected_inode: Option<u64>,
+        #[serde(default)]
+        expected_device: Option<u64>,
     },
 }
 
@@ -324,11 +332,33 @@ pub fn execute_stream(
             path,
             offset,
             length,
+            expected_inode,
+            expected_device,
         } => {
-            let fd = fsops::open_download(datasets_root, dataset, path, *offset, *length)?;
+            let fd = fsops::open_download_expected(
+                datasets_root,
+                dataset,
+                path,
+                *offset,
+                *length,
+                *expected_inode,
+                *expected_device,
+            )?;
             fsops::stream_fd(fd, *length, out)
         }
-        WorkerOp::Zip { dataset, path } => fsops::stream_zip(datasets_root, dataset, path, out),
+        WorkerOp::Zip {
+            dataset,
+            path,
+            expected_inode,
+            expected_device,
+        } => fsops::prepare_zip_expected(
+            datasets_root,
+            dataset,
+            path,
+            *expected_inode,
+            *expected_device,
+        )?
+        .write(out),
         _ => Err(OpError::internal("operation is not a stream")),
     }
 }

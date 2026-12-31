@@ -580,6 +580,35 @@ impl Manager {
         self.management_dns.lock().unwrap().clone()
     }
 
+    /// Reconcile the public `share.<domain>` CNAME (FR-LINK-02) with the
+    /// FR-DNS-09 ownership/conflict rules. `None` means no record is desired.
+    /// The caller must hold `lock_reconcile()` and keep it across reading and
+    /// persisting the owned state so concurrent reconciles cannot race.
+    pub(crate) async fn reconcile_share_public_dns_locked(
+        &self,
+        base_domain: &str,
+        fqdn: &str,
+        previous: Option<&DnsState>,
+    ) -> Option<DnsState> {
+        let Some(dns) = self.management_dns() else {
+            return previous.cloned();
+        };
+        dns.reconcile_public_cname(base_domain, fqdn, previous)
+            .await
+    }
+
+    /// Delete an owned public share CNAME (adopted/foreign records are kept).
+    /// The caller must hold `lock_reconcile()`.
+    pub(crate) async fn delete_share_public_dns_locked(
+        &self,
+        state: &mut DnsState,
+    ) -> Result<(), String> {
+        let Some(dns) = self.management_dns() else {
+            return Err("the managed DNS provider is unavailable".to_string());
+        };
+        dns.delete_public_cname(state).await
+    }
+
     /// The persisted management DNS record ownership state.
     pub fn dns_state(&self) -> Option<DnsState> {
         self.runtime.lock().unwrap().dns.clone()

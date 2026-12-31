@@ -407,12 +407,31 @@ pub fn run_worker_main() -> i32 {
                     path,
                     offset,
                     length,
-                } => fsops::open_download(&datasets_root, dataset, path, *offset, *length)
-                    .map(|fd| PreparedStream::File { fd, len: *length }),
-                WorkerOp::Zip { dataset, path } => {
-                    fsops::prepare_zip(&datasets_root, dataset, path)
-                        .map(|plan| PreparedStream::Zip(Some(plan)))
-                }
+                    expected_inode,
+                    expected_device,
+                } => fsops::open_download_expected(
+                    &datasets_root,
+                    dataset,
+                    path,
+                    *offset,
+                    *length,
+                    *expected_inode,
+                    *expected_device,
+                )
+                .map(|fd| PreparedStream::File { fd, len: *length }),
+                WorkerOp::Zip {
+                    dataset,
+                    path,
+                    expected_inode,
+                    expected_device,
+                } => fsops::prepare_zip_expected(
+                    &datasets_root,
+                    dataset,
+                    path,
+                    *expected_inode,
+                    *expected_device,
+                )
+                .map(|plan| PreparedStream::Zip(Some(plan))),
                 _ => unreachable!(),
             };
             match stream_prepared {

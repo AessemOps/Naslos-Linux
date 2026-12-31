@@ -147,6 +147,10 @@ pub struct AppState {
     /// Guided storage setup (FR-SETUP): the per-process consent HMAC key and
     /// the in-memory apply job manager.
     pub setup: Arc<crate::server::setup::SetupState>,
+    /// Share-link records (`share-links.json`, FR-LINK).
+    pub share_links: Arc<crate::share_links::Store>,
+    /// In-memory share-listener rate limits, password backoff and download cap.
+    pub share_runtime: Arc<crate::share_links::Runtime>,
 }
 
 /// Holds the current catalog snapshot; refresh replaces it atomically.
@@ -430,6 +434,8 @@ impl AppState {
             mcp: crate::mcp::McpState::from_env(),
             reporting: Arc::new(crate::reporting::Reporter::from_env()),
             setup: Arc::new(crate::server::setup::SetupState::new()?),
+            share_links: Arc::new(crate::share_links::Store::from_env()),
+            share_runtime: Arc::new(crate::share_links::Runtime::for_test()),
         })
     }
 
@@ -504,6 +510,8 @@ impl AppState {
             mcp: crate::mcp::McpState::for_test(),
             reporting: Arc::new(crate::reporting::Reporter::disabled()),
             setup: Arc::new(crate::server::setup::SetupState::for_test()),
+            share_links: Arc::new(crate::share_links::Store::for_test()),
+            share_runtime: Arc::new(crate::share_links::Runtime::for_test()),
         }
     }
 }

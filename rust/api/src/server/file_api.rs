@@ -37,7 +37,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Resp
 }
 
 /// MCP tokens have no POSIX identity and are refused on every file route.
-fn check_user(user: &UserInfo) -> Result<(), Response> {
+pub(crate) fn check_user(user: &UserInfo) -> Result<(), Response> {
     if user.username.starts_with("mcp:") {
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -47,7 +47,7 @@ fn check_user(user: &UserInfo) -> Result<(), Response> {
     Ok(())
 }
 
-fn files_client(state: &AppState) -> Result<Arc<crate::files::Client>, Response> {
+pub(crate) fn files_client(state: &AppState) -> Result<Arc<crate::files::Client>, Response> {
     if let Some(client) = &state.files {
         return Ok(client.clone());
     }
@@ -65,7 +65,7 @@ fn files_client(state: &AppState) -> Result<Arc<crate::files::Client>, Response>
 
 /// FR-FILE-17: a broker outage is a clear 503 for files only; SMB/NFS and the
 /// rest of the UI are unaffected because only these routes use this client.
-fn broker_error(e: FilesError) -> Response {
+pub(crate) fn broker_error(e: FilesError) -> Response {
     if e.status == 0 {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -89,7 +89,7 @@ fn broker_error(e: FilesError) -> Response {
     err(status, e.message)
 }
 
-fn agent_client(state: &AppState) -> Result<Arc<crate::agent::Client>, Response> {
+pub(crate) fn agent_client(state: &AppState) -> Result<Arc<crate::agent::Client>, Response> {
     state.agent.clone().ok_or_else(|| {
         err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -98,7 +98,9 @@ fn agent_client(state: &AppState) -> Result<Arc<crate::agent::Client>, Response>
     })
 }
 
-async fn list_datasets(state: &AppState) -> Result<Vec<crate::agent::Dataset>, Response> {
+pub(crate) async fn list_datasets(
+    state: &AppState,
+) -> Result<Vec<crate::agent::Dataset>, Response> {
     let client = agent_client(state)?;
     client.list_datasets().await.map_err(|e| {
         err(
@@ -108,7 +110,7 @@ async fn list_datasets(state: &AppState) -> Result<Vec<crate::agent::Dataset>, R
     })
 }
 
-fn dataset_id(dataset: &crate::agent::Dataset) -> String {
+pub(crate) fn dataset_id(dataset: &crate::agent::Dataset) -> String {
     if dataset.guid.trim().is_empty() {
         dataset.name.clone()
     } else {
@@ -141,7 +143,7 @@ fn buddy_receive_dataset(state: &AppState, datasets: &[crate::agent::Dataset]) -
 /// Apply the broker's static visibility rules on the API side for single-file
 /// operations. The broker enforces the same rules again for visibility and
 /// worker probes; this rejects hidden/locked datasets early with a 404/409.
-fn validate_visible_dataset(
+pub(crate) fn validate_visible_dataset(
     state: &AppState,
     datasets: &[crate::agent::Dataset],
     dataset: &crate::agent::Dataset,
@@ -200,7 +202,10 @@ fn validate_visible_dataset(
     }
 }
 
-async fn resolve_dataset(state: &AppState, id: &str) -> Result<crate::agent::Dataset, Response> {
+pub(crate) async fn resolve_dataset(
+    state: &AppState,
+    id: &str,
+) -> Result<crate::agent::Dataset, Response> {
     if id.trim().is_empty() {
         return Err(bad_request("dataset is required"));
     }
@@ -864,7 +869,7 @@ pub async fn upload_chunk_put(
     }
 }
 
-fn percent_encode_component(value: &str) -> String {
+pub(crate) fn percent_encode_component(value: &str) -> String {
     let mut out = String::new();
     for b in value.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'~' | b':') {

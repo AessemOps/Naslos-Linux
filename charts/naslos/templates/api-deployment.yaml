@@ -131,6 +131,10 @@ spec:
           ports:
             - containerPort: 8080
               name: http
+            # Isolated share-link listener (FR-LINK-01/SEC-21): serves only
+            # /s/*; no /api routes and no SPA are mounted there.
+            - containerPort: 8081
+              name: share
           # Liveness only checks the process (no LDAP dependency), so an LDAP
           # outage never takes the dashboard down. /api/ready reports LDAP
           # state for observability without gating traffic on it.
@@ -677,6 +681,16 @@ spec:
               value: {{ .Values.buddy.schedulerIntervalMs | default 60000 | quote }}
             - name: NODE_SETTINGS_PATH
               value: {{ .Values.api.nodeSettingsFile | default "/var/lib/naslos/node-settings.json" | quote }}
+            # Share links (FR-LINK). The listener is always rendered; the
+            # feature stays off in node settings until an admin enables it.
+            - name: SHARE_LINKS_LISTEN
+              value: ":8081"
+            - name: SHARE_LINKS_PORT
+              value: "8081"
+            - name: SHARE_LINKS_API_SERVICE
+              value: "naslos-api"
+            - name: SHARE_LINKS_CONFIG
+              value: {{ .Values.api.shareLinksFile | default "/var/lib/naslos/share-links.json" | quote }}
             # Host path of the pools root and the fixed read-write mount the API
             # sees it at. The API maps a validated dataset's mountpoint through
             # these two values and refuses anything outside the root.
@@ -990,8 +1004,14 @@ spec:
   selector:
     app.kubernetes.io/name: naslos-api
   ports:
-    - port: {{ .Values.api.service.port }}
+    - name: http
+      port: {{ .Values.api.service.port }}
       targetPort: 8080
+    # Isolated share-link listener (FR-LINK-01); the LAN/NetBird route and the
+    # runtime public route both target this port.
+    - name: share
+      port: 8081
+      targetPort: 8081
 ---
 apiVersion: v1
 kind: ServiceAccount
