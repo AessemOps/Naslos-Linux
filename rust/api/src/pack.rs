@@ -45,7 +45,7 @@ impl PackMetadata {
     /// The installer-image the pack's Talos upgrade must boot.
     pub fn talos_installer_image(&self) -> String {
         format!(
-            "factory.talos.dev/installer/{}:{}",
+            "factory.talos.dev/metal-installer/{}:{}",
             self.schematic_id, self.talos_version
         )
     }

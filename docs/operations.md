@@ -284,6 +284,46 @@ naslos-install --resume --node-ip <node> --domain <domain> --admin-user <uid> \
 pack's, which is the path from a 0.2.x node to the first web-upgradable release.
 The admin password is only required while the `admin` step is still pending.
 
+### 0.9.1 rollout notes (Talos v1.15.0)
+
+0.9.1 moves the Talos pin from v1.14.8 to **v1.15.0** (Kubernetes stays
+**v1.37.0**, Cilium stays **v1.20.2**; the schematic ID is unchanged,
+`e9b08940…0c21`, which Image Factory resolves to `zfs 2.4.5-v1.15.0` +
+`netbird 0.85.0`). The installer image is now the platform-specific
+`factory.talos.dev/metal-installer/<schematic>:<version>`; the legacy
+`/installer/` path is deprecated.
+
+- **Config migration:** Talos 1.15 emits `EtcdCAConfig` +
+  `EtcdMemberConfig` documents and rejects a legacy `cluster.etcd` block
+  alongside them. Both bootstrap patches now carry an `EtcdMemberConfig`
+  document (`advertisedSubnets`/`listenSubnets`); existing nodes keep their
+  saved config, which validates on 1.15.
+- **Preflight:** `talosctl get volumestatus` must show STATE/EPHEMERAL/TPM
+  `ready` (CRI waits on the TPM lock, also in 1.14.9); take an etcd snapshot
+  and quiet writable app/Buddy/cloud/scrub jobs first. Upstream recommends
+  passing through v1.14.9 before the minor jump on a manually upgraded node.
+- **Upgrade:** `talosctl upgrade --image
+  factory.talos.dev/metal-installer/e9b08940…0c21:v1.15.0 --wait=true
+  --drain=false` (no `--preserve`/`--force` in the 1.15 LifecycleService path;
+  `--image` is mutually exclusive with `--talos-version`/`--schematic-id`).
+  The new path pulls+installs synchronously before reboot; allow ample
+  `TALOS_TIMEOUT`. After reboot patch `machine.install.image` to the
+  `metal-installer` v1.15.0 reference (`--mode=no-reboot`) when upgrading by
+  hand.
+- **Post-upgrade:** expect kubelet image GC to move to 75/65% defaults on a
+  >75% disk; ZFS pools re-import on boot; `netbird 0.85.0` carries the
+  iptables-tooling fix for Cilium coexistence. Verify `talosctl get version`,
+  `extensions`, `volumestatus`, pools, pods, `/api/health` and
+  `/api/system/version`.
+- **Rollback:** Talos A/B `talosctl rollback` returns to the previous
+  v1.14.9/v1.14.8 slot with pools intact; chart rollback
+  `helm -n naslos rollback naslos <previous>`; restore etcd only from the
+  pre-upgrade snapshot if the control plane is gone.
+- **Follow-up:** Kubernetes 1.38.0 + Cilium 1.21 is a separate release gated on
+  Cilium 1.21.0 GA; the inline Cilium manifest lives in existing nodes' saved
+  machine config, so updating it requires an explicit `apply-config` before
+  `upgrade-k8s`.
+
 ### 0.9.0 rollout notes
 
 The 0.9.0 wave adds the `naslos-files` broker and `/api/files/*`, the `/files`
@@ -615,10 +655,10 @@ Remote access is configured from the API or the admin-only guided UI at
   host; only the certificate warning is accepted. The Talos API at
   `<node-netbird-ip>:50000` remains the secondary rescue path. LAN access is
   unaffected in both cases.
-- **Control-plane address pinning (FR-NB-12):** the Talos patch pins
-  `cluster.etcd.advertisedSubnets`/`listenSubnets` and kubelet
-  `nodeIP.validSubnets` to the LAN subnet, so the `wt0` overlay address is
-  never advertised as an etcd peer URL; disconnecting NetBird does not force
+- **Control-plane address pinning (FR-NB-12):** the Talos patch pins etcd
+  `advertisedSubnets`/`listenSubnets` (on the `EtcdMemberConfig` document) and
+  kubelet `nodeIP.validSubnets` to the LAN subnet, so the `wt0` overlay address
+  is never advertised as an etcd peer URL; disconnecting NetBird does not force
   an etcd address re-pick. CertSAN, status, management DNS and routes all use
   the same selected managed domain; adding/removing/promoting/changing the
   domain after enrolment reconciles the guarded `machine.certSANs` list (with
@@ -841,7 +881,8 @@ zpool replace <pool> <failed-disk> <spare>
 ```
 
 To confirm the state on a node: `talosctl get extensions` shows the `zfs`
-extension (2.4.4), `talosctl ls /usr/local/sbin` shows `zed`, and
+extension (2.4.5 at Talos v1.15.0), `talosctl ls /usr/local/sbin` shows `zed`,
+and
 `talosctl processes` / `talosctl services` show only `ext-zfs-service` — no
 `zed` process. Auto-replace is the API watcher's job, not ZED's. A spare marked
 `INUSE` in `zpool status` is serving a failed disk and cannot be removed until

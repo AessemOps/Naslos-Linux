@@ -606,9 +606,9 @@ async function mockWizard(page: Page, options: WizardMockOptions = {}) {
       return json({
         naslosVersion: '1.0.0',
         chartVersion: '1.0.0',
-        talosVersion: 'v1.14.8',
+        talosVersion: 'v1.15.0',
         kubernetesVersion: 'v1.37.0',
-        releaseTalosVersion: 'v1.14.8',
+        releaseTalosVersion: 'v1.15.0',
         releaseKubernetesVersion: 'v1.37.0',
         schematicId: 'test',
         profile: 'vm',

@@ -947,8 +947,9 @@ Private app hostnames (D8). It still gives you rescue access while connected:
 - **Removing the peer:** stop it locally with **Disconnect**, then delete the
   peer in the NetBird dashboard (or revoke the setup key). Naslos does not claim
   server-side deletion because it stores no NetBird API token.
-- **Control plane:** etcd `advertisedSubnets`/`listenSubnets` and kubelet
-  `nodeIP.validSubnets` are pinned to the LAN subnet, so `wt0` is never
+- **Control plane:** etcd `advertisedSubnets`/`listenSubnets` (on the
+  `EtcdMemberConfig` document) and kubelet `nodeIP.validSubnets` are pinned to
+  the LAN subnet, so `wt0` is never
   advertised as the etcd peer address and disconnecting NetBird does not force
   an address re-pick.
 - **Alerts:** while enabled, the API polls status and raises

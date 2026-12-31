@@ -3067,7 +3067,9 @@ implemented here).
 - **FR-INSTALL-04** — The machine-config template
   (`bootstrap/installer/naslos-installer.yaml.tmpl`) MUST parameterise the
   node's IPv4 /24 and install disk, MUST NOT reference a private registry, and
-  MUST keep the ZFS module, Cilium inline manifest, kube-proxy replacement and
+  MUST pin `machine.install.image` to
+  `factory.talos.dev/metal-installer/<schematicId>:<talosVersion>`, and MUST
+  keep the ZFS module, Cilium inline manifest, kube-proxy replacement and
   host-DNS settings. Its Cilium block MUST stay in step with
   `bootstrap/cilium/cilium.yaml`. *(audit `check_install_pack` /
   `render-installer-template.sh --check`)*
@@ -4855,17 +4857,20 @@ Home/Apps (E5) compose those APIs without changing them.
   `status_and_state_file_redact_legacy_provider_config_credentials`,
   `ui/tests/easy-home.spec.ts` rescue and non-admin cases)*
 - **FR-NB-12** — The Talos machine-config patch for the VM and the installer
-  template MUST pin `cluster.etcd.advertisedSubnets` and `listenSubnets` to
-  the node's LAN subnet (in addition to kubelet `nodeIP.validSubnets`) so
-  once `wt0` exists the control plane never advertises its etcd peer URL on
-  the NetBird overlay and a later disconnect does not force an address
-  re-pick. CertSAN, status, management DNS and routes MUST all derive from
+  template MUST pin etcd `advertisedSubnets` and `listenSubnets` to the node's
+  LAN subnet via an `EtcdMemberConfig` document (in addition to kubelet
+  `nodeIP.validSubnets`) so once `wt0` exists the control plane never
+  advertises its etcd peer URL on the NetBird overlay and a later disconnect
+  does not force an address re-pick. Talos v1.15 emits `EtcdCAConfig` +
+  `EtcdMemberConfig` and rejects a legacy `cluster.etcd` block alongside them,
+  so both patches MUST NOT carry `cluster.etcd`. CertSAN, status, management DNS and routes MUST all derive from
   the same selected managed DNS domain, and the guarded `machine.certSANs`
   list MUST reconcile (add/remove/swap, with a previous-list revert snapshot
   and `managementCertSanError` on failure) after enrolment when domains are
-  added/removed/providers change/promoted. The bootstrap audit MUST assert
-  both etcd fields are present in `bootstrap/vm/naslos-vm.yaml` and the
-  installer template, and the installer render script MUST keep
+  added/removed/providers change/promoted. The bootstrap audit MUST assert the
+  `EtcdMemberConfig` document carries both etcd fields in
+  `bootstrap/vm/naslos-vm.yaml` and the installer template, that no legacy
+  `cluster.etcd` block is present, and the installer render script MUST keep
   `{{NODE_SUBNET}}` intact. *(tests:
   `cert_san_uses_the_same_managed_domain_and_reconciles_domain_changes`,
   `cert_san_is_added_only_for_an_uncovered_managed_domain`,
@@ -6054,7 +6059,7 @@ corresponding test in the same PR.
 ## 8. Versioning & conformance
 
 - **VER-1** — The spec version matches the product version in `charts/naslos`
-  values (`0.9.0` at time of writing; the 1.0.0 bump follows the candidate
+  values (`0.9.1` at time of writing; the 1.0.0 bump follows the candidate
   drills and soak in [1.0.0-candidate.md](1.0.0-candidate.md)).
 - **VER-2** — Deployed images carry build suffixes (`naslos-api:0.1.0-r10`,
   `naslos-ui:0.1.0-r11`) because the registry reuses tags with
