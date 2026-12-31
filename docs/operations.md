@@ -284,6 +284,34 @@ naslos-install --resume --node-ip <node> --domain <domain> --admin-user <uid> \
 pack's, which is the path from a 0.2.x node to the first web-upgradable release.
 The admin password is only required while the `admin` step is still pending.
 
+### Share links and node-settings schema rollback
+
+Share links are off after an upgrade until an admin enables them in **Settings
+→ Share links** (or `PUT /api/system/settings` with `shareLinks.enabled`). The
+isolated listener is `naslos-api` port `8081` (`SHARE_LINKS_LISTEN`); only `/s/*`
+is served there, and the chart routes `https://<naslos host>/s/<token>` to it
+with a LAN+NetBird `ipAllowList` (no Authelia bypass on `/api`). Public reach
+`https://share.<domain>/s/<token>` is an admin opt-in that requires a managed
+domain with public app records (`appRecordsDdnsEntry`) and no installed app
+using the reserved `share` host label; the API renders its route in the apps
+namespace and reconciles its CNAME with FR-DNS-09 ownership/conflict rules.
+Disabling share links withdraws public reach and disables every link at once.
+
+Share-link state is `/var/lib/naslos/share-links.json` (mode `0600`, atomic
+write). It contains only token hashes and Argon2id password hashes, never the
+plaintext link URL. A corrupt or unreadable store is copied aside
+(`share-links.json.corrupt-*`) and fails closed: management writes and `/s/*`
+access are refused until repaired; restore the backup or move the bad file
+aside. Tokens are not recoverable — a lost URL is replaced by creating a new
+link.
+
+Node-settings schema v8 adds `shareLinks`. Rolling back to an N-1 build that
+only knows schema v7 requires restoring the pre-migrate `node-settings.json`
+backup (or removing `shareLinks` and setting `"version": 7`) **before** the
+older API starts; it otherwise fails closed on the newer schema. User files,
+`share-links.json` and other state are untouched by the rollback; older builds
+ignore `share-links.json`, and links default off after upgrading again.
+
 ### Manual recovery
 
 - **Naslos Helm rollback**:

@@ -2533,6 +2533,19 @@ impl crate::dnsrecords::ManagementDns for FakeManagementDns {
         state
     }
 
+    async fn reconcile_public_cname(
+        &self,
+        _base_domain: &str,
+        _fqdn: &str,
+        previous: Option<&DnsState>,
+    ) -> Option<DnsState> {
+        previous.cloned()
+    }
+
+    async fn delete_public_cname(&self, _state: &mut DnsState) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn delete_management_record(&self, state: &mut DnsState) -> Result<(), String> {
         let mut errors = Vec::new();
         let live = state.clone();

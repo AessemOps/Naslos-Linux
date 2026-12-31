@@ -776,7 +776,7 @@ schedule.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Carries a secret-free `ups` section (target, policy, `credentialsSet` flag and the live `status`) — never a username or password — `smartSelfTests` (scheduler switch, `shortRunAt`/`longRunAt`, standby/scrub guards, per-disk last results), the `dr` schedule, the `setup` section (`completed`, `completedAt`, `steps`, `defaultMode`; FR-EASY-01), the `server` section (`displayName`, `timezone`; FR-EASY-11, schema v7 — display/declaration only, Talos and schedules stay UTC), and the secret-free `remoteAccess` section (`enabled`, `managementUrl`, `lastApply`; FR-NB-01). Audited |
+| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Carries a secret-free `ups` section (target, policy, `credentialsSet` flag and the live `status`) — never a username or password — `smartSelfTests` (scheduler switch, `shortRunAt`/`longRunAt`, standby/scrub guards, per-disk last results), the `dr` schedule, the `setup` section (`completed`, `completedAt`, `steps`, `defaultMode`; FR-EASY-01), the `server` section (`displayName`, `timezone`; FR-EASY-11, schema v7 — display/declaration only, Talos and schedules stay UTC), the secret-free `remoteAccess` section (`enabled`, `managementUrl`, `lastApply`; FR-NB-01), and the `shareLinks` section (`enabled`, `publicReach`, `maxExpiryDays`, `publicDomain`, `publicUrl`, `publicDns`, `publicDnsError`; FR-LINK, schema v8 — both toggles default false after upgrade, public reach requires a managed domain with public app records and no app using the reserved `share` label). `PUT` accepts partial `shareLinks` fields; turning `enabled` off withdraws `publicReach` too. Audited |
 | PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset, update the UPS section (`enabled`, `host`, `port`, `upsName`, shutdown policy, graceful VM timeout), `smartSelfTests`, the `dr` schedule and/or the `server` section (`displayName` ≤64 chars without control characters; `timezone` empty for UTC or an IANA-shaped name ≤64 chars; either field may be omitted to keep the stored value). Every supplied section is validated before any is applied, so a combined body that 400s changes nothing. Buddy: the agent validates the dataset (exists, mounted, unencrypted) and the API writes only under it; a registered app dataset or a share path is refused with `409` naming the owner. UPS credentials are supplied as `username`/`password` on this body only, written to the `naslos-ups-credentials` Secret (never echoed, never in the export); `username`+`password` must arrive together, an empty password clears them, and the body is validated before the Secret is written. Self-test: a bad `shortRunAt`/`longRunAt` is a `400`. Audited |
 | POST | `/api/system/ups/test` | Admin: connect to a NUT server and read its variables. A JSON body (`host`, `port`, `upsName`, optional `username`/`password`) probes the **unsaved form** values, validated with the same rule as a save; an empty body probes the saved target. `400` on an invalid target or partial credentials, `502` on a connection/authentication failure; success returns `{connected,status,batteryPercent,runtimeSeconds,onBattery,lowBattery}`. A probe never changes a setting and never drives the shutdown policy. Audited |
 | GET | `/api/system/ups/status` | Baseline-readable (dashboard card): secret-free UPS status (`enabled`, `configured`, `connected`, `status`, `batteryPercent`, `runtimeSeconds`, `onBattery`, `lowBattery`, `phase`, `shuttingDown`, `lastError`, `updatedAt`) |
@@ -1225,11 +1225,14 @@ shell, never an arbitrary command.
 
 The `/files` UI (FR-FILE-15) is implemented in `ui/src/lib/files/api.ts` and
 exercised with a mocked Playwright suite (`ui/tests/files.spec.ts`). The
-`/api/files/*` backend is implemented (A2, FR-FILE-08); `/api/share-links/*`
-remains `[OPEN]` (FR-LINK-08/B1). All `/api/files/*` routes are signed-in
+`/api/files/*` backend is implemented (A2, FR-FILE-08) and `/api/share-links/*`
+is implemented (B1, FR-LINK-08). All `/api/files/*` routes are signed-in
 baseline; MCP tokens have no POSIX identity and are refused with `403`.
-`/api/share-links/*` will be baseline with users managing their own links and
-admins seeing/revoking all. All file mutations and link creation are audited;
+`/api/share-links/*` is baseline: users list/revoke their own links, admins
+see/revoke all (the list response adds `owner` for admins), creation is refused
+while the feature is disabled or audit is unavailable, and `/s/*` is served by
+the isolated listener below. All file mutations, link creation and revocation
+are audited;
 the upload chunk route is deliberately excluded (begin/commit/cancel are the
 audited upload events), and an unavailable audit log refuses every other
 mutation fail-closed. See [files.md](files.md) for the broker behavior and
@@ -1257,8 +1260,37 @@ failure semantics.
 | `/api/files/jobs/{id}` | GET, DELETE | Job status `{id, kind, state: "running"\|"succeeded"\|"failed"\|"cancelled", progress?, error?}` / cancellation |
 | `/api/v1/files/*` (internal broker) | POST, GET, PUT, DELETE | Broker-side operations under `FILES_TOKEN`; not exposed outside the cluster (`docs/files.md`) |
 | `/api/share-links` | GET | JSON array of the caller's links (admins see all): `{id, name, dataset, path, kind: "file"\|"folder", createdAt, expiresAt, downloads, maxDownloads?, hasPassword?, owner?}`; never includes a URL/token |
-| `/api/share-links` | POST | `{dataset, path, expiresInDays?, password?, maxDownloads?}` → `{link, url}`; the URL/token is returned once and never again (FR-LINK-04) |
-| `/api/share-links/{id}` | DELETE | Revokes one link (own link, or any link for an admin) |
+| `/api/share-links` | POST | `{dataset, path, expiresInDays?, password?, maxDownloads?}` → `{link, url}`; the URL/token (256 bits, 64 lowercase hex) is returned once and never again (FR-LINK-04); default expiry 7 days, capped by the admin maximum (default 90), Argon2id password, optional download limit; `503` while share links are disabled or audit is unavailable |
+| `/api/share-links/{id}` | DELETE | Revokes one link (own link, or any link for an admin; otherwise `404`) |
+
+#### Share link listener (`/s/*`, port `:8081`)
+
+`naslos-api` opens a second isolated listener (`:8081`, `SHARE_LINKS_LISTEN`)
+whose router mounts only `/s/*`: `GET /s/{token}` (small server-rendered HTML
+landing or password form), `POST /s/{token}` (form-encoded or JSON `password`,
+sets an HttpOnly/Secure/SameSite=Lax cookie scoped to `Path=/s/{token}`) and
+`GET /s/{token}/download` (file or folder ZIP64 stream via the broker with the
+bound `expectedInode`/`expectedDevice`, Range/If-None-Match/If-Range
+forwarded). There are no `/api` routes, no SPA and no auth middleware on this
+listener; unknown paths and every link failure return the same generic `404`
+HTML with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`,
+`X-Robots-Tag: noindex, nofollow`, `nosniff`, CSP and `X-Frame-Options: DENY`.
+Every access re-resolves the dataset GUID and the creator through the broker;
+a disabled creator, lost permission, locked dataset, expiry, revocation,
+download-limit exhaustion or replaced inode all return that 404. Per-IP and
+per-link rate limits (`60`/`120` per minute), password backoff after 5 failed
+attempts and a global 4-download semaphore answer `429` with `Retry-After`.
+Downloads count on the first byte served (not 304/416); a `Range` request with
+the session cookie does not count again.
+
+The LAN/NetBird route `https://<naslos host>/s/<token>` is chart-rendered and
+targets `:8081` behind a LAN+NetBird `ipAllowList`, `strip-client-identity` and
+the share security headers, with no Authelia bypass added to `/api`. Public
+reach (`https://share.<domain>/s/<token>`) is API-rendered at runtime in the
+apps namespace (wildcard TLS Secret, identity headers stripped, security
+headers, no auth/ipAllowList) and its CNAME follows the domain's public app
+records with FR-DNS-09 ownership/conflict rules; it is off until an admin
+enables `shareLinks.publicReach` in `PUT /api/system/settings`.
 
 ### Static assets
 
@@ -1361,7 +1393,12 @@ rule, client configuration).
 | `NASLOS_NAMESPACE` | — | Namespace injected by the Helm chart |
 | `KUBECONFIG` | — | Path to kubeconfig (default: in-cluster) |
 | `BUDDY_NAME` | `naslos` | Name this instance reports to backup peers |
-| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1). Buddy receive enablement/dataset, UPS/SMART/DR settings, first-run setup state, the server display name/timezone and the secret-free NetBird `remoteAccess` section live here and survive a web upgrade |
+| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1, schema v8). Buddy receive enablement/dataset, UPS/SMART/DR settings, first-run setup state, the server display name/timezone, the secret-free NetBird `remoteAccess` section and `shareLinks` live here and survive a web upgrade |
+| `SHARE_LINKS_LISTEN` | `:8081` | Isolated share-link listener address (only `/s/*`; FR-LINK-01) |
+| `SHARE_LINKS_PORT` | `8081` | API service port rendered into the public `share.<domain>` route |
+| `SHARE_LINKS_API_SERVICE` | `naslos-api` | API Service name rendered into the public share route |
+| `SHARE_LINKS_CONFIG` | `/var/lib/naslos/share-links.json` | Share-link records + owned public DNS state on the state volume (atomic write mode 0600; corrupt store backed up and failed closed) |
+| `SHARE_LINKS_API_SERVICE` | `naslos-api` | API Service name rendered into the public share route |
 | `ACCOUNT_PREFERENCES_PATH` | `/var/lib/naslos/account-preferences.json` | Per-user Easy/Advanced interface preference keyed by uid (FR-EASY-03); falls back to `setup.defaultMode` |
 | `NASLOS_BUDDY_POOL_HOST_ROOT` | `/var/mnt` | Host path of the ZFS pools root. A receive dataset must be a child of it |
 | `NASLOS_BUDDY_MOUNT_ROOT` | `/pools` | In-pod mount of that root (fixed read-write hostPath, `HostToContainer`); the API maps a validated dataset's mountpoint here and enforces the subpath. The pod also carries group 10000, so this mount can write every share dataset (accepted residual; docs/buddy-backup.md) |

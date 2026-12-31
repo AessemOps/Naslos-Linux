@@ -37,13 +37,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// v2 added the SMART self-test section (FR-DHK-07), v3 added the UPS NUT client
 /// section (FR-UPS), v4 added the disaster-recovery config-backup section
-/// (FR-CFG-08), v5 added first-run setup state (FR-EASY-01) and v6 added the
-/// NetBird remote-access section (FR-NB-01) and v7 added the server display
-/// name/timezone section (FR-EASY-11); the sections are defaulted, so an older
-/// document loads and is backed up before the rewrite. A document with no
+/// (FR-CFG-08), v5 added first-run setup state (FR-EASY-01), v6 added the
+/// NetBird remote-access section (FR-NB-01), v7 added the server display
+/// name/timezone section (FR-EASY-11) and v8 added the share-link section
+/// (FR-LINK); the sections are defaulted, so an older document loads and is
+/// backed up before the rewrite. A document with no
 /// setup record is seeded from whether a pool already exists
 /// ([`SetupSettings::seeded`]).
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// The default NetBird management server (NetBird Cloud, D7).
 pub const DEFAULT_NETBIRD_MANAGEMENT_URL: &str = "https://api.netbird.io:443";
@@ -92,6 +93,61 @@ pub struct NodeSettings {
     /// Secret in the key-custody namespace.
     #[serde(default)]
     pub remote_access: RemoteAccessSettings,
+    /// Share-link feature settings (FR-LINK), additive in schema v8. Disabled
+    /// by default after an upgrade until an admin enables it.
+    #[serde(default)]
+    pub share_links: ShareLinksSettings,
+}
+
+/// Default maximum share-link lifetime in days (FR-LINK-03).
+pub const DEFAULT_SHARE_MAX_EXPIRY_DAYS: u32 = 90;
+/// Upper bound accepted for the admin-configurable maximum (10 years).
+pub const MAX_SHARE_MAX_EXPIRY_DAYS: u32 = 3650;
+
+/// API-owned share-link settings (FR-LINK). The listener is always rendered by
+/// the chart; this section decides whether links are live and whether the
+/// public `share.<domain>` reach is enabled. Both are off after an upgrade.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareLinksSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub public_reach: bool,
+    #[serde(default = "default_share_max_expiry_days")]
+    pub max_expiry_days: u32,
+}
+
+fn default_share_max_expiry_days() -> u32 {
+    DEFAULT_SHARE_MAX_EXPIRY_DAYS
+}
+
+impl Default for ShareLinksSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            public_reach: false,
+            max_expiry_days: DEFAULT_SHARE_MAX_EXPIRY_DAYS,
+        }
+    }
+}
+
+impl ShareLinksSettings {
+    pub fn normalize(&self) -> Result<Self, String> {
+        if self.max_expiry_days == 0 || self.max_expiry_days > MAX_SHARE_MAX_EXPIRY_DAYS {
+            return Err(format!(
+                "maxExpiryDays must be between 1 and {MAX_SHARE_MAX_EXPIRY_DAYS}"
+            ));
+        }
+        if self.public_reach && !self.enabled {
+            return Err("publicReach requires share links to be enabled".to_string());
+        }
+        Ok(Self {
+            enabled: self.enabled,
+            public_reach: self.public_reach,
+            max_expiry_days: self.max_expiry_days,
+        })
+    }
 }
 
 /// The longest accepted server display name (Unicode scalar values).
@@ -817,6 +873,7 @@ impl Seed {
             setup: None,
             server: ServerSettings::default(),
             remote_access: RemoteAccessSettings::default(),
+            share_links: ShareLinksSettings::default(),
         }
     }
 }
@@ -1226,6 +1283,24 @@ impl Store {
 
     pub fn server(&self) -> ServerSettings {
         self.inner.lock().unwrap().server.clone()
+    }
+
+    pub fn share_links(&self) -> ShareLinksSettings {
+        self.inner.lock().unwrap().share_links.clone()
+    }
+
+    /// Replace the share-link settings section. Validation runs before any
+    /// write; the caller owns the public-reach conflict checks.
+    pub fn update_share_links(&self, settings: ShareLinksSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let settings = settings.normalize()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.share_links = settings;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
     }
 
     /// Replace the server display name/timezone section. Validation runs
@@ -2854,7 +2929,7 @@ mod tests {
         );
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(rewritten["version"], 7);
+        assert_eq!(rewritten["version"], 8);
         assert_eq!(rewritten["server"]["displayName"], "");
         assert_eq!(rewritten["server"]["timezone"], "");
         let backups = std::fs::read_dir(dir.path())
@@ -2978,7 +3053,7 @@ mod tests {
         assert!(!raw.to_ascii_lowercase().contains("setupkey"));
     }
     #[test]
-    fn a_v5_document_migrates_to_v7_with_remote_access_and_server_defaults_and_backup() {
+    fn a_v5_document_migrates_to_v8_with_remote_access_server_and_share_link_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node-settings.json");
         let original = serde_json::json!({
@@ -3019,7 +3094,7 @@ mod tests {
         assert_eq!(setup.steps.get("storage"), Some(&StepStatus::Done));
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(rewritten["version"], 7);
+        assert_eq!(rewritten["version"], 8);
         assert_eq!(
             rewritten["remoteAccess"]["managementUrl"],
             DEFAULT_NETBIRD_MANAGEMENT_URL
@@ -3027,6 +3102,13 @@ mod tests {
         assert_eq!(rewritten["server"]["displayName"], "");
         assert_eq!(rewritten["server"]["timezone"], "");
         assert_eq!(rewritten["remoteAccess"]["enabled"], false);
+        assert_eq!(rewritten["shareLinks"]["enabled"], false);
+        assert_eq!(rewritten["shareLinks"]["publicReach"], false);
+        assert_eq!(
+            rewritten["shareLinks"]["maxExpiryDays"],
+            DEFAULT_SHARE_MAX_EXPIRY_DAYS
+        );
+        assert_eq!(store.share_links(), ShareLinksSettings::default());
         let backups: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -3063,8 +3145,8 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let store = open_store(&dir);
         assert!(store.loaded());
-        assert_eq!(SCHEMA_VERSION, 7);
-        assert_eq!(store.get().version, 7);
+        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(store.get().version, 8);
         assert_eq!(store.server(), ServerSettings::default());
         let remote = store.remote_access();
         assert!(remote.enabled);
@@ -3079,7 +3161,7 @@ mod tests {
         assert_eq!(setup.steps.get("server"), Some(&StepStatus::Done));
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(rewritten["version"], 7);
+        assert_eq!(rewritten["version"], 8);
         assert_eq!(rewritten["server"]["displayName"], "");
         assert_eq!(rewritten["server"]["timezone"], "");
         assert_eq!(rewritten["remoteAccess"]["enabled"], true);
@@ -3094,5 +3176,45 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1, "the v6 document must be backed up");
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), bytes);
+    }
+    #[test]
+    fn share_links_default_off_and_validate_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        assert_eq!(store.share_links(), ShareLinksSettings::default());
+        assert!(!store.share_links().enabled);
+        assert!(!store.share_links().public_reach);
+        assert_eq!(store.share_links().max_expiry_days, 90);
+        assert!(store
+            .update_share_links(ShareLinksSettings {
+                enabled: true,
+                public_reach: false,
+                max_expiry_days: 30,
+            })
+            .is_ok());
+        assert_eq!(store.share_links().max_expiry_days, 30);
+        assert!(store
+            .update_share_links(ShareLinksSettings {
+                enabled: true,
+                public_reach: false,
+                max_expiry_days: 0,
+            })
+            .is_err());
+        assert!(store
+            .update_share_links(ShareLinksSettings {
+                enabled: false,
+                public_reach: true,
+                max_expiry_days: 90,
+            })
+            .is_err());
+        // The share section survives a reload and the schema bump persists.
+        let reloaded = open_store(&dir);
+        assert!(reloaded.share_links().enabled);
+        assert_eq!(reloaded.share_links().max_expiry_days, 30);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("node-settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["version"], SCHEMA_VERSION);
+        assert_eq!(raw["shareLinks"]["enabled"], true);
     }
 }

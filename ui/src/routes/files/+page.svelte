@@ -15,6 +15,8 @@
   import FileLinkModal from '$lib/components/files/FileLinkModal.svelte';
   import FilePreviewModal from '$lib/components/files/FilePreviewModal.svelte';
   import FileUploadQueue from '$lib/components/files/FileUploadQueue.svelte';
+  import ShareLinksAdmin from '$lib/components/files/ShareLinksAdmin.svelte';
+  import { isAdmin } from '$lib/stores/shell';
   import { confirmAction } from '$lib/stores/confirm';
   import {
     baseName,
@@ -1219,6 +1221,9 @@
           <Icon name="link" size={14} /> New link
         </Button>
       </div>
+      {#if $isAdmin}
+        <ShareLinksAdmin />
+      {/if}
       {#if linkActionError}
         <div role="alert" class="callout callout-bad">{linkActionError}</div>
       {/if}

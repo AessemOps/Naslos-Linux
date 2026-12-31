@@ -848,6 +848,38 @@ assert api_env.get("REMOTE_ACCESS_LAN_CIDRS") == "192.168.1.0/24", \
 assert api_env.get("REMOTE_ACCESS_API_PORT") == "8080", "missing REMOTE_ACCESS_API_PORT"
 assert api_env.get("REMOTE_ACCESS_UI_PORT") == "80", "missing REMOTE_ACCESS_UI_PORT"
 
+# FR-LINK-01/02/SEC-21: the isolated share listener is a second API port, the
+# LAN route targets :8081 behind an ipAllowList with no forwardAuth, the UI
+# route excludes /s (without swallowing /settings), and the API policy covers
+# the share port.
+assert api_env.get("SHARE_LINKS_LISTEN") == ":8081", api_env.get("SHARE_LINKS_LISTEN")
+assert api_env.get("SHARE_LINKS_PORT") == "8081", api_env.get("SHARE_LINKS_PORT")
+api_svc = next((d for d in docs if d.get("kind") == "Service" and d["metadata"]["name"] == "naslos-api" and ns_of(d) == "naslos"), None)
+assert api_svc is not None, "missing naslos-api Service"
+assert {p.get("port") for p in api_svc["spec"]["ports"]} >= {8080, 8081}, api_svc["spec"]["ports"]
+share_route = next((d for d in docs if d.get("kind") == "IngressRoute" and d["metadata"]["name"] == "naslos-share-lan" and ns_of(d) == "naslos"), None)
+assert share_route is not None, "missing naslos-share-lan IngressRoute"
+srule = share_route["spec"]["routes"][0]
+assert "PathPrefix(`/s/`)" in srule["match"], srule["match"]
+smw = [m["name"] for m in srule.get("middlewares", [])]
+assert any("ipallowlist" in m for m in smw), smw
+assert not any("forwardauth" in m for m in smw), smw
+assert any("strip-client-identity" == m for m in smw), smw
+assert srule["services"][0]["name"] == "naslos-api" and srule["services"][0]["port"] == 8081, srule["services"]
+ipallow = next((d for d in docs if d.get("kind") == "Middleware" and d["metadata"]["name"] == "naslos-share-lan-ipallowlist"), None)
+assert ipallow is not None, "missing share LAN ipAllowList middleware"
+ranges = set(ipallow["spec"]["ipAllowList"]["sourceRange"])
+assert {"192.168.1.0/24", "100.64.0.0/10"} <= ranges, ranges
+ui_route = next((d for d in docs if d.get("kind") == "IngressRoute" and d["metadata"]["name"] == "naslos-ui"), None)
+assert ui_route is not None, "missing naslos-ui route"
+ui_match = ui_route["spec"]["routes"][0]["match"]
+assert "!PathPrefix(`/s/`)" in ui_match and "!Path(`/s`)" in ui_match, ui_match
+assert "PathPrefix(`/s`)" not in ui_match, ui_match
+api_policy = nps.get("naslos-api-ingress")
+assert api_policy is not None, "missing naslos-api-ingress policy"
+api_ports = {p.get("port") for r in api_policy["spec"].get("ingress", []) for p in r.get("ports", [])}
+assert {8080, 8081} <= api_ports, api_ports
+
 # FR-NB-10: Traefik's NetworkPolicy admits the NetBird overlay range even on
 # a LAN-only profile; the route allowlist and Authelia still apply.
 traefik = nps.get("naslos-traefik-ingress")

@@ -786,6 +786,143 @@ pub fn remote_dashboard_route_names(prefix: &str) -> Vec<String> {
     vec![prefix.to_string(), format!("{prefix}-redirect")]
 }
 
+/// Label/name prefix for the API-owned public share-link route (FR-LINK-02).
+pub const SHARE_PUBLIC_NAME_PREFIX: &str = "naslos-share-public";
+pub const SHARE_PUBLIC_LABEL_KEY: &str = "naslos.local/share-public";
+
+/// Everything needed to render the public `share.<domain>` route.
+#[derive(Debug, Clone, Default)]
+pub struct SharePublicSpec {
+    pub host: String,
+    pub route_namespace: String,
+    pub platform_namespace: String,
+    pub tls_secret: String,
+    pub api_service: String,
+    pub api_port: i64,
+}
+
+/// Render the public share-link route: `<host>/s/*` -> the isolated API
+/// listener on `:8081`. It never adds Authelia forwardAuth, proxy identity or
+/// an IP allowlist; it strips client identity headers and adds security
+/// headers, and uses the domain's wildcard TLS Secret from the apps namespace.
+pub fn render_share_public(spec: &SharePublicSpec) -> Result<Vec<serde_json::Value>, String> {
+    let host = spec.host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("public share host is empty".to_string());
+    }
+    if spec.route_namespace.trim().is_empty() || spec.platform_namespace.trim().is_empty() {
+        return Err("public share route/platform namespace is empty".to_string());
+    }
+    if spec.api_service.trim().is_empty() || spec.api_port <= 0 {
+        return Err("public share route has no API service target".to_string());
+    }
+    let route_ns = spec.route_namespace.trim().to_string();
+    let platform_ns = spec.platform_namespace.trim().to_string();
+    let secret = spec.tls_secret.trim();
+    if secret.is_empty() {
+        return Err("public share route requires the domain wildcard TLS Secret".to_string());
+    }
+    let prefix = SHARE_PUBLIC_NAME_PREFIX;
+    let strip_name = format!("{prefix}-strip-identity");
+    let security_name = format!("{prefix}-security-headers");
+    let redirect_name = format!("{prefix}-redirect");
+    let labels = serde_json::json!({
+        MANAGED_BY_LABEL: MANAGED_BY_VALUE,
+        SHARE_PUBLIC_LABEL_KEY: "true",
+    });
+    let meta = |name: &str, namespace: &str| serde_json::json!({ "name": name, "namespace": namespace, "labels": labels });
+    let strip = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "Middleware",
+        "metadata": meta(&strip_name, &route_ns),
+        "spec": { "headers": { "customRequestHeaders": {
+            "Remote-User": "",
+            "Remote-Groups": "",
+            "Remote-Email": "",
+            "Remote-Name": "",
+            "X-Remote-User": "",
+            "X-Forwarded-User": "",
+            "X-Forwarded-Email": "",
+            "X-Forwarded-Groups": "",
+            "X-Naslos-Proxy-Secret": "",
+        }}},
+    });
+    let security = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "Middleware",
+        "metadata": meta(&security_name, &route_ns),
+        "spec": { "headers": {
+            "browserXssFilter": true,
+            "contentTypeNosniff": true,
+            "frameDeny": true,
+            "customFrameOptionsValue": "DENY",
+            "referrerPolicy": "no-referrer",
+            "stsSeconds": 31536000,
+            "customResponseHeaders": { "X-Robots-Tag": "noindex, nofollow" },
+        }},
+    });
+    let redirect = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "Middleware",
+        "metadata": meta(&redirect_name, &route_ns),
+        "spec": { "redirectScheme": { "scheme": "https", "permanent": true } },
+    });
+    let own = |name: &str| serde_json::json!({ "name": name });
+    let mut service = serde_json::json!({
+        "name": spec.api_service.trim(),
+        "port": spec.api_port,
+    });
+    if platform_ns != route_ns {
+        service["namespace"] = serde_json::json!(platform_ns);
+    }
+    let ingress = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "IngressRoute",
+        "metadata": meta(prefix, &route_ns),
+        "spec": {
+            "entryPoints": ["websecure"],
+            "routes": [{
+                "match": format!("Host(`{host}`) && PathPrefix(`/s`)"),
+                "kind": "Rule",
+                "priority": 30,
+                "middlewares": [own(&strip_name), own(&security_name)],
+                "services": [service],
+            }],
+            "tls": { "secretName": secret },
+        },
+    });
+    let redirect_route = serde_json::json!({
+        "apiVersion": "traefik.io/v1alpha1",
+        "kind": "IngressRoute",
+        "metadata": meta(&format!("{prefix}-redirect"), &route_ns),
+        "spec": {
+            "entryPoints": ["web"],
+            "routes": [{
+                "match": format!("Host(`{host}`)"),
+                "kind": "Rule",
+                "middlewares": [own(&redirect_name)],
+                "services": [service],
+            }],
+        },
+    });
+    Ok(vec![strip, security, redirect, ingress, redirect_route])
+}
+
+pub fn share_public_route_names() -> Vec<String> {
+    vec![
+        SHARE_PUBLIC_NAME_PREFIX.to_string(),
+        format!("{SHARE_PUBLIC_NAME_PREFIX}-redirect"),
+    ]
+}
+
+pub fn share_public_middleware_names() -> Vec<String> {
+    vec![
+        format!("{SHARE_PUBLIC_NAME_PREFIX}-strip-identity"),
+        format!("{SHARE_PUBLIC_NAME_PREFIX}-security-headers"),
+        format!("{SHARE_PUBLIC_NAME_PREFIX}-redirect"),
+    ]
+}
+
 /// Resolves the TLS Secret name for a base domain.
 pub type TlsSecretResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
@@ -2299,6 +2436,87 @@ exit 0
                 .lines()
                 .any(|line| line.contains("delete ingressroute jellyfin ")),
             "{log_text}"
+        );
+    }
+    #[test]
+    fn public_share_route_is_isolated_with_security_headers_and_no_auth() {
+        let spec = SharePublicSpec {
+            host: "share.example.test".into(),
+            route_namespace: "naslos-apps".into(),
+            platform_namespace: "naslos".into(),
+            tls_secret: "naslos-example-test-tls".into(),
+            api_service: "naslos-api".into(),
+            api_port: 8081,
+        };
+        let objects = render_share_public(&spec).unwrap();
+        let strip = objects
+            .iter()
+            .find(|o| {
+                o["kind"] == "Middleware"
+                    && o["metadata"]["name"] == "naslos-share-public-strip-identity"
+            })
+            .unwrap();
+        let request_headers = &strip["spec"]["headers"]["customRequestHeaders"];
+        assert_eq!(request_headers["Remote-User"], "");
+        assert_eq!(request_headers["Remote-Groups"], "");
+        assert_eq!(request_headers["X-Naslos-Proxy-Secret"], "");
+        let security = objects
+            .iter()
+            .find(|o| {
+                o["kind"] == "Middleware"
+                    && o["metadata"]["name"] == "naslos-share-public-security-headers"
+            })
+            .unwrap();
+        assert_eq!(security["spec"]["headers"]["referrerPolicy"], "no-referrer");
+        assert_eq!(
+            security["spec"]["headers"]["customResponseHeaders"]["X-Robots-Tag"],
+            "noindex, nofollow"
+        );
+        let route = objects
+            .iter()
+            .find(|o| o["kind"] == "IngressRoute" && o["metadata"]["name"] == "naslos-share-public")
+            .unwrap();
+        assert_eq!(route["metadata"]["namespace"], "naslos-apps");
+        assert_eq!(
+            route["spec"]["tls"]["secretName"],
+            "naslos-example-test-tls"
+        );
+        let rule = &route["spec"]["routes"][0];
+        assert_eq!(
+            rule["match"],
+            "Host(`share.example.test`) && PathPrefix(`/s`)"
+        );
+        let middleware_names: Vec<&str> = rule["middlewares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            middleware_names,
+            vec![
+                "naslos-share-public-strip-identity",
+                "naslos-share-public-security-headers"
+            ]
+        );
+        assert!(!middleware_names.iter().any(|n| n.contains("forwardauth")));
+        assert!(!middleware_names.iter().any(|n| n.contains("ipallowlist")));
+        let service = &rule["services"][0];
+        assert_eq!(service["name"], "naslos-api");
+        assert_eq!(service["namespace"], "naslos");
+        assert_eq!(service["port"], 8081);
+        // Redirect route preserves the host but never carries auth.
+        let redirect = objects
+            .iter()
+            .find(|o| {
+                o["kind"] == "IngressRoute"
+                    && o["metadata"]["name"] == "naslos-share-public-redirect"
+            })
+            .unwrap();
+        assert_eq!(redirect["spec"]["entryPoints"][0], "web");
+        assert_eq!(
+            redirect["spec"]["routes"][0]["middlewares"][0]["name"],
+            "naslos-share-public-redirect"
         );
     }
 }

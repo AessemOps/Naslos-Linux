@@ -20,6 +20,7 @@ path = "src/lib.rs"
 
 [dependencies]
 aes-gcm = "0.11"
+argon2 = "0.5"
 base64 = "0.23"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 flate2 = "1"

@@ -14,7 +14,7 @@ spec:
     # IngressRoutes (ingress-api.yaml); excluding those prefixes here means
     # this route only ever serves the SPA, without relying on Traefik's
     # rule-length priority.
-    - match: Host(`{{ .Values.domain }}`) && !PathPrefix(`/api`) && !PathPrefix(`/authelia`) && !PathPrefix(`/traefik`) && !PathPrefix(`/mcp`)
+    - match: Host(`{{ .Values.domain }}`) && !PathPrefix(`/api`) && !PathPrefix(`/authelia`) && !PathPrefix(`/traefik`) && !PathPrefix(`/mcp`) && !Path(`/s`) && !PathPrefix(`/s/`)
       kind: Rule
       middlewares:
         - name: forwardauth-authelia

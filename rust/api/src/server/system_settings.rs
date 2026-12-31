@@ -20,7 +20,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::json;
-use crate::node_settings::SmartSelfTestSettings;
+use crate::node_settings::{ShareLinksSettings, SmartSelfTestSettings};
 use crate::state::AppState;
 
 /// The settings response. Paths are server-resolved and included for display;
@@ -91,6 +91,7 @@ fn settings_document(state: &AppState) -> serde_json::Value {
             "managementUrl": remote_access.management_url,
             "lastApply": remote_access.last_apply,
         },
+        "shareLinks": crate::server::share_links::settings_view(state),
         "dr": {
             "enabled": dr.enabled,
             "cloudDestinations": dr.cloud_destinations,
@@ -137,6 +138,19 @@ struct UpdateRequest {
     dr: Option<DrUpdate>,
     #[serde(default)]
     server: Option<ServerUpdate>,
+    #[serde(default, rename = "shareLinks")]
+    share_links: Option<ShareLinksUpdate>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareLinksUpdate {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    public_reach: Option<bool>,
+    #[serde(default)]
+    max_expiry_days: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,10 +285,11 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
         && request.smart_selftests.is_none()
         && request.dr.is_none()
         && request.server.is_none()
+        && request.share_links.is_none()
     {
         return json(
             StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": "expected a buddy, ups, smartSelfTests, dr or server section" }),
+            serde_json::json!({ "error": "expected a buddy, ups, smartSelfTests, dr, server or shareLinks section" }),
         );
     }
     // Validate/normalize the server display name/timezone before any section
@@ -290,6 +305,54 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
                 Ok(server) => Some(server),
                 Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
             }
+        }
+        None => None,
+    };
+    // Validate the share-link section before persisting any section. Public
+    // reach requires a managed domain with public app records and no installed
+    // app using the reserved `share` host label (FR-LINK-02/03).
+    let prepared_share_links = match request.share_links {
+        Some(update) => {
+            let current = state.node_settings.share_links();
+            let enabled = update.enabled.unwrap_or(current.enabled);
+            // Turning the feature off always withdraws public reach too,
+            // even when the body only sends `enabled: false`; an explicit
+            // `publicReach: true` with `enabled: false` is a validation error.
+            let public_reach = if enabled {
+                update.public_reach.unwrap_or(current.public_reach)
+            } else {
+                update.public_reach == Some(true)
+            };
+            let candidate = ShareLinksSettings {
+                enabled,
+                public_reach,
+                max_expiry_days: update.max_expiry_days.unwrap_or(current.max_expiry_days),
+            };
+            let candidate = match candidate.normalize() {
+                Ok(settings) => settings,
+                Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+            };
+            if candidate.public_reach {
+                if let Some(app) = crate::server::share_links::share_label_app(&state) {
+                    return json(
+                        StatusCode::CONFLICT,
+                        serde_json::json!({
+                            "error": format!("public reach cannot be enabled: installed app {app:?} uses the reserved share host label")
+                        }),
+                    );
+                }
+                if crate::server::share_links::select_public_share_domain(&state.domains.list())
+                    .is_none()
+                {
+                    return json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({
+                            "error": "public reach requires a managed domain with public app records enabled (appRecordsDdnsEntry)"
+                        }),
+                    );
+                }
+            }
+            Some(candidate)
         }
         None => None,
     };
@@ -394,6 +457,25 @@ pub async fn settings_put(State(state): State<Arc<AppState>>, body: Body) -> Res
             return json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "error": e }),
+            );
+        }
+    }
+    let share_links_changed = prepared_share_links.is_some();
+    if let Some(settings) = prepared_share_links {
+        if let Err(e) = state.node_settings.update_share_links(settings) {
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            );
+        }
+    }
+    if share_links_changed {
+        if let Err(e) = crate::server::share_links::reconcile_public_reach(&state).await {
+            return json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": format!("share links settings were saved, but public reach reconcile failed: {e}")
+                }),
             );
         }
     }

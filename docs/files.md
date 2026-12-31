@@ -1,14 +1,14 @@
 # File browser, share links and per-dataset search (`FR-FILE`)
 
-Status: **A1 broker skeleton + A2 file API implemented; share links and
-per-dataset RAG (B1/C) remain `[OPEN]`.**
+Status: **A1 broker skeleton, A2 file API and B1 share links implemented;
+per-dataset RAG (C) remains `[OPEN]`.**
 
 A0 proved the security primitives and SQLite/RAG costs on a scratch VM
 ([file-browser-rag-spike.md](file-browser-rag-spike.md)); the requirements are
 `FR-FILE` in [spec.md](spec.md) §3.21–§3.23. This document describes the
 broker, its API routes and deployment. The browser UI (A3) is implemented
-against the `/api/files/*` contract; share links and per-dataset RAG are not
-implemented yet.
+against the `/api/files/*` and `/api/share-links/*` contracts; share links are
+implemented (B1, FR-LINK) and per-dataset RAG is not yet implemented.
 
 ## Architecture
 
@@ -48,7 +48,7 @@ and `/ready` are public probes.
 | `POST /api/v1/resume` | clear quiesce state and run deferred cleanup after unlock |
 | `POST /api/v1/naslos/ensure` | lazily create/verify `.naslos/` (`index` or `trash/<uid>`) |
 | `POST /api/v1/files/list` `/stat` `/mkdir` `/rename` `/move` `/copy` `/delete` | descriptor-relative file operations for one user |
-| `GET /api/v1/files/download` `/preview` | streamed file/folder ZIP64 download and safe preview (`Range`, `ETag`, CSP) |
+| `GET /api/v1/files/download` `/preview` | streamed file/folder ZIP64 download and safe preview (`Range`, `ETag`, CSP); `download`/`stat` include `device`/`inode` and accept optional `expectedInode`/`expectedDevice` for the share-link binding (a replaced entry fails as not found) |
 | `POST /api/v1/files/trash/list` `/restore` `/empty` `/purge` | per-user trash and the daily >30-day purge |
 | `POST /api/v1/files/upload/begin`, `PUT .../{id}/chunk`, `POST .../{id}/commit`, `DELETE .../{id}` | resumable upload sessions and stale-part sweep |
 | `GET /api/v1/files/jobs`, `GET/DELETE /api/v1/files/jobs/{id}` | cross-dataset move/copy job status and cancellation |
@@ -299,6 +299,82 @@ leaves old and new readers on different data; a quiesce hook is mandatory.
 - Quiesce also cancels active file move/copy jobs touching the dataset and
   defers their staging cleanup (their job state becomes `cancelled`).
 
+## Share links (B1, FR-LINK)
+
+Share links are download-only links to one file or folder ZIP; anonymous upload
+is out of scope. Settings live in `node-settings.json` (`shareLinks`, schema
+v8): `enabled` and `publicReach` default **false** after upgrade and
+`maxExpiryDays` defaults to 90. Only an admin can enable them (`GET|PUT
+/api/system/settings`; also exposed in `/settings/share-links` and as the
+admin panel on `/files` → My links).
+
+- **Listener**: `naslos-api` opens a second listener on `:8081`
+  (`SHARE_LINKS_LISTEN`) whose router mounts only `/s/*`; there are no `/api`
+  routes, no SPA and no auth middleware there. The chart renders a dedicated
+  LAN/NetBird `IngressRoute` (`naslos-share-lan`) to `naslos-api:8081` with an
+  `ipAllowList` of `networkPolicy.ingressPluginsCIDR` (LAN) plus
+  `networkPolicy.netbirdCIDR`, `strip-client-identity` and
+  `naslos-share-security-headers`; the UI route excludes `/s` and `/s/` (not
+  `PathPrefix(/s)`, which would swallow `/settings`). No Authelia bypass is
+  added to `/api` rules (SEC-21), and the API NetworkPolicy admits `:8081`.
+- **Public reach**: admin opt-in requiring share links enabled, a managed
+  domain with public app records (`appRecordsDdnsEntry`) and no installed app
+  using the reserved `share` host label (`validate_subdomain` and the host
+  claim check also reserve it). The API renders `https://share.<domain>/s/<token>`
+  at runtime in the apps namespace with the domain's wildcard TLS Secret, a
+  strip-identity middleware (clears `Remote-*`/`X-Naslos-Proxy-Secret`), share
+  security headers (`Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`,
+  no forwardAuth/ipAllowList) and a web→https redirect. DNS follows public app
+  records: a CNAME to the domain's `appRecordsDdnsEntry` hostname using the
+  same FR-DNS-09 ownership/conflict rules (adopted/foreign records are never
+  overwritten; owned records are removed when public reach is disabled).
+- **Tokens and passwords**: 256 random bits rendered as 64 lowercase hex
+  characters; only the SHA-256 hash is stored. The URL is shown once; a lost
+  link is replaced by creating a new one. Optional password is hashed with
+  Argon2id and verified by `POST /s/{token}` (form-encoded or JSON), which sets
+  an HttpOnly/Secure/SameSite=Lax cookie scoped to `Path=/s/<token>` and
+  signed with a key derived from the API proxy secret (never the token).
+- **Access lifecycle**: every access checks the feature switch, expiry,
+  download limit, re-resolves the dataset GUID and re-resolves the creator via
+  the broker as that uid, then verifies the bound kind/device/inode. A disabled
+  creator, lost permission, locked dataset, expiry, revocation, replacement,
+  unknown token or corrupt store all return the same generic 404 page.
+- **Limits and headers**: per-IP (60/min) and per-link (120/min) rate limits,
+  password backoff after 5 failed attempts (1s doubling to 300s), and a global
+  4-concurrent-download semaphore answer 429 with `Retry-After`. Every response
+  carries `Cache-Control: no-store`, `Referrer-Policy: no-referrer`,
+  `X-Robots-Tag: noindex, nofollow`, `nosniff`, CSP and `X-Frame-Options: DENY`.
+  Tokens are never placed in audit records or logs.
+- **Downloads**: streamed through the broker `/api/v1/files/download` with
+  `expectedInode`/`expectedDevice`; Range/If-None-Match/If-Range are forwarded.
+  A download counts when its first byte is served (200/206, not 304/416); a
+  `Range` continuation carrying the session cookie does not count again.
+- **Management**: `GET /api/share-links` lists own links (admins all links with
+  `owner`), `POST /api/share-links` creates and `DELETE /api/share-links/{id}`
+  revokes (own or admin). The routes are signed-in baseline in `rbac.rs`, MCP
+  tokens are refused, creation/revocation are audited by the generic
+  middleware, and an unavailable audit log refuses creation fail-closed.
+  Turning the feature off disables every link at once (access checks the
+  setting on every request; `/s/*` answers 404 and management creation 503).
+- **Storage**: `share-links.json` (`SHARE_LINKS_CONFIG`) on the state volume,
+  written atomically at mode `0600`, holding token hashes, Argon2id password
+  hashes and the owned public DNS state; corrupt/unreadable stores are copied
+  aside and mutations fail closed (reads on `/s/*` become generic 404). Older
+  builds ignore the file.
+
+B1 tests: `share_links::tests::*` (token entropy/hash/plaintext, Argon2id,
+expiry/limits, atomic/0600/corrupt store, rate limiter/backoff),
+`tests/share_links.rs::*` (management/audit redaction, generic 404 for every
+failure, feature-off, password/cookie/backoff, download counting + Range, rate
+limits + concurrent cap, router isolation, settings/expiry/public reach),
+`server::share_links::tests::*` (audit fail-closed, domain selection),
+`routing::tests::public_share_route_is_isolated_with_security_headers_and_no_auth`,
+`dnsrecords::private_exposure_tests::public_share_cname_follows_public_app_records_with_fr_dns_09_rules`,
+`apps::tests::subdomain_validation`,
+`fsops::tests::expected_inode_binding_refuses_a_replaced_file_and_folder`,
+chart assertions in `scripts/audit.sh`, and mocked UI coverage in
+`ui/tests/files.spec.ts`.
+
 ## Deployment and operations (A1)
 
 - `files.image.repository/tag/digest` in `values.yaml`,
@@ -324,8 +400,8 @@ leaves old and new readers on different data; a quiesce hook is mandatory.
 
 ## Remaining limitations / follow-ups
 
-- Share links (`FR-LINK`, B1) and per-dataset RAG/search (`FR-RAG`, C) remain
-  `[OPEN]`; the browser UI (A3) is present against this API contract.
+- Per-dataset RAG/search (`FR-RAG`, C) remains `[OPEN]`; the browser UI (A3)
+  is present against this API contract.
 - Quiesce still ends every worker process (not only workers for the dataset);
   it cancels jobs/upload sessions for the dataset and defers their cleanup.
 - `.naslos/` creation is exposed as a broker endpoint and unit-tested; the

@@ -94,6 +94,11 @@ pub struct Entry {
     /// Strong validator derived from inode/size/mtime (internal and UI-safe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// Device and inode of the bound entry (FR-LINK-05 share-link binding).
+    #[serde(default)]
+    pub device: u64,
+    #[serde(default)]
+    pub inode: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -467,6 +472,8 @@ fn entry_from_stat(
         } else {
             None
         },
+        device: st.st_dev,
+        inode: st.st_ino,
     }
     .with_dataset_guard(dataset)
 }
@@ -581,6 +588,8 @@ pub fn stat_entry(datasets_root: &Path, dataset: &str, raw_path: &str) -> OpResu
             previewable: false,
             target: None,
             etag: Some(etag_of(&st)),
+            device: st.st_dev,
+            inode: st.st_ino,
         });
     }
     let (parent, name) = split_parent(&rel)?;
@@ -1640,6 +1649,20 @@ pub fn open_download(
     offset: u64,
     len: u64,
 ) -> OpResult<OwnedFd> {
+    open_download_expected(datasets_root, dataset, raw_path, offset, len, None, None)
+}
+
+/// Open a download and optionally require it to still be the bound entry
+/// (FR-LINK-05: a replaced file must not be exposed).
+pub fn open_download_expected(
+    datasets_root: &Path,
+    dataset: &str,
+    raw_path: &str,
+    offset: u64,
+    len: u64,
+    expected_inode: Option<u64>,
+    expected_device: Option<u64>,
+) -> OpResult<OwnedFd> {
     let ds = open_ds(datasets_root, dataset)?;
     let rel = normalize(raw_path)?;
     if rel.is_empty() {
@@ -1658,6 +1681,7 @@ pub fn open_download(
     if !is_regular(&st) {
         return Err(OpError::bad_request("only regular files can be streamed"));
     }
+    check_expected_binding(&st, expected_inode, expected_device)?;
     if offset > st.st_size.max(0) as u64 || offset.saturating_add(len) > st.st_size.max(0) as u64 {
         return Err(OpError::bad_request("requested range is outside the file"));
     }
@@ -1671,6 +1695,28 @@ pub fn open_download(
         }
     }
     Ok(fd)
+}
+
+fn check_expected_binding(
+    st: &libc::stat,
+    expected_inode: Option<u64>,
+    expected_device: Option<u64>,
+) -> OpResult<()> {
+    if let Some(inode) = expected_inode {
+        if st.st_ino != inode {
+            return Err(OpError::not_found(
+                "entry no longer matches the shared link",
+            ));
+        }
+    }
+    if let Some(device) = expected_device {
+        if st.st_dev != device {
+            return Err(OpError::not_found(
+                "entry no longer matches the shared link",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Stream `len` bytes from an opened download descriptor into `out`.
@@ -1725,6 +1771,18 @@ pub fn stream_zip(
 }
 
 pub fn prepare_zip(datasets_root: &Path, dataset: &str, raw_path: &str) -> OpResult<PreparedZip> {
+    prepare_zip_expected(datasets_root, dataset, raw_path, None, None)
+}
+
+/// Prepare a folder/file archive and optionally require the bound inode/dev
+/// still match (FR-LINK-05).
+pub fn prepare_zip_expected(
+    datasets_root: &Path,
+    dataset: &str,
+    raw_path: &str,
+    expected_inode: Option<u64>,
+    expected_device: Option<u64>,
+) -> OpResult<PreparedZip> {
     let ds = open_ds(datasets_root, dataset)?;
     let rel = normalize(raw_path)?;
     let base_name = if rel.is_empty() {
@@ -1738,6 +1796,10 @@ pub fn prepare_zip(datasets_root: &Path, dataset: &str, raw_path: &str) -> OpRes
     let now = now_unix();
 
     if rel.is_empty() {
+        if expected_inode.is_some() || expected_device.is_some() {
+            let st = fstat(ds.fd.as_raw_fd())?;
+            check_expected_binding(&st, expected_inode, expected_device)?;
+        }
         collect_zip_tree(
             &ds,
             ds.fd.as_raw_fd(),
@@ -1752,6 +1814,7 @@ pub fn prepare_zip(datasets_root: &Path, dataset: &str, raw_path: &str) -> OpRes
         let parent_fd = open_parent(&ds, &parent)?;
         let st = fstatat_nofollow(parent_fd.as_raw_fd(), &name)?;
         ensure_same_device(&ds, &st)?;
+        check_expected_binding(&st, expected_inode, expected_device)?;
         if is_symlink(&st) {
             skipped.push((rel.clone(), "symlink".into()));
         } else if is_dir(&st) {
@@ -2402,5 +2465,65 @@ mod tests {
             "move deletes source after verified copy"
         );
         assert_eq!(fs::read(b.join("moved/sub/inner")).unwrap(), b"inner");
+    }
+    #[test]
+    fn expected_inode_binding_refuses_a_replaced_file_and_folder() {
+        let (_dir, root, dsroot) = setup("tank/data");
+        fs::write(root.join("file.txt"), b"original").unwrap();
+        fs::create_dir(root.join("folder")).unwrap();
+        fs::write(root.join("folder/a.txt"), b"a").unwrap();
+        let file = stat_entry(&dsroot, "tank/data", "file.txt").unwrap();
+        let folder = stat_entry(&dsroot, "tank/data", "folder").unwrap();
+        assert_ne!(file.inode, 0);
+        assert_ne!(folder.inode, 0);
+        // Matching binding opens and streams.
+        let fd = open_download_expected(
+            &dsroot,
+            "tank/data",
+            "file.txt",
+            0,
+            8,
+            Some(file.inode),
+            Some(file.device),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        stream_fd(fd, 8, &mut out).unwrap();
+        assert_eq!(out, b"original");
+        // Replacing the file (new inode) is refused even under the same path.
+        let tmp = root.join("replacement.tmp");
+        fs::write(&tmp, b"replaced").unwrap();
+        fs::rename(&tmp, root.join("file.txt")).unwrap();
+        let err = open_download_expected(
+            &dsroot,
+            "tank/data",
+            "file.txt",
+            0,
+            8,
+            Some(file.inode),
+            Some(file.device),
+        );
+        assert!(err.is_err(), "a replaced file must not be exposed");
+        // Folder binding is also checked before preparing the archive.
+        assert!(prepare_zip_expected(
+            &dsroot,
+            "tank/data",
+            "folder",
+            Some(folder.inode + 999),
+            Some(folder.device),
+        )
+        .is_err());
+        let mut zip = Vec::new();
+        prepare_zip_expected(
+            &dsroot,
+            "tank/data",
+            "folder",
+            Some(folder.inode),
+            Some(folder.device),
+        )
+        .unwrap()
+        .write(&mut zip)
+        .unwrap();
+        assert!(!zip.is_empty());
     }
 }

@@ -154,7 +154,7 @@ unmodified Talos installation, administered through a web UI.
 - **SEC-21** — Beyond the existing public `/api/health` and `/api/ready`
   probes (and the bearer-token-guarded `/mcp` endpoint, which is not behind
   Authelia), the ONLY unauthenticated user-facing HTTP exception is the
-  share-link listener (FR-LINK, `[OPEN]`): `naslos-api` MAY open a second
+  share-link listener (FR-LINK): `naslos-api` MAY open a second
   listener on `:8081` serving only `/s/*`, with no admin/API route mounted and
   no SPA. No
   Authelia bypass MAY be added to the `/api` rules: the LAN/NetBird route
@@ -5225,56 +5225,90 @@ packages.
   when a dataset first uses trash or indexing. Rolling back leaves user files
   untouched, old builds ignore `.naslos/` and `share-links.json`, and the
   bumped `node_settings` schema MUST be confirmed readable by the N-1 build
-  (or the rollback step documented).
+  (or the rollback step documented). For the schema-v8 share-link section the
+  rollback step is documented in `docs/operations.md` / `docs/deployment.md`
+  (restore the pre-migrate `node-settings.json` backup or remove `shareLinks`
+  and set `version: 7` before starting an N-1 build); `share-links.json` is
+  ignored by older builds and links default off.
 
-### 3.22 Share links (`FR-LINK`) — all `[OPEN]`
+### 3.22 Share links (`FR-LINK`)
 
 Share links are download-only links to a file or a folder zip; anonymous upload
 is out of scope. Public reach is an admin opt-in on a managed domain; otherwise
 reach is LAN and NetBird only.
 
-- **FR-LINK-01** — **[OPEN]** Share links MUST be served by an isolated second
+- **FR-LINK-01** — Share links MUST be served by an isolated second
   `naslos-api` listener on `:8081` whose router mounts only `/s/*`; admin and
   `/api` routes MUST NOT exist on it, and no Authelia bypass MAY be added to
   the `/api` rules. Pages MUST be small server-rendered HTML with no SPA.
-- **FR-LINK-02** — **[OPEN]** On LAN and NetBird, `https://<naslos host>/s/<token>`
+  *(B1 tests: `tests/share_links.rs::share_router_mounts_only_s_routes_without_api_or_auth`, `server::share_links::tests` and the chart assertions in `scripts/audit.sh`)*
+- **FR-LINK-02** — On LAN and NetBird, `https://<naslos host>/s/<token>`
   MUST route to `:8081` with an `ipAllowList` of LAN and NetBird CIDRs. Public
   reach MUST be an admin opt-in: `https://share.<domain>/s/<token>` MUST be
   rendered at runtime like `nas.<domain>` in the apps namespace, use the
   domain's wildcard TLS Secret, strip client identity headers and add security
   headers. Its DNS MUST follow public app records with the ownership and
-  conflict rules of FR-DNS-09.
-- **FR-LINK-03** — **[OPEN]** The `share` host label MUST be reserved:
+  conflict rules of FR-DNS-09. *(B1 tests:
+  `routing::tests::public_share_route_is_isolated_with_security_headers_and_no_auth`,
+  `dnsrecords::private_exposure_tests::public_share_cname_follows_public_app_records_with_fr_dns_09_rules`,
+  `server::share_links::tests::public_share_domain_selection_requires_public_app_records`,
+  `tests/share_links.rs::share_settings_validation_limits_expiry_and_public_reach`,
+  chart assertions in `scripts/audit.sh`)*
+- **FR-LINK-03** — The `share` host label MUST be reserved:
   `validate_subdomain` MUST block new uses, the host-claim check MUST include
   it, and enabling public links MUST be refused if an installed app already
-  uses it.
-- **FR-LINK-04** — **[OPEN]** Tokens MUST be 256 random bits stored only as
+  uses it. *(B1 tests: `apps::tests::subdomain_validation`,
+  `apps::tests::share_host_label_is_reserved_in_host_claims_and_detected_on_records`,
+  `tests/share_links.rs::share_settings_validation_limits_expiry_and_public_reach`)*
+- **FR-LINK-04** — Tokens MUST be 256 random bits stored only as
   their SHA-256 hash. The link URL MUST be shown once; a lost link is replaced
   by creating a new one. Links MUST expire after 7 days by default, with an
   admin-configurable maximum defaulting to 90 days; a password (Argon2id,
   optional, submitted by POST into a cookie scoped to that link) and a download
-  limit are optional.
-- **FR-LINK-05** — **[OPEN]** Every access MUST re-resolve the creator and open
+  limit are optional. *(B1 tests:
+  `share_links::tests::token_is_256_bits_and_store_never_keeps_plaintext`,
+  `share_links::tests::tokens_are_unique_and_valid_shape`,
+  `share_links::tests::password_hashes_use_argon2id`,
+  `share_links::tests::expiry_defaults_to_seven_and_honours_maximum`,
+  `tests/share_links.rs::password_post_sets_scoped_cookie_and_wrong_passwords_back_off`,
+  `tests/share_links.rs::management_create_list_revoke_audits_and_never_reveals_tokens`)*
+- **FR-LINK-05** — Every access MUST re-resolve the creator and open
   the path as that user. The link MUST be bound to the dataset GUID, path and
   inode so a replaced file is not exposed. A disabled creator, lost permission,
   locked dataset, expiry, revocation or replacement MUST all return the same
-  generic 404.
-- **FR-LINK-06** — **[OPEN]** Share-link access MUST apply per-IP and per-link
+  generic 404. *(B1 tests:
+  `tests/share_links.rs::generic_404_for_every_access_failure`,
+  `share_links::tests::expiry_is_fail_closed_and_limits_count_atomically`,
+  `fsops::tests::expected_inode_binding_refuses_a_replaced_file_and_folder`)*
+- **FR-LINK-06** — Share-link access MUST apply per-IP and per-link
   rate limits, password backoff and a global concurrent-download cap; responses
   MUST be `no-store`, `Referrer-Policy: no-referrer` and `noindex`. Tokens MUST
-  be redacted from access logs and audit records.
-- **FR-LINK-07** — **[OPEN]** A download MUST count when its first byte is
+  be redacted from access logs and audit records. *(B1 tests:
+  `tests/share_links.rs::rate_limits_per_ip_and_global_concurrent_download_cap`,
+  `tests/share_links.rs::password_post_sets_scoped_cookie_and_wrong_passwords_back_off`,
+  `tests/share_links.rs::generic_404_for_every_access_failure`,
+  `share_links::tests::rate_limiter_and_password_backoff_bite`,
+  `tests/share_links.rs::management_create_list_revoke_audits_and_never_reveals_tokens`)*
+- **FR-LINK-07** — A download MUST count when its first byte is
   served; `Range` continuations in the same session MUST NOT count again.
-- **FR-LINK-08** — **[OPEN]** Users MUST be able to list and revoke their own
+  *(B1 test:
+  `tests/share_links.rs::download_counts_on_first_byte_and_range_continuations_do_not_recount`)*
+- **FR-LINK-08** — Users MUST be able to list and revoke their own
   links; admins MUST see and revoke all links; turning the feature off MUST
   disable every link at once. Link creation and revocation MUST be audited,
   and link creation MUST be refused when audit is unavailable. The browser MUST
-  expose "My links". *(UI part implemented in `/files` → My links against the
-  planned contract, with mocked coverage in `ui/tests/files.spec.ts`; the
-  share-link API/listener remains `[OPEN]`.)*
-- **FR-LINK-09** — **[OPEN]** Links MUST be stored in `share-links.json` on the
+  expose "My links" and admin/public-reach controls. *(B1 tests:
+  `tests/share_links.rs::management_create_list_revoke_audits_and_never_reveals_tokens`,
+  `tests/share_links.rs::turning_the_feature_off_disables_every_link_at_once`,
+  `server::share_links::tests::audit_unavailable_refuses_link_creation_fail_closed`,
+  `rbac::tests::share_link_routes_are_baseline_and_actions_are_stable`,
+  mocked/Playwright coverage in `ui/tests/files.spec.ts` for My links and the
+  admin controls)*
+- **FR-LINK-09** — Links MUST be stored in `share-links.json` on the
   state volume, written atomically at mode `0600`, using the existing
-  corrupt-store policy.
+  corrupt-store policy. *(B1 tests:
+  `share_links::tests::corrupt_store_refuses_mutations_and_is_backed_up`,
+  `share_links::tests::atomic_save_leaves_no_temp_files_and_preserves_public_dns`)*
 
 ### 3.23 Search and cited answers (`FR-RAG`) — all `[OPEN]`
 

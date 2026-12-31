@@ -311,6 +311,11 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+        # Isolated share-link listener (FR-LINK-01): Traefik is the only
+        # caller; the LAN route ipAllowList and public route are enforced at
+        # the proxy, and the API owns the feature-off switch.
+        - protocol: TCP
+          port: 8081
 ---
 # UI: proxied by Traefik; kubelet probes (nginx has no probes today but this
 # keeps a future one working) from the node address via `probeCIDR`.

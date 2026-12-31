@@ -105,6 +105,7 @@ Roles are ordered; a higher role is always a superset of the lower ones.
 | Terminal exec (`/api/ws/exec`) | no | no | yes |
 | VM create/update/start/stop/restart/snapshot/restore, image import/upload/delete, VNC console | no | yes | yes |
 | Share create/update/delete/apply and folder operations | no | yes | yes |
+| Share links: list/revoke own links, create own links; admins see/revoke all (`/api/share-links/*`, baseline FR-LINK-08) | own only | own only | all |
 | Dataset create/snapshot, dataset registry add/remove, pool import | no | yes | yes |
 | Pool destroy, device add/remove, dataset destroy | no | no | yes |
 | App install/update/configure (non-privileged), app jobs, catalog reads | no | yes | yes |
@@ -459,6 +460,7 @@ both, so a crash between them still leaves evidence of the attempt.
 | Every unsafe `/api` request that reaches a handler | POST/PUT/PATCH/DELETE on shares, users, pools, datasets, apps, VMs, domains, DDNS, network, system, MCP settings | begin + end, including 4xx/5xx outcomes |
 | Authorization denials with a known actor | operator calls an admin route; read-only calls a mutation | begin + `denied` end |
 | File browser mutations | mkdir, rename, move, copy, delete, trash restore/empty, upload begin/commit/cancel, job cancel | begin + end; upload chunks (PUT `/api/files/upload/{sessionId}/chunk`) are deliberately not audited individually |
+| Share-link management | `POST /api/share-links` (create), `DELETE /api/share-links/{id}` (revoke) | begin + end (`share-links.create`, `share-links.delete`); target is the link id, never the URL/token; audit unavailable refuses creation fail-closed; the unauthenticated `/s/*` listener is not an `/api` mutation and never records tokens |
 | Terminal and console sessions | `/api/ws/exec`, `/api/ws/vm/{name}/vnc` | open and close; target namespace/pod/VM; no keystrokes or frames |
 | Buddy peer mutations | enroll, chunk/manifest PUT, prune | actor `peer` with the peer key fingerprint |
 | Background mutations | scheduled snapshot/scrub/SMART, replication/cloud sync, DDNS reconcile changes, certificate issue/renew, Buddy scheduled sends, network watchdog revert, system upgrade/reboot steps | actor `system:<component>`, `jobId`/`operationId` correlation |

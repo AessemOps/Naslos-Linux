@@ -80,6 +80,7 @@ introduced. Direct dependencies:
 | bytes | 1 | MIT | https://github.com/tokio-rs/bytes |
 | chrono | 0.4 | MIT OR Apache-2.0 | https://github.com/chronotope/chrono |
 | clap | 4 | MIT OR Apache-2.0 | https://github.com/clap-rs/clap |
+| argon2 | 0.5 | MIT OR Apache-2.0 | https://github.com/RustCrypto/password-hashes |
 | ed25519-dalek | 3 | BSD-3-Clause | https://github.com/dalek-cryptography/ed25519-dalek |
 | flate2 | 1 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
 | futures / futures-util | 0.3 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |

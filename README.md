@@ -223,8 +223,12 @@ extensions). Nothing is forked.
   paged listing, streamed Range/ETag downloads and ZIP64 folder archives,
   safe previews, resumable 8 MiB chunk uploads, per-user trash with a 30-day
   purge, cross-dataset move/copy jobs and the quiesce hook (see
-  [docs/files.md](docs/files.md)); share links and per-dataset search remain
-  `[OPEN]` until B1/C.
+  [docs/files.md](docs/files.md)); download-only **share links** (isolated
+  `/s` listener on `:8081`, hashed 256-bit tokens, optional Argon2id password,
+  expiry/download limits, LAN/NetBird route with LAN+NetBird `ipAllowList`,
+  admin-opted-in public `share.<domain>` reach, My links plus admin/public
+  reach controls) are implemented (B1, FR-LINK); per-dataset search remains
+  `[OPEN]` until C.
 - **A light and dark UI.** Svelte 5 + Tailwind design tokens, self-hosted Fira
   Sans/Fira Code, a persisted theme with a no-FOUC bootstrap, a grouped
   sidebar with a responsive off-canvas drawer, shared
@@ -246,8 +250,7 @@ extensions). Nothing is forked.
   against the `/api/files/*` contract in
   [`docs/api.md`](docs/api.md#file-browser-and-share-links-fr-filefr-link)
   with a fully mocked Playwright suite (`ui/tests/files.spec.ts`); the file
-  API/broker is implemented (A2) and the share-link backend remains `[OPEN]`
-  (FR-LINK).
+  API/broker (A2) and the share-link backend (B1, FR-LINK) are implemented.
 - **Easy mode and first-run setup.** A per-user Easy/Advanced toggle in the
   sidebar footer switches between a short household navigation (Home, Files,
   Search, Folders, Apps, Remote access, Backup, Users, Settings for admins; non-admins
