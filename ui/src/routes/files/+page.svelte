@@ -12,6 +12,7 @@
   import LoadingState from '$lib/components/LoadingState.svelte';
   import Modal from '$lib/components/Modal.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
+  import StatusBadge from '$lib/components/StatusBadge.svelte';
   import FileLinkModal from '$lib/components/files/FileLinkModal.svelte';
   import FilePreviewModal from '$lib/components/files/FilePreviewModal.svelte';
   import FileUploadQueue from '$lib/components/files/FileUploadQueue.svelte';
@@ -788,7 +789,17 @@
       <div class="card mb-4 space-y-3">
         <div class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
           <div class="min-w-0 flex-1">
-            <label class="label" for="files-root">Dataset</label>
+            <div class="flex items-center justify-between gap-2">
+              <label class="label" for="files-root">Dataset</label>
+              {#if currentRoot?.scope}
+                <span data-testid="dataset-scope-badge">
+                  <StatusBadge
+                    label={currentRoot.scope === 'local' ? 'Local' : 'Cloud'}
+                    tone={currentRoot.scope === 'local' ? 'neutral' : 'info'}
+                  />
+                </span>
+              {/if}
+            </div>
             <select
               id="files-root"
               class="input w-full lg:max-w-md"

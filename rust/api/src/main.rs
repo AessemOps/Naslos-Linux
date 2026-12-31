@@ -55,6 +55,13 @@ async fn main() {
     let collector = state.clone();
     tokio::spawn(async move { run_metrics_collector(collector).await });
 
+    // Per-dataset extraction/index pipeline (FR-RAG-05..15, C2): hourly
+    // rescans, immediate browser-change triggers and restart resume.
+    {
+        let rag_state = state.clone();
+        tokio::spawn(async move { naslos_api::rag::run_loop(rag_state).await });
+    }
+
     // Historical reporting recorder (FR-RPT). It reads the latest snapshot on
     // its own cadence, so the 5-second collector never waits for disk I/O.
     if state.reporting.is_enabled() {

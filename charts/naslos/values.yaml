@@ -1326,6 +1326,16 @@ files:
     limits:
       cpu: 500m
       memory: 512Mi
+  # Unprivileged extractor sidecar from the same image (FR-RAG-08/10/12):
+  # no data mounts, dropped capabilities, non-root, CPU/memory limits.
+  extractor:
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
 
 # MCP endpoint (spec FR-MCP, docs/mcp.md): a Streamable HTTP MCP server inside
 # the API pod that lets LLM clients manage the NAS through scoped bearer

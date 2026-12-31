@@ -227,10 +227,14 @@ extensions). Nothing is forked.
   `/s` listener on `:8081`, hashed 256-bit tokens, optional Argon2id password,
   expiry/download limits, LAN/NetBird route with LAN+NetBird `ipAllowList`,
   admin-opted-in public `share.<domain>` reach, My links plus admin/public
-  reach controls) are implemented (B1, FR-LINK); per-dataset search remains
-  `[OPEN]` until C. Model connections (OpenAI, Mistral, Gemini, OpenRouter,
-  Ollama or a custom OpenAI-compatible endpoint) are implemented with
-  write-only keys and a chart-enforced egress policy; see
+  reach controls) are implemented (B1, FR-LINK). Per-dataset extraction and
+  index (C2) is implemented with an unprivileged extractor sidecar
+  (Tesseract OCR in nine languages, PDF/DOCX/XLSX/PPTX/ODF/EPUB parsers), a
+  SQLite FTS5 + `sqlite-vec` 0.1.9 index per dataset, change detection, load
+  control, dry scan/cloud consent and an admin **Dataset indexing** section;
+  `/api/search` and `/api/search/ask` remain C3. Model connections (OpenAI,
+  Mistral, Gemini, OpenRouter, Ollama or a custom OpenAI-compatible endpoint)
+  are implemented with write-only keys and a chart-enforced egress policy; see
   [docs/search.md](docs/search.md).
 - **A light and dark UI.** Svelte 5 + Tailwind design tokens, self-hosted Fira
   Sans/Fira Code, a persisted theme with a no-FOUC bootstrap, a grouped
@@ -332,8 +336,9 @@ extensions). Nothing is forked.
   explicit private opt-in limited to `nodeCIDR`/Naslos app Services), and an
   always-rendered `naslos-api-ai-egress` NetworkPolicy. Settings → Model
   connections includes a "Test connection" that checks the embedding dimension
-  and a short answer (see [docs/search.md](docs/search.md); per-dataset
-  indexing/search are C2/C3 `[OPEN]`).
+  and a short answer, plus the **Dataset indexing** controls (settings, dry
+  scan, cloud consent, Cloud/Local badge, index status/delete) for C2; see
+  [docs/search.md](docs/search.md) (`/api/search` and Ask remain C3).
 - **Web upgrades.** Installer-provisioned nodes update Naslos, then Talos, then
   Kubernetes from Settings → System: verified release packs, one operation at a
   time, etcd snapshots, Helm rollback, A/B rollback detection, and a progress
@@ -352,14 +357,14 @@ rust/agent/  Rust DaemonSet, privileged: the only process that runs zpool/zfs vi
 rust/api/    Rust API: Talos/K8s/ZFS orchestration + buddyctl/buddy-receiver
 rust/vmd/    Rust QEMU/KVM supervisor (naslos-vmd), privileged and QMP-controlled
 rust/identity/ shared LDAP identity client + primary-group helpers (Samba/files)
-rust/files/  Rust file broker (naslos-files, FR-FILE A1/A2)
+rust/files/  Rust file broker + extractor sidecar/index (naslos-files, FR-FILE A1/A2, FR-RAG C2)
 ui/          SvelteKit + Tailwind: dashboard, wizards, terminal, VM console
 charts/      naslos umbrella chart (api, ui, agent, vmd, files, openldap, samba, nfs, terminal, Traefik/Authelia)
 samba/       Samba image + config
 nfs/         NFS-Ganesha image + config
 terminal/    web-terminal image
 vmd/         naslos-vmd image (QEMU supervisor runtime)
-files/       naslos-files image (file broker runtime, A1 skeleton)
+files/       naslos-files image (broker + unprivileged extractor sidecar: Tesseract/Poppler/sqlite-vec)
 openldap/    OpenLDAP SSO image (identity store; the workloads live in charts/naslos)
 bootstrap/   schematic (ZFS + NetBird) + ISO generator, Cilium manifest, VM + installer machine-config patches
 scripts/     deploy-vm.sh, render-cilium.sh, build-install-pack.sh, audit.sh

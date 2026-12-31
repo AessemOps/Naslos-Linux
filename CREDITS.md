@@ -66,8 +66,12 @@ adds the same set plus the agent-pattern token/TLS server. The file broker
 (`rust/identity`, `naslos-identity`) reuse ldap3, rustls, axum/axum-server,
 tokio, serde, subtle and libc; A2 added `futures-util` (streaming response
 bodies) and `sha2` (verified cross-dataset copy) to the file broker, both
-already present in the workspace lock and listed below — no new base image was
-introduced. Direct dependencies:
+already present in the workspace lock and listed below. C2 added `rusqlite`
+(bundled SQLite/FTS5 storage, behind the `VectorStore` trait), `sqlite-vec`
+pinned to stable `0.1.9` (vectors), `quick-xml` (OOXML/ODF/EPUB text) and `zip`
+(document containers) to the broker/extractor binary; the runtime image also
+ships Tesseract + nine language packs and Poppler (`pdftotext`/`pdftoppm`/
+`pdfinfo`) for the unprivileged extractor sidecar. Direct dependencies:
 
 | Component | Version | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
@@ -96,7 +100,9 @@ introduced. Direct dependencies:
 | portable-pty | 0.9 | MIT | https://github.com/wez/wezterm |
 | tar | 0.4 | MIT OR Apache-2.0 | https://github.com/alexcrichton/tar-rs |
 | libc | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
+| quick-xml | 0.42 | MIT | https://github.com/tafia/quick-xml |
 | reqwest | 0.12 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest |
+| rusqlite (bundled SQLite; SQLite itself is public domain) | 0.44 | MIT | https://github.com/rusqlite/rusqlite |
 | rmcp | =3.17.0 (the Rust MCP SDK: Streamable HTTP server transport, `ServerHandler`) | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk |
 | jsonschema | 0.67 | MIT | https://github.com/Stranger6667/jsonschema |
 | rustls | 0.23 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
@@ -104,6 +110,7 @@ introduced. Direct dependencies:
 | serde / serde_json | 1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_yaml | 0.9 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-yaml |
 | sha1 / sha2 | 0.11 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
+| sqlite-vec | =0.1.9 (stable, pinned) | MIT OR Apache-2.0 | https://github.com/asg017/sqlite-vec |
 | ssh-key | 0.7.1 stable (pinned; ed25519-dalek 3) | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH |
 | subtle | 2 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
 | tempfile | 3 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
@@ -115,6 +122,7 @@ introduced. Direct dependencies:
 | webpki-roots | 1 | CDLA-Permissive-2.0 | https://github.com/rustls/webpki-roots |
 | tower / tower-http | 0.5 / 0.7 | MIT | https://github.com/tower-rs/tower |
 | tracing / tracing-subscriber | 0.1 / 0.3 | MIT | https://github.com/tokio-rs/tracing |
+| zip | 2 | MIT | https://github.com/zip-rs/zip2 |
 
 Transitive crates are recorded in [`rust/Cargo.lock`](rust/Cargo.lock); each is
 under the license published by its own crate project.
@@ -262,8 +270,23 @@ authoritative copyright file ships in the image at
 
 ### files image (`files/Dockerfile`)
 
-No extra Debian packages: the runtime is `debian:bookworm-slim` with the
-naslos-files Rust binary (the same base image credited above). Direct Rust dependencies are the shared set above.
+The runtime is `debian:bookworm-slim` with the naslos-files Rust binary (the
+same base image credited above). The file broker runs as root with minimal
+capabilities; the same image is also the **unprivileged extractor sidecar**
+(`--extract-server`, no data mounts, dropped capabilities, CPU/memory limits),
+which invokes these unmodified Debian binaries:
+
+| Package | Version / Pin | License (SPDX) | Upstream |
+| --- | --- | --- | --- |
+| tesseract-ocr | 5.3.0-2 | Apache-2.0 | https://github.com/tesseract-ocr/tesseract |
+| tesseract-ocr-eng, -ukr, -fra, -deu, -spa, -ita, -por, -pol, -nld | 1:4.1.0-2 (nine OCR language packs, English default) | Apache-2.0 | https://github.com/tesseract-ocr/tessdata |
+| poppler-utils (`pdftotext`, `pdftoppm`, `pdfinfo`) | 22.12.0-2+deb12u3 | GPL-2.0-or-later | https://poppler.freedesktop.org/ |
+
+Poppler is invoked as an unmodified distro binary (GPLv2 §2(e) aggregation;
+Naslos sources and images remain AGPL, no Poppler code is linked or modified).
+Direct Rust dependencies are the shared set above plus the C2 crates listed
+there; `sqlite-vec` is pinned to stable `0.1.9` (not the alpha `0.1.10`) and
+its source is compiled into the binary at that version.
 
 ### vmd image (`vmd/Dockerfile`)
 

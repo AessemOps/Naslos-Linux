@@ -5,8 +5,10 @@
 //! quiesce hooks, the file operations (A2) and cancellable move/copy jobs.
 
 pub mod dataset;
+pub mod extract;
 pub mod fsops;
 pub mod identity;
+pub mod index;
 pub mod jobs;
 pub mod naslos;
 pub mod ops;

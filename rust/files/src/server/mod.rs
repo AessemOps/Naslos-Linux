@@ -5,8 +5,11 @@ pub mod auth;
 pub mod error;
 pub mod file_handlers;
 mod handlers;
+pub mod index_handlers;
 
+use crate::extract::ExtractorClient;
 use crate::identity::IdentityResolver;
+use crate::index::IndexManager;
 use crate::jobs::FileJobManager;
 use crate::worker::{JobTracker, RootProbe, WorkerManager};
 use axum::middleware;
@@ -62,6 +65,10 @@ pub struct AppState {
     /// process can be spawned (unprivileged CI). Production always uses
     /// `workers: Some(..)`.
     pub in_process_ops: bool,
+    /// Per-dataset SQLite/FTS5/sqlite-vec index handles (FR-RAG-07/21).
+    pub index: Arc<IndexManager>,
+    /// Client for the unprivileged extractor sidecar (FR-RAG-08/10).
+    pub extractor: ExtractorClient,
 }
 
 /// Whether `dataset` (or an ancestor/descendant of it) is quiesced.
@@ -87,6 +94,10 @@ pub struct Options {
     pub root_probe: Option<Arc<dyn RootProbe>>,
     /// Test-only in-process file execution (never set in production).
     pub in_process_ops: bool,
+    /// Test override for the index owner (production is root 0:0).
+    pub index_owner: Option<(u32, u32)>,
+    /// Test override for the extractor Unix socket path.
+    pub extractor_socket: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -100,6 +111,8 @@ impl Default for Options {
             workers: None,
             root_probe: None,
             in_process_ops: false,
+            index_owner: None,
+            extractor_socket: None,
         }
     }
 }
@@ -140,6 +153,16 @@ impl Server {
                 None => Arc::new(DenyAllProbe),
             },
         };
+        let (owner_uid, owner_gid) = opts.index_owner.unwrap_or((0, 0));
+        let index = Arc::new(IndexManager::new(
+            datasets_root.clone(),
+            owner_uid,
+            owner_gid,
+        ));
+        let extractor = match opts.extractor_socket {
+            Some(socket) => ExtractorClient::new(socket, std::time::Duration::from_secs(90)),
+            None => ExtractorClient::from_env(),
+        };
         Self {
             addr: addr.into(),
             state: Arc::new(AppState {
@@ -156,6 +179,8 @@ impl Server {
                 deferred_cleanup: Mutex::new(HashMap::new()),
                 interrupted_uploads: Mutex::new(HashMap::new()),
                 in_process_ops: opts_in_process,
+                index,
+                extractor,
             }),
             tls_cert_file: opts.tls_cert_file,
             tls_key_file: opts.tls_key_file,
@@ -215,6 +240,24 @@ impl Server {
             .route(
                 "/api/v1/files/jobs/{id}",
                 get(file_handlers::job_get).delete(file_handlers::job_cancel),
+            )
+            // Per-dataset extraction/index internal routes (FR-RAG, C2). The
+            // public admin API and C3 search routes live in naslos-api.
+            .route("/api/v1/index/dry-scan", post(index_handlers::dry_scan))
+            .route("/api/v1/index/sync", post(index_handlers::sync))
+            .route("/api/v1/index/pending", post(index_handlers::pending))
+            .route("/api/v1/index/vectors", post(index_handlers::vectors))
+            .route("/api/v1/index/status", post(index_handlers::status))
+            .route("/api/v1/index/search", post(index_handlers::search))
+            .route("/api/v1/index/delete", post(index_handlers::delete))
+            .route(
+                "/api/v1/index/build/start",
+                post(index_handlers::build_start),
+            )
+            .route("/api/v1/index/build/swap", post(index_handlers::build_swap))
+            .route(
+                "/api/v1/index/build/discard",
+                post(index_handlers::build_discard),
             )
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),

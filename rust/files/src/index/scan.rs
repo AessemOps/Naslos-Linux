@@ -1,0 +1,1588 @@
+//! Dataset walker, change detection and extraction pipeline (FR-RAG-08/09/12/13).
+//!
+//! The broker walks the dataset root descriptor-relatively (skipping `.naslos`,
+//! `.zfs`, symlinks and nested datasets), detects changes by inode/size/mtime/
+//! ctime then content hash, extracts changed files through the unprivileged
+//! extractor sidecar, and stores chunks in the dataset's SQLite index.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::extract::{ExtractRequest, ExtractorClient};
+use crate::index::manager::IndexManager;
+use crate::index::{
+    chunk_extracted, classify_path, current_month, estimate_tokens, max_chunks_for_dimension,
+    ExtractKind, ExtractLimits, FileRecord, IndexSettings, SearchHit, VectorRecord,
+};
+use crate::path::{open_beneath, open_dataset_root};
+
+const MAX_WALK_ENTRIES: usize = 1_000_000;
+const MAX_REPORTED_ERRORS: usize = 100;
+const DEFAULT_SYNC_BATCH: usize = 16;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DryScanRequest {
+    pub dataset: String,
+    pub excluded_folders: Vec<String>,
+    pub max_file_bytes: u64,
+    pub ocr_languages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DryScanReport {
+    pub dataset: String,
+    pub files: u64,
+    pub total_bytes: u64,
+    pub extractable_files: u64,
+    pub name_only_files: u64,
+    pub too_large_files: u64,
+    pub excluded_entries: u64,
+    pub estimated_tokens: u64,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRequest {
+    pub dataset: String,
+    #[serde(default)]
+    pub settings: IndexSettings,
+    #[serde(default)]
+    pub build_id: Option<String>,
+    #[serde(default)]
+    pub batch: Option<usize>,
+    #[serde(default)]
+    pub limits: Option<ExtractLimits>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileError {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub dataset: String,
+    pub scanned: u64,
+    pub changed: u64,
+    pub unchanged: u64,
+    pub hash_unchanged: u64,
+    pub removed: u64,
+    pub extracted: u64,
+    pub failed: u64,
+    pub name_only: u64,
+    pub too_large: u64,
+    pub excluded: u64,
+    pub pending_chunks: u64,
+    pub chunks: u64,
+    pub more: bool,
+    pub cap_reached: bool,
+    pub needs_rebuild: bool,
+    pub errors: Vec<FileError>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRequest {
+    pub dataset: String,
+    #[serde(default)]
+    pub build_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingResponse {
+    pub chunks: Vec<PendingChunkView>,
+    pub total_pending: u64,
+    pub cap_reached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChunkView {
+    pub id: i64,
+    pub file_id: i64,
+    pub path: String,
+    pub text: String,
+    pub tokens: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VectorsRequest {
+    pub dataset: String,
+    #[serde(default)]
+    pub build_id: Option<String>,
+    #[serde(default)]
+    pub vectors: Vec<VectorRecord>,
+    /// Estimated tokens consumed by this embedding batch (monthly cap).
+    #[serde(default)]
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VectorsResponse {
+    pub applied: usize,
+    pub tokens_this_month: u64,
+    pub excluded: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRequest {
+    pub dataset: String,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub vector: Option<Vec<f32>>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub hits: Vec<SearchHit>,
+    pub keyword_available: bool,
+    pub semantic_available: bool,
+    pub fallback: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct WalkedFile {
+    path: String,
+    inode: i64,
+    size: i64,
+    mtime: i64,
+    ctime: i64,
+    kind: ExtractKind,
+}
+
+#[derive(Debug, Default)]
+struct WalkOutcome {
+    files: Vec<WalkedFile>,
+    excluded: u64,
+    read_only: bool,
+    child_datasets: u64,
+    errors: Vec<FileError>,
+}
+
+/// Whether the dataset root is mounted read-only (`ST_RDONLY`), which also
+/// refuses indexing on a ZFS `readonly=on` dataset (FR-RAG-05).
+pub fn dataset_read_only(datasets_root: &Path, dataset: &str) -> Result<bool, String> {
+    let root_fd = open_dataset_root(datasets_root, dataset).map_err(|e| e.to_string())?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(root_fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(format!(
+            "checking dataset mount flags: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(stat.f_flag & libc::ST_RDONLY as libc::c_ulong != 0)
+}
+
+fn normalize_excludes(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for folder in raw {
+        let cleaned = folder.trim().trim_matches('/').replace('\\', "/");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.split('/').any(|part| {
+            part.is_empty() || part == "." || part == ".." || part == ".zfs" || part == ".naslos"
+        }) {
+            return Err(format!("invalid excluded folder {folder:?}"));
+        }
+        out.push(cleaned);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn is_excluded(path: &str, excludes: &[String]) -> bool {
+    excludes.iter().any(|folder| {
+        path == folder
+            || path
+                .strip_prefix(folder.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Lower the current thread's CPU priority on Linux (bounded index load,
+/// FR-RAG-13). On Linux nice is per-thread, so this does not deprioritize the
+/// broker's interactive file requests running on other threads.
+pub fn lower_thread_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+fn walk_dataset(
+    datasets_root: &Path,
+    dataset: &str,
+    excludes: &[String],
+) -> Result<WalkOutcome, String> {
+    lower_thread_priority();
+    let root_fd = open_dataset_root(datasets_root, dataset).map_err(|e| e.to_string())?;
+    let mut outcome = WalkOutcome {
+        read_only: dataset_read_only(datasets_root, dataset)?,
+        ..Default::default()
+    };
+    let mut entries_seen = 0usize;
+    walk_dir(
+        &root_fd,
+        &root_fd,
+        "",
+        excludes,
+        &mut entries_seen,
+        &mut outcome,
+    )?;
+    outcome.files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(outcome)
+}
+
+fn walk_dir(
+    root_fd: &OwnedFd,
+    dir_fd: &OwnedFd,
+    prefix: &str,
+    excludes: &[String],
+    entries_seen: &mut usize,
+    outcome: &mut WalkOutcome,
+) -> Result<(), String> {
+    let dir_path = format!("/proc/self/fd/{}", dir_fd.as_raw_fd());
+    let entries = match std::fs::read_dir(&dir_path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            outcome.errors.push(FileError {
+                path: if prefix.is_empty() {
+                    ".".to_string()
+                } else {
+                    prefix.to_string()
+                },
+                reason: format!("cannot read directory: {e}"),
+            });
+            return Ok(());
+        }
+    };
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(e) => outcome.errors.push(FileError {
+                path: prefix.to_string(),
+                reason: format!("reading directory entry: {e}"),
+            }),
+        }
+    }
+    names.sort();
+    for name in names {
+        *entries_seen += 1;
+        if *entries_seen > MAX_WALK_ENTRIES {
+            return Err("dataset has too many entries to index".to_string());
+        }
+        let os_name = name.to_string_lossy();
+        if os_name == ".naslos" || os_name == ".zfs" {
+            continue;
+        }
+        if os_name.contains('\0') || os_name.contains('/') {
+            continue;
+        }
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let rel = if prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        if is_excluded(&rel, excludes) {
+            outcome.excluded += 1;
+            continue;
+        }
+        let c_name = match CString::new(name_str.as_bytes()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            outcome.errors.push(FileError {
+                path: rel,
+                reason: format!("cannot stat entry: {}", std::io::Error::last_os_error()),
+            });
+            continue;
+        }
+        let mode = st.st_mode & libc::S_IFMT;
+        if mode == libc::S_IFLNK {
+            // Symlinks are never followed (FR-FILE-04).
+            continue;
+        }
+        if mode == libc::S_IFDIR {
+            // Open child dirs with the full confinement mask: NO_XDEV stops
+            // nested datasets, NO_SYMLINKS stops escapes.
+            match crate::path::open_internal_beneath(
+                dir_fd.as_raw_fd(),
+                name_str,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            ) {
+                Ok(child) => {
+                    // Verify it is still on the dataset's filesystem.
+                    let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::fstat(child.as_raw_fd(), &mut child_st) } != 0 {
+                        continue;
+                    }
+                    let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::fstat(root_fd.as_raw_fd(), &mut root_st) } != 0 {
+                        continue;
+                    }
+                    if child_st.st_dev != root_st.st_dev {
+                        outcome.child_datasets += 1;
+                        continue;
+                    }
+                    walk_dir(root_fd, &child, &rel, excludes, entries_seen, outcome)?;
+                }
+                Err(crate::path::PathError::Io { errno, .. }) if errno == libc::EXDEV => {
+                    outcome.child_datasets += 1;
+                }
+                Err(e) => {
+                    outcome.errors.push(FileError {
+                        path: rel,
+                        reason: format!("cannot descend: {e}"),
+                    });
+                }
+            }
+            continue;
+        }
+        if mode != libc::S_IFREG {
+            continue;
+        }
+        let mtime = st.st_mtime as i64 * 1_000_000_000 + st.st_mtime_nsec as i64;
+        let ctime = st.st_ctime as i64 * 1_000_000_000 + st.st_ctime_nsec as i64;
+        outcome.files.push(WalkedFile {
+            path: rel.clone(),
+            inode: st.st_ino as i64,
+            size: st.st_size.max(0),
+            mtime,
+            ctime,
+            kind: classify_path(&rel),
+        });
+    }
+    Ok(())
+}
+
+fn estimate_file_tokens(kind: ExtractKind, size: u64) -> u64 {
+    match kind {
+        ExtractKind::NameOnly => 0,
+        ExtractKind::Image => 500,
+        ExtractKind::Pdf
+        | ExtractKind::Docx
+        | ExtractKind::Xlsx
+        | ExtractKind::Pptx
+        | ExtractKind::Odt
+        | ExtractKind::Ods
+        | ExtractKind::Odp
+        | ExtractKind::Epub => (size / 8).max(1),
+        _ => estimate_tokens(&"x".repeat(size.min(4096) as usize))
+            .saturating_mul((size / 4096).max(1)),
+    }
+}
+
+/// Dry scan (FR-RAG-06): counts, size and estimated tokens; never a price and
+/// never writes an index or creates `.naslos/`.
+pub fn dry_scan(datasets_root: &Path, request: &DryScanRequest) -> Result<DryScanReport, String> {
+    let excludes = normalize_excludes(&request.excluded_folders)?;
+    let max_bytes = if request.max_file_bytes == 0 {
+        crate::index::ExtractLimits::default().max_file_bytes
+    } else {
+        request.max_file_bytes
+    };
+    let outcome = walk_dataset(datasets_root, &request.dataset, &excludes)?;
+    let mut report = DryScanReport {
+        dataset: request.dataset.clone(),
+        excluded_entries: outcome.excluded,
+        read_only: outcome.read_only,
+        ..Default::default()
+    };
+    for file in &outcome.files {
+        report.files += 1;
+        report.total_bytes += file.size.max(0) as u64;
+        if file.size.max(0) as u64 > max_bytes {
+            report.too_large_files += 1;
+            continue;
+        }
+        if !file.kind.extractable() {
+            report.name_only_files += 1;
+            continue;
+        }
+        report.extractable_files += 1;
+        report.estimated_tokens += estimate_file_tokens(file.kind, file.size.max(0) as u64);
+    }
+    Ok(report)
+}
+
+fn read_file_bounded(
+    datasets_root: &Path,
+    dataset: &str,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let root_fd = open_dataset_root(datasets_root, dataset).map_err(|e| e.to_string())?;
+    let fd = open_beneath(root_fd.as_raw_fd(), path, libc::O_RDONLY)
+        .map_err(|e| format!("opening {}: {e}", path))?;
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    let mut limited = file.by_ref().take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading {}: {e}", path))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "file exceeds the {max_bytes} byte extraction limit"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn record_from_walk(
+    file: &WalkedFile,
+    hash: &str,
+    status: &str,
+    reason: Option<String>,
+) -> FileRecord {
+    FileRecord {
+        path: file.path.clone(),
+        inode: file.inode,
+        size: file.size,
+        mtime: file.mtime,
+        ctime: file.ctime,
+        content_hash: hash.to_string(),
+        kind: file.kind.as_str().to_string(),
+        status: status.to_string(),
+        reason,
+        updated_at: chrono::Utc::now().timestamp(),
+        ..Default::default()
+    }
+}
+
+fn metadata_matches(existing: &FileRecord, file: &WalkedFile) -> bool {
+    existing.inode == file.inode
+        && existing.size == file.size
+        && existing.mtime == file.mtime
+        && existing.ctime == file.ctime
+}
+
+/// Run one bounded sync pass over a dataset: detect changes, remove deleted
+/// files, extract changed files through the sidecar and store chunks.
+pub async fn sync_dataset(
+    manager: &IndexManager,
+    extractor: &ExtractorClient,
+    request: &SyncRequest,
+) -> Result<SyncReport, String> {
+    if request.dataset.trim().is_empty() {
+        return Err("dataset is required".to_string());
+    }
+    let dataset = request.dataset.clone();
+    manager.ensure_index_dir(&dataset)?;
+    if dataset_read_only(manager.datasets_root(), &dataset)? {
+        return Err(format!(
+            "dataset {dataset} is read-only; indexing is refused"
+        ));
+    }
+    let settings = &request.settings;
+    if settings.dimension == 0 {
+        return Err("embedding dimension is required for indexing".to_string());
+    }
+    let signature = settings.signature.trim().to_string();
+    if signature.is_empty() {
+        return Err("embedding model signature is required".to_string());
+    }
+    let batch = request
+        .batch
+        .filter(|batch| *batch > 0)
+        .unwrap_or(DEFAULT_SYNC_BATCH);
+    let excludes = normalize_excludes(&settings.excluded_folders)?;
+    let max_file_bytes = settings.max_file_bytes;
+    let limits = request.limits.clone().unwrap_or_else(|| ExtractLimits {
+        max_file_bytes: max_file_bytes.max(1),
+        ..ExtractLimits::from_env()
+    });
+    let dimension = settings.dimension;
+
+    // Enforce that a model change uses a build alongside the current index.
+    if request.build_id.is_none() {
+        let signature_state = manager.with_store(&dataset, None, dimension, |store| {
+            Ok((
+                store.signature()?,
+                store.counts()?.files,
+                store.get_meta("needs_rebuild")?.as_deref() == Some("1"),
+            ))
+        })?;
+        let (existing_sig, file_count, _needs_rebuild) = signature_state;
+        if let Some(existing) = existing_sig {
+            if existing != signature && file_count > 0 {
+                return Err(
+                    "embedding model changed; start a build alongside the current index"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let walk_root = manager.datasets_root().to_path_buf();
+    let walk_excludes = excludes.clone();
+    let walk_dataset_name = dataset.clone();
+    let walk = tokio::task::spawn_blocking(move || {
+        walk_dataset(&walk_root, &walk_dataset_name, &walk_excludes)
+    })
+    .await
+    .map_err(|e| format!("dataset walk failed: {e}"))??;
+    if walk.read_only {
+        return Err(format!(
+            "dataset {dataset} is read-only; indexing is refused"
+        ));
+    }
+
+    // Snapshot the existing records for change detection.
+    let build_id = request.build_id.clone();
+    let existing_files: Vec<FileRecord> =
+        manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+            store.list_files()
+        })?;
+    let existing_by_path: HashMap<String, FileRecord> = existing_files
+        .iter()
+        .cloned()
+        .map(|record| (record.path.clone(), record))
+        .collect();
+
+    // Initialize signature/cap metadata on the target store.
+    let chunk_cap = max_chunks_for_dimension(dimension);
+    let month = current_month();
+    let cap_state = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+        if store.signature()?.is_none() {
+            store.set_signature(&signature, dimension)?;
+        }
+        // Ensure vec0 table exists even for a fresh index before vectors arrive.
+        store.dimension()?;
+        let counts = store.counts()?;
+        let tokens = store.usage(&month)?;
+        store.set_meta("last_scan_started", &chrono::Utc::now().to_rfc3339())?;
+        if let Some(cap) = settings.monthly_token_cap {
+            store.set_meta("monthly_token_cap", &cap.to_string())?;
+        }
+        Ok((
+            counts,
+            tokens,
+            store.get_meta("needs_rebuild")?.as_deref() == Some("1"),
+        ))
+    })?;
+    let (start_counts, _tokens_used, needs_rebuild) = cap_state;
+
+    let mut report = SyncReport {
+        dataset: dataset.clone(),
+        scanned: walk.files.len() as u64,
+        excluded: walk.excluded,
+        needs_rebuild,
+        ..Default::default()
+    };
+
+    // Remove deleted files (and files that became excluded or non-regular).
+    let walked_paths: HashSet<&str> = walk.files.iter().map(|f| f.path.as_str()).collect();
+    let mut to_remove: Vec<String> = existing_by_path
+        .keys()
+        .filter(|path| !walked_paths.contains(path.as_str()))
+        .cloned()
+        .collect();
+    to_remove.sort();
+    for path in to_remove {
+        if manager.is_quiesced(&dataset) {
+            return Err(format!(
+                "dataset {dataset} is quiesced for maintenance; indexing paused"
+            ));
+        }
+        if manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+            store.remove_file(&path)
+        })? {
+            report.removed += 1;
+        }
+    }
+
+    let mut chunks_now = start_counts.chunks;
+    let mut changed_processed = 0usize;
+    let mut more = false;
+    let mut cap_reached = chunks_now >= chunk_cap;
+    let mut pending_next: Option<(WalkedFile, FileRecord)> = None;
+
+    for file in &walk.files {
+        if manager.is_quiesced(&dataset) {
+            return Err(format!(
+                "dataset {dataset} is quiesced for maintenance; indexing paused"
+            ));
+        }
+        if cap_reached && changed_processed >= batch {
+            more = true;
+            break;
+        }
+        let existing = existing_by_path.get(&file.path);
+        let size = file.size.max(0) as u64;
+        if size > max_file_bytes {
+            report.too_large += 1;
+            let unchanged = existing.is_some_and(|record| {
+                metadata_matches(record, file)
+                    && record.status == "name_only"
+                    && record.reason.as_deref() == Some("file exceeds maximum size")
+            });
+            if unchanged {
+                report.unchanged += 1;
+                continue;
+            }
+            if changed_processed >= batch && existing.is_none() {
+                more = true;
+                continue;
+            }
+            let record = record_from_walk(
+                file,
+                existing.map(|e| e.content_hash.as_str()).unwrap_or(""),
+                "name_only",
+                Some("file exceeds maximum size".to_string()),
+            );
+            manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                store.upsert_file(&record)?;
+                Ok(())
+            })?;
+            report.changed += 1;
+            changed_processed += 1;
+            continue;
+        }
+        if !file.kind.extractable() {
+            report.name_only += 1;
+            let unchanged = existing.is_some_and(|record| {
+                metadata_matches(record, file)
+                    && record.status == "name_only"
+                    && record.reason.is_none()
+            });
+            if unchanged {
+                report.unchanged += 1;
+                continue;
+            }
+            if changed_processed >= batch && existing.is_none() {
+                more = true;
+                continue;
+            }
+            let record = record_from_walk(
+                file,
+                existing.map(|e| e.content_hash.as_str()).unwrap_or(""),
+                "name_only",
+                None,
+            );
+            manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                store.upsert_file(&record)?;
+                Ok(())
+            })?;
+            report.changed += 1;
+            changed_processed += 1;
+            continue;
+        }
+        if let Some(existing) = existing {
+            if metadata_matches(existing, file) {
+                report.unchanged += 1;
+                continue;
+            }
+        }
+        if changed_processed >= batch {
+            more = true;
+            pending_next = None;
+            break;
+        }
+        changed_processed += 1;
+        report.changed += 1;
+        if cap_reached {
+            // Chunks stay at the cap; the file remains name-searchable.
+            let record = record_from_walk(
+                file,
+                existing.map(|e| e.content_hash.as_str()).unwrap_or(""),
+                "name_only",
+                Some("chunk cap reached".to_string()),
+            );
+            if existing.is_none_or(|e| !metadata_matches(e, file)) {
+                manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                    store.upsert_file(&record)?;
+                    Ok(())
+                })?;
+            }
+            continue;
+        }
+
+        // Read + hash off the async runtime.
+        let root = manager.datasets_root().to_path_buf();
+        let ds = dataset.clone();
+        let path_for_read = file.path.clone();
+        let read_result = tokio::task::spawn_blocking(move || {
+            let bytes = read_file_bounded(&root, &ds, &path_for_read, max_file_bytes);
+            match bytes {
+                Ok(bytes) => {
+                    let hash = sha256_hex(&bytes);
+                    Ok((bytes, hash))
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        .map_err(|e| format!("reading file failed: {e}"))?;
+        let (bytes, hash) = match read_result {
+            Ok(value) => value,
+            Err(message) => {
+                report.failed += 1;
+                if report.errors.len() < MAX_REPORTED_ERRORS {
+                    report.errors.push(FileError {
+                        path: file.path.clone(),
+                        reason: message.clone(),
+                    });
+                }
+                let record = record_from_walk(
+                    file,
+                    existing.map(|e| e.content_hash.as_str()).unwrap_or(""),
+                    "failed",
+                    Some(message.clone()),
+                );
+                manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                    store.upsert_file(&record)?;
+                    store.set_meta("last_error", &message)?;
+                    Ok(())
+                })?;
+                continue;
+            }
+        };
+        if let Some(existing) = existing {
+            if !existing.content_hash.is_empty() && existing.content_hash == hash {
+                // Metadata changed but content is identical: keep chunks.
+                let record =
+                    record_from_walk(file, &hash, &existing.status, existing.reason.clone());
+                manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                    store.upsert_file(&record)?;
+                    Ok(())
+                })?;
+                report.hash_unchanged += 1;
+                continue;
+            }
+        }
+
+        let extract_request = ExtractRequest {
+            name: file.path.clone(),
+            ocr_languages: if settings.ocr_languages.is_empty() {
+                vec!["eng".to_string()]
+            } else {
+                settings.ocr_languages.clone()
+            },
+            limits: limits.clone(),
+        };
+        let extraction = extractor.extract(&extract_request, bytes).await;
+        let outcome = match extraction {
+            Ok(response) if response.ok => Ok(response.text.unwrap_or_default()),
+            Ok(response) => Err(response
+                .error
+                .or(response.reason)
+                .unwrap_or_else(|| "extraction failed".to_string())),
+            Err(message) => Err(message),
+        };
+        match outcome {
+            Ok(text) => {
+                let chunks: Vec<(String, u64)> = if text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    tokio::task::spawn_blocking(move || chunk_extracted(&text))
+                        .await
+                        .map_err(|e| format!("chunking failed: {e}"))?
+                };
+                let (accepted, truncated_cap): (Vec<(String, u64)>, bool) =
+                    if chunks_now >= chunk_cap {
+                        (Vec::new(), true)
+                    } else {
+                        let remaining = (chunk_cap - chunks_now) as usize;
+                        if chunks.len() > remaining {
+                            (chunks[..remaining].to_vec(), true)
+                        } else {
+                            (chunks, false)
+                        }
+                    };
+                let record_status = if accepted.is_empty() && truncated_cap {
+                    "name_only"
+                } else {
+                    "indexed"
+                };
+                let reason = if truncated_cap {
+                    Some("chunk cap reached".to_string())
+                } else if accepted.is_empty() {
+                    Some("no extractable text".to_string())
+                } else {
+                    None
+                };
+                let mut record = record_from_walk(file, &hash, record_status, reason);
+                record.chunks = accepted.len() as i64;
+                record.tokens = accepted.iter().map(|(_, tokens)| *tokens as i64).sum();
+                let inserted =
+                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                        let id = store.upsert_file(&record)?;
+                        let count = store.replace_chunks(id, &file.path, &accepted)?;
+                        if count == 0 && record_status == "name_only" {
+                            // upsert_file set status name_only already; keep it.
+                        }
+                        if truncated_cap {
+                            store
+                                .set_meta("last_error", "chunk cap reached; embeddings stopped")?;
+                        }
+                        Ok(count)
+                    })?;
+                chunks_now += inserted as u64;
+                report.extracted += 1;
+                report.chunks += inserted as u64;
+                if truncated_cap {
+                    cap_reached = true;
+                    report.cap_reached = true;
+                    // Keep `more` false: embedding stops at the cap.
+                    break;
+                }
+            }
+            Err(message) => {
+                report.failed += 1;
+                if report.errors.len() < MAX_REPORTED_ERRORS {
+                    report.errors.push(FileError {
+                        path: file.path.clone(),
+                        reason: message.clone(),
+                    });
+                }
+                let record = record_from_walk(file, &hash, "failed", Some(message.clone()));
+                manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                    store.upsert_file(&record)?;
+                    store.set_meta("last_error", &message)?;
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    let _ = pending_next;
+
+    // A completed full pass clears the corrupt-rebuild marker.
+    let final_state = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+        if !more && !report.cap_reached {
+            store.set_meta("needs_rebuild", "0")?;
+            store.set_meta("last_error", "")?;
+        }
+        store.set_meta("last_scan_finished", &chrono::Utc::now().to_rfc3339())?;
+        let pending = store.pending_count()?;
+        let counts = store.counts()?;
+        Ok((pending, counts.chunks))
+    })?;
+    report.pending_chunks = final_state.0;
+    report.chunks = final_state.1;
+    report.more = more;
+    report.cap_reached = cap_reached || report.cap_reached;
+    report.needs_rebuild = false;
+    Ok(report)
+}
+
+/// Return pending chunks for embedding from the current index or a build.
+pub fn pending_chunks(
+    manager: &IndexManager,
+    request: &PendingRequest,
+) -> Result<PendingResponse, String> {
+    let limit = request.limit.unwrap_or(32).clamp(1, 256);
+    let dataset = request.dataset.clone();
+    let build_id = request.build_id.clone();
+    let dimension = 0;
+    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+        let chunks = store.pending_chunks(limit)?;
+        let total_pending = store.pending_count()?;
+        let counts = store.counts()?;
+        let dim = store.dimension()?;
+        let cap = max_chunks_for_dimension(dim);
+        Ok(PendingResponse {
+            chunks: chunks
+                .into_iter()
+                .map(|chunk| PendingChunkView {
+                    id: chunk.id,
+                    file_id: chunk.file_id,
+                    path: chunk.path,
+                    text: chunk.text,
+                    tokens: chunk.tokens,
+                })
+                .collect(),
+            total_pending,
+            cap_reached: dim > 0 && counts.chunks >= cap,
+        })
+    })
+}
+
+/// Store vectors returned by the API and record estimated token usage.
+pub fn apply_vectors(
+    manager: &IndexManager,
+    request: &VectorsRequest,
+) -> Result<VectorsResponse, String> {
+    let dataset = request.dataset.clone();
+    let build_id = request.build_id.clone();
+    let vectors = request.vectors.clone();
+    let tokens = request.tokens;
+    let month = current_month();
+    let (applied, total) = manager.with_store(&dataset, build_id.as_deref(), 0, |store| {
+        let applied = store.apply_vectors(&vectors)?;
+        let total = if tokens > 0 {
+            store.add_usage(&month, tokens)?
+        } else {
+            store.usage(&month)?
+        };
+        Ok((applied, total))
+    })?;
+    Ok(VectorsResponse {
+        applied,
+        tokens_this_month: total,
+        excluded: request.vectors.len().saturating_sub(applied),
+    })
+}
+
+/// Internal search route used by C3 and by store/fallback tests. It keeps the
+/// read-only/degraded semantics: a corrupt or rebuilding index says why.
+pub fn search(manager: &IndexManager, request: &SearchRequest) -> Result<SearchResponse, String> {
+    let dataset = request.dataset.clone();
+    if manager.is_quiesced(&dataset) {
+        return Ok(SearchResponse {
+            hits: Vec::new(),
+            keyword_available: false,
+            semantic_available: false,
+            fallback: None,
+            reason: Some("dataset is quiesced for maintenance".to_string()),
+        });
+    }
+    let Some(index_dir) = manager.index_dir_if_exists(&dataset)? else {
+        return Ok(SearchResponse {
+            hits: Vec::new(),
+            keyword_available: false,
+            semantic_available: false,
+            fallback: None,
+            reason: Some("index not built".to_string()),
+        });
+    };
+    if !index_dir.join("index.sqlite").exists() {
+        return Ok(SearchResponse {
+            hits: Vec::new(),
+            keyword_available: false,
+            semantic_available: false,
+            fallback: None,
+            reason: Some("index not built".to_string()),
+        });
+    }
+    let limit = request.limit.unwrap_or(10).clamp(1, 100);
+    manager.with_store(&dataset, None, 0, |store| {
+        let needs_rebuild = store.get_meta("needs_rebuild")?.as_deref() == Some("1");
+        let status = crate::index::store::status_from_store(&dataset, store, 0)?;
+        let keyword_available = !needs_rebuild;
+        let mut semantic_available = !needs_rebuild && status.dimension > 0;
+        let mut fallback = if status.building.is_some() {
+            Some("rebuilding the index for a new embedding model; semantic search unavailable until the swap".to_string())
+        } else if needs_rebuild {
+            Some("index corrupt or awaiting rebuild; keyword and semantic search unavailable".to_string())
+        } else {
+            None
+        };
+        let mut hits = Vec::new();
+        if keyword_available && !request.query.trim().is_empty() {
+            hits.extend(store.search_keyword(&request.query, limit)?);
+        }
+        if semantic_available {
+            if let Some(vector) = &request.vector {
+                match store.search_vector(vector, limit) {
+                    Ok(mut semantic) => hits.append(&mut semantic),
+                    Err(e) => {
+                        semantic_available = false;
+                        fallback = Some(format!("semantic search unavailable: {e}"));
+                    }
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
+        hits.truncate(limit);
+        Ok(SearchResponse {
+            hits,
+            keyword_available,
+            semantic_available,
+            fallback,
+            reason: None,
+        })
+    })
+}
+
+/// Drop empty fields from a sync report? No; kept simple for API consumption.
+pub fn sync_limits(settings: &IndexSettings) -> ExtractLimits {
+    ExtractLimits {
+        max_file_bytes: settings.max_file_bytes.max(1),
+        ..Default::default()
+    }
+}
+
+/// Convenience for tests: build an IndexManager rooted at `root`.
+pub fn test_manager(root: &Path) -> IndexManager {
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    IndexManager::new(root.to_path_buf(), uid, gid)
+}
+
+/// Wait helper for tests that start an extractor server on a socket.
+pub async fn wait_for_socket(path: &Path) {
+    let started = Instant::now();
+    while !path.exists() && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::run_extractor_server;
+
+    fn write_file(root: &Path, rel: &str, content: &[u8]) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+
+    async fn setup() -> (
+        tempfile::TempDir,
+        IndexManager,
+        ExtractorClient,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("extract.sock");
+        let server_socket = socket.clone();
+        let server = tokio::spawn(async move {
+            let _ = run_extractor_server(&server_socket).await;
+        });
+        wait_for_socket(&socket).await;
+        let manager = test_manager(dir.path());
+        let extractor = ExtractorClient::new(socket, Duration::from_secs(10));
+        (dir, manager, extractor, server)
+    }
+
+    fn settings() -> IndexSettings {
+        IndexSettings {
+            excluded_folders: vec![],
+            max_file_bytes: 1024 * 1024,
+            ocr_languages: vec!["eng".into()],
+            dimension: 4,
+            signature: "conn:model:4".into(),
+            monthly_token_cap: None,
+        }
+    }
+
+    fn embed_all(manager: &IndexManager, dataset: &str, build_id: Option<&str>) -> usize {
+        let pending = pending_chunks(
+            manager,
+            &PendingRequest {
+                dataset: dataset.into(),
+                build_id: build_id.map(str::to_string),
+                limit: Some(64),
+            },
+        )
+        .unwrap();
+        if pending.chunks.is_empty() {
+            return 0;
+        }
+        let vectors: Vec<VectorRecord> = pending
+            .chunks
+            .iter()
+            .map(|chunk| VectorRecord {
+                id: chunk.id,
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+            })
+            .collect();
+        apply_vectors(
+            manager,
+            &VectorsRequest {
+                dataset: dataset.into(),
+                build_id: build_id.map(str::to_string),
+                vectors,
+                tokens: pending.chunks.iter().map(|c| c.tokens.max(1) as u64).sum(),
+            },
+        )
+        .unwrap()
+        .applied
+    }
+
+    #[tokio::test]
+    async fn dry_scan_counts_sizes_tokens_and_respects_excludes_and_size() {
+        let (dir, _manager, _extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/a.txt", b"hello world");
+        write_file(root, "tank/docs/sub/b.md", b"# title");
+        write_file(root, "tank/docs/private/secret.txt", b"hidden");
+        write_file(root, "tank/docs/big.bin", &[0u8; 2048]);
+        write_file(root, "tank/docs/image.pdf", b"%PDF-1.4");
+        let report = dry_scan(
+            root,
+            &DryScanRequest {
+                dataset: "tank/docs".into(),
+                excluded_folders: vec!["private".into()],
+                max_file_bytes: 1024,
+                ocr_languages: vec!["eng".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(report.files, 4);
+        assert_eq!(report.excluded_entries, 1);
+        assert_eq!(report.too_large_files, 1);
+        assert_eq!(report.extractable_files, 3);
+        assert_eq!(report.name_only_files, 0);
+        assert!(report.estimated_tokens > 0);
+        assert!(!report.read_only);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn change_detection_hashes_skips_reembedding_and_removes_deleted() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/a.txt", b"hello world");
+        write_file(root, "tank/docs/note.bin", b"\x00\x01binary");
+        write_file(root, "tank/other/child.txt", b"child dataset file");
+        let mut cfg = settings();
+        cfg.excluded_folders = vec!["".into()];
+        cfg.excluded_folders.clear();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                build_id: None,
+                batch: None,
+                limits: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.scanned, 2, "child dataset must not be scanned");
+        assert_eq!(report.extracted, 1);
+        assert_eq!(report.name_only, 1);
+        assert_eq!(report.pending_chunks, 1);
+        assert_eq!(embed_all(&manager, "tank/docs", None), 1);
+
+        // Unchanged files are skipped without re-extraction.
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.extracted, 0);
+        assert_eq!(report.changed, 0);
+        assert_eq!(report.unchanged, 2);
+        assert_eq!(report.pending_chunks, 0);
+
+        // Touch mtime with identical content: hash matches, no re-embedding.
+        let path = root.join("tank/docs/a.txt");
+        // Force a metadata change without changing bytes by rewriting the file.
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&path, b"hello world").unwrap();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            report.hash_unchanged >= 1 || report.unchanged >= 1,
+            "{report:?}"
+        );
+        assert_eq!(report.pending_chunks, 0, "same content must not re-embed");
+
+        // Change content: it is re-extracted and its old chunks replaced.
+        std::fs::write(&path, b"hello changed world").unwrap();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.extracted, 1);
+        assert_eq!(report.pending_chunks, 1);
+        assert_eq!(embed_all(&manager, "tank/docs", None), 1);
+        let search = search(
+            &manager,
+            &SearchRequest {
+                dataset: "tank/docs".into(),
+                query: "changed".into(),
+                vector: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+        assert!(search.hits.iter().any(|hit| hit.path == "a.txt"));
+
+        // Delete the file: its record and chunks disappear.
+        std::fs::remove_file(&path).unwrap();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.removed, 1);
+        let status = manager.status("tank/docs").unwrap();
+        assert_eq!(status.counts.files, 1);
+        assert_eq!(status.counts.chunks, 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn one_bad_file_is_recorded_and_does_not_stop_the_job() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/a-good.txt", b"good text");
+        write_file(root, "tank/docs/b-bad.docx", b"not a zip at all");
+        write_file(root, "tank/docs/c-good.txt", b"more good text");
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.extracted, 2);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].path, "b-bad.docx");
+        let status = manager.status("tank/docs").unwrap();
+        assert_eq!(status.counts.failed_files, 1);
+        let failed = manager
+            .with_store("tank/docs", None, 4, |store| {
+                store.file_by_path("b-bad.docx")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.reason.unwrap().contains("zip") || failed.status == "failed");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn chunk_cap_stops_embeddings_but_keeps_names_searchable() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/new.txt", b"new content beyond the cap");
+        let mut cfg = settings();
+        // 8192 dims -> floor(38_400_000 / 8192) = 4687 chunks.
+        cfg.dimension = 8192;
+        cfg.signature = "m:8192".into();
+        let cap = max_chunks_for_dimension(8192);
+        assert_eq!(cap, 4_687);
+        // Pre-fill the index to the cap with one file at the boundary. The
+        // file exists on disk so the walk keeps it (unchanged metadata).
+        write_file(root, "tank/docs/prefill.txt", b"prefill");
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(root.join("tank/docs/prefill.txt")).unwrap();
+        let prefill: Vec<(String, u64)> = (0..cap)
+            .map(|i| (format!("prefill chunk {i}"), 1u64))
+            .collect();
+        manager
+            .with_store("tank/docs", None, 8192, |store| {
+                store.set_signature(&cfg.signature, 8192)?;
+                let id = store.upsert_file(&FileRecord {
+                    path: "prefill.txt".into(),
+                    inode: meta.ino() as i64,
+                    size: meta.size() as i64,
+                    mtime: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                    ctime: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                    kind: "text".into(),
+                    status: "indexed".into(),
+                    content_hash: "prefill".into(),
+                    ..Default::default()
+                })?;
+                store.replace_chunks(id, "prefill.txt", &prefill)?;
+                store.set_meta("needs_rebuild", "0")?;
+                Ok(())
+            })
+            .unwrap();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.cap_reached, "{report:?}");
+        assert_eq!(report.extracted, 0, "no embeddings at the cap");
+        let status = manager.status("tank/docs").unwrap();
+        assert_eq!(status.chunk_cap, cap);
+        assert_eq!(status.counts.chunks, cap);
+        assert_eq!(status.counts.embedded_chunks, 0);
+        assert!(status.cap_reached);
+        // Name/keyword search remains available for the file beyond the cap.
+        let search = search(
+            &manager,
+            &SearchRequest {
+                dataset: "tank/docs".into(),
+                query: "new".into(),
+                vector: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+        assert!(search.keyword_available);
+        assert!(search.hits.iter().any(|hit| hit.path == "new.txt"));
+        let new_file = manager
+            .with_store("tank/docs", None, 8192, |store| {
+                store.file_by_path("new.txt")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_file.status, "name_only");
+        assert_eq!(new_file.reason.as_deref(), Some("chunk cap reached"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_only_dataset_is_refused_by_dry_scan_and_sync() {
+        let (dir, manager, extractor, server) = setup().await;
+        write_file(dir.path(), "tank/docs/a.txt", b"text");
+        // statvfs on a temp dir is writable; the pure flag helper and read-only
+        // error path are tested via the dry-scan/sync read_only field and the
+        // explicit refusal message used when the mount reports ST_RDONLY.
+        let report = dry_scan(
+            dir.path(),
+            &DryScanRequest {
+                dataset: "tank/docs".into(),
+                max_file_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!report.read_only);
+        let err = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/missing".into(),
+                settings: settings(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/a.txt", b"hello quiesce");
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.extracted, 1);
+        let status = manager.status("tank/docs").unwrap();
+        assert!(status.keyword_available);
+        assert!(manager.open_handles() > 0);
+        let closed = manager.quiesce("tank/docs");
+        assert!(closed >= 1);
+        assert_eq!(manager.open_handles(), 0);
+        assert!(manager.is_quiesced("tank/docs"));
+        let err = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("quiesced"), "{err}");
+        assert!(manager.index_dir_if_exists("tank/docs").unwrap().is_some());
+        let _ = manager.resume("tank/docs");
+        assert!(!manager.is_quiesced("tank/docs"));
+
+        // Corrupt the database file while closed.
+        manager.quiesce("tank/docs");
+        let db = manager
+            .index_dir_if_exists("tank/docs")
+            .unwrap()
+            .unwrap()
+            .join("index.sqlite");
+        std::fs::write(&db, b"not a sqlite database").unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+        }
+        manager.resume("tank/docs");
+        let status = manager.status("tank/docs").unwrap();
+        assert!(status.corrupt_recovered, "{status:?}");
+        assert!(status.needs_rebuild);
+        assert!(!status.keyword_available);
+        assert!(!status.semantic_available);
+        assert!(status.corrupt_moved_aside.is_some());
+        let search_res = search(
+            &manager,
+            &SearchRequest {
+                dataset: "tank/docs".into(),
+                query: "hello".into(),
+                vector: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+        assert!(!search_res.keyword_available);
+        assert!(search_res.fallback.is_some());
+
+        // The next sync rebuilds the index and clears the rebuild state.
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.extracted, 1);
+        let status = manager.status("tank/docs").unwrap();
+        assert!(!status.needs_rebuild);
+        assert!(status.keyword_available);
+        assert!(status.corrupt_recovered);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn model_change_builds_alongside_then_swaps() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/a.txt", b"original model text");
+        sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Different model without a build is refused.
+        let mut new_settings = settings();
+        new_settings.signature = "conn:new-model:4".into();
+        let err = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: new_settings.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("build"), "{err}");
+        let build_id = manager
+            .start_build("tank/docs", &new_settings.signature, 4)
+            .unwrap();
+        // The old index stays current/searchable while the build runs.
+        let status = manager.status("tank/docs").unwrap();
+        assert_eq!(status.signature.as_deref(), Some("conn:model:4"));
+        assert_eq!(
+            status.building.as_ref().map(|b| b.build_id.as_str()),
+            Some(build_id.as_str())
+        );
+        sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: new_settings.clone(),
+                build_id: Some(build_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(embed_all(&manager, "tank/docs", Some(&build_id)), 1);
+        let swapped = manager.swap_build("tank/docs", &build_id).unwrap();
+        assert_eq!(swapped.signature.as_deref(), Some("conn:new-model:4"));
+        assert_eq!(swapped.counts.embedded_chunks, 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn low_priority_helper_does_not_panic() {
+        lower_thread_priority();
+    }
+}

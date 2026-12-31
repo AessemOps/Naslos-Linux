@@ -309,12 +309,15 @@ store reloads; replacing the file at runtime does not clear the recorded load
 error. Tokens are not recoverable — a lost URL is replaced by creating a new
 link.
 
-Node-settings schema v8 adds `shareLinks`. Rolling back to an N-1 build that
-only knows schema v7 requires restoring the pre-migrate `node-settings.json`
-backup (or removing `shareLinks` and setting `"version": 7`) **before** the
-older API starts; it otherwise fails closed on the newer schema. User files,
-`share-links.json` and other state are untouched by the rollback; older builds
-ignore `share-links.json`, and links default off after upgrading again.
+Node-settings schema v8 adds `shareLinks`; schema v9 adds `ai.datasets[]`
+(per-dataset indexing settings and cloud consent, FR-RAG C2). Rolling back one
+schema step requires restoring the pre-migrate `node-settings.json` backup (or
+editing the newer section out and lowering `"version"` by one) **before** the
+older API starts; it otherwise fails closed on the newer schema. For v8→v7
+remove `shareLinks` and set `"version": 7`; for v9→v8 remove `ai.datasets` and
+set `"version": 8`. User files, `share-links.json`, `.naslos/index/` and other
+state are untouched by the rollback; older builds ignore them, and indexing
+defaults off after upgrading again (the index is rebuildable from files).
 
 ### Manual recovery
 
@@ -325,11 +328,13 @@ ignore `share-links.json`, and links default off after upgrading again.
   ```
   The upgrader does this automatically; do it by hand only if the Job itself
   failed or the API is gone.
-- **Rolling back across node-settings schema v8 (FR-RAG C1 / FR-FILE-18)**:
-  the v8 API adds the `ai` model-connection section. A pre-v8 API refuses a
-  version newer than 7 and will report node settings unreadable (it never
-  overwrites the file). Before rolling back to a build without FR-RAG C1,
-  restore the v7 backup made at migration:
+- **Rolling back across node-settings schema v8/v9 (FR-RAG C1/C2 / FR-FILE-18)**:
+  v8 adds the `ai` model-connection section; v9 adds `ai.datasets[]`
+  per-dataset indexing settings and cloud consent. A v8 (N-1) API refuses
+  version 9 and reports node settings unreadable without overwriting the file;
+  pre-v8 APIs refuse v8 too. Before rolling back to a build without C2,
+  restore the v8→v9 pre-migrate backup (or remove `ai.datasets` and set
+  `"version": 8`); to roll back to a pre-C1 build, restore the v7→v8 backup:
   ```bash
   kubectl -n naslos exec deploy/naslos-api -- sh -c \
     'ls -1 /var/lib/naslos/node-settings.json.pre-migrate-*'
@@ -979,7 +984,47 @@ OpenAI-compatible embeddings/answer providers. API keys are write-only in
 `naslos-keys` Secrets (`naslos-ai-*`); they never appear in API responses, logs,
 audit records or config exports. The chart always renders
 `naslos-api-ai-egress` and the API enforces the connect-time policy (see
-[search.md](search.md)). Per-dataset indexing/search remains C2/C3.
+[search.md](search.md)).
+
+### Per-dataset extraction and index (FR-RAG C2)
+
+The same page's **Dataset indexing** section configures each dataset: enable,
+embedding connection/model, optional answer connection/model, OCR languages
+(English default; English, Ukrainian, French, German, Spanish, Italian,
+Portuguese, Polish, Dutch shipped), excluded folders, max file size and
+optional monthly token cap. Dry scan shows file count/size/estimated tokens
+before enabling (never a price) and encrypted datasets show the extra
+warning. Cloud providers require explicit provider+dataset consent (audited as
+`ai.index.consent`; changing provider asks again); disabling offers to delete
+the index; read-only datasets are refused.
+
+- Indexes live at `<dataset>/.naslos/index/index.sqlite` (SQLite FTS5 +
+  `sqlite-vec` 0.1.9). They are always rebuildable from files; delete the
+  index at any time from the UI or `DELETE /api/ai/datasets/{id}/index`.
+- A corrupt index is moved aside (`index.sqlite.corrupt-*`) and rebuilt; search
+  stays unavailable until the rebuild finishes. Changing the embedding model
+  builds a new index alongside the old one and swaps when ready.
+- The broker walks one dataset (not child datasets) and sends bytes over a
+  Unix socket to the unprivileged **extractor sidecar** in the `naslos-files`
+  pod (same image; no data mounts, non-root, dropped capabilities, CPU/memory
+  limits, size/page/pixel/decompression/time/output guards). A bad file is
+  recorded with a reason and never stops the job.
+- Indexing runs one dataset at a time with bounded batches, low priority,
+  hourly rescans plus immediate browser-change rescans, pauses during pool
+  scrub/resilver or low pool free space, pauses with provider backoff/alert on
+  provider errors, and stops at the monthly token cap or the chunk cap
+  (`min(100000, floor(38400000 / dimension))`; at the cap name/keyword search
+  stays available with a UI warning). Provider state and pending chunks
+  resume after restart.
+- Quiesce for lock/unmount/rollback/destroy closes every index handle and
+  blocks index operations until resume; resume reports `rebuildQueued` when a
+  rebuild is deferred.
+- Checks: `rust/files/src/index/` and `extract/` tests, `rust/api/src/server/rag.rs`
+  and `rag.rs` tests, `node_settings` v8→v9 migration tests,
+  `ui/tests/ai-indexing.spec.ts`, `ui/tests/files.spec.ts`, and
+  `scripts/audit.sh` (`check_files_extractor_tooling` + sidecar chart checks).
+- `/api/search` and `/api/search/ask` (C3) remain `[OPEN]`; C2 ships the
+  internal broker search route, status/fallback flags and keyword fallback.
 
 ## Privileged workloads and why (AUDIT-L3)
 

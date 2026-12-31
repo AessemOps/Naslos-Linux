@@ -33,6 +33,7 @@ pub mod notifications;
 pub mod pods;
 pub mod providers;
 pub mod quotas;
+pub mod rag;
 pub mod remote_access;
 pub mod replication;
 pub mod reports;
@@ -206,6 +207,22 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/ai/connections/{id}/test",
             post(ai::connection_test_saved),
+        )
+        // Per-dataset indexing settings, dry scan, consent and index control
+        // (FR-RAG-05/06, C2). Literal routes before `{id}`.
+        .route("/api/ai/datasets", get(rag::datasets_get))
+        .route(
+            "/api/ai/datasets/{id}",
+            get(rag::dataset_get).put(rag::dataset_put),
+        )
+        .route(
+            "/api/ai/datasets/{id}/dry-scan",
+            post(rag::dataset_dry_scan),
+        )
+        .route("/api/ai/datasets/{id}/rescan", post(rag::dataset_rescan))
+        .route(
+            "/api/ai/datasets/{id}/index",
+            axum::routing::delete(rag::dataset_delete_index),
         )
         .route("/api/system/version", get(system::version))
         // API-owned node settings (D1): toggles that survive web upgrades.

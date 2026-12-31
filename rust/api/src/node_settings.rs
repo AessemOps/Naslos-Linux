@@ -40,16 +40,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// (FR-CFG-08), v5 added first-run setup state (FR-EASY-01), v6 added the
 /// NetBird remote-access section (FR-NB-01), v7 added the server display
 /// name/timezone section (FR-EASY-11); v8 added the share-link section
-/// (FR-LINK) and AI model-connection metadata (FR-RAG-02); the sections are
+/// (FR-LINK) and AI model-connection metadata (FR-RAG-02); v9 added per-dataset
+/// indexing settings and cloud consent (FR-RAG-05/06); the sections are
 /// defaulted, so an older document loads and is backed up before the rewrite.
 /// A document with no setup record is seeded from whether a pool already
 /// exists ([`SetupSettings::seeded`]).
 ///
-/// Rollback: the v7 (N-1) build refuses a version newer than 7, so rolling back
-/// after a v8 file has been written requires restoring the
-/// `node-settings.json.pre-migrate-*` copy made on the v7→v8 rewrite (documented
-/// in docs/search.md and docs/operations.md).
-pub const SCHEMA_VERSION: u32 = 8;
+/// Rollback: the v8 (N-1) build refuses a version newer than 8, so rolling back
+/// after a v9 file has been written requires restoring the
+/// `node-settings.json.pre-migrate-*` copy made on the v8→v9 rewrite (documented
+/// in docs/search.md, docs/operations.md and docs/deployment.md).
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// The default NetBird management server (NetBird Cloud, D7).
 pub const DEFAULT_NETBIRD_MANAGEMENT_URL: &str = "https://api.netbird.io:443";
@@ -216,12 +217,250 @@ pub struct AiConnection {
     pub has_api_key: bool,
 }
 
-/// The `ai` section of node settings (FR-RAG-02), additive in schema v8.
+/// The OCR languages shipped in the extractor image (FR-RAG-11), with the
+/// stable Tesseract language codes used on the command line.
+pub const OCR_LANGUAGES: [(&str, &str); 9] = [
+    ("eng", "English"),
+    ("ukr", "Ukrainian"),
+    ("fra", "French"),
+    ("deu", "German"),
+    ("spa", "Spanish"),
+    ("ita", "Italian"),
+    ("por", "Portuguese"),
+    ("pol", "Polish"),
+    ("nld", "Dutch"),
+];
+/// Default OCR language (FR-RAG-11).
+pub const DEFAULT_OCR_LANGUAGE: &str = "eng";
+/// Default per-dataset maximum file size for extraction (50 MiB).
+pub const DEFAULT_INDEX_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Smallest accepted maximum file size (1 KiB).
+pub const MIN_INDEX_MAX_FILE_BYTES: u64 = 1024;
+/// Largest accepted maximum file size (1 GiB).
+pub const MAX_INDEX_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_INDEX_EXCLUDED_FOLDERS: usize = 64;
+
+fn default_ocr_languages() -> Vec<String> {
+    vec![DEFAULT_OCR_LANGUAGE.to_string()]
+}
+
+fn default_index_max_file_bytes() -> u64 {
+    DEFAULT_INDEX_MAX_FILE_BYTES
+}
+
+/// Recorded consent to send extracted text (embeddings or answers) from a
+/// dataset to a cloud provider (FR-RAG-06). Local/private connections do not
+/// require one. Changing to another provider requires a new consent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConsent {
+    #[serde(default)]
+    pub provider: AiProvider,
+    #[serde(default)]
+    pub connection_id: String,
+    /// Dataset GUID (the settings key).
+    #[serde(default)]
+    pub dataset: String,
+    /// Dataset name at the time consent was given, for display and audit.
+    #[serde(default)]
+    pub dataset_name: String,
+    #[serde(default)]
+    pub accepted_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Per-dataset indexing settings (FR-RAG-05/06), additive in schema v9.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetIndexSettings {
+    /// Dataset GUID (or dataset name when the assistant has no GUID).
+    #[serde(default)]
+    pub dataset: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub embedding_connection_id: String,
+    /// Embedding model override; the API defaults it to the connection model.
+    #[serde(default)]
+    pub embedding_model: String,
+    /// Optional answers connection (FR-RAG-05); empty means no answer model.
+    #[serde(default)]
+    pub answer_connection_id: String,
+    #[serde(default)]
+    pub answer_model: String,
+    #[serde(default = "default_ocr_languages")]
+    pub ocr_languages: Vec<String>,
+    #[serde(default)]
+    pub excluded_folders: Vec<String>,
+    #[serde(default = "default_index_max_file_bytes")]
+    pub max_file_bytes: u64,
+    #[serde(default)]
+    pub monthly_token_cap: Option<u64>,
+    #[serde(default)]
+    pub cloud_consent: Option<CloudConsent>,
+}
+
+impl Default for DatasetIndexSettings {
+    fn default() -> Self {
+        Self {
+            dataset: String::new(),
+            enabled: false,
+            embedding_connection_id: String::new(),
+            embedding_model: String::new(),
+            answer_connection_id: String::new(),
+            answer_model: String::new(),
+            ocr_languages: default_ocr_languages(),
+            excluded_folders: Vec::new(),
+            max_file_bytes: DEFAULT_INDEX_MAX_FILE_BYTES,
+            monthly_token_cap: None,
+            cloud_consent: None,
+        }
+    }
+}
+
+/// Normalize and validate one dataset's indexing settings. `label` is used in
+/// error messages (the settings key is not echoed as a secret).
+pub fn normalize_dataset_index_settings(
+    mut settings: DatasetIndexSettings,
+) -> Result<DatasetIndexSettings, String> {
+    settings.dataset = settings.dataset.trim().to_string();
+    if settings.dataset.is_empty() {
+        return Err("dataset is required".to_string());
+    }
+    if settings.dataset.len() > 256 || settings.dataset.chars().any(char::is_control) {
+        return Err("dataset must be at most 256 characters without control characters".into());
+    }
+    for (label, value) in [
+        (
+            "embeddingConnectionId",
+            &mut settings.embedding_connection_id,
+        ),
+        ("embeddingModel", &mut settings.embedding_model),
+        ("answerConnectionId", &mut settings.answer_connection_id),
+        ("answerModel", &mut settings.answer_model),
+    ] {
+        *value = value.trim().to_string();
+        if value.len() > 200 || value.chars().any(char::is_control) {
+            return Err(format!(
+                "{label} must be at most 200 characters without control characters"
+            ));
+        }
+    }
+    let mut languages: Vec<String> = settings
+        .ocr_languages
+        .iter()
+        .map(|language| language.trim().to_ascii_lowercase())
+        .filter(|language| !language.is_empty())
+        .collect();
+    if languages.is_empty() {
+        languages.push(DEFAULT_OCR_LANGUAGE.to_string());
+    }
+    for language in &languages {
+        if !OCR_LANGUAGES.iter().any(|(code, _)| code == language) {
+            return Err(format!(
+                "unsupported OCR language {language:?}; choose from {}",
+                OCR_LANGUAGES
+                    .iter()
+                    .map(|(code, _)| *code)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    languages.sort();
+    languages.dedup();
+    settings.ocr_languages = languages;
+
+    let mut excluded: Vec<String> = Vec::new();
+    for raw in &settings.excluded_folders {
+        let cleaned = raw.trim().trim_matches('/').replace('\\', "/");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.len() > 512
+            || cleaned.contains('\0')
+            || cleaned.chars().any(|c| c == '\n' || c == '\r')
+            || cleaned.split('/').any(|part| {
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part == ".zfs"
+                    || part == ".naslos"
+            })
+        {
+            return Err(format!(
+                "excluded folder {raw:?} must be a relative folder inside the dataset (no .., .zfs or .naslos)"
+            ));
+        }
+        excluded.push(cleaned);
+    }
+    excluded.sort();
+    excluded.dedup();
+    if excluded.len() > MAX_INDEX_EXCLUDED_FOLDERS {
+        return Err(format!(
+            "at most {MAX_INDEX_EXCLUDED_FOLDERS} excluded folders are allowed"
+        ));
+    }
+    settings.excluded_folders = excluded;
+
+    if settings.max_file_bytes < MIN_INDEX_MAX_FILE_BYTES
+        || settings.max_file_bytes > MAX_INDEX_MAX_FILE_BYTES
+    {
+        return Err(format!(
+            "maxFileBytes must be between {MIN_INDEX_MAX_FILE_BYTES} and {MAX_INDEX_MAX_FILE_BYTES}"
+        ));
+    }
+    if let Some(cap) = settings.monthly_token_cap {
+        if cap == 0 {
+            return Err("monthlyTokenCap must be positive when set".to_string());
+        }
+    }
+    if let Some(consent) = &mut settings.cloud_consent {
+        consent.dataset = settings.dataset.clone();
+        consent.dataset_name = consent.dataset_name.trim().to_string();
+        consent.connection_id = consent.connection_id.trim().to_string();
+        if consent.dataset_name.len() > 256 || consent.dataset_name.chars().any(char::is_control) {
+            return Err("cloud consent dataset name is invalid".to_string());
+        }
+    }
+    Ok(settings)
+}
+
+/// The `ai` section of node settings (FR-RAG-02/05), additive in schema v8/v9.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSettings {
     #[serde(default)]
     pub connections: Vec<AiConnection>,
+    /// Per-dataset indexing settings (FR-RAG-05/06), v9.
+    #[serde(default)]
+    pub datasets: Vec<DatasetIndexSettings>,
+}
+
+impl AiSettings {
+    pub fn dataset(&self, key: &str) -> Option<&DatasetIndexSettings> {
+        self.datasets.iter().find(|entry| entry.dataset == key)
+    }
+
+    /// Insert or replace one dataset's settings (normalized), preserving order.
+    pub fn upsert_dataset(&mut self, mut settings: DatasetIndexSettings) -> Result<(), String> {
+        settings = normalize_dataset_index_settings(settings)?;
+        if let Some(existing) = self
+            .datasets
+            .iter_mut()
+            .find(|entry| entry.dataset == settings.dataset)
+        {
+            *existing = settings;
+        } else {
+            self.datasets.push(settings);
+        }
+        Ok(())
+    }
+
+    pub fn remove_dataset(&mut self, key: &str) -> bool {
+        let before = self.datasets.len();
+        self.datasets.retain(|entry| entry.dataset != key);
+        before != self.datasets.len()
+    }
 }
 
 /// The secret-free AI projection included in the config export. Keys and the
@@ -231,6 +470,10 @@ pub struct AiSettings {
 #[serde(rename_all = "camelCase")]
 pub struct ExportAi {
     pub connections: Vec<ExportAiConnection>,
+    /// Per-dataset indexing settings (FR-RAG-05/06). API-owned like the
+    /// connections; an import accepts the shape but does not apply it.
+    #[serde(default)]
+    pub datasets: Vec<DatasetIndexSettings>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -931,6 +1174,7 @@ impl NodeSettings {
                         enabled: connection.enabled,
                     })
                     .collect(),
+                datasets: self.ai.datasets.clone(),
             },
         }
     }
@@ -1321,6 +1565,44 @@ impl Store {
         self.save_locked(&candidate)?;
         *current = candidate;
         Ok(())
+    }
+
+    /// Upsert one dataset's indexing settings atomically (FR-RAG-05/06).
+    pub fn update_ai_dataset(
+        &self,
+        settings: DatasetIndexSettings,
+    ) -> Result<DatasetIndexSettings, String> {
+        self.require_loaded()?;
+        let normalized = normalize_dataset_index_settings(settings)?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        let key = normalized.dataset.clone();
+        candidate.ai.upsert_dataset(normalized)?;
+        let stored = candidate
+            .ai
+            .datasets
+            .iter()
+            .find(|entry| entry.dataset == key)
+            .cloned()
+            .unwrap_or_default();
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(stored)
+    }
+
+    /// Remove one dataset's indexing settings (delete index flow).
+    pub fn remove_ai_dataset(&self, key: &str) -> Result<bool, String> {
+        self.require_loaded()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        let removed = candidate.ai.remove_dataset(key);
+        if removed {
+            self.save_locked(&candidate)?;
+            *current = candidate;
+        }
+        Ok(removed)
     }
 
     /// Replace the NetBird remote-access section. Deliberately does not bump
@@ -3288,7 +3570,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let store = open_store(&dir);
         assert!(store.loaded());
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
         assert_eq!(store.get().version, SCHEMA_VERSION);
 
         assert_eq!(store.server(), ServerSettings::default());
@@ -3379,8 +3661,8 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let store = open_store(&dir);
         assert!(store.loaded());
-        assert_eq!(SCHEMA_VERSION, 8);
-        assert_eq!(store.get().version, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(store.get().version, 9);
         assert_eq!(store.ai(), AiSettings::default());
         assert_eq!(store.server().display_name, "Home");
         // The pre-migrate copy is the v7 document, which is the documented
@@ -3413,6 +3695,7 @@ mod tests {
         store
             .update_ai(AiSettings {
                 connections: vec![connection.clone()],
+                datasets: Vec::new(),
             })
             .unwrap();
         assert_eq!(
@@ -3469,7 +3752,7 @@ mod tests {
         assert!(store.loaded());
         assert_eq!(store.ai(), AiSettings::default());
 
-        let future = serde_json::json!({"version": 9, "ai": {"connections": []}});
+        let future = serde_json::json!({"version": 10, "ai": {"connections": []}});
         std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
         let store = open_store(&dir);
         assert!(!store.loaded());
@@ -3478,6 +3761,149 @@ mod tests {
         // The unreadable newer file was not overwritten.
         let on_disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk["version"], 9);
+        assert_eq!(on_disk["version"], 10);
+    }
+    #[test]
+    fn a_v9_document_roundtrips_dataset_indexing_settings_without_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = serde_json::json!({
+            "version": 9,
+            "setup": {"completed": true, "steps": {}, "defaultMode": "advanced"},
+            "ai": {
+                "connections": [{
+                    "id": "aic-1", "name": "OpenAI", "provider": "openai",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "embeddingModel": "text-embedding-3-small",
+                    "embeddingDimension": 1536, "answerModel": "gpt-6-luna",
+                    "privateNetwork": false, "enabled": true, "hasApiKey": true
+                }],
+                "datasets": [{
+                    "dataset": "g-docs", "enabled": false,
+                    "embeddingConnectionId": "aic-1",
+                    "embeddingModel": "text-embedding-3-small",
+                    "ocrLanguages": ["eng"],
+                    "excludedFolders": [],
+                    "maxFileBytes": 52428800
+                }]
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded(), "{:?}", store.load_error());
+        assert_eq!(store.ai().datasets.len(), 1);
+        assert_eq!(store.ai().datasets[0].dataset, "g-docs");
+        assert_eq!(store.ai().datasets[0].ocr_languages, vec!["eng"]);
+        assert_eq!(
+            store.ai().datasets[0].max_file_bytes,
+            DEFAULT_INDEX_MAX_FILE_BYTES
+        );
+        // No rewrite for an already-current document, so no backup appears.
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .count();
+        assert_eq!(backups, 0);
+    }
+
+    #[test]
+    fn v8_document_migrates_to_v9_with_empty_datasets_and_rollback_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = serde_json::json!({
+            "version": 8,
+            "buddy": {"receiveEnabled": false, "receiveDataset": "tank/buddy"},
+            "server": {"displayName": "Home", "timezone": "Etc/GMT+2"},
+            "shareLinks": {"enabled": true, "publicReach": false, "maxExpiryDays": 30},
+            "ai": {"connections": [{
+                "id": "aic-1", "name": "OpenAI", "provider": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "embeddingModel": "text-embedding-3-small",
+                "embeddingDimension": 1536, "answerModel": "",
+                "privateNetwork": false, "enabled": true
+            }]}
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded(), "{:?}", store.load_error());
+        assert_eq!(store.get().version, 9);
+        assert!(store.ai().datasets.is_empty());
+        assert_eq!(store.ai().connections.len(), 1);
+        assert!(store.share_links().enabled);
+        assert_eq!(store.server().display_name, "Home");
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], 9);
+        assert_eq!(rewritten["ai"]["datasets"], serde_json::json!([]));
+        let backup = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().contains("pre-migrate"))
+            .expect("the v8 document must be backed up for rollback");
+        let backup_value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+        assert_eq!(backup_value["version"], 8);
+        assert!(backup_value["ai"].get("datasets").is_none());
+    }
+
+    #[test]
+    fn dataset_index_settings_are_normalized_validated_and_persisted_with_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let mut settings = DatasetIndexSettings {
+            dataset: " g-docs ".into(),
+            enabled: true,
+            embedding_connection_id: "aic-1".into(),
+            embedding_model: "text-embedding-3-small".into(),
+            ocr_languages: vec!["ENG".into(), "ukr".into(), "eng".into()],
+            excluded_folders: vec![" /Private/ ".into(), "Archive/old/".into()],
+            max_file_bytes: 10 * 1024 * 1024,
+            monthly_token_cap: Some(100_000),
+            cloud_consent: Some(CloudConsent {
+                provider: AiProvider::Openai,
+                connection_id: "aic-1".into(),
+                dataset: String::new(),
+                dataset_name: "Docs".into(),
+                accepted_at: Some(chrono::Utc::now()),
+            }),
+            ..Default::default()
+        };
+        let stored = store.update_ai_dataset(settings.clone()).unwrap();
+        assert_eq!(stored.dataset, "g-docs");
+        assert_eq!(stored.ocr_languages, vec!["eng", "ukr"]);
+        assert_eq!(stored.excluded_folders, vec!["Archive/old", "Private"]);
+        let consent = stored.cloud_consent.clone().unwrap();
+        assert_eq!(consent.dataset, "g-docs");
+        assert_eq!(consent.provider, AiProvider::Openai);
+        // Round-trips through disk and export without keys.
+        let reloaded = open_store(&dir);
+        assert_eq!(reloaded.ai().datasets, vec![stored.clone()]);
+        let export = serde_json::to_string(&store.get().export()).unwrap();
+        assert!(export.contains("g-docs"));
+        assert!(export.contains("monthlyTokenCap"));
+        assert!(!export.contains("apiKey"));
+        assert!(!export.contains("sk-"));
+
+        // Validation refusals leave the stored settings unchanged.
+        settings.ocr_languages = vec!["klingon".into()];
+        assert!(store.update_ai_dataset(settings.clone()).is_err());
+        settings.ocr_languages = vec!["eng".into()];
+        settings.excluded_folders = vec!["../escape".into()];
+        assert!(store.update_ai_dataset(settings.clone()).is_err());
+        settings.excluded_folders = vec![".naslos".into()];
+        assert!(store.update_ai_dataset(settings.clone()).is_err());
+        settings.excluded_folders.clear();
+        settings.max_file_bytes = 10;
+        assert!(store.update_ai_dataset(settings.clone()).is_err());
+        settings.max_file_bytes = 10 * 1024 * 1024;
+        settings.monthly_token_cap = Some(0);
+        assert!(store.update_ai_dataset(settings).is_err());
+        assert_eq!(store.ai().datasets, vec![stored]);
+
+        assert!(store.remove_ai_dataset("g-docs").unwrap());
+        assert!(store.ai().datasets.is_empty());
     }
 }

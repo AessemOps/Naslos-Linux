@@ -188,6 +188,13 @@ pub static ROUTES: &[RouteRule] = &[
     route!("PUT", "/api/ai/connections/{id}", ADMIN),
     route!("DELETE", "/api/ai/connections/{id}", ADMIN),
     route!("POST", "/api/ai/connections/{id}/test", ADMIN),
+    // Per-dataset indexing settings and index control (FR-RAG-05/06, C2).
+    route!("GET", "/api/ai/datasets", ADMIN),
+    route!("GET", "/api/ai/datasets/{id}", ADMIN),
+    route!("PUT", "/api/ai/datasets/{id}", ADMIN),
+    route!("POST", "/api/ai/datasets/{id}/dry-scan", ADMIN),
+    route!("POST", "/api/ai/datasets/{id}/rescan", ADMIN),
+    route!("DELETE", "/api/ai/datasets/{id}/index", ADMIN),
     route!("GET", "/api/system/settings", ADMIN),
     route!("PUT", "/api/system/settings", ADMIN),
     route!("POST", "/api/system/ups/test", ADMIN),
@@ -590,8 +597,10 @@ fn is_action_verb(segment: &str) -> bool {
             | "disable"
             | "enable"
             | "expand"
+            | "dry-scan"
             | "force-stop"
             | "import"
+            | "rescan"
             | "offline"
             | "online"
             | "password"

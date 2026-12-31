@@ -43,6 +43,7 @@ pub mod notifications;
 pub mod pack;
 pub mod proc;
 pub mod providers;
+pub mod rag;
 pub mod rbac;
 pub mod remote_access;
 pub mod reporting;
