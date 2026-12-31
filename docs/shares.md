@@ -587,9 +587,11 @@ Discovery is **best-effort**: if Avahi or wsdd cannot start (no multicast, port
 conflict), the failure is logged and SMB keeps serving — a client can always
 connect by address (see the share card URL).
 
-A container restart no longer leaves a stale `/run/dbus/pid` behind (the
-entrypoint clears it before starting the system bus), so Avahi comes back with
-the Samba container instead of staying off until the pod is recreated.
+A container restart no longer leaves stale `/run/dbus/pid`,
+`/run/dbus/system_bus_socket`, `/run/avahi-daemon/pid` or
+`/run/avahi-daemon/socket` behind (the entrypoint clears them before starting
+the system bus and Avahi), so Avahi comes back with the Samba container instead
+of staying off until the pod is recreated.
 
 ### Repeated password prompts
 
