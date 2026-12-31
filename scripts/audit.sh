@@ -404,6 +404,7 @@ assert set(emounts) == {"extract-sock", "extract-tmp"}, emounts
 assert all(m.get("mountPath", "").startswith(("/run/naslos-extract", "/tmp")) for m in emounts.values()), emounts
 assert "extract-sock" in files_mounts, files_mounts
 assert files_mounts["extract-sock"]["mountPath"] == "/run/naslos-extract", files_mounts
+files_env = {e["name"]: e for e in files_ctr.get("env", [])}
 assert files_env.get("EXTRACTOR_SOCKET", {}).get("value") == "/run/naslos-extract/extract.sock", files_env.get("EXTRACTOR_SOCKET")
 assert "resources" in extractor and extractor["resources"].get("limits"), extractor.get("resources")
 assert extractor["resources"]["limits"].get("cpu") and extractor["resources"]["limits"].get("memory"), extractor["resources"]

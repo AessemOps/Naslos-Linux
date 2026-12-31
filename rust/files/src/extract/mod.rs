@@ -950,7 +950,7 @@ fn read_zip_entry(
     let mut file = archive
         .by_index(index)
         .map_err(|e| ExtractFailure::new("parse_error", format!("reading archive entry: {e}")))?;
-    let name = file.name().to_string();
+    let name = file.name().map(|n| n.to_string()).unwrap_or_default();
     let compressed = file.compressed_size();
     let size = file.size();
     if !budget.check_entry(&name, compressed, size)? {
@@ -1066,7 +1066,12 @@ fn extract_docx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     let mut archive = open_zip(data)?;
     let mut text = String::new();
     let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.to_string()))
+        })
         .collect();
     for (index, name) in names.iter().enumerate() {
         if name == "word/document.xml"
@@ -1079,7 +1084,8 @@ fn extract_docx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
                 text.push('\n');
             }
         } else if let Ok(file) = archive.by_index(index) {
-            let _ = budget.check_entry(file.name(), file.compressed_size(), file.size())?;
+            let name = file.name().map(|n| n.to_string()).unwrap_or_default();
+            let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
         }
     }
     Ok(Extracted::text(text))
@@ -1090,7 +1096,12 @@ fn extract_xlsx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
     let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.to_string()))
+        })
         .collect();
     let mut shared: Vec<String> = Vec::new();
     for (index, name) in names.iter().enumerate() {
@@ -1109,7 +1120,8 @@ fn extract_xlsx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
             }
         } else if name != "xl/sharedStrings.xml" {
             if let Ok(file) = archive.by_index(index) {
-                let _ = budget.check_entry(file.name(), file.compressed_size(), file.size())?;
+                let name = file.name().map(|n| n.to_string()).unwrap_or_default();
+                let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
             }
         }
     }
@@ -1237,7 +1249,12 @@ fn extract_pptx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
     let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.to_string()))
+        })
         .collect();
     let mut slides: Vec<(usize, String)> = names
         .iter()
@@ -1256,7 +1273,8 @@ fn extract_pptx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
                 text.push_str(&part);
             }
         } else if let Ok(file) = archive.by_index(index) {
-            let _ = budget.check_entry(file.name(), file.compressed_size(), file.size())?;
+            let name = file.name().map(|n| n.to_string()).unwrap_or_default();
+            let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
         }
     }
     Ok(Extracted::text(text))
@@ -1271,7 +1289,12 @@ fn extract_odf(
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
     let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.to_string()))
+        })
         .collect();
     let mut text = String::new();
     for (index, name) in names.iter().enumerate() {
@@ -1289,7 +1312,8 @@ fn extract_odf(
                 );
             }
         } else if let Ok(file) = archive.by_index(index) {
-            let _ = budget.check_entry(file.name(), file.compressed_size(), file.size())?;
+            let name = file.name().map(|n| n.to_string()).unwrap_or_default();
+            let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
         }
     }
     Ok(Extracted::text(text))
@@ -1300,7 +1324,12 @@ fn extract_epub(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
     let mut names: Vec<(usize, String)> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| (i, f.name().to_string())))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| (i, n.to_string())))
+        })
         .filter(|(_, name)| {
             name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm")
         })
@@ -1311,7 +1340,8 @@ fn extract_epub(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     for index in 0..archive.len() {
         if !html_indices.contains(&index) {
             if let Ok(file) = archive.by_index(index) {
-                let _ = budget.check_entry(file.name(), file.compressed_size(), file.size())?;
+                let name = file.name().map(|n| n.to_string()).unwrap_or_default();
+                let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
             }
         }
     }

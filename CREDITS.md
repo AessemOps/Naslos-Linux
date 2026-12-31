@@ -122,7 +122,7 @@ ships Tesseract + nine language packs and Poppler (`pdftotext`/`pdftoppm`/
 | webpki-roots | 1 | CDLA-Permissive-2.0 | https://github.com/rustls/webpki-roots |
 | tower / tower-http | 0.5 / 0.7 | MIT | https://github.com/tower-rs/tower |
 | tracing / tracing-subscriber | 0.1 / 0.3 | MIT | https://github.com/tokio-rs/tracing |
-| zip | 2 | MIT | https://github.com/zip-rs/zip2 |
+| zip | 9 (>=9.0.5 security patches) | MIT | https://github.com/zip-rs/zip2 |
 
 Transitive crates are recorded in [`rust/Cargo.lock`](rust/Cargo.lock); each is
 under the license published by its own crate project.
