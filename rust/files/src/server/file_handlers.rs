@@ -540,8 +540,26 @@ async fn cleanup_now_or_defer(
         }
     }
     // The worker path kept failing while the dataset is unlocked; fall back to
-    // the broker root (the same descriptor-relative helper used on resume), and
-    // if that also fails record it as deferred so it is never silently lost.
+    // the broker root (the same descriptor-relative helper used on resume).
+    // Hold the maintenance gate across the quiesce check, the root cleanup and
+    // any deferral so this cannot touch a quiesced dataset or defer after a
+    // concurrent resume has already drained the deferred queue.
+    let maintenance = state.maintenance.lock().await;
+    let quiesced = {
+        let q = state.quiesced.lock().await;
+        super::dataset_quiesced(&q, &c.dataset)
+    };
+    if quiesced {
+        defer_cleanup(state, c.clone()).await;
+        drop(maintenance);
+        tracing::warn!(
+            dataset = %c.dataset,
+            kind = %c.kind,
+            name = %c.name,
+            "file cleanup deferred while the dataset is quiesced"
+        );
+        return;
+    }
     let root = state.datasets_root.clone();
     let item = c.clone();
     let root_res = tokio::task::spawn_blocking(move || -> Result<(), OpError> {
@@ -551,18 +569,16 @@ async fn cleanup_now_or_defer(
         }
     })
     .await;
-    if matches!(root_res, Ok(Ok(()))) {
-        return;
+    if !matches!(root_res, Ok(Ok(()))) {
+        defer_cleanup(state, c.clone()).await;
+        tracing::warn!(
+            dataset = %c.dataset,
+            kind = %c.kind,
+            name = %c.name,
+            "file cleanup failed; deferred for the next resume"
+        );
     }
-    let maintenance = state.maintenance.lock().await;
-    defer_cleanup(state, c.clone()).await;
     drop(maintenance);
-    tracing::warn!(
-        dataset = %c.dataset,
-        kind = %c.kind,
-        name = %c.name,
-        "file cleanup failed; deferred for the next resume"
-    );
 }
 
 async fn defer_cleanup(state: &Arc<AppState>, c: DeferredCleanup) {
