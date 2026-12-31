@@ -27,6 +27,7 @@ order for the full picture, or jump to the topic you need.
 | [spec.md](spec.md) | **Normative system specification**: requirements (FR/SEC/NFR IDs), API and data contracts, acceptance criteria, conformance | Authoritative |
 | [architecture.md](architecture.md) | Design principles, system-context / deployment / component diagrams, data flows, trust map | Rebuilt |
 | [api.md](api.md) | HTTP API surface of `naslos-api` and `naslos-agent`, env vars, error format; `/api/files/*`, `/api/share-links/*`, `/api/search`, `/api/search/ask` and `/api/ai/*` implemented (FR-FILE-08/09/10, FR-LINK, FR-RAG) | New |
+| [1.0.0-candidate.md](1.0.0-candidate.md) | 1.0.0 candidate readiness: release notes, security/opt-in defaults and limitations, validation matrix, 0.9.0→1.0.0 drill/soak checklist, node-settings N-1 rollback, operator approval checklist | **Pending drills/soak approval** (0.9.0 merged on master; not tagged/deployed) |
 | [bootstrap.md](bootstrap.md) | Image Factory schematic, ZFS + NetBird extensions, boot-time pool import, upgrades | New |
 | [storage-zfs.md](storage-zfs.md) | ZFS pools, datasets, zvols, snapshots, topology advisor, Talos gotchas | New |
 | [dataset-encryption.md](dataset-encryption.md) | ZFS native encryption: Secret-backed raw-key custody, dataset create, keystatus, explicit unlock/lock, encrypted send, Buddy threat-model comparison, migration (FR-ENC) | Raw-key path implemented; passphrase/send/migration `[OPEN]` |
@@ -34,7 +35,7 @@ order for the full picture, or jump to the topic you need.
 | [nvmeof.md](nvmeof.md) | NVMe-oF TCP spike: Talos `nvmet` evidence, SPDK and extension alternatives, security, performance, failure modes, go/no-go | Spike |
 | [identity-sso.md](identity-sso.md) | Single sign-on: Authelia, OpenLDAP, Samba hash sync, RBAC groups, 2FA | Rebuilt (replaces `authentication.md`) |
 | [external-directory.md](external-directory.md) | Optional external LDAP source (FR-EXT): phase-1 configuration, TLS, search bases, uid/gid mapping, AD/Kerberos roadmap | New |
-| [rbac-audit.md](rbac-audit.md) | Read-only/operator/admin role model, route classification, append-only hash-chained audit log (FR-RBAC/FR-AUD) | Phase 2 + audit v1 implemented; delegation/auth/UI phases open |
+| [rbac-audit.md](rbac-audit.md) | Read-only/operator/admin role model, route classification, append-only hash-chained audit log (FR-RBAC/FR-AUD); implemented baseline file/share-link/search routes | Phase 2 + audit v1 implemented; delegation/auth/UI phases open |
 | [shares.md](shares.md) | SMB / NFS / Time-Machine share model, generated configs | New |
 | [files.md](files.md) | File broker (`naslos-files`, FR-FILE): A1 broker + A2 file API (routes, worker isolation, openat2 confinement, downloads/ZIP64, preview safety, resumable uploads, trash/purge, jobs, quiesce), A3 `/files` UI, B1 share links (FR-LINK: isolated `/s` listener, tokens/passwords/limits, LAN + public reach), C2/C3 index + search/cited Ask and deployment | A1–A3/B1/C1–C3 implemented |
 | [search.md](search.md) | Per-dataset search and cited answers (`FR-RAG`): C1 model connections/presets/egress, `naslos-keys` key custody, node-settings v9 migration, C2 indexing/extraction, C3 search/Ask API, streaming/permission/injection model, UI, audit and tests | C1+C2+C3 implemented |

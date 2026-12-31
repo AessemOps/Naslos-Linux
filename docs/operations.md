@@ -290,8 +290,11 @@ The 0.9.0 wave adds the `naslos-files` broker and `/api/files/*`, the `/files`
 UI, download-only share links (off by default), admin-only AI model
 connections with no Helm toggle, per-dataset extraction/indexing (C2, off by
 default) and permission-checked `/search` plus streamed cited Ask (C3). The
-release branch is prepared only: **nothing is tagged, published, or deployed
-until explicit user/operator approval.** Before an approved release or
+0.9.0 release is merged on `master` and prepared but **nothing is tagged,
+published, or deployed until explicit user/operator approval**; the production
+node remains on 0.7.90. The 1.0.0 candidate readiness, validation matrix,
+drill/soak checklist and operator approvals are tracked in
+[1.0.0-candidate.md](1.0.0-candidate.md). Before an approved release or
 deployment:
 
 - make the `ghcr.io/aessemops/naslos-files` GHCR package **public** like the
@@ -986,13 +989,15 @@ local-path provisioner in `local-path-storage` and a
 previous behaviour. The dataset selector is separate: it controls the app's
 media/data claim, not its persistence PVCs.
 
-## File broker (`naslos-files`, FR-FILE A1/A2/A3; FR-LINK B1)
+## File broker (`naslos-files`, FR-FILE A1/A2/A3; FR-LINK B1; FR-RAG C2/C3)
 
-The file broker, the `/api/files/*` API routes, the `/files` web UI and
-download-only share links are implemented for the 0.9.0 release (prepared on
-the release branch, not deployed); the production node deploys the broker only
-after an approved release carrying these images is deployed. See
-[files.md](files.md) for the full architecture, API and failure semantics.
+The file broker, the `/api/files/*` API routes, the `/files` web UI,
+download-only share links, extraction/indexing and search/Ask are implemented
+and merged on `master` for the 0.9.0 release (not tagged or deployed). The
+production node remains on 0.7.90 until an approved release carrying these
+images is deployed. See [files.md](files.md) for the full architecture, API
+and failure semantics and [search.md](search.md) for model connections and
+search.
 
 - Pod: `deploy/naslos-files` in `naslos-privileged` (pod-network, never
   `hostNetwork`), Service `naslos-files:9092`, root with minimum caps and a
@@ -1084,6 +1089,7 @@ workloads (agent, samba, nfs, terminal) live in **`naslos-privileged`**, while
 | `naslos-samba` (DaemonSet) | `hostNetwork`, `CHOWN`/`DAC_OVERRIDE`/`FOWNER`/`FSETID`/`SETGID`/`SETUID`, hostPaths share-config/extrausers/datasets | SMB must bind 445 on the node and chown files it creates inside the datasets it serves |
 | `naslos-nfs` (DaemonSet) | `hostNetwork`, same capability set, hostPaths share-config/datasets | NFS must bind 2049 and hand out the datasets' real UIDs |
 | `naslos-terminal` (Deployment) | `privileged`, hostPaths `/`, `/var/mnt`, `/dev` | the operator's root shell inside `chroot /host`; gated by the API's owner auth (proxy secret + admin) and it never listens on a port itself |
+| `naslos-files` (Deployment) | root with minimum caps (`CHOWN`/`DAC_OVERRIDE`/`FOWNER`/`KILL`/`LINUX_IMMUTABLE`/`SETGID`/`SETPCAP`/`SETUID`, read-only rootfs), hostPath `/var/mnt` RW `HostToContainer` | serves user paths as per-identity worker processes after dropping uid/gid/groups and capabilities, owns `.naslos/` state, and needs `CAP_LINUX_IMMUTABLE` for its immutable flag; pod-network only, ingress from the API pod, no Internet egress; the same image's extractor sidecar runs non-root with no data mounts |
 | `naslos-traefik` | `hostPort` 80/443 | it is the LAN entry point, so it binds the node's ports directly |
 
 Everything else — `naslos-ui` and `naslos-authelia` — runs non-root with

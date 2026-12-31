@@ -11,7 +11,7 @@ Naslos-Linux/
 │   ├── agent/           Rust privileged DaemonSet for ZFS (chroot /host)
 │   ├── vmd/             QEMU/KVM supervisor (naslos-vmd)
 │   ├── identity/        shared LDAP identity client + primary-group helpers
-│   └── files/           file broker skeleton (naslos-files, FR-FILE A1)
+│   └── files/           file broker + extractor/index (naslos-files, FR-FILE A1–A3, FR-LINK B1, FR-RAG C2)
 ├── ui/                  SvelteKit + Tailwind + @xterm
 ├── charts/naslos/        umbrella Helm chart (api, ui, agent, deps…)
 ├── bootstrap/schematic/ Image Factory schematic (ZFS + NetBird extensions)
@@ -20,7 +20,7 @@ Naslos-Linux/
 ├── samba/               Samba image + config
 ├── nfs/                 NFS-Ganesha image + config
 ├── terminal/            web-terminal image
-├── files/               naslos-files image (file broker runtime)
+├── files/               naslos-files image (broker + unprivileged extractor sidecar runtime)
 ├── scripts/             deploy-vm.sh, render-cilium.sh, audit.sh
 ├── Makefile             build/install/dev targets
 └── docs/                this documentation set
@@ -45,18 +45,21 @@ Container images are built upstream from these binaries (see
 
 ## Testing
 
-Rust tests are colocated as `#[cfg(test)]` modules and in `rust/api/tests/`.
-`scripts/audit.sh` is the sweep (`cargo fmt/clippy/test`, `svelte-check`,
-`helm lint`, the install-pack checks and `gitleaks` when installed); CI runs it
-on every PR. A minimal manual flow:
+Rust tests are colocated as `#[cfg(test)]` modules and in `rust/api/tests/`
+and `rust/files/tests/`. `scripts/audit.sh` is the sweep (`cargo
+fmt/clippy/test`, `svelte-check`, `helm lint`, the install-pack checks and
+`gitleaks` when installed); CI runs it on every PR. A minimal manual flow:
 
 ```bash
 sh scripts/audit.sh
 cd rust && cargo test
+cd ui && npm run test:mocked   # mocked Playwright specs (files, search, AI, ...)
 ```
 
-For a live smoke test: `make dev-cluster && make crds && make install`, then
-`kubectl port-forward -n naslos svc/naslos-ui 8080:80`.
+The mocked Playwright project needs `npm run test:mocked` (local preview on
+:4173); a bare live `playwright test` skips those specs unless that preview is
+serving. For a live smoke test: `make dev-cluster && make crds && make
+install`, then `kubectl port-forward -n naslos svc/naslos-ui 8080:80`.
 
 ## Extending — add a catalog app
 

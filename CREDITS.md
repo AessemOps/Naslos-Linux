@@ -193,6 +193,7 @@ the chart above, and the standalone OVH solver chart.
 | Component | Pin | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
 | ntfy (server) | operator-configured; not a chart dependency | Apache-2.0 (GPL-2.0-only for the Android app) | https://github.com/binwiederhier/ntfy |
+| Model provider presets (OpenAI, Mistral, Gemini, OpenRouter, Ollama) | operator-supplied external services; no code or model data is redistributed; presets are protocol defaults in `rust/api/src/ai/` | provider terms (external) | https://openai.com/, https://mistral.ai/, https://ai.google.dev/, https://openrouter.ai/, https://ollama.com/ |
 
 ## CI & release tooling
 
@@ -279,6 +280,7 @@ which invokes these unmodified Debian binaries:
 | Package | Version / Pin | License (SPDX) | Upstream |
 | --- | --- | --- | --- |
 | tesseract-ocr | 5.3.0-2 | Apache-2.0 | https://github.com/tesseract-ocr/tesseract |
+| libleptonica (Tesseract runtime dependency) | Debian bookworm package set | BSD-2-Clause | https://github.com/DanBloomberg/leptonica |
 | tesseract-ocr-eng, -ukr, -fra, -deu, -spa, -ita, -por, -pol, -nld | 1:4.1.0-2 (nine OCR language packs, English default) | Apache-2.0 | https://github.com/tesseract-ocr/tessdata |
 | poppler-utils (`pdftotext`, `pdftoppm`, `pdfinfo`) | 22.12.0-2+deb12u3 | GPL-2.0-or-later | https://poppler.freedesktop.org/ |
 

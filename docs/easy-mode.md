@@ -10,9 +10,9 @@ footer and is stored server-side
 (see [spec.md](spec.md#319-easy-mode-and-first-run-setup-fr-easy)). The
 `/files` browser (FR-FILE-15) is documented in
 [`user-guide.md`](user-guide.md#files); its API client is isolated in
-`ui/src/lib/files/api.ts` against the planned contract in
-[`api.md`](api.md#file-browser-and-share-links-fr-filefr-link-planned) while
-the broker routes are `[OPEN]`.
+`ui/src/lib/files/api.ts` against the implemented contract in
+[`api.md`](api.md#file-browser-and-share-links-fr-filefr-link) and the
+broker routes are implemented (A1–A3/B1).
 
 Package E1 provides the shell, setup state and toggle; package E3 owns the
 **`/setup` first-run wizard** (FR-EASY-10…15); package E4 owns Folders; package

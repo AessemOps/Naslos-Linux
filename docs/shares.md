@@ -536,9 +536,11 @@ kubectl -n naslos-privileged exec ds/naslos-samba --   sh -c 'grep smbd_audit /v
 # e.g. smbd_audit: alice|<client-ip>|WORKSTATION|records|unlinkat|ok|/var/mnt/tank/records/x
 ```
 
-Both options are API-only in this pass; the share form does not expose the two
-toggles yet (`FR-SHR-14/15` mark the UI as `[OPEN]`). An update that omits the
-fields leaves them unchanged, so editing a share in the UI does not reset them.
+The share form exposes both toggles (default off) for SMB shares and omits them
+(and sends them false) for NFS; `FR-SHR-14/15` are implemented with render,
+validation, contract and UI tests. An update that omits the fields leaves them
+unchanged, so older clients or editing a share without the form does not reset
+them.
 
 ## Network discovery (browsing `smb://`)
 
@@ -671,6 +673,12 @@ EXPORT {
 
 Decisions worth knowing:
 
+- **`.naslos/` state over NFS.** The broker's root-owned `.naslos/` state
+  directory at the dataset root is hidden in the web browser and vetoed in
+  Samba (`veto files = /.naslos/`, `delete veto files = no`), but it is
+  **visible over NFS** and included in snapshots, replication and backups;
+  exclude or ignore it by policy if that matters to your clients (see
+  [files.md](files.md#naslos-internal-state-fr-file-06)).
 - **NFSv4 only.** NFSv3 needs a portmapper plus NLM/NSM; the Talos host has
   none of them. The spike in [nfsv3.md](nfsv3.md) evaluates running them inside
   the Ganesha container and recommends staying v4-only for now. v4 also has

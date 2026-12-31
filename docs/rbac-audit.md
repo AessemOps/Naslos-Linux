@@ -4,9 +4,12 @@ Status: **Phase 2 + audit v1 implemented**. `rust/api/src/rbac.rs` derives the
 role per request and enforces the authoritative per-route minimum in one
 `require_role` middleware; `rust/api/src/audit.rs` writes the append-only
 JSONL chain and exposes the admin-only query/verify/export routes. Phase 2 is
-behavior-preserving: every existing owner route is classified **admin**, so
+behavior-preserving: every owner route is classified **admin**, so
 `naslos_admins` keeps its full surface and `naslos_users` still receives
-`403`; operator/read-only route delegation is Phase 4.
+`403`, except the implemented signed-in baseline `/api/files/*`,
+`/api/share-links/*`, `/api/search` and `/api/search/ask` families (FR-FILE,
+FR-LINK, FR-RAG; MCP tokens refused); operator/read-only route delegation is
+Phase 4.
 
 Still open: Authelia admission of `naslos_readonly`/`naslos_operators` and the
 operator 2FA rule (FR-RBAC-09), MCP scope-to-route-role parity once routes are
@@ -195,10 +198,11 @@ connection id as `action.target`. Request bodies (including `apiKey`), prompts,
 answers and provider response bodies are never recorded; the test handler maps
 provider failures to a sanitized status/code only.
 
-### 4.2 Future P0 routes
+### 4.2 P0 route families (implemented; still admin under Phase 2)
 
-The P0 PRs will add route families; this is the intended minimum role, to be
-confirmed when each PR's final route table is known.
+The P0 route families are implemented and remain **admin-only** under Phase 2;
+the table below records their intended minimum role for the Phase 4
+delegation, to be confirmed per route when delegation lands.
 
 | P0 item | Planned surface | Read-only | Operator | Admin |
 | --- | --- | --- | --- | --- |

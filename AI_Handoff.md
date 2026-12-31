@@ -73,9 +73,12 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     with the `/search` page. Naslos runs no model runtime: the operator
     supplies cloud API keys or a reachable local Ollama/OpenAI-compatible
     server. The release carries 9 chart images (including `naslos-files`).
-    Release branch only — **not yet tagged or deployed**; tag creation,
-    publishing, image pushes and deployment require explicit user/operator
-    approval, and the production node remains on 0.7.90.
+    Merged on `master` via PR #435 (release/0.9.0) — **not yet tagged or
+    deployed**; tag creation, publishing, image pushes and deployment require
+    explicit user/operator approval, and the production node remains on
+    0.7.90. No 0.9.0/1.0.0 live drills or soak have been run yet; the
+    candidate readiness matrix and operator checklist are in
+    [docs/1.0.0-candidate.md](docs/1.0.0-candidate.md).
   - `0.8.0` (2026-12-31) — **File browser, share links and model connections
     (1.0; #424–#431).** Prepared the A1–A3/B1/C1 wave: `naslos-files` broker
     and chart wiring, `/api/files/*`, the `/files` UI and role-filtered
@@ -235,10 +238,10 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
 - **Latest release candidate:** `v0.9.0` (2026-12-31), file browser, share
   links, model connections and per-dataset search + cited Ask (the 1.0
-  A1–A3/B1/C1–C3 wave; supersedes the untagged 0.8.0 preparation), **prepared
-  on the `release/0.9.0` branch and not yet tagged or deployed** (tag creation,
-  publishing, image pushes and deployment require explicit user/operator
-  approval). The production node remains on
+  A1–A3/B1/C1–C3 wave; supersedes the untagged 0.8.0 preparation), **merged on
+  `master` via PR #435 (release/0.9.0) and not yet tagged or deployed** (tag
+  creation, publishing, image pushes and deployment require explicit
+  user/operator approval). The production node remains on
   `v0.7.90`: Helm revision 97 (2026-12-30 00:28 CET), every image on the
   pinned 0.7.90 digest (api `b64e3836…`, ui `9d5a5509…`, agent `a08a3e1e…`,
   vmd `e8ed45c8…`, samba `f9f12c5c…`, nfs `8977da8a…`, terminal `28591855…`,
@@ -254,9 +257,10 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   caught only after `:0.7.83` images published — the guard now refuses that
   before pushing).
 
-### File browser, share links, model connections and search (0.9.0 — release branch, not deployed)
+### File browser, share links, model connections and search (0.9.0 — merged on master, not tagged or deployed)
 
-The 1.0 wave is merged on `master` and prepared in `release/0.9.0`:
+The 1.0 wave is merged on `master` (PR #435 merged `release/0.9.0`; repo
+version 0.9.0):
 `rust/files/` + `rust/identity/` and the `naslos-files` image/chart wiring
 (9th chart image, digest maps, audit and pack updated) with LDAP identity
 resolution, worker isolation, dataset visibility, `.naslos/` state and the
@@ -279,8 +283,12 @@ make the `ghcr.io/aessemops/naslos-files` GHCR package **public** (9 chart
 packages total), publish a same-version `naslos-v0.9.0` installer (never an
 installer-only patch), configure model providers/keys and cloud consent where
 search is wanted, and take a backup/snapshot first. The 0.9.0 live drills and
-soak are still pending explicit approval. See [docs/files.md](docs/files.md),
-[docs/search.md](docs/search.md) and [docs/deployment.md](docs/deployment.md).
+soak are still pending explicit approval; the 1.0.0 candidate docs, validation
+matrix, drill/soak checklist and operator approvals are in
+[docs/1.0.0-candidate.md](docs/1.0.0-candidate.md) (no drills or soak claimed).
+The 1.0.0 version bump/tag comes only after those gates. See
+[docs/files.md](docs/files.md), [docs/search.md](docs/search.md) and
+[docs/deployment.md](docs/deployment.md).
 
 ### Open items
 
@@ -357,7 +365,7 @@ soak are still pending explicit approval. See [docs/files.md](docs/files.md),
   notes.
 - **1.0 exit-criteria drills still open:** an N-1→N web upgrade on an
   **installer-profile** node (the production node is `values-vm`, so this needs
-  a scratch install), a 7-day soak (restarted with the 0.7.90 deploy, 2026-12-30 00:28 CET, revision 97), and the drills below.
+  a scratch install), a 7-day soak (restarted with the 0.7.90 deploy, 2026-12-30 00:28 CET, revision 97; it must be restarted on the final 1.0.0 candidate), and the drills below. The 0.9.0→1.0.0 candidate drills/soak and operator approvals are tracked in [docs/1.0.0-candidate.md](docs/1.0.0-candidate.md) and are **pending user/operator approval**; nothing is tagged, published or deployed.
 - **Scratch VM (2026-12-18):** a local QEMU/libvirt guest `naslos-scratch`
   (4 vCPU / 8 GiB, 40 GiB OS disk plus three empty 20 GiB data disks for ZFS
   drills), installed with the headless installer engine from the 0.7.89 pack
