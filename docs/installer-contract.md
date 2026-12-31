@@ -162,10 +162,11 @@ uninstall).
 | `secret/naslos-proxy` (key `secret`) | `naslos` | `X-Naslos-Proxy-Secret` value |
 | `secret/naslos-tls` (`tls.crt`/`tls.key`) | `naslos` | optional OS trust-store import |
 | `secret/naslos-netbird-setup` (key `setupKey`) | `naslos-keys` | one-off NetBird enrolment key while connecting; purged once `wt0` appears (FR-NB-02/05); never in the recovery ZIP or config export |
+| `secret/naslos-ai-<id>` (key `apiKey`) | `naslos-keys` | write-only model-connection API keys (FR-RAG-02); created/deleted only by the API, never in responses, audit, config export or the recovery ZIP; model runtime/credentials are operator-supplied (cloud provider or local Ollama/OpenAI-compatible server), and per-dataset indexing stays off until an admin configures it and records consent |
 | `secret/naslos-openldap` (`admin-password`, `service-password`, `authelia-password`) | `naslos` | chart-generated LDAP credentials; `service-password` is the API write bind, `authelia-password` the read-only Authelia bind (FR-IDN-17) |
 | `secret/naslos-openldap-tls` (`ca.crt`, `ldap.crt`, `ldap.key`) | `naslos` | chart-generated LDAP TLS |
 | `deploy/naslos-api`, `secret/naslos-talosconfig` | `naslos` | health + node management |
-| `deploy/naslos-files` (pod-network Service :9092), `secret/naslos-files` (`token`), `secret/naslos-files-tls` (`ca.crt`/`tls.crt`/`tls.key`), `secret/naslos-files-tls-ca` (`ca.crt`), `secret/naslos-files-ldap` (`service-password`/`ca.crt` workload copy) | `naslos-privileged` / `naslos` | file broker (FR-FILE, A1/A2/A3; share links B1); the token exists in both namespaces, server TLS (including its CA) and the LDAP copy in `naslos-privileged`, CA-only `naslos-files-tls-ca` in `naslos`. The `ghcr.io/aessemops/naslos-files` GHCR package MUST be made **public** before a release (operator step, like the other chart images) |
+| `deploy/naslos-files` (pod-network Service :9092), `secret/naslos-files` (`token`), `secret/naslos-files-tls` (`ca.crt`/`tls.crt`/`tls.key`), `secret/naslos-files-tls-ca` (`ca.crt`), `secret/naslos-files-ldap` (`service-password`/`ca.crt` workload copy) | `naslos-privileged` / `naslos` | file broker (FR-FILE, A1/A2/A3; share links B1; C2 extractor sidecar/index); the token exists in both namespaces, server TLS (including its CA) and the LDAP copy in `naslos-privileged`, CA-only `naslos-files-tls-ca` in `naslos`. The Helm-identity admission guard reserves `naslos-files`, `naslos-files-tls`, `naslos-files-tls-ca` and `naslos-files-ldap` so an installed app chart cannot overwrite them. The `ghcr.io/aessemops/naslos-files` GHCR package MUST be made **public** before a release (operator step, like the other 8 chart images) |
 
 ### 2.1 cert-manager and the OVH webhook
 
@@ -477,11 +478,16 @@ key or pack field: `node-settings.json` schema **v9** adds `ai.datasets[]`
 (settings: enable, embedding/answer connection+model, OCR languages, excluded
 folders, max file size, monthly token cap; cloud consent names provider and
 dataset) and `ai.connections[]` was added in v8. Index databases live at
-`<dataset>/.naslos/index/index.sqlite` and are rebuildable from files. The
-`naslos-files` image already embeds the extractor sidecar (`--extract-server`
-in the same image) and its Tesseract/Poppler/sqlite-vec tooling; the chart
-mounts no data volume into it. `files.extractor.resources` has chart defaults
-and is not an installer-preserved key. Rolling back one schema step requires
+`<dataset>/.naslos/index/index.sqlite` and are rebuildable from files.
+Naslos ships no model runtime or GPU: the operator supplies a cloud provider
+key or a reachable local Ollama/OpenAI-compatible server, enables a dataset
+only after a dry scan and explicit provider+dataset cloud consent (for
+embedding and answer text as applicable), and can bound cost with the monthly
+token cap (the chunk cap remains fixed). The `naslos-files` image already
+embeds the extractor sidecar (`--extract-server` in the same image) and its
+Tesseract/Poppler/`sqlite-vec` 0.1.9 tooling; the chart mounts no data volume
+into it. `files.extractor.resources` has chart defaults and is not an
+installer-preserved key. Rolling back one schema step requires
 restoring the pre-migrate `node-settings.json` backup (or removing the newer
 section and lowering `version` by one) before the older API starts; user
 files, `share-links.json` and `.naslos/index/` are untouched.

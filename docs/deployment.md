@@ -114,7 +114,16 @@ For the end-user install, first-setup and recovery walkthrough, see the
   the API as `AI_PRIVATE_CIDRS`, `AI_CLUSTER_CIDRS`, `AI_APP_NAMESPACES` and
   `AI_CLUSTER_DOMAIN`; the API resolver enforces the real SSRF policy at
   connect time (loopback, metadata, node IP and other cluster addresses are
-  refused even with the opt-in). See [search.md](search.md).
+  refused even with the opt-in). **Naslos ships no model runtime or GPU
+  support:** the operator supplies either a cloud provider API key (OpenAI,
+  Mistral, Gemini or OpenRouter) or a reachable local Ollama/OpenAI-compatible
+  server (LAN address in `networkPolicy.nodeCIDR` or a Naslos app-namespace
+  Service, with the explicit private-network opt-in in Settings → Model
+  connections). Per-dataset indexing is off until an admin enables it after a
+  dry scan, explicit provider+dataset cloud consent for any cloud text flow,
+  and the optional monthly token cap; the chunk cap
+  (`min(100000, floor(38400000 / dimension))`) bounds index storage. See
+  [search.md](search.md).
 - **UPS NUT client egress (FR-UPS-05).** The optional network NUT client
   (see [ups.md](ups.md)) needs `networkPolicy.upsCIDR` set to the UPS host's
   CIDR (`/32` for a single host); the default empty value emits **no** egress,
@@ -219,7 +228,7 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
   (fine-grained PAT with `Contents: read and write` on
   `AessemOps/Naslos-Installer`; without it the dispatch is skipped), and the
   9 chart GHCR packages made **public** (one-time, per package → Settings →
-  visibility), including `naslos-files` for the 0.8.0 wave. `GITHUB_TOKEN` with
+  visibility), including `naslos-files` (the 0.9.0 file/search wave). `GITHUB_TOKEN` with
   `packages: write` can publish but cannot change package visibility, so a
   `publish=true` release verifies anonymous pullability and fails if a package
   is still private. The image *tags* also live in GHCR as
@@ -245,15 +254,25 @@ approves each publishing/deployment step.
    `INSTALLER_DISPATCH_TOKEN` is set.
 3. Merge the release PR to `master`, then create and push `vX.Y.Z` from that
    commit (never a throwaway semver tag). The guard rejects a tag that does not
-   point at `master` or does not match the version/image tags.
+   point at `master` or does not match the version/image tags (check with
+   `scripts/check-release-version.sh X.Y.Z`), requires strict semver
+   `vX.Y.Z`, and refuses stale `values-vm.yaml` digest pins on a real release.
 4. Watch `release` publish the 10 images, build/verify the digest-pinned pack,
    attach it to `vX.Y.Z`, and dispatch `AessemOps/Naslos-Installer`. Confirm the
-   same-version `naslos-vX.Y.Z` installer release, then open the follow-up pin
-   PR recording the published digests in `values-vm.yaml`.
+   same-version `naslos-vX.Y.Z` installer release (never an installer-only
+   patch), then open the follow-up pin PR recording the published digests in
+   `values-vm.yaml`.
 5. Before deploying to a node, take a backup/snapshot and get explicit
-   operator/user approval. Verify `kubectl -n naslos rollout status
-   deploy/naslos-api`, `/api/health`, and the relevant Playwright/live drills.
-   The release workflow never deploys to a node.
+   operator/user approval. For the 0.9.0 wave also rotate `naslos-openldap-tls`
+   before upgrading an older node so its SAN includes the cross-namespace
+   `naslos-files` FQDN. After an approved deploy, verify
+   `kubectl -n naslos rollout status deploy/naslos-api`, `deploy/naslos-files`
+   readiness, `/api/health`, and the relevant Playwright/live drills. Share
+   links and per-dataset indexing stay off until an admin enables them; model
+   connections need operator-supplied cloud keys or a local
+   Ollama/OpenAI-compatible server, and cloud indexing/Ask requires explicit
+   provider+dataset consent (plus the token cap). The release workflow never
+   deploys to a node.
 
 ### Image footprint (2026-10-24 audit)
 
@@ -268,7 +287,7 @@ approves each publishing/deployment step.
 | `naslos-openldap` | Debian slim | ~213 MB | slapd + the Debian entrypoint paths/schema layout. |
 | `naslos-vmd` | Debian bookworm slim | (measure on first build) | QEMU/KVM supervisor from `rust/vmd/`; needs the bookworm runtime for the QEMU/NAT helpers. |
 | `naslos-buddy-receiver` | distroless static | ~17 MB | Static binary, no shell; the image is already minimal. |
-| `naslos-files` | Debian slim | (measure on first build) | Root file broker from `rust/files/` (A1/A2); no extra runtime packages beyond the Debian base. |
+| `naslos-files` | Debian slim | (measure on first build) | Root file broker from `rust/files/` plus the unprivileged extractor sidecar (A1/A2/C2); runtime adds pinned Tesseract 5.3 with nine OCR language packs and Poppler (`pdftotext`/`pdftoppm`/`pdfinfo`); SQLite/`sqlite-vec` 0.1.9 are compiled into the binary. |
 
 The Debian images run `apt-get dist-upgrade` on purpose (security pocket) and
 `--no-install-recommends`; packages nothing in the entrypoints/config uses are

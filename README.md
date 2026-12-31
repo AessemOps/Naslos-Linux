@@ -341,11 +341,13 @@ extensions). Nothing is forked.
   Gemini, OpenRouter, Ollama, custom), write-only API keys in `naslos-keys`
   Secrets, a connect-time pinned egress policy (public HTTPS 443, or an
   explicit private opt-in limited to `nodeCIDR`/Naslos app Services), and an
-  always-rendered `naslos-api-ai-egress` NetworkPolicy. Settings → Model
-  connections includes a "Test connection" that checks the embedding dimension
-  and a short answer, plus the **Dataset indexing** controls (settings, dry
-  scan, cloud consent, Cloud/Local badge, index status/delete) for C2, plus
-  the C3 Search page and streamed cited Ask; see
+  always-rendered `naslos-api-ai-egress` NetworkPolicy. Naslos runs no model
+  runtime or GPU: an operator supplies cloud API keys or a reachable local
+  Ollama/OpenAI-compatible server. Settings → Model connections includes a
+  "Test connection" that checks the embedding dimension and a short answer,
+  plus the **Dataset indexing** controls (settings, dry scan, explicit
+  provider+dataset cloud consent, Cloud/Local badge, monthly token cap, index
+  status/delete) for C2, plus the C3 Search page and streamed cited Ask; see
   [docs/search.md](docs/search.md).
 - **Web upgrades.** Installer-provisioned nodes update Naslos, then Talos, then
   Kubernetes from Settings → System: verified release packs, one operation at a

@@ -1,6 +1,6 @@
 # File browser, share links and per-dataset search (`FR-FILE`)
 
-Status: **A1 broker skeleton, A2 file API, B1 share links, C2
+Status: **A1 broker, A2 file API, A3 `/files` UI, B1 share links, C2
 extraction/index and C3 search/cited Ask are implemented.**
 
 A0 proved the security primitives and SQLite/RAG costs on a scratch VM
@@ -266,7 +266,7 @@ request and runs the operation in that user's worker.
   (`openat2` `BENEATH|NO_SYMLINKS|NO_MAGICLINKS|NO_XDEV`, regular file only)
   before its name, snippet or count is returned. Unreadable, vanished, escaped,
   symlinked and nested-dataset paths are skipped; the handler keeps fetching
-  larger candidate sets (up to 1000) until the page is full or candidates are
+  larger candidate sets (up to 2000) until the page is full or candidates are
   exhausted. `hasMore` reports only whether more permitted hits exist; no total
   or hidden-hit count is returned. ACL and supplementary-group changes take
   effect on the next request without re-indexing (identity cache ≤60 s, new
@@ -507,11 +507,15 @@ chart assertions in `scripts/audit.sh`, and mocked UI coverage in
   `values-installer.yaml` and `values-vm.yaml`; `scripts/pin-installer-values.py`,
   the release workflow digest/stale maps, `scripts/audit.sh`, and the Makefile
   all include the image (9 chart images).
-- **Operator action on the 0.8.0 release:** make the new
+- **Operator action on the 0.9.0 release:** make the
   `ghcr.io/aessemops/naslos-files` GHCR package **public**, like the other 8
-  chart packages; the provisioned node has no imagePullSecret. No 0.8.0 release
+  chart packages; the provisioned node has no imagePullSecret. No 0.9.0 release
   has been tagged or deployed yet, and the production node remains on 0.7.90
-  until an approved release and deployment.
+  until an approved release and deployment (tag/publish/deploy and live drills
+  require explicit user/operator approval). Model connections are
+  operator-supplied (cloud keys or a local Ollama/compatible server); indexing
+  is off until enabled after a dry scan, provider+dataset consent and optional
+  token cap.
 - The chart generates `naslos-files` (token) and `naslos-files-tls` /
   `naslos-files-tls-ca`. Because Secrets cannot cross namespaces,
   `openldap-secrets.yaml` also renders `naslos-files-ldap` in the workload
