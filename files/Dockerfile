@@ -65,7 +65,8 @@ RUN apt-get update \
     && for lang in eng ukr fra deu spa ita por pol nld; do \
          tesseract --list-langs 2>&1 | grep -qx "$lang" || { echo "missing tesseract language $lang"; exit 1; }; \
        done \
-    && pdftotext -v 2>&1 | grep -q 'pdfinfo' || pdftotext -v 2>&1 | grep -qi poppler
+    && pdftotext -v 2>&1 | grep -qi poppler \
+    && pdfinfo -v 2>&1 | grep -qi poppler
 
 COPY --from=builder /build/target/release/naslos-files /app/naslos-files
 

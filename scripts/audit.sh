@@ -603,6 +603,7 @@ check_files_extractor_tooling() {
   grep -q 'tesseract-ocr-eng=1:4.1.0-2' "$df" || ok=0
   grep -q 'poppler-utils=22.12.0-2+deb12u3' "$df" || ok=0
   grep -q 'tesseract --list-langs' "$df" || ok=0
+  grep -q 'pdfinfo -v 2>&1 | grep -qi poppler' "$df" || ok=0
   grep -q 'rusqlite' "$root/rust/files/Cargo.toml" || ok=0
   grep -q 'quick-xml' "$root/rust/files/Cargo.toml" || ok=0
   grep -q 'zip = {' "$root/rust/files/Cargo.toml" || ok=0

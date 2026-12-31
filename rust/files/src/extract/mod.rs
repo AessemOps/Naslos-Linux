@@ -434,7 +434,8 @@ fn strip_html(input: &str) -> String {
                 i += close.len();
                 skip_until = None;
             } else {
-                i += 1;
+                let ch = input[i..].chars().next().unwrap_or('\u{fffd}');
+                i += ch.len_utf8();
             }
             continue;
         }
@@ -733,17 +734,21 @@ fn extract_image(
     languages: &str,
     deadline: Duration,
 ) -> Result<Extracted, ExtractFailure> {
-    if let Some((width, height)) = image_dimensions(data) {
-        let pixels = width.saturating_mul(height);
-        if pixels > request.limits.max_pixels {
-            return Err(ExtractFailure::new(
-                "too_many_pixels",
-                format!(
-                    "image is {width}x{height} ({pixels} pixels), above the {} pixel limit",
-                    request.limits.max_pixels
-                ),
-            ));
-        }
+    let Some((width, height)) = image_dimensions(data) else {
+        return Err(ExtractFailure::new(
+            "parse_error",
+            "image dimensions could not be determined; refusing OCR",
+        ));
+    };
+    let pixels = width.saturating_mul(height);
+    if pixels > request.limits.max_pixels {
+        return Err(ExtractFailure::new(
+            "too_many_pixels",
+            format!(
+                "image is {width}x{height} ({pixels} pixels), above the {} pixel limit",
+                request.limits.max_pixels
+            ),
+        ));
     }
     let dir = TempDir(temp_dir()?);
     let ext = request
@@ -795,7 +800,69 @@ fn ocr_file(
     Ok(String::from_utf8_lossy(&result.stdout).to_string())
 }
 
-/// Parse raster image dimensions from PNG/JPEG/GIF/BMP/WebP headers.
+fn read_tiff_u16(data: &[u8], offset: usize, little: bool) -> Option<u16> {
+    let bytes: [u8; 2] = data.get(offset..offset + 2)?.try_into().ok()?;
+    Some(if little {
+        u16::from_le_bytes(bytes)
+    } else {
+        u16::from_be_bytes(bytes)
+    })
+}
+
+fn read_tiff_u32(data: &[u8], offset: usize, little: bool) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+    Some(if little {
+        u32::from_le_bytes(bytes)
+    } else {
+        u32::from_be_bytes(bytes)
+    })
+}
+
+/// Parse the first IFD's ImageWidth/ImageLength (classic TIFF, little/big
+/// endian) so the pixel guard also covers TIFF files.
+fn tiff_dimensions(data: &[u8]) -> Option<(u64, u64)> {
+    if data.len() < 8 {
+        return None;
+    }
+    let little = match &data[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if read_tiff_u16(data, 2, little)? != 42 {
+        return None;
+    }
+    let ifd = read_tiff_u32(data, 4, little)? as usize;
+    let count = read_tiff_u16(data, ifd, little)? as usize;
+    let entries = ifd.checked_add(2)?;
+    let mut width = None;
+    let mut height = None;
+    for index in 0..count {
+        let base = entries.checked_add(index.checked_mul(12)?)?;
+        if base.checked_add(12)? > data.len() {
+            return None;
+        }
+        let tag = read_tiff_u16(data, base, little)?;
+        let field_type = read_tiff_u16(data, base + 2, little)?;
+        let count = read_tiff_u32(data, base + 4, little)?;
+        if count == 0 {
+            continue;
+        }
+        let value = match field_type {
+            3 => u64::from(read_tiff_u16(data, base + 8, little)?),
+            4 => u64::from(read_tiff_u32(data, base + 8, little)?),
+            _ => continue,
+        };
+        match tag {
+            256 => width = Some(value),
+            257 => height = Some(value),
+            _ => {}
+        }
+    }
+    Some((width?, height?))
+}
+
+/// Parse raster image dimensions from PNG/JPEG/GIF/BMP/WebP/TIFF headers.
 pub fn image_dimensions(data: &[u8]) -> Option<(u64, u64)> {
     if data.len() >= 24 && data.starts_with(b"\x89PNG\r\n\x1a\n") {
         let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
@@ -850,6 +917,9 @@ pub fn image_dimensions(data: &[u8]) -> Option<(u64, u64)> {
             }
             i += 2 + len;
         }
+    }
+    if data.len() >= 8 && (data.starts_with(b"II*\0") || data.starts_with(b"MM\0*")) {
+        return tiff_dimensions(data);
     }
     if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         let chunk = &data[12..16];
@@ -971,6 +1041,22 @@ fn open_zip(data: &[u8]) -> Result<zip::ZipArchive<std::io::Cursor<&[u8]>>, Extr
         .map_err(|e| ExtractFailure::new("parse_error", format!("invalid zip document: {e}")))
 }
 
+fn zip_entries(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+) -> Result<Vec<(usize, String)>, ExtractFailure> {
+    let mut entries = Vec::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        let file = archive.by_index(index).map_err(|e| {
+            ExtractFailure::new("parse_error", format!("reading archive entry: {e}"))
+        })?;
+        let name = file.name().map(|name| name.to_string()).map_err(|e| {
+            ExtractFailure::new("parse_error", format!("reading archive entry name: {e}"))
+        })?;
+        entries.push((index, name));
+    }
+    Ok(entries)
+}
+
 /// Extract text from XML using simple element/paragraph rules.
 fn append_entity(out: &mut String, name: &str) {
     match name {
@@ -1001,14 +1087,14 @@ fn xml_text_by_tags(xml: &str, collect_tags: &[&str], break_tags: &[&str]) -> St
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut out = String::new();
-    let mut capture = false;
+    let mut capture_depth = 0usize;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let name = e.name();
                 let name: &str = name.as_ref();
                 if collect_tags.contains(&name) {
-                    capture = true;
+                    capture_depth += 1;
                 }
                 if break_tags.contains(&name) {
                     out.push('\n');
@@ -1021,7 +1107,7 @@ fn xml_text_by_tags(xml: &str, collect_tags: &[&str], break_tags: &[&str]) -> St
                     out.push('\n');
                 }
                 if collect_tags.contains(&name) {
-                    capture = false;
+                    capture_depth = capture_depth.saturating_sub(1);
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -1035,17 +1121,17 @@ fn xml_text_by_tags(xml: &str, collect_tags: &[&str], break_tags: &[&str]) -> St
                 }
             }
             Ok(Event::Text(e)) => {
-                if capture {
+                if capture_depth > 0 {
                     out.push_str(e.as_ref());
                 }
             }
             Ok(Event::GeneralRef(e)) => {
-                if capture {
+                if capture_depth > 0 {
                     append_entity(&mut out, e.as_ref());
                 }
             }
             Ok(Event::CData(e)) => {
-                if capture {
+                if capture_depth > 0 {
                     out.push_str(e.as_ref());
                 }
             }
@@ -1064,28 +1150,24 @@ fn extract_docx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     let started = Instant::now();
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
+    let entries = zip_entries(&mut archive)?;
     let mut text = String::new();
-    let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| {
-            archive
-                .by_index(i)
-                .ok()
-                .and_then(|f| f.name().ok().map(|n| n.to_string()))
-        })
-        .collect();
-    for (index, name) in names.iter().enumerate() {
+    for (index, name) in &entries {
         if name == "word/document.xml"
             || (name.starts_with("word/header") && name.ends_with(".xml"))
             || (name.starts_with("word/footer") && name.ends_with(".xml"))
         {
-            if let Some(xml) = read_zip_entry(&mut archive, index, &mut budget, 32 * 1024 * 1024)? {
+            if let Some(xml) = read_zip_entry(&mut archive, *index, &mut budget, 32 * 1024 * 1024)?
+            {
                 let part = xml_text_by_tags(&xml, &["w:t"], &["w:p"]);
                 text.push_str(&part);
                 text.push('\n');
             }
-        } else if let Ok(file) = archive.by_index(index) {
-            let name = file.name().map(|n| n.to_string()).unwrap_or_default();
-            let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
+        } else {
+            let file = archive.by_index(*index).map_err(|e| {
+                ExtractFailure::new("parse_error", format!("reading archive entry: {e}"))
+            })?;
+            let _ = budget.check_entry(name, file.compressed_size(), file.size())?;
         }
     }
     Ok(Extracted::text(text))
@@ -1095,34 +1177,29 @@ fn extract_xlsx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     let started = Instant::now();
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
-    let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| {
-            archive
-                .by_index(i)
-                .ok()
-                .and_then(|f| f.name().ok().map(|n| n.to_string()))
-        })
-        .collect();
+    let entries = zip_entries(&mut archive)?;
     let mut shared: Vec<String> = Vec::new();
-    for (index, name) in names.iter().enumerate() {
+    for (index, name) in &entries {
         if name == "xl/sharedStrings.xml" {
-            if let Some(xml) = read_zip_entry(&mut archive, index, &mut budget, 32 * 1024 * 1024)? {
+            if let Some(xml) = read_zip_entry(&mut archive, *index, &mut budget, 32 * 1024 * 1024)?
+            {
                 shared = xlsx_shared_strings(&xml);
             }
         }
     }
     let mut text = String::new();
-    for (index, name) in names.iter().enumerate() {
+    for (index, name) in &entries {
         if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
-            if let Some(xml) = read_zip_entry(&mut archive, index, &mut budget, 32 * 1024 * 1024)? {
+            if let Some(xml) = read_zip_entry(&mut archive, *index, &mut budget, 32 * 1024 * 1024)?
+            {
                 text.push_str(&xlsx_sheet_text(&xml, &shared));
                 text.push('\n');
             }
         } else if name != "xl/sharedStrings.xml" {
-            if let Ok(file) = archive.by_index(index) {
-                let name = file.name().map(|n| n.to_string()).unwrap_or_default();
-                let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
-            }
+            let file = archive.by_index(*index).map_err(|e| {
+                ExtractFailure::new("parse_error", format!("reading archive entry: {e}"))
+            })?;
+            let _ = budget.check_entry(name, file.compressed_size(), file.size())?;
         }
     }
     Ok(Extracted::text(text))
@@ -1133,14 +1210,14 @@ fn xlsx_shared_strings(xml: &str) -> Vec<String> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut out = Vec::new();
     let mut current = String::new();
-    let mut capture = false;
+    let mut capture_depth = 0usize;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let name = e.name();
                 let name: &str = name.as_ref();
                 if name == "t" {
-                    capture = true;
+                    capture_depth += 1;
                 } else if name == "si" {
                     current.clear();
                 }
@@ -1149,18 +1226,18 @@ fn xlsx_shared_strings(xml: &str) -> Vec<String> {
                 let name = e.name();
                 let name: &str = name.as_ref();
                 if name == "t" {
-                    capture = false;
+                    capture_depth = capture_depth.saturating_sub(1);
                 } else if name == "si" {
                     out.push(std::mem::take(&mut current));
                 }
             }
             Ok(Event::Text(e)) => {
-                if capture {
+                if capture_depth > 0 {
                     current.push_str(e.as_ref());
                 }
             }
             Ok(Event::GeneralRef(e)) => {
-                if capture {
+                if capture_depth > 0 {
                     append_entity(&mut current, e.as_ref());
                 }
             }
@@ -1248,33 +1325,28 @@ fn extract_pptx(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     let started = Instant::now();
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
-    let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| {
-            archive
-                .by_index(i)
-                .ok()
-                .and_then(|f| f.name().ok().map(|n| n.to_string()))
-        })
-        .collect();
-    let mut slides: Vec<(usize, String)> = names
+    let entries = zip_entries(&mut archive)?;
+    let mut slides: Vec<(usize, String)> = entries
         .iter()
-        .enumerate()
         .filter(|(_, name)| name.starts_with("ppt/slides/slide") && name.ends_with(".xml"))
-        .map(|(i, name)| (i, name.clone()))
+        .cloned()
         .collect();
     slides.sort_by(|a, b| a.1.cmp(&b.1));
     let mut text = String::new();
-    for (index, name) in names.iter().enumerate() {
+    for (index, name) in &entries {
         if name.starts_with("ppt/slides/slide") && name.ends_with(".xml") {
-            let position = slides.iter().position(|(i, _)| *i == index).unwrap_or(0);
-            if let Some(xml) = read_zip_entry(&mut archive, index, &mut budget, 32 * 1024 * 1024)? {
+            let position = slides.iter().position(|(i, _)| i == index).unwrap_or(0);
+            if let Some(xml) = read_zip_entry(&mut archive, *index, &mut budget, 32 * 1024 * 1024)?
+            {
                 let part = xml_text_by_tags(&xml, &["a:t"], &["a:p"]);
                 text.push_str(&format!("\n--- Slide {} ---\n", position + 1));
                 text.push_str(&part);
             }
-        } else if let Ok(file) = archive.by_index(index) {
-            let name = file.name().map(|n| n.to_string()).unwrap_or_default();
-            let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
+        } else {
+            let file = archive.by_index(*index).map_err(|e| {
+                ExtractFailure::new("parse_error", format!("reading archive entry: {e}"))
+            })?;
+            let _ = budget.check_entry(name, file.compressed_size(), file.size())?;
         }
     }
     Ok(Extracted::text(text))
@@ -1288,18 +1360,12 @@ fn extract_odf(
     let started = Instant::now();
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
-    let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| {
-            archive
-                .by_index(i)
-                .ok()
-                .and_then(|f| f.name().ok().map(|n| n.to_string()))
-        })
-        .collect();
+    let entries = zip_entries(&mut archive)?;
     let mut text = String::new();
-    for (index, name) in names.iter().enumerate() {
+    for (index, name) in &entries {
         if name == "content.xml" {
-            if let Some(xml) = read_zip_entry(&mut archive, index, &mut budget, 32 * 1024 * 1024)? {
+            if let Some(xml) = read_zip_entry(&mut archive, *index, &mut budget, 32 * 1024 * 1024)?
+            {
                 let break_tags: &[&str] = match kind {
                     ExtractKind::Odt => &["text:p", "text:h"],
                     ExtractKind::Ods => &["table:table-row", "text:p"],
@@ -1311,9 +1377,11 @@ fn extract_odf(
                     break_tags,
                 );
             }
-        } else if let Ok(file) = archive.by_index(index) {
-            let name = file.name().map(|n| n.to_string()).unwrap_or_default();
-            let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
+        } else {
+            let file = archive.by_index(*index).map_err(|e| {
+                ExtractFailure::new("parse_error", format!("reading archive entry: {e}"))
+            })?;
+            let _ = budget.check_entry(name, file.compressed_size(), file.size())?;
         }
     }
     Ok(Extracted::text(text))
@@ -1323,30 +1391,25 @@ fn extract_epub(data: &[u8], request: &ExtractRequest) -> Result<Extracted, Extr
     let started = Instant::now();
     let mut budget = ZipBudget::new(request, started);
     let mut archive = open_zip(data)?;
-    let mut names: Vec<(usize, String)> = (0..archive.len())
-        .filter_map(|i| {
-            archive
-                .by_index(i)
-                .ok()
-                .and_then(|f| f.name().ok().map(|n| (i, n.to_string())))
-        })
-        .filter(|(_, name)| {
-            name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm")
-        })
+    let entries = zip_entries(&mut archive)?;
+    let is_html =
+        |name: &str| name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm");
+    let mut html_entries: Vec<(usize, String)> = entries
+        .iter()
+        .filter(|(_, name)| is_html(name))
+        .cloned()
         .collect();
-    names.sort_by(|a, b| a.1.cmp(&b.1));
-    // Account for non-HTML entries too.
-    let html_indices: std::collections::HashSet<usize> = names.iter().map(|(i, _)| *i).collect();
-    for index in 0..archive.len() {
-        if !html_indices.contains(&index) {
-            if let Ok(file) = archive.by_index(index) {
-                let name = file.name().map(|n| n.to_string()).unwrap_or_default();
-                let _ = budget.check_entry(&name, file.compressed_size(), file.size())?;
-            }
+    html_entries.sort_by(|a, b| a.1.cmp(&b.1));
+    for (index, name) in &entries {
+        if !is_html(name) {
+            let file = archive.by_index(*index).map_err(|e| {
+                ExtractFailure::new("parse_error", format!("reading archive entry: {e}"))
+            })?;
+            let _ = budget.check_entry(name, file.compressed_size(), file.size())?;
         }
     }
     let mut text = String::new();
-    for (index, _) in names {
+    for (index, _) in html_entries {
         if let Some(html) = read_zip_entry(&mut archive, index, &mut budget, 8 * 1024 * 1024)? {
             text.push_str(&strip_html(&html));
             text.push_str("\n\n");
@@ -1583,6 +1646,93 @@ mod tests {
         assert!(res.ok);
         assert!(res.text.is_none());
         assert_eq!(res.kind, "name");
+    }
+
+    #[test]
+    fn html_and_epub_handle_non_ascii_inside_script_and_style() {
+        let html = "<html><head><style>é body { content: 'ü'; }</style><script>const x = 'é';</script></head><body><p>Visible café</p></body></html>";
+        let res = extract_bytes(
+            &request("page.html"),
+            html.as_bytes(),
+            &ExtractorTools::default(),
+        );
+        assert!(res.ok, "{res:?}");
+        let text = res.text.unwrap();
+        assert!(text.contains("Visible café"), "{text}");
+        assert!(!text.contains("const"), "{text}");
+        assert!(!text.contains("content"), "{text}");
+        let epub = zip_with(&[(
+            "OEBPS/ch1.xhtml",
+            b"<html><head><script>let s='\xc3\xa9';</script><style>p::before{content:'\xc3\xbc'}</style></head><body><p>Chapter text</p></body></html>",
+        )]);
+        let res = extract_bytes(&request("book.epub"), &epub, &ExtractorTools::default());
+        assert!(res.ok, "{res:?}");
+        assert!(res.text.unwrap().contains("Chapter text"));
+    }
+
+    #[test]
+    fn odf_nested_spans_do_not_drop_the_rest_of_the_paragraph() {
+        let odt = zip_with(&[(
+            "content.xml",
+            b"<office:document><office:body><text:p>Hello <text:span>world</text:span> and <text:a>more</text:a> again</text:p></office:body></office:document>",
+        )]);
+        let res = extract_bytes(&request("doc.odt"), &odt, &ExtractorTools::default());
+        assert!(res.ok, "{res:?}");
+        let text = res.text.unwrap();
+        assert!(text.contains("Hello world and more again"), "{text}");
+    }
+
+    fn tiff_header(width: u16, height: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [(256u16, width), (257u16, height)] {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&3u16.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn tiff_pixel_guard_and_unknown_image_dimensions_are_refused() {
+        let big = tiff_header(10_000, 10_000);
+        assert_eq!(image_dimensions(&big), Some((10_000, 10_000)));
+        let mut req = request("scan.tiff");
+        req.limits.max_pixels = 1_000_000;
+        let res = extract_bytes(&req, &big, &ExtractorTools::default());
+        assert_eq!(res.reason.as_deref(), Some("too_many_pixels"));
+        let res = extract_bytes(
+            &request("broken.png"),
+            b"not an image",
+            &ExtractorTools::default(),
+        );
+        assert!(!res.ok);
+        assert_eq!(res.reason.as_deref(), Some("parse_error"));
+    }
+
+    #[test]
+    fn zip_budget_checks_non_document_entries_by_real_index() {
+        let docx = zip_with(&[
+            (
+                "word/document.xml",
+                b"<w:document><w:body><w:p><w:r><w:t>Text</w:t></w:r></w:p></w:body></w:document>",
+            ),
+            ("word/media/huge.bin", &vec![b'A'; 2_000_000]),
+        ]);
+        let mut req = request("bomb.docx");
+        req.limits.max_decompression_ratio = 2;
+        let res = extract_bytes(&req, &docx, &ExtractorTools::default());
+        assert_eq!(
+            res.reason.as_deref(),
+            Some("decompression_ratio"),
+            "{res:?}"
+        );
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::store::{status_from_store, SqliteVectorStore, VectorStore};
 use super::{max_chunks_for_dimension, BuildingStatus, DatasetIndexStatus, IndexSettings};
@@ -20,9 +20,11 @@ const CURRENT_DB: &str = "index.sqlite";
 
 static BUILD_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+type Slot = Arc<Mutex<Option<SqliteVectorStore>>>;
+
 struct Entry {
     path: PathBuf,
-    slot: Mutex<Option<SqliteVectorStore>>,
+    slot: Slot,
 }
 
 struct BuildEntry {
@@ -37,6 +39,9 @@ pub struct IndexManager {
     datasets_root: PathBuf,
     owner_uid: u32,
     owner_gid: u32,
+    /// Serializes slot opening against quiesce so a handle cannot be opened
+    /// between the quiesce check and the store open.
+    open_gate: Mutex<()>,
     entries: Mutex<HashMap<String, Entry>>,
     builds: Mutex<HashMap<(String, String), BuildEntry>>,
     quiesced: Mutex<HashSet<String>>,
@@ -56,6 +61,7 @@ impl IndexManager {
             datasets_root,
             owner_uid,
             owner_gid,
+            open_gate: Mutex::new(()),
             entries: Mutex::new(HashMap::new()),
             builds: Mutex::new(HashMap::new()),
             quiesced: Mutex::new(HashSet::new()),
@@ -150,77 +156,92 @@ impl IndexManager {
         dataset_related(&active, dataset)
     }
 
-    fn open_slot(
+    /// Return the slot for the current index or a named build, creating the
+    /// entry and opening the SQLite handle if needed. The caller holds
+    /// `open_gate` while this runs so quiesce cannot interleave.
+    fn prepare_slot(
         &self,
         dataset: &str,
         build_id: Option<&str>,
         dimension: u32,
-    ) -> Result<(), String> {
-        // Ensure entry exists.
-        let index_dir = self.ensure_index_dir(dataset)?.index_dir;
+    ) -> Result<Slot, String> {
         match build_id {
             None => {
-                let mut entries = self.entries.lock().unwrap();
-                entries.entry(dataset.to_string()).or_insert_with(|| Entry {
-                    path: index_dir.join(CURRENT_DB),
-                    slot: Mutex::new(None),
-                });
+                let index_dir = self.ensure_index_dir(dataset)?.index_dir;
+                let slot = {
+                    let mut entries = self.entries.lock().unwrap();
+                    entries
+                        .entry(dataset.to_string())
+                        .or_insert_with(|| Entry {
+                            path: index_dir.join(CURRENT_DB),
+                            slot: Arc::new(Mutex::new(None)),
+                        })
+                        .slot
+                        .clone()
+                };
+                let mut guard = slot.lock().unwrap();
+                if guard.is_none() {
+                    let path = self
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get(dataset)
+                        .map(|entry| entry.path.clone())
+                        .ok_or_else(|| "index entry unavailable".to_string())?;
+                    let exists = path.exists();
+                    let mut recovered_corrupt = false;
+                    let mut moved_aside: Option<String> = None;
+                    if exists && !SqliteVectorStore::integrity_ok(&path)? {
+                        let moved = move_corrupt_aside(&path)?;
+                        tracing::warn!(
+                            "moved corrupt index {} aside to {}; rebuilding",
+                            path.display(),
+                            moved.display()
+                        );
+                        moved_aside = moved
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned());
+                        recovered_corrupt = true;
+                    }
+                    let mut store = SqliteVectorStore::open(&path, dimension)?;
+                    if recovered_corrupt {
+                        store.set_meta("needs_rebuild", "1")?;
+                        store.set_meta("corrupt_recovered", "1")?;
+                        if let Some(name) = &moved_aside {
+                            store.set_meta("corrupt_moved_aside", name)?;
+                        }
+                        store.set_meta(
+                            "last_error",
+                            "the index was corrupt and moved aside; rebuild pending",
+                        )?;
+                    }
+                    *guard = Some(store);
+                }
+                drop(guard);
+                Ok(slot)
             }
             Some(build_id) => {
-                let mut builds = self.builds.lock().unwrap();
-                if let Some(build) = builds.get_mut(&(dataset.to_string(), build_id.to_string())) {
-                    let mut slot = build.entry.slot.lock().unwrap();
-                    if slot.is_none() {
-                        let store = SqliteVectorStore::open(
-                            &build.entry.path,
-                            dimension.max(build.dimension),
-                        )
+                let (slot, path, dim) = {
+                    let builds = self.builds.lock().unwrap();
+                    let build = builds
+                        .get(&(dataset.to_string(), build_id.to_string()))
+                        .ok_or_else(|| format!("no such index build {build_id} for {dataset}"))?;
+                    (
+                        build.entry.slot.clone(),
+                        build.entry.path.clone(),
+                        build.dimension,
+                    )
+                };
+                let mut guard = slot.lock().unwrap();
+                if guard.is_none() {
+                    let store = SqliteVectorStore::open(&path, dimension.max(dim))
                         .map_err(|e| format!("opening build index: {e}"))?;
-                        *slot = Some(store);
-                    }
-                    return Ok(());
+                    *guard = Some(store);
                 }
-                return Err(format!("no such index build {build_id} for {dataset}"));
+                drop(guard);
+                Ok(slot)
             }
         }
-        let mut entries = self.entries.lock().unwrap();
-        let entry = entries
-            .get_mut(dataset)
-            .ok_or_else(|| "index entry unavailable".to_string())?;
-        let mut slot = entry.slot.lock().unwrap();
-        if slot.is_some() {
-            return Ok(());
-        }
-        let path = entry.path.clone();
-        let exists = path.exists();
-        let mut recovered_corrupt = false;
-        let mut moved_aside: Option<String> = None;
-        if exists && !SqliteVectorStore::integrity_ok(&path)? {
-            let moved = move_corrupt_aside(&path)?;
-            tracing::warn!(
-                "moved corrupt index {} aside to {}; rebuilding",
-                path.display(),
-                moved.display()
-            );
-            moved_aside = moved
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned());
-            recovered_corrupt = true;
-        }
-        let mut store = SqliteVectorStore::open(&path, dimension)?;
-        if recovered_corrupt {
-            store.set_meta("needs_rebuild", "1")?;
-            store.set_meta("corrupt_recovered", "1")?;
-            if let Some(name) = &moved_aside {
-                store.set_meta("corrupt_moved_aside", name)?;
-            }
-            store.set_meta(
-                "last_error",
-                "the index was corrupt and moved aside; rebuild pending",
-            )?;
-        }
-        *slot = Some(store);
-        Ok(())
     }
 
     /// Run `f` with the open store for `dataset` (current or one build).
@@ -232,32 +253,16 @@ impl IndexManager {
         dimension: u32,
         f: impl FnOnce(&mut dyn VectorStore) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.ensure_not_quiesced(dataset)?;
-        self.open_slot(dataset, build_id, dimension)?;
-        match build_id {
-            None => {
-                let entries = self.entries.lock().unwrap();
-                let entry = entries
-                    .get(dataset)
-                    .ok_or_else(|| "index entry unavailable".to_string())?;
-                let mut slot = entry.slot.lock().unwrap();
-                let store = slot
-                    .as_mut()
-                    .ok_or_else(|| "index store unavailable".to_string())?;
-                f(store)
-            }
-            Some(build_id) => {
-                let builds = self.builds.lock().unwrap();
-                let build = builds
-                    .get(&(dataset.to_string(), build_id.to_string()))
-                    .ok_or_else(|| format!("no such index build {build_id}"))?;
-                let mut slot = build.entry.slot.lock().unwrap();
-                let store = slot
-                    .as_mut()
-                    .ok_or_else(|| "build index store unavailable".to_string())?;
-                f(store)
-            }
-        }
+        let slot = {
+            let _gate = self.open_gate.lock().unwrap();
+            self.ensure_not_quiesced(dataset)?;
+            self.prepare_slot(dataset, build_id, dimension)?
+        };
+        let mut guard = slot.lock().unwrap();
+        let store = guard
+            .as_mut()
+            .ok_or_else(|| "index store was closed by quiesce".to_string())?;
+        f(store)
     }
 
     /// Start a model-change build alongside the old index (FR-RAG-15).
@@ -267,6 +272,7 @@ impl IndexManager {
         signature: &str,
         dimension: u32,
     ) -> Result<String, String> {
+        let _gate = self.open_gate.lock().unwrap();
         self.ensure_not_quiesced(dataset)?;
         if dimension == 0 {
             return Err("embedding dimension must be positive".to_string());
@@ -284,7 +290,7 @@ impl IndexManager {
         store.flush()?;
         let entry = Entry {
             path,
-            slot: Mutex::new(Some(store)),
+            slot: Arc::new(Mutex::new(Some(store))),
         };
         self.builds.lock().unwrap().insert(
             (dataset.to_string(), build_id.clone()),
@@ -302,41 +308,50 @@ impl IndexManager {
     /// Close the current handle, swap the finished build into place, and
     /// remove the old database (FR-RAG-15).
     pub fn swap_build(&self, dataset: &str, build_id: &str) -> Result<DatasetIndexStatus, String> {
-        self.ensure_not_quiesced(dataset)?;
-        let index_dir = self.ensure_index_dir(dataset)?.index_dir;
-        // Close current handle.
-        if let Some(entry) = self.entries.lock().unwrap().get(dataset) {
-            let mut slot = entry.slot.lock().unwrap();
-            if let Some(store) = slot.take() {
-                store.close()?;
-            }
-        }
-        // Close and remove the build entry.
-        let build = self
-            .builds
-            .lock()
-            .unwrap()
-            .remove(&(dataset.to_string(), build_id.to_string()))
-            .ok_or_else(|| format!("no such index build {build_id}"))?;
-        let (signature, dimension) = (build.signature.clone(), build.dimension);
-        let build_path = build.entry.path.clone();
         {
-            let mut slot = build.entry.slot.lock().unwrap();
-            if let Some(store) = slot.take() {
-                store.close()?;
+            let _gate = self.open_gate.lock().unwrap();
+            self.ensure_not_quiesced(dataset)?;
+            let index_dir = self.ensure_index_dir(dataset)?.index_dir;
+            // Close current handle.
+            let current_slot = self
+                .entries
+                .lock()
+                .unwrap()
+                .get(dataset)
+                .map(|entry| entry.slot.clone());
+            if let Some(slot) = current_slot {
+                let mut slot = slot.lock().unwrap();
+                if let Some(store) = slot.take() {
+                    store.close()?;
+                }
             }
+            // Close and remove the build entry.
+            let build = self
+                .builds
+                .lock()
+                .unwrap()
+                .remove(&(dataset.to_string(), build_id.to_string()))
+                .ok_or_else(|| format!("no such index build {build_id}"))?;
+            let build_path = build.entry.path.clone();
+            {
+                let mut slot = build.entry.slot.lock().unwrap();
+                if let Some(store) = slot.take() {
+                    store.close()?;
+                }
+            }
+            let current_path = index_dir.join(CURRENT_DB);
+            remove_db_files(&current_path);
+            rename_db_files(&build_path, &current_path)?;
+            // Drop the cached current entry so the next open opens the new file.
+            self.entries.lock().unwrap().remove(dataset);
         }
-        let current_path = index_dir.join(CURRENT_DB);
-        remove_db_files(&current_path);
-        rename_db_files(&build_path, &current_path)?;
-        // Drop the cached current entry so the next open opens the new file.
-        self.entries.lock().unwrap().remove(dataset);
-        let _ = (signature, dimension);
         self.status(dataset)
     }
 
     /// Discard an unfinished build (provider failure/model change cancelled).
     pub fn discard_build(&self, dataset: &str, build_id: &str) -> Result<(), String> {
+        let _gate = self.open_gate.lock().unwrap();
+        self.ensure_not_quiesced(dataset)?;
         let build = self
             .builds
             .lock()
@@ -357,6 +372,8 @@ impl IndexManager {
     /// Delete the index for a dataset (FR-RAG-06 disable/delete flow). Closes
     /// handles and removes the SQLite file; the next indexed file rebuilds it.
     pub fn delete_index(&self, dataset: &str) -> Result<(), String> {
+        let _gate = self.open_gate.lock().unwrap();
+        self.ensure_not_quiesced(dataset)?;
         validate_dataset_name(dataset).map_err(|e| e.to_string())?;
         let Some(index_dir) = self.index_dir_if_exists(dataset)? else {
             return Ok(());
@@ -400,10 +417,26 @@ impl IndexManager {
     }
 
     /// Status for one dataset including any in-flight build (read-only view;
-    /// creates no `.naslos/` when the dataset has never been indexed).
+    /// creates no `.naslos/` when the dataset has never been indexed, and
+    /// never opens a handle while quiesced).
     pub fn status(&self, dataset: &str) -> Result<DatasetIndexStatus, String> {
         validate_dataset_name(dataset).map_err(|e| e.to_string())?;
         let read_only = super::scan::dataset_read_only(&self.datasets_root, dataset)?;
+        if self.is_quiesced(dataset) {
+            let exists = self
+                .index_dir_if_exists(dataset)?
+                .map(|dir| dir.join(CURRENT_DB).exists())
+                .unwrap_or(false);
+            return Ok(DatasetIndexStatus {
+                dataset: dataset.to_string(),
+                exists,
+                read_only,
+                keyword_available: false,
+                semantic_available: false,
+                fallback: Some("dataset is quiesced for maintenance; indexing paused".to_string()),
+                ..Default::default()
+            });
+        }
         let Some(index_dir) = self.index_dir_if_exists(dataset)? else {
             return Ok(DatasetIndexStatus {
                 dataset: dataset.to_string(),
@@ -419,10 +452,8 @@ impl IndexManager {
                 ..Default::default()
             });
         }
-        let dim = 0;
-        let base = self.with_store(dataset, None, dim, |store| {
-            let status = status_from_store(dataset, store, 0)?;
-            Ok(status)
+        let base = self.with_store(dataset, None, 0, |store| {
+            status_from_store(dataset, store, 0)
         })?;
         let building = self.building_status(dataset)?;
         let mut status = base;
@@ -439,26 +470,29 @@ impl IndexManager {
     }
 
     fn building_status(&self, dataset: &str) -> Result<Option<BuildingStatus>, String> {
-        let builds = self.builds.lock().unwrap();
-        let Some(build) = builds
-            .values()
-            .find(|build| build.dataset == dataset)
-            .map(|build| {
-                (
-                    build.build_id.clone(),
-                    build.signature.clone(),
-                    build.dimension,
-                    build.entry.path.clone(),
-                )
-            })
-        else {
+        let found = {
+            let builds = self.builds.lock().unwrap();
+            builds
+                .values()
+                .find(|build| build.dataset == dataset)
+                .map(|build| {
+                    (
+                        build.build_id.clone(),
+                        build.signature.clone(),
+                        build.dimension,
+                        build.entry.slot.clone(),
+                    )
+                })
+        };
+        let Some((build_id, signature, dimension, slot)) = found else {
             return Ok(None);
         };
-        drop(builds);
-        let (build_id, signature, dimension, path) = build;
-        let counts = match SqliteVectorStore::open(&path, dimension) {
-            Ok(mut store) => store.counts().unwrap_or_default(),
-            Err(_) => Default::default(),
+        let counts = {
+            let mut guard = slot.lock().unwrap();
+            guard
+                .as_mut()
+                .and_then(|store| store.counts().ok())
+                .unwrap_or_default()
         };
         Ok(Some(BuildingStatus {
             build_id,
@@ -471,38 +505,36 @@ impl IndexManager {
     /// Close every index handle for the dataset (and any build) and block
     /// index operations until resume. Returns the number of handles closed.
     pub fn quiesce(&self, dataset: &str) -> usize {
-        let mut quiesced = self.quiesced.lock().unwrap();
-        quiesced.insert(dataset.to_string());
-        let active_interrupted = dataset_related(&self.active.lock().unwrap(), dataset);
-        if active_interrupted {
-            self.deferred_rebuild
-                .lock()
-                .unwrap()
-                .insert(dataset.to_string());
-        }
-        let mut closed = 0usize;
+        let mut slots: Vec<(String, Slot)> = Vec::new();
         {
-            let entries = self.entries.lock().unwrap();
-            for (name, entry) in entries.iter() {
+            let _gate = self.open_gate.lock().unwrap();
+            {
+                let mut quiesced = self.quiesced.lock().unwrap();
+                quiesced.insert(dataset.to_string());
+            }
+            if dataset_related(&self.active.lock().unwrap(), dataset) {
+                self.deferred_rebuild
+                    .lock()
+                    .unwrap()
+                    .insert(dataset.to_string());
+            }
+            for (name, entry) in self.entries.lock().unwrap().iter() {
                 if related(name, dataset) {
-                    let mut slot = entry.slot.lock().unwrap();
-                    if let Some(store) = slot.take() {
-                        let _ = store.close();
-                        closed += 1;
-                    }
+                    slots.push((name.clone(), entry.slot.clone()));
+                }
+            }
+            for ((name, _), build) in self.builds.lock().unwrap().iter() {
+                if related(name, dataset) {
+                    slots.push((name.clone(), build.entry.slot.clone()));
                 }
             }
         }
-        {
-            let builds = self.builds.lock().unwrap();
-            for ((name, _), build) in builds.iter() {
-                if related(name, dataset) {
-                    let mut slot = build.entry.slot.lock().unwrap();
-                    if let Some(store) = slot.take() {
-                        let _ = store.close();
-                        closed += 1;
-                    }
-                }
+        let mut closed = 0usize;
+        for (_, slot) in slots {
+            let mut guard = slot.lock().unwrap();
+            if let Some(store) = guard.take() {
+                let _ = store.close();
+                closed += 1;
             }
         }
         closed

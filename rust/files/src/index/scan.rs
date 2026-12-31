@@ -501,6 +501,26 @@ fn metadata_matches(existing: &FileRecord, file: &WalkedFile) -> bool {
         && existing.ctime == file.ctime
 }
 
+/// Deletion reconciliation must be skipped when the walk recorded errors
+/// (unreadable directory/stat failure): a transient error must never wipe
+/// index records for files that still exist.
+fn plan_deletions(
+    walk: &WalkOutcome,
+    existing_by_path: &HashMap<String, FileRecord>,
+) -> Vec<String> {
+    if !walk.errors.is_empty() {
+        return Vec::new();
+    }
+    let walked_paths: HashSet<&str> = walk.files.iter().map(|f| f.path.as_str()).collect();
+    let mut to_remove: Vec<String> = existing_by_path
+        .keys()
+        .filter(|path| !walked_paths.contains(path.as_str()))
+        .cloned()
+        .collect();
+    to_remove.sort();
+    to_remove
+}
+
 /// Run one bounded sync pass over a dataset: detect changes, remove deleted
 /// files, extract changed files through the sidecar and store chunks.
 pub async fn sync_dataset(
@@ -605,7 +625,8 @@ pub async fn sync_dataset(
             store.get_meta("needs_rebuild")?.as_deref() == Some("1"),
         ))
     })?;
-    let (start_counts, _tokens_used, needs_rebuild) = cap_state;
+    let (_start_counts, _tokens_used, needs_rebuild) = cap_state;
+    let walk_incomplete = !walk.errors.is_empty();
 
     let mut report = SyncReport {
         dataset: dataset.clone(),
@@ -614,16 +635,16 @@ pub async fn sync_dataset(
         needs_rebuild,
         ..Default::default()
     };
+    for error in &walk.errors {
+        if report.errors.len() >= MAX_REPORTED_ERRORS {
+            break;
+        }
+        report.errors.push(error.clone());
+    }
 
-    // Remove deleted files (and files that became excluded or non-regular).
-    let walked_paths: HashSet<&str> = walk.files.iter().map(|f| f.path.as_str()).collect();
-    let mut to_remove: Vec<String> = existing_by_path
-        .keys()
-        .filter(|path| !walked_paths.contains(path.as_str()))
-        .cloned()
-        .collect();
-    to_remove.sort();
-    for path in to_remove {
+    // Remove deleted files (and files that became excluded or non-regular),
+    // but never when the walk itself was incomplete.
+    for path in plan_deletions(&walk, &existing_by_path) {
         if manager.is_quiesced(&dataset) {
             return Err(format!(
                 "dataset {dataset} is quiesced for maintenance; indexing paused"
@@ -636,11 +657,14 @@ pub async fn sync_dataset(
         }
     }
 
-    let mut chunks_now = start_counts.chunks;
+    // Recompute from the store after deletions so removed chunks do not drift
+    // the chunk-cap accounting.
+    let mut chunks_now = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+        Ok(store.counts()?.chunks)
+    })?;
     let mut changed_processed = 0usize;
     let mut more = false;
     let mut cap_reached = chunks_now >= chunk_cap;
-    let mut pending_next: Option<(WalkedFile, FileRecord)> = None;
 
     for file in &walk.files {
         if manager.is_quiesced(&dataset) {
@@ -679,6 +703,9 @@ pub async fn sync_dataset(
                 store.upsert_file(&record)?;
                 Ok(())
             })?;
+            chunks_now = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                Ok(store.counts()?.chunks)
+            })?;
             report.changed += 1;
             changed_processed += 1;
             continue;
@@ -708,36 +735,57 @@ pub async fn sync_dataset(
                 store.upsert_file(&record)?;
                 Ok(())
             })?;
+            chunks_now = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                Ok(store.counts()?.chunks)
+            })?;
             report.changed += 1;
             changed_processed += 1;
             continue;
         }
-        if let Some(existing) = existing {
-            if metadata_matches(existing, file) {
-                report.unchanged += 1;
-                continue;
-            }
+        let terminal = existing.is_some_and(|record| {
+            metadata_matches(record, file)
+                && match record.status.as_str() {
+                    "indexed" => true,
+                    "name_only" => record.reason.as_deref() == Some("no extractable text"),
+                    _ => false,
+                }
+        });
+        if terminal {
+            report.unchanged += 1;
+            continue;
         }
         if changed_processed >= batch {
             more = true;
-            pending_next = None;
             break;
         }
         changed_processed += 1;
         report.changed += 1;
         if cap_reached {
-            // Chunks stay at the cap; the file remains name-searchable.
-            let record = record_from_walk(
-                file,
-                existing.map(|e| e.content_hash.as_str()).unwrap_or(""),
-                "name_only",
-                Some("chunk cap reached".to_string()),
-            );
-            if existing.is_none_or(|e| !metadata_matches(e, file)) {
+            // Chunks stay at the cap; new/non-indexed files remain name-only.
+            // An already indexed file keeps its chunks and vectors untouched.
+            if existing.is_some_and(|record| record.status == "indexed") {
+                continue;
+            }
+            let already_name_only = existing.is_some_and(|record| {
+                metadata_matches(record, file)
+                    && record.status == "name_only"
+                    && record.reason.as_deref() == Some("chunk cap reached")
+            });
+            if !already_name_only {
+                let record = record_from_walk(
+                    file,
+                    existing.map(|e| e.content_hash.as_str()).unwrap_or(""),
+                    "name_only",
+                    Some("chunk cap reached".to_string()),
+                );
                 manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
                     store.upsert_file(&record)?;
                     Ok(())
                 })?;
+                chunks_now =
+                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                        Ok(store.counts()?.chunks)
+                    })?;
             }
             continue;
         }
@@ -779,11 +827,18 @@ pub async fn sync_dataset(
                     store.set_meta("last_error", &message)?;
                     Ok(())
                 })?;
+                chunks_now =
+                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                        Ok(store.counts()?.chunks)
+                    })?;
                 continue;
             }
         };
         if let Some(existing) = existing {
-            if !existing.content_hash.is_empty() && existing.content_hash == hash {
+            if existing.status == "indexed"
+                && !existing.content_hash.is_empty()
+                && existing.content_hash == hash
+            {
                 // Metadata changed but content is identical: keep chunks.
                 let record =
                     record_from_walk(file, &hash, &existing.status, existing.reason.clone());
@@ -823,11 +878,15 @@ pub async fn sync_dataset(
                         .await
                         .map_err(|e| format!("chunking failed: {e}"))?
                 };
+                let existing_chunks = existing
+                    .map(|record| record.chunks.max(0) as u64)
+                    .unwrap_or(0);
+                let base_chunks = chunks_now.saturating_sub(existing_chunks);
                 let (accepted, truncated_cap): (Vec<(String, u64)>, bool) =
-                    if chunks_now >= chunk_cap {
+                    if base_chunks >= chunk_cap {
                         (Vec::new(), true)
                     } else {
-                        let remaining = (chunk_cap - chunks_now) as usize;
+                        let remaining = (chunk_cap - base_chunks) as usize;
                         if chunks.len() > remaining {
                             (chunks[..remaining].to_vec(), true)
                         } else {
@@ -862,14 +921,20 @@ pub async fn sync_dataset(
                         }
                         Ok(count)
                     })?;
-                chunks_now += inserted as u64;
+                chunks_now =
+                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                        Ok(store.counts()?.chunks)
+                    })?;
                 report.extracted += 1;
                 report.chunks += inserted as u64;
-                if truncated_cap {
+                if truncated_cap || chunks_now >= chunk_cap {
                     cap_reached = true;
-                    report.cap_reached = true;
-                    // Keep `more` false: embedding stops at the cap.
-                    break;
+                    report.cap_reached =
+                        report.cap_reached || truncated_cap || chunks_now >= chunk_cap;
+                    if truncated_cap {
+                        // Keep `more` false: embedding stops at the cap.
+                        break;
+                    }
                 }
             }
             Err(message) => {
@@ -886,27 +951,32 @@ pub async fn sync_dataset(
                     store.set_meta("last_error", &message)?;
                     Ok(())
                 })?;
+                chunks_now =
+                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                        Ok(store.counts()?.chunks)
+                    })?;
             }
         }
     }
-    let _ = pending_next;
 
-    // A completed full pass clears the corrupt-rebuild marker.
+    // A completed full pass (with an error-free walk) clears the corrupt
+    // rebuild marker.
     let final_state = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-        if !more && !report.cap_reached {
+        if !more && !report.cap_reached && !walk_incomplete {
             store.set_meta("needs_rebuild", "0")?;
             store.set_meta("last_error", "")?;
         }
         store.set_meta("last_scan_finished", &chrono::Utc::now().to_rfc3339())?;
         let pending = store.pending_count()?;
         let counts = store.counts()?;
-        Ok((pending, counts.chunks))
+        let needs_rebuild = store.get_meta("needs_rebuild")?.as_deref() == Some("1");
+        Ok((pending, counts.chunks, needs_rebuild))
     })?;
     report.pending_chunks = final_state.0;
     report.chunks = final_state.1;
     report.more = more;
     report.cap_reached = cap_reached || report.cap_reached;
-    report.needs_rebuild = false;
+    report.needs_rebuild = final_state.2 || walk_incomplete;
     Ok(report)
 }
 
@@ -1430,6 +1500,227 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn plan_deletions_is_skipped_when_the_walk_recorded_errors() {
+        let existing = HashMap::from([(
+            "tank/docs/a.txt".to_string(),
+            FileRecord {
+                path: "tank/docs/a.txt".into(),
+                ..Default::default()
+            },
+        )]);
+        let broken = WalkOutcome {
+            errors: vec![FileError {
+                path: "locked".into(),
+                reason: "cannot read directory".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(plan_deletions(&broken, &existing).is_empty());
+        let clean = WalkOutcome::default();
+        assert_eq!(
+            plan_deletions(&clean, &existing),
+            vec!["tank/docs/a.txt".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversize_is_retried_after_limit_raised_and_failed_files_are_retried() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/big.txt", &[b'a'; 200]);
+        write_file(root, "tank/docs/bad.docx", b"not a zip");
+        let mut cfg = settings();
+        cfg.max_file_bytes = 100;
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.too_large, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.extracted, 0);
+
+        // A failed file is retried even when metadata is unchanged.
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 1, "failed files must be retried");
+        assert_eq!(report.too_large, 1);
+
+        // Raising maxFileBytes re-processes the previously too-large file.
+        cfg.max_file_bytes = 1000;
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.too_large, 0);
+        assert_eq!(report.extracted, 1);
+        let big = manager
+            .with_store("tank/docs", None, 4, |store| store.file_by_path("big.txt"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(big.status, "indexed");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn chunk_accounting_tracks_deletions_and_cap_files_retry_then_indexed_survive() {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/new.txt", b"new content");
+        write_file(root, "tank/docs/prefill.txt", b"prefill");
+        let mut cfg = settings();
+        cfg.dimension = 8192;
+        cfg.signature = "m:8192".into();
+        let cap = max_chunks_for_dimension(8192);
+        assert_eq!(cap, 4_687);
+        let meta = std::fs::metadata(root.join("tank/docs/prefill.txt")).unwrap();
+        let prefill: Vec<(String, u64)> = (0..cap)
+            .map(|i| (format!("prefill chunk {i}"), 1u64))
+            .collect();
+        manager
+            .with_store("tank/docs", None, 8192, |store| {
+                store.set_signature(&cfg.signature, 8192)?;
+                let id = store.upsert_file(&FileRecord {
+                    path: "prefill.txt".into(),
+                    inode: meta.ino() as i64,
+                    size: meta.size() as i64,
+                    mtime: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                    ctime: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                    kind: "text".into(),
+                    status: "indexed".into(),
+                    content_hash: "prefill".into(),
+                    ..Default::default()
+                })?;
+                store.replace_chunks(id, "prefill.txt", &prefill)?;
+                store.set_meta("needs_rebuild", "0")?;
+                Ok(())
+            })
+            .unwrap();
+
+        // At the cap a new file is name-only, but not permanently skipped.
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.cap_reached, "{report:?}");
+        let new_file = manager
+            .with_store("tank/docs", None, 8192, |store| {
+                store.file_by_path("new.txt")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_file.status, "name_only");
+        assert_eq!(new_file.reason.as_deref(), Some("chunk cap reached"));
+
+        // Deleting the prefill file subtracts its chunks, so the same
+        // unchanged name-only file is indexed on the next pass.
+        std::fs::remove_file(root.join("tank/docs/prefill.txt")).unwrap();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(!report.cap_reached, "{report:?}");
+        assert_eq!(report.extracted, 1);
+        let status = manager.status("tank/docs").unwrap();
+        assert_eq!(status.counts.chunks, 1);
+        let new_file = manager
+            .with_store("tank/docs", None, 8192, |store| {
+                store.file_by_path("new.txt")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_file.status, "indexed");
+
+        // Fill the cap again around the indexed file, then touch its metadata:
+        // the indexed file keeps its chunks/vectors at the cap.
+        write_file(root, "tank/docs/prefill2.txt", b"prefill2");
+        let meta = std::fs::metadata(root.join("tank/docs/prefill2.txt")).unwrap();
+        let rest: Vec<(String, u64)> = (0..cap - 1)
+            .map(|i| (format!("prefill2 chunk {i}"), 1u64))
+            .collect();
+        manager
+            .with_store("tank/docs", None, 8192, |store| {
+                let id = store.upsert_file(&FileRecord {
+                    path: "prefill2.txt".into(),
+                    inode: meta.ino() as i64,
+                    size: meta.size() as i64,
+                    mtime: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                    ctime: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                    kind: "text".into(),
+                    status: "indexed".into(),
+                    content_hash: "prefill2".into(),
+                    ..Default::default()
+                })?;
+                store.replace_chunks(id, "prefill2.txt", &rest)?;
+                Ok(())
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(root.join("tank/docs/new.txt"), b"new content").unwrap();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: cfg,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.cap_reached, "{report:?}");
+        let new_file = manager
+            .with_store("tank/docs", None, 8192, |store| {
+                store.file_by_path("new.txt")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_file.status, "indexed");
+        assert!(new_file.chunks >= 1);
+        let status = manager.status("tank/docs").unwrap();
+        assert!(status.counts.chunks >= 1);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles() {
         let (dir, manager, extractor, server) = setup().await;
@@ -1518,6 +1809,86 @@ mod tests {
         assert!(!status.needs_rebuild);
         assert!(status.keyword_available);
         assert!(status.corrupt_recovered);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn quiesce_status_is_degraded_and_blocks_delete_discard_and_open_races() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        write_file(root, "tank/docs/a.txt", b"quiesce status test");
+        sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let build_id = manager.start_build("tank/docs", "m:9", 4).unwrap();
+        let index_file = manager
+            .index_dir_if_exists("tank/docs")
+            .unwrap()
+            .unwrap()
+            .join("index.sqlite");
+        assert!(index_file.exists());
+        let closed = manager.quiesce("tank/docs");
+        assert!(
+            closed >= 2,
+            "both current and build handles close: {closed}"
+        );
+        assert_eq!(manager.open_handles(), 0);
+
+        // Degraded status is returned (not an error) while quiesced.
+        let status = manager.status("tank/docs").unwrap();
+        assert!(!status.keyword_available);
+        assert!(!status.semantic_available);
+        assert!(status
+            .fallback
+            .as_deref()
+            .unwrap_or("")
+            .contains("quiesced"));
+        assert!(status.exists);
+
+        // Delete and build discard are refused while quiesced.
+        assert!(manager
+            .delete_index("tank/docs")
+            .unwrap_err()
+            .contains("quiesced"));
+        assert!(manager
+            .discard_build("tank/docs", &build_id)
+            .unwrap_err()
+            .contains("quiesced"));
+        assert!(index_file.exists(), "quiesce must block index deletion");
+        assert!(manager
+            .with_store("tank/docs", None, 4, |store| store.counts())
+            .unwrap_err()
+            .contains("quiesced"));
+        assert_eq!(manager.open_handles(), 0);
+
+        // Concurrent openers racing quiesce never leave a handle behind.
+        manager.resume("tank/docs");
+        let manager = std::sync::Arc::new(manager);
+        let racer = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let _ = manager.with_store("tank/docs", None, 4, |store| store.counts());
+                }
+            })
+        };
+        let _ = manager.quiesce("tank/docs");
+        assert_eq!(manager.open_handles(), 0);
+        assert!(manager
+            .with_store("tank/docs", None, 4, |store| store.counts())
+            .is_err());
+        racer.join().unwrap();
+        assert_eq!(manager.open_handles(), 0);
+        manager.resume("tank/docs");
+        assert!(manager.delete_index("tank/docs").is_ok());
         server.abort();
     }
 

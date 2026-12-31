@@ -484,7 +484,7 @@
           maxFileBytes: maxBytes,
           monthlyTokenCap: tokenCap,
           acceptCloudConsent: idxConsent,
-          deleteIndex: idxDeleteIndex
+          deleteIndex: idxWasEnabled && !idxEnabled && idxDeleteIndex
         })
       });
       indexingSaved = idxEnabled
@@ -1343,7 +1343,14 @@
       {/if}
 
       <label class="flex items-center gap-2 text-sm">
-        <input type="checkbox" bind:checked={idxEnabled} disabled={indexEditing.readOnly} />
+        <input
+          type="checkbox"
+          bind:checked={idxEnabled}
+          disabled={indexEditing.readOnly}
+          on:change={(event) => {
+            if ((event.currentTarget as HTMLInputElement).checked) idxDeleteIndex = false;
+          }}
+        />
         Enable indexing for this dataset
       </label>
 

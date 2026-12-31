@@ -187,6 +187,11 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn index_manager(&self) -> Arc<IndexManager> {
+        self.state.index.clone()
+    }
+
     /// Router: health/ready public, every `/api/` route authenticated.
     pub fn router(&self) -> Router {
         let api = Router::new()

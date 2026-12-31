@@ -354,6 +354,44 @@ test.describe('dataset indexing ui (mocked)', () => {
     await expect(card).toContainText('1 indexed files');
   });
 
+  test('re-enabling clears the hidden delete-index option from the payload', async ({ page }) => {
+    const mock = createIndexMock([
+      baseDataset({
+        enabled: true,
+        scope: 'local',
+        runtime: { phase: 'idle' },
+        settings: {
+          dataset: 'g-docs',
+          enabled: true,
+          embeddingConnectionId: 'aic-local',
+          embeddingModel: 'embeddinggemma',
+          answerConnectionId: '',
+          answerModel: '',
+          ocrLanguages: ['eng'],
+          excludedFolders: [],
+          maxFileBytes: 52428800,
+          monthlyTokenCap: null,
+          cloudConsent: null,
+          scope: 'local'
+        }
+      })
+    ]);
+    await mock.install(page);
+    await openPage(page);
+    const card = page.getByTestId('ai-dataset').filter({ hasText: 'Documents' });
+    await card.getByRole('button', { name: 'Configure' }).click();
+    const dialog = page.getByRole('dialog');
+    const enable = dialog.getByRole('checkbox', { name: /Enable indexing/ });
+    await enable.uncheck();
+    await dialog.getByRole('checkbox', { name: /Delete the index when disabling/ }).check();
+    await enable.check();
+    await expect(dialog.getByText(/Delete the index when disabling/)).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Save indexing' }).click();
+    await expect(dialog).toBeHidden();
+    expect(mock.state.puts).toHaveLength(1);
+    expect(mock.state.puts[0].body).toMatchObject({ enabled: true, deleteIndex: false });
+  });
+
   test('local provider needs no cloud consent, disabling offers to delete the index', async ({ page }) => {
     const mock = createIndexMock([
       baseDataset({

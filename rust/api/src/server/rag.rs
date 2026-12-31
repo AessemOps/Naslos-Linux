@@ -390,6 +390,12 @@ pub async fn dataset_put(
         return err(StatusCode::NOT_FOUND, "dataset not found");
     }
     let existing = settings_for(&ai_settings, &key, &dataset.name);
+    if input.delete_index && input.enabled {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "deleteIndex is only allowed when disabling indexing",
+        );
+    }
 
     // Validate structure/formats first.
     let mut candidate = DatasetIndexSettings {
@@ -840,6 +846,7 @@ mod tests {
         cap_reached: Arc<Mutex<bool>>,
         dry_scan: Arc<Mutex<Value>>,
         build_calls: Arc<Mutex<Vec<String>>>,
+        stale_build: Arc<Mutex<Option<Value>>>,
     }
 
     fn ok_json(value: Value) -> (axum::http::StatusCode, Json<Value>) {
@@ -866,12 +873,15 @@ mod tests {
                                 calls.iter().any(|call| call == "swap"),
                             )
                         };
-                        let building = (started && !swapped).then(|| {
-                            json!({
-                                "buildId": "b1",
-                                "signature": "new",
-                                "dimension": 3,
-                                "counts": counts,
+                        let stale_build = broker.stale_build.lock().unwrap().clone();
+                        let building = stale_build.or_else(|| {
+                            (started && !swapped).then(|| {
+                                json!({
+                                    "buildId": "b1",
+                                    "signature": "new",
+                                    "dimension": 3,
+                                    "counts": counts,
+                                })
                             })
                         });
                         ok_json(json!({
@@ -1398,6 +1408,32 @@ mod tests {
         assert!(audit_text.contains("tank/docs"));
         assert!(!audit_text.contains("apiKey"));
 
+        // deleteIndex is refused while enabling (only the disable flow offers it).
+        let bad_delete = json!({
+            "enabled": true,
+            "embeddingConnectionId": "aic-openai",
+            "embeddingModel": "text-embedding-3-small",
+            "answerConnectionId": "",
+            "answerModel": "",
+            "ocrLanguages": ["eng"],
+            "excludedFolders": [],
+            "maxFileBytes": 10485760,
+            "monthlyTokenCap": null,
+            "acceptCloudConsent": true,
+            "deleteIndex": true
+        })
+        .to_string();
+        let resp = app
+            .clone()
+            .oneshot(admin_request(
+                "PUT",
+                "/api/ai/datasets/g-docs",
+                Some(&bad_delete),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
         // Changing to a different cloud provider asks again.
         let resp = app
             .clone()
@@ -1663,6 +1699,76 @@ esac
             .iter()
             .any(|(path, body)| path == "/index/vectors" && body["buildId"] == "b1"));
         assert!(captured.iter().any(|(path, _)| path == "/index/build/swap"));
+        assert_eq!(state.rag.get("g-docs").building, None);
+    }
+
+    #[tokio::test]
+    async fn stale_build_is_discarded_when_signature_changed_and_orphan_is_discarded_on_revert() {
+        let broker = default_broker();
+        *broker.signature.lock().unwrap() = Some("old:model:3".into());
+        *broker.counts.lock().unwrap() = json!({
+            "files": 1, "indexedFiles": 1, "nameOnlyFiles": 0,
+            "failedFiles": 0, "chunks": 1, "embeddedChunks": 1
+        });
+        *broker.stale_build.lock().unwrap() = Some(json!({
+            "buildId": "b1",
+            "signature": "stale:model:3",
+            "dimension": 3,
+            "counts": { "files": 1, "indexedFiles": 1, "nameOnlyFiles": 0, "failedFiles": 0, "chunks": 1, "embeddedChunks": 0 }
+        }));
+        let provider = MockProvider {
+            dimension: 3,
+            ..Default::default()
+        };
+        let connection = local_connection("aic-1", "http://127.0.0.1:9/v1");
+        let settings = DatasetIndexSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let (state, _dir) =
+            pipeline_state(broker.clone(), provider.clone(), connection, settings).await;
+        state.rag.update("g-docs", |runtime| {
+            runtime.building = Some("b1".into());
+        });
+        let outcome = crate::rag::run_dataset(&state, "g-docs").await;
+        assert_eq!(outcome.phase, "idle", "{outcome:?}");
+        let captured = broker.captured.lock().unwrap().clone();
+        assert!(
+            captured
+                .iter()
+                .any(|(path, body)| path == "/index/build/discard" && body["buildId"] == "b1"),
+            "stale build with the same id but a different signature must be discarded: {captured:?}"
+        );
+        assert!(captured.iter().any(
+            |(path, body)| path == "/index/build/start" && body["signature"] == "aic-1:embed:3"
+        ));
+
+        // Reverting to the current model while a build flag is set discards
+        // the orphaned build instead of leaving it in the broker.
+        let broker = default_broker();
+        let provider = MockProvider {
+            dimension: 3,
+            ..Default::default()
+        };
+        let connection = local_connection("aic-1", "http://127.0.0.1:9/v1");
+        let settings = DatasetIndexSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let (state, _dir) =
+            pipeline_state(broker.clone(), provider.clone(), connection, settings).await;
+        state.rag.update("g-docs", |runtime| {
+            runtime.building = Some("orphan-build".into());
+        });
+        let outcome = crate::rag::run_dataset(&state, "g-docs").await;
+        assert_eq!(outcome.phase, "idle", "{outcome:?}");
+        let captured = broker.captured.lock().unwrap().clone();
+        assert!(
+            captured.iter().any(|(path, body)| {
+                path == "/index/build/discard" && body["buildId"] == "orphan-build"
+            }),
+            "orphaned build must be discarded: {captured:?}"
+        );
         assert_eq!(state.rag.get("g-docs").building, None);
     }
 

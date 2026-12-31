@@ -61,6 +61,32 @@ fn status_for_error(message: &str) -> StatusCode {
     }
 }
 
+/// RAII guard releasing the one-dataset-at-a-time active marker even when the
+/// handler future is cancelled (for example by an API client timeout).
+struct ActiveGuard {
+    index: Arc<IndexManager>,
+    dataset: String,
+}
+
+impl ActiveGuard {
+    fn acquire(index: Arc<IndexManager>, dataset: &str) -> Option<Self> {
+        if index.begin_active(dataset) {
+            Some(Self {
+                index,
+                dataset: dataset.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.index.end_active(&self.dataset);
+    }
+}
+
 fn validate_dataset(dataset: &str) -> Result<String, Response> {
     let trimmed = dataset.trim();
     if trimmed.is_empty() {
@@ -120,14 +146,13 @@ pub async fn sync(State(state): State<Arc<AppState>>, body: Body) -> Response {
             );
         }
     }
-    if !state.index.begin_active(&dataset) {
+    let Some(_active) = ActiveGuard::acquire(state.index.clone(), &dataset) else {
         return write_error(
             StatusCode::CONFLICT,
             format!("another indexing job is already active for {dataset}"),
         );
-    }
+    };
     let result = sync_dataset(&state.index, &state.extractor, &req).await;
-    state.index.end_active(&dataset);
     match result {
         Ok(report) => json_response(StatusCode::OK, &report),
         Err(e) => write_scan_error(e),
@@ -297,3 +322,83 @@ pub async fn build_discard(State(state): State<Arc<AppState>>, body: Body) -> Re
 // Keep PathBuf used for documentation/tests import compatibility.
 #[allow(dead_code)]
 fn _unused(_: PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{Options, Server};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[test]
+    fn active_guard_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(IndexManager::new(
+            dir.path().to_path_buf(),
+            unsafe { libc::geteuid() },
+            unsafe { libc::getegid() },
+        ));
+        let guard = ActiveGuard::acquire(manager.clone(), "tank/docs").unwrap();
+        assert!(manager.is_active("tank/docs"));
+        assert!(ActiveGuard::acquire(manager.clone(), "tank/docs").is_none());
+        drop(guard);
+        assert!(!manager.is_active("tank/docs"));
+        let guard = ActiveGuard::acquire(manager.clone(), "tank/docs").unwrap();
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn cancelled_sync_releases_the_active_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let dataset_root = dir.path().join("tank/docs");
+        std::fs::create_dir_all(&dataset_root).unwrap();
+        std::fs::write(dataset_root.join("a.txt"), b"slow extraction").unwrap();
+        // A listening socket with no responder keeps the extractor request open
+        // until the client future is aborted.
+        let socket = dir.path().join("extract.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = Server::new(
+            "127.0.0.1:0",
+            Options {
+                auth_token: "token".into(),
+                datasets_root: dir.path().to_path_buf(),
+                index_owner: Some((unsafe { libc::geteuid() }, unsafe { libc::getegid() })),
+                extractor_socket: Some(socket),
+                ..Default::default()
+            },
+        );
+        let index = server.index_manager();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/index/sync")
+            .header("authorization", "Bearer token")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "dataset": "tank/docs",
+                    "settings": {
+                        "maxFileBytes": 1024 * 1024,
+                        "ocrLanguages": ["eng"],
+                        "dimension": 4,
+                        "signature": "m:4"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let handle = tokio::spawn(server.router().oneshot(request));
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            index.is_active("tank/docs"),
+            "sync should be in flight before abort"
+        );
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !index.is_active("tank/docs"),
+            "cancelling the sync future must clear the active marker"
+        );
+    }
+}

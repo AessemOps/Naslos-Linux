@@ -755,7 +755,11 @@ pub async fn run_dataset(state: &Arc<AppState>, key: &str) -> CycleOutcome {
     if needs_build {
         let existing_build = runtime.building.clone();
         match existing_build {
-            Some(id) if status.building.as_ref().is_some_and(|b| b.build_id == id) => {
+            Some(id)
+                if status.building.as_ref().is_some_and(|b| {
+                    b.build_id == id && b.signature == signature && b.dimension == dimension
+                }) =>
+            {
                 build_id = Some(id);
             }
             _ => {
@@ -810,7 +814,15 @@ pub async fn run_dataset(state: &Arc<AppState>, key: &str) -> CycleOutcome {
                 }
             }
         }
-    } else if runtime.building.is_some() {
+    } else if let Some(old) = runtime.building.clone() {
+        // Reverted to the current model while an old build was still open:
+        // discard the orphaned build in the broker as well as locally.
+        let _ = broker_post_value(
+            state,
+            "/api/v1/index/build/discard",
+            &json!({ "dataset": dataset_name, "buildId": old }),
+        )
+        .await;
         set_runtime(state, key, |runtime| runtime.building = None);
     }
 
