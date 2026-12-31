@@ -776,7 +776,7 @@ schedule.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Carries a secret-free `ups` section (target, policy, `credentialsSet` flag and the live `status`) — never a username or password — `smartSelfTests` (scheduler switch, `shortRunAt`/`longRunAt`, standby/scrub guards, per-disk last results), the `dr` schedule, the `setup` section (`completed`, `completedAt`, `steps`, `defaultMode`; FR-EASY-01), the `server` section (`displayName`, `timezone`; FR-EASY-11, schema v7 — display/declaration only, Talos and schedules stay UTC), the secret-free `remoteAccess` section (`enabled`, `managementUrl`, `lastApply`; FR-NB-01), and the `shareLinks` section (`enabled`, `publicReach`, `maxExpiryDays`, `publicDomain`, `publicUrl`, `publicDns`, `publicDnsError`; FR-LINK, schema v8 — both toggles default false after upgrade, public reach requires a managed domain with public app records and no app using the reserved `share` label). `PUT` accepts partial `shareLinks` fields; turning `enabled` off withdraws `publicReach` too. Audited |
+| GET | `/api/system/settings` | Admin: API-owned node settings. `buddy.receiveEnabled`/`receiveDataset` are declarative; paths are server-resolved (D1). Carries a secret-free `ups` section (target, policy, `credentialsSet` flag and the live `status`) — never a username or password — `smartSelfTests` (scheduler switch, `shortRunAt`/`longRunAt`, standby/scrub guards, per-disk last results), the `dr` schedule, the `setup` section (`completed`, `completedAt`, `steps`, `defaultMode`; FR-EASY-01), the `server` section (`displayName`, `timezone`; FR-EASY-11, schema v7 — display/declaration only, Talos and schedules stay UTC), the secret-free `remoteAccess` section (`enabled`, `managementUrl`, `lastApply`; FR-NB-01), the `shareLinks` section (`enabled`, `publicReach`, `maxExpiryDays`, `publicDomain`, `publicUrl`, `publicDns`, `publicDnsError`; FR-LINK, schema v8 — both toggles default false after upgrade, public reach requires a managed domain with public app records and no app using the reserved `share` label), and the secret-free `ai` section (model connections added in schema v8; per-dataset indexing settings and cloud consent added in schema v9, FR-RAG; keys are never in node settings). `PUT` accepts partial `shareLinks` fields; turning `enabled` off withdraws `publicReach` too. Audited |
 | PUT | `/api/system/settings` | Admin: enable/disable Buddy receive and choose the receive dataset, update the UPS section (`enabled`, `host`, `port`, `upsName`, shutdown policy, graceful VM timeout), `smartSelfTests`, the `dr` schedule and/or the `server` section (`displayName` ≤64 chars without control characters; `timezone` empty for UTC or an IANA-shaped name ≤64 chars; either field may be omitted to keep the stored value). Every supplied section is validated before any is applied, so a combined body that 400s changes nothing. Buddy: the agent validates the dataset (exists, mounted, unencrypted) and the API writes only under it; a registered app dataset or a share path is refused with `409` naming the owner. UPS credentials are supplied as `username`/`password` on this body only, written to the `naslos-ups-credentials` Secret (never echoed, never in the export); `username`+`password` must arrive together, an empty password clears them, and the body is validated before the Secret is written. Self-test: a bad `shortRunAt`/`longRunAt` is a `400`. Audited |
 | POST | `/api/system/ups/test` | Admin: connect to a NUT server and read its variables. A JSON body (`host`, `port`, `upsName`, optional `username`/`password`) probes the **unsaved form** values, validated with the same rule as a save; an empty body probes the saved target. `400` on an invalid target or partial credentials, `502` on a connection/authentication failure; success returns `{connected,status,batteryPercent,runtimeSeconds,onBattery,lowBattery}`. A probe never changes a setting and never drives the shutdown policy. Audited |
 | GET | `/api/system/ups/status` | Baseline-readable (dashboard card): secret-free UPS status (`enabled`, `configured`, `connected`, `status`, `batteryPercent`, `runtimeSeconds`, `onBattery`, `lowBattery`, `phase`, `shuttingDown`, `lastError`, `updatedAt`) |
@@ -1040,7 +1040,7 @@ See [disaster-recovery.md](disaster-recovery.md) for the end-to-end story.
     "setup": { "completed": true, "completedAt": "2026-12-18T10:00:00Z",
                "steps": {}, "defaultMode": "advanced" },
     "server": { "displayName": "", "timezone": "" },
-    "ai": { "connections": [] }
+    "ai": { "connections": [], "datasets": [] }
   }
 }
 ```
@@ -1054,11 +1054,13 @@ is listed in the report's top-level `requiresCredentials`.
 
 `nodeSettings.ai.connections` carries only secret-free connection metadata
 (`id`, `name`, `provider`, `baseUrl`, models, dimension, `privateNetwork`,
-`enabled`); neither the API key nor the server-owned `hasApiKey` flag is
-exported. The import accepts that shape for round-tripping, refuses any
-credential-shaped/unknown field such as `apiKey`, reports `ai` as API-owned/
-skipped, and never imports keys — re-enter them via `/api/ai/connections`.
-`backupGaps` lists the `naslos-ai-*` Secrets.
+`enabled`), and `nodeSettings.ai.datasets` carries the per-dataset indexing
+settings and cloud consent (never keys); neither the API key nor the
+server-owned `hasApiKey` flag is exported. The import accepts that shape for
+round-tripping, refuses any credential-shaped/unknown field such as `apiKey`,
+reports `ai` as API-owned/skipped, and never imports keys — re-enter them via
+`/api/ai/connections`. `shareLinks` and `remoteAccess` are live node toggles
+and are not exported; `backupGaps` lists the `naslos-ai-*` Secrets.
 
 The export is **not** a Secret dump and the API never reads a Kubernetes Secret
 or the Buddy identity/KEK file. It excludes passwords, API/ntfy tokens, DDNS and
@@ -1224,7 +1226,7 @@ shell, never an arbitrary command.
 | GET/POST | `/api/virt/vms/{name}/snapshots` | List / create a ZFS snapshot of the VM dataset (validated name) |
 | POST | `/api/virt/vms/{name}/snapshots/{snap}/restore` | `zfs rollback -r` (`?confirm=<name>` required); 409 unless vmd reports the VM `stopped`, 503/502 when vmd is absent/unreadable; newer snapshots and all later guest state are destroyed, stated in the response |
 | GET | `/api/virt/images?pool=` | Per-pool library listing plus in-flight imports and their last errors |
-| POST | `/api/virt/images/upload?pool=&name=&offset=&final=&owner=&confirm=` | One upload chunk, `application/octet-stream` (the API's only non-JSON body, scoped to this route), streamed through to the supervisor. `owner` is **required** on every chunk: 1-128 printable ASCII characters that identify the upload session; a chunk with a different owner, or an `offset` that does not equal the staged size, is refused. `confirm=<name>` is required when the target already exists. `413` when the whole upload would exceed the 32 GiB cap |
+| POST | `/api/virt/images/upload?pool=&name=&offset=&final=&owner=&confirm=` | One upload chunk, `application/octet-stream` (one of the API's two non-JSON bodies, scoped to this route alongside the FR-FILE upload chunk route), streamed through to the supervisor. `owner` is **required** on every chunk: 1-128 printable ASCII characters that identify the upload session; a chunk with a different owner, or an `offset` that does not equal the staged size, is refused. `confirm=<name>` is required when the target already exists. `413` when the whole upload would exceed the 32 GiB cap |
 | DELETE | `/api/virt/images/upload?pool=&name=&owner=` | Abandon this client's upload session and delete its staged `.part` file. Only the session owner may cancel (409 otherwise); an already released/absent session is an idempotent `200` |
 | POST | `/api/virt/images/import` | Server-side URL import → `202`; body `{pool,name,url,sha256?,confirm?}` (`confirm` = the name to replace an existing file); the SSRF guard lives in the supervisor; errors surface in the listing |
 | DELETE | `/api/virt/images/{name}?pool=` | Delete a library file (409 while a running/starting VM attaches it) |
@@ -1262,7 +1264,7 @@ failure semantics.
 | `/api/files/trash/restore` | POST | `{dataset, id}` restores one trash entry to its original path |
 | `/api/files/trash/empty` | POST | `{}` (or `{dataset}` for one dataset) permanently empties the trash |
 | `/api/files/upload/begin` | POST | `{dataset, path, name, size, overwrite?, sessionId?}` → `{sessionId, offset, chunkSize, size?}`; passing the existing `sessionId` resumes at the server offset (FR-FILE-10) |
-| `/api/files/upload/{sessionId}/chunk` | PUT | `?offset=` with `application/octet-stream` body (8 MiB default chunks); the only binary body exemption on this route (FR-FILE-11) |
+| `/api/files/upload/{sessionId}/chunk` | PUT | `?offset=` with `application/octet-stream` body (≤8 MiB chunks); exact method/path binary-body exemption for file uploads, with the FR-VMT image upload route the only other exemption (FR-FILE-11) |
 | `/api/files/upload/{sessionId}/commit` | POST | `{overwrite?}` fsyncs and renames; returns `409` when the destination exists and `overwrite` is not set |
 | `/api/files/upload/{sessionId}` | DELETE | Cancels the upload session |
 | `/api/files/jobs` | GET | Caller's move/copy jobs |

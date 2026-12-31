@@ -23,7 +23,8 @@ Implemented in `rust/api/src/ai/` and `rust/api/src/server/ai.rs`:
   and a chart-rendered `naslos-api-ai-egress` NetworkPolicy with no AI-specific
   Helm toggle.
 - Model connection metadata in the `ai` section of API-owned node settings
-  (schema v8), with config export omitting keys and the import refusing them.
+  (schema v9; connections were added in v8, per-dataset indexing in v9), with
+  config export omitting keys and the import refusing them.
 - Admin UI at **Settings → Model connections** (available in both Easy and
   Advanced because settings live under the Settings hub).
 

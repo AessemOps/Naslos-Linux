@@ -367,7 +367,7 @@ rust/agent/  Rust DaemonSet, privileged: the only process that runs zpool/zfs vi
 rust/api/    Rust API: Talos/K8s/ZFS orchestration + buddyctl/buddy-receiver
 rust/vmd/    Rust QEMU/KVM supervisor (naslos-vmd), privileged and QMP-controlled
 rust/identity/ shared LDAP identity client + primary-group helpers (Samba/files)
-rust/files/  Rust file broker + extractor sidecar/index (naslos-files, FR-FILE A1/A2, FR-RAG C2)
+rust/files/  Rust file broker + extractor sidecar/index (naslos-files, FR-FILE A1–A3, FR-LINK B1, FR-RAG C2)
 ui/          SvelteKit + Tailwind: dashboard, wizards, terminal, VM console
 charts/      naslos umbrella chart (api, ui, agent, vmd, files, openldap, samba, nfs, terminal, Traefik/Authelia)
 samba/       Samba image + config
@@ -455,6 +455,8 @@ topic:
 | [external-directory](docs/external-directory.md) | Optional external LDAP source (FR-EXT) |
 | [rbac-audit](docs/rbac-audit.md) | Role model and append-only audit log |
 | [shares](docs/shares.md) / [acl](docs/acl.md) | SMB, NFS, Time Machine, and ACL decisions |
+| [files](docs/files.md) | File browser (`naslos-files`), share links, extraction/index pipeline and deployment (FR-FILE/FR-LINK/FR-RAG C2) |
+| [search](docs/search.md) | Model connections, per-dataset indexing, permission-checked search and streamed cited Ask (FR-RAG) |
 | [easy-mode](docs/easy-mode.md) | Easy mode, the `/setup` first-run wizard, the shared Remote access page / wizard step 7, and composed Folders (transactional create, typed-confirmation delete) |
 | [app-catalog](docs/app-catalog.md) | Catalog, schema forms, Helm lifecycle, exposure |
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
@@ -471,6 +473,7 @@ topic:
 | [operations](docs/operations.md) | Backups, restore, troubleshooting |
 | [development](docs/development.md) | Layout, builds, extending the catalog |
 | [ui-design-system](docs/ui-design-system.md) | Tokens, shell, shared components, forms/tables, a11y checklist |
+| [1.0.0 candidate](docs/1.0.0-candidate.md) | 1.0.0 release notes, validation matrix, drill/soak checklist, schema rollback and operator approvals (pending) |
 
 Audit reports, remediation plans, and archived design notes are indexed at the
 end of [`docs/README.md`](docs/README.md).
@@ -481,7 +484,7 @@ end of [`docs/README.md`](docs/README.md).
 - [kubectl](https://kubernetes.io/docs/tasks/tools/)
 - [helm](https://helm.sh/docs/intro/install/)
 - [docker](https://docs.docker.com/get-docker/) or [podman](https://podman.io/)
-- [rust](https://rustup.rs/) stable (current release) to build the agent, API, and vmd
+- [rust](https://rustup.rs/) stable (current release) to build the agent, API, vmd, and files broker
 - [node](https://nodejs.org/) 20+ to build the UI
 
 ## A note on AI-assisted development

@@ -3,10 +3,12 @@
 **Date:** 2026-12-30
 **Branch:** `docs/a0-file-rag-spec-spikes` (A0, docs only)
 **Scope:** A0 of the file-browser/share-link/RAG plan. Requirements are in
-[spec.md](spec.md) §3.21–§3.23 (`FR-FILE`, `FR-LINK`, `FR-RAG`, all `[OPEN]`)
-plus the `/s/*` exception (SEC-21) and file-service trust boundary (SEC-22).
-This document records the scratch-VM spikes only; no production system was
-contacted or changed.
+[spec.md](spec.md) §3.21–§3.23 (`FR-FILE`, `FR-LINK`, `FR-RAG`; implemented in
+A1–A3/B1/C1–C3) plus the `/s/*` exception (SEC-21) and file-service trust
+boundary (SEC-22). This document records the scratch-VM spikes only; no
+production system was contacted or changed. Live drills and the 7-day soak on
+the final candidate are pending operator approval; see
+[1.0.0-candidate.md](1.0.0-candidate.md).
 
 **Result: all A0 gates PASS.** Worker identity with POSIX ACLs and `openat2`
 both work on the target platform, so A1 may start. The spikes produced four

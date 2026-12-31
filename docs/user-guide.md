@@ -300,11 +300,13 @@ stays visible but cannot be entered until an administrator unlocks it.
   created and lets you revoke them. Creating a link (from a selected entry or
   **New link**) asks for an expiry (7 days by default), an optional password and
   an optional download limit; the URL is shown once and must be copied then.
-  A lost link can only be replaced by creating a new one.
+  A lost link can only be replaced by creating a new one. Link sharing is
+  **off** after an upgrade until an administrator enables it in **Settings →
+  Share links**; public reach (`share.<domain>`) is a separate admin opt-in
+  and without it links work only on the LAN and NetBird.
 
-The file browser UI is implemented against the `/api/files/*` and
-`/api/share-links/*` API; **Files** and **Datasets** also link to the
-**Search** page.
+The file browser uses the `/api/files/*` and `/api/share-links/*` API;
+**Files** and **Datasets** also link to the **Search** page.
 
 ### Search and Ask
 
@@ -312,6 +314,12 @@ The file browser UI is implemented against the `/api/files/*` and
 signed-in user, including non-admin accounts (they see Dashboard, Files,
 Search and Account). It only shows files your account can read — the same
 live POSIX/ACL permission check as opening the file in the file browser.
+Naslos runs no model or GPU: an administrator must first configure a model
+connection in **Settings → Model connections** (a cloud provider API key, or a
+reachable local Ollama/OpenAI-compatible server), then enable each dataset's
+indexing after a dry scan. Cloud embedding and answer providers require
+explicit provider+dataset consent; local providers do not. Until then search
+still works by file name and keyword, and indexing is off.
 
 - **Search.** Choose **All readable datasets** or one dataset, type a query
   (up to 512 characters) and press **Search**. Results include keyword and

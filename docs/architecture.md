@@ -161,16 +161,17 @@ can read Secrets there.
   NFS-Ganesha config) and export ZFS dataset paths under `/var/mnt`.
 - **naslos-terminal** — a privileged Deployment in `naslos-privileged`; the UI
   discovers which namespace holds it rather than assuming one.
-- **naslos-files** (FR-FILE, A1/A2) — a root pod-network Deployment in
-  `naslos-privileged` (never `hostNetwork`): read-only rootfs, minimal
-  capabilities including `CAP_LINUX_IMMUTABLE`, `/var/mnt` read-write with
-  `HostToContainer`, ingress only from `naslos-api`, and no Internet egress.
-  It resolves identities from OpenLDAP per request (cache ≤60 s), runs one
-  worker process per identity with the A0 drop sequence, confines paths with
-  `openat2`, owns `.naslos/` state, serves the file operations (list/stat,
-  Range/ETag downloads, ZIP64 folders, previews, resumable uploads, trash,
-  move/copy jobs) and exposes the FR-FILE-07 quiesce hook; see
-  [files.md](files.md).
+- **naslos-files** (FR-FILE A1–A3, FR-LINK B1, FR-RAG C2) — a root pod-network
+  Deployment in `naslos-privileged` (never `hostNetwork`): read-only rootfs,
+  minimal capabilities including `CAP_LINUX_IMMUTABLE`, `/var/mnt` read-write
+  with `HostToContainer`, ingress only from `naslos-api`, and no Internet
+  egress. It resolves identities from OpenLDAP per request (cache ≤60 s), runs
+  one worker process per identity with the A0 drop sequence, confines paths
+  with `openat2`, owns `.naslos/` state (index plus trash), serves the file
+  operations (list/stat, Range/ETag downloads, ZIP64 folders, previews,
+  resumable uploads, trash, move/copy jobs), runs the unprivileged extractor
+  sidecar and index, and exposes the FR-FILE-07 quiesce hook; see
+  [files.md](files.md) and [search.md](search.md).
 
 ## Layer 3 — Component Model (naslos-api internals)
 
@@ -214,7 +215,7 @@ can read Secrets there.
 | `upgrade` | `rust/api/src/upgrade/` | The `naslos-upgrade` Job entrypoint: pack verification, etcd snapshot, Helm/Talos/Kubernetes operations, status ConfigMap |
 | `shares` | `rust/api/src/shares.rs` | Share CRUD + generated `smb.conf` and NFS-Ganesha config |
 | `identity` | `rust/identity/src/` | Shared OpenLDAP client: persons/groups, SetPassword, primary-group helpers; NT-hash computed for the agent-pushed `smbusers` mirror |
-| `files` | `rust/files/src/` | `naslos-files` file broker (FR-FILE, A1/A2): bearer/TLS API, per-identity worker isolation, LDAP identity cache, dataset visibility, `.naslos/` state, quiesce hook and file operations (list/download/upload/trash/jobs) |
+| `files` | `rust/files/src/` | `naslos-files` file broker (FR-FILE A1–A3, FR-LINK B1, FR-RAG C2): bearer/TLS API, per-identity worker isolation, LDAP identity cache, dataset visibility, `.naslos/` state, quiesce hook, file operations (list/download/upload/trash/jobs), extractor sidecar and SQLite/FTS5/sqlite-vec index |
 | `metrics` | `rust/api/src/metrics.rs` | SystemMetrics snapshot + dashboard projection |
 | `notifications` | `rust/api/src/notifications.rs` | ntfy settings + push delivery |
 | `providers` | `rust/api/src/providers.rs` | Declarative DNS providers: embedded YAML + override dir, cert-manager solver rendering |

@@ -242,9 +242,12 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
 ### Release checklist (operator)
 
 Nothing is tagged, published, or deployed by merging a release PR; the operator
-approves each publishing/deployment step.
+approves each publishing/deployment step. Before the 1.0.0 cut, complete the
+candidate readiness gates in [1.0.0-candidate.md](1.0.0-candidate.md) (drills,
+soak, N-1 upgrade/rollback, operator approvals); the 1.0.0 version bump comes
+after those gates, not with these docs.
 
-1. On the release branch, bump `Chart.yaml` `version`/`appVersion`,
+1. On a release branch, bump `Chart.yaml` `version`/`appVersion`,
    `ui/package.json` (+ lockfile), every chart image tag in
    `values.yaml`/`values-installer.yaml`/`values-vm.yaml`, and `values-vm.yaml`
    `release.*`; clear the overlay's digest pins in the release commit. Run
@@ -272,7 +275,8 @@ approves each publishing/deployment step.
    connections need operator-supplied cloud keys or a local
    Ollama/OpenAI-compatible server, and cloud indexing/Ask requires explicit
    provider+dataset consent (plus the token cap). The release workflow never
-   deploys to a node.
+   deploys to a node; before cutting 1.0.0, complete the gates in
+   [1.0.0-candidate.md](1.0.0-candidate.md).
 
 ### Image footprint (2026-10-24 audit)
 
@@ -287,7 +291,7 @@ approves each publishing/deployment step.
 | `naslos-openldap` | Debian slim | ~213 MB | slapd + the Debian entrypoint paths/schema layout. |
 | `naslos-vmd` | Debian bookworm slim | (measure on first build) | QEMU/KVM supervisor from `rust/vmd/`; needs the bookworm runtime for the QEMU/NAT helpers. |
 | `naslos-buddy-receiver` | distroless static | ~17 MB | Static binary, no shell; the image is already minimal. |
-| `naslos-files` | Debian slim | (measure on first build) | Root file broker from `rust/files/` plus the unprivileged extractor sidecar (A1/A2/C2); runtime adds pinned Tesseract 5.3 with nine OCR language packs and Poppler (`pdftotext`/`pdftoppm`/`pdfinfo`); SQLite/`sqlite-vec` 0.1.9 are compiled into the binary. |
+| `naslos-files` | Debian slim | (measure on first build) | Root file broker from `rust/files/` plus the unprivileged extractor sidecar (A1/A2/A3/B1/C2); runtime adds pinned Tesseract 5.3 with nine OCR language packs and Poppler (`pdftotext`/`pdftoppm`/`pdfinfo`); SQLite/`sqlite-vec` 0.1.9 are compiled into the binary. |
 
 The Debian images run `apt-get dist-upgrade` on purpose (security pocket) and
 `--no-install-recommends`; packages nothing in the entrypoints/config uses are
@@ -792,6 +796,13 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
   the suite cannot authenticate. `NASLOS_TOTP_CODE` works for a single run only.
   Authelia refuses a code it has already accepted, so a second run inside the
   same 30 s window waits for the next one and retries.
+- The file browser, share-link, model-connection, dataset-indexing and
+  search/Ask specs are fully mocked and run in the `mocked` project against a
+  local preview (`cd ui && npm run test:mocked`); they skip if that preview is
+  not running, so a bare live `playwright test` does not exercise them.
+  `scripts/audit.sh`/CI currently do not run `test:mocked`; treat it as a
+  required manual/CI gate for UI changes and the 1.0 candidate checklist (see
+  [1.0.0-candidate.md](1.0.0-candidate.md)).
 - The two self-send tests target the in-cluster API
   (`http://naslos-api.naslos.svc.cluster.local:8080`) by default, because the
   API pod cannot resolve `naslos.local` (mDNS is not in cluster DNS).
@@ -812,7 +823,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 | `api.*` | enabled, 1 replica, port 8080 | ClusterIP service |
 | `ui.*` | enabled, 1 replica, port 80 | ClusterIP service |
 | `agent.*` | privileged, host mounts | DaemonSet per node; `agent.smartctl.*` bundles the static SMART reader and mounts `/sys` read-only |
-| `files.*` | enabled, image `ghcr.io/aessemops/naslos-files`, TLS on, token generated; `files.extractor.resources` defaults (50m/64Mi requests, 500m/512Mi limits) | file broker in `naslos-privileged` (FR-FILE, A1/A2/C2): pod-network Service :9092, `/var/mnt` RW HostToContainer, read-only rootfs, min caps incl. `LINUX_IMMUTABLE`, token/TLS secrets + workload copy `naslos-files-ldap` (LDAP password+CA), ingress from API only, no Internet egress and excluded from shared workload egress; the same image runs the unprivileged **extractor sidecar** (`--extract-server`, no data mounts, non-root uid 65532, dropped ALL caps, read-only rootfs, shared socket/scratch emptyDir only) with Tesseract + 9 OCR language packs and Poppler; see [files.md](files.md) and [search.md](search.md) |
+| `files.*` | enabled, image `ghcr.io/aessemops/naslos-files`, TLS on, token generated; `files.extractor.resources` defaults (50m/64Mi requests, 500m/512Mi limits) | file broker in `naslos-privileged` (FR-FILE A1/A2/A3, FR-LINK B1, FR-RAG C2): pod-network Service :9092, `/var/mnt` RW HostToContainer, read-only rootfs, min caps incl. `LINUX_IMMUTABLE`, token/TLS secrets + workload copy `naslos-files-ldap` (LDAP password+CA), ingress from API only, no Internet egress and excluded from shared workload egress; the same image runs the unprivileged **extractor sidecar** (`--extract-server`, no data mounts, non-root uid 65532, dropped ALL caps, read-only rootfs, shared socket/scratch emptyDir only) with Tesseract + 9 OCR language packs and Poppler; see [files.md](files.md) and [search.md](search.md) |
 | share links | no Helm toggle (API-owned node settings, off by default) | `naslos-api` container/Service port `8081` (`SHARE_LINKS_LISTEN`, `SHARE_LINKS_PORT`, `SHARE_LINKS_API_SERVICE`), `SHARE_LINKS_CONFIG=/var/lib/naslos/share-links.json` on the state PVC; chart renders the LAN/NetBird `/s` route with `ipAllowList` + share security/identity strip; public `share.<domain>` route + CNAME rendered at runtime in `naslos-apps` when an admin enables `shareLinks.publicReach`; see [files.md](files.md#share-links-b1-fr-link) |
 | `diskHealth.*` | enabled, 55 °C, 80 % | per-disk SMART/ZFS notification thresholds |
 | `shares.*` | SMB/NFS on, AFP off | see [shares.md](shares.md) |
@@ -891,7 +902,7 @@ the stable interfaces ([installer-contract.md](installer-contract.md); spec
 `FR-INSTALL`):
 
 ```bash
-make install-pack            # dist/naslos-install-pack-0.1.0.tar.gz (+ .sha256)
+make install-pack            # dist/naslos-install-pack-0.9.0.tar.gz (+ .sha256)
 ```
 
 The pack bundles the umbrella chart (with vendored subcharts),

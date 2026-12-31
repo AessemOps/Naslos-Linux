@@ -186,7 +186,8 @@ boots straight to SSH.
 - Browser upload: chunked (8 MiB `application/octet-stream` requests, XHR
   progress), relayed by the API **without buffering the file in API
   memory**, appended at an explicit offset by vmd. The route is the API's
-  only non-JSON body; the content-type carve-out is scoped to
+  one of the two non-JSON bodies (the other is the FR-FILE upload chunk); the
+  content-type carve-out is scoped to
   `/api/virt/images/upload` (contract-tested) and octet-stream still
   forces a CORS preflight, so the CSRF posture is unchanged.
   - vmd stages the upload in `<name>.part` (created with `create_new` and

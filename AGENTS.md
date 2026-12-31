@@ -19,9 +19,10 @@ backups ("Buddy").
 | --- | --- |
 | `rust/agent/` | Privileged, host-networked DaemonSet: the only thing that runs `zpool`/`zfs`/`wipefs` (Rust crate `naslos-agent`) |
 | `rust/api/` | Rust API (crate `naslos-api`) — the deployed API server, plus the `buddyctl` and `buddy-receiver` binaries |
+| `rust/files/` | Privileged file broker (crate `naslos-files`, image `files/Dockerfile`): per-identity workers, `.naslos/` state, extractor sidecar/index; plus `rust/identity/` shared LDAP helpers |
 | `ui/` | Svelte 5 (legacy syntax) + TypeScript + Tailwind, built with adapter-static, served by unprivileged nginx |
-| `charts/naslos/` | The Helm chart: api, ui, agent, samba, nfs, terminal, openldap, Traefik + Authelia (+ optional cert-manager) |
-| `openldap/ samba/ nfs/ terminal/` | Per-service images and config templates |
+| `charts/naslos/` | The Helm chart: api, ui, agent, vmd, files, samba, nfs, terminal, openldap, Traefik + Authelia (+ optional cert-manager) |
+| `openldap/ samba/ nfs/ terminal/ vmd/ files/` | Per-service images and config templates |
 | `docs/` | Per-topic reference (`spec.md`, `api.md`, `dynamic-dns.md`, `deployment.md`, `operations.md`, …) |
 | `.kilo/command/`, `.kilo/agent/` | Kilo project commands and agents (do not use `.kilocode/` or `.opencode/`) |
 
@@ -60,7 +61,9 @@ cd ui && ./node_modules/.bin/playwright test tests/domains.spec.ts
 ```
 
 The suite logs into Authelia once (`tests/auth.setup.ts`) and reuses the session
-via `storageState`; a target that does not challenge is an error.
+via `storageState`; a target that does not challenge is an error. Fully mocked
+UI specs (files, search, AI settings/indexing, Easy mode, etc.) run against a
+local preview with `cd ui && npm run test:mocked`; they skip in a bare live run.
 
 ## Workflow
 
@@ -105,7 +108,8 @@ via `storageState`; a target that does not challenge is an error.
   `workflow_dispatch`: `audit` (the full `bash scripts/audit.sh` sweep with
   `gitleaks`, `helm`, PyYAML and
   the UI deps), `gitleaks` (the MIT CLI, working tree + history), `images-build`
-  (no-push Docker build of all 8 images) and `pack` (`make install-pack` +
+  (no-push Docker build of all 10 CI images: 9 chart images plus the standalone
+  `buddy-receiver`) and `pack` (`make install-pack` +
   checksum).
 - `.github/workflows/release.yml` — on a `vX.Y.Z` tag: `guard` (the tag must
   equal `Chart.yaml` `version`/`appVersion` and `ui/package.json` `version`, and

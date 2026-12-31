@@ -170,6 +170,14 @@ unmodified Talos installation, administered through a web UI.
   and subject to per-IP/per-link rate limits, password backoff and a global
   concurrent-download cap; responses MUST be `no-store`,
   `Referrer-Policy: no-referrer` and `noindex`.
+  *(tests: `tests/share_links.rs::share_router_mounts_only_s_routes_without_api_or_auth`,
+  `routing::tests::public_share_route_is_isolated_with_security_headers_and_no_auth`,
+  `tests/share_links.rs::generic_404_for_every_access_failure`,
+  `tests/share_links.rs::rate_limits_per_ip_and_global_concurrent_download_cap`,
+  `share_links::tests::token_is_256_bits_and_store_never_keeps_plaintext`,
+  `tests/share_links.rs::password_post_sets_scoped_cookie_and_wrong_passwords_back_off`,
+  `tests/share_links.rs::management_create_list_revoke_audits_and_never_reveals_tokens`,
+  and the render/route assertions in `scripts/audit.sh`)*
 - **SEC-22** — The `naslos-files` file service (FR-FILE) MUST be
   reachable only from the API pod on a pod-network Service (never
   `hostNetwork`), have no Internet egress, and keep a read-only root
@@ -181,7 +189,10 @@ unmodified Talos installation, administered through a web UI.
   removed before touching a user path (umask `0007`). An unprivileged
   extractor sidecar with no data mounts, dropped capabilities and CPU, memory,
   time and output limits MUST parse hostile documents; they MUST NEVER be
-  parsed as root.
+  parsed as root. *(tests: `server::tests::every_api_route_requires_the_token`,
+  `worker::tests::rejects_any_residual_capability_or_wrong_identity`,
+  `extract::tests::unix_socket_roundtrip_and_limits`, and the rendered
+  chart/sidecar assertions in `scripts/audit.sh`)*
 - **SEC-4** — The user's LDAP password MUST be mirrored to Samba's passdb as
   an NT hash at password-change time; plaintext passwords MUST NOT be stored
   anywhere.
@@ -5098,8 +5109,10 @@ block its release. A0 spike evidence (worker identity with POSIX ACLs,
 `openat2`, the immutable flag, SQLite across snapshot/rollback, `sqlite-vec`
 speed and node CPU/RAM) is in
 [file-browser-rag-spike.md](file-browser-rag-spike.md). Requirements in
-§3.21–§3.23 reserve stable IDs; executable tests ship with the implementation
-packages.
+§3.21–§3.23 are implemented in A1–A3/B1/C1–C3 (merged on `master` in version
+0.9.0) and each lists its executable Rust and mocked Playwright tests below.
+The live node drills and the 7-day soak on the final candidate are pending
+operator approval; see [1.0.0-candidate.md](1.0.0-candidate.md).
 
 - **FR-FILE-01** — The file broker MUST be a new `naslos-files`
   service (crate `rust/files/`, image `naslos-files`, in `naslos-privileged`)
@@ -5205,7 +5218,7 @@ packages.
   support. Datasets, Folders and Shares MUST link to it. The non-admin sidebar
   MUST show only Dashboard, Files, Search and Account. *(Mocked Playwright:
   `ui/tests/files.spec.ts`; the API client is isolated in
-  `ui/src/lib/files/api.ts` against the planned `/api/files/*` and
+  `ui/src/lib/files/api.ts` against the implemented `/api/files/*` and
   `/api/share-links/*` contract in [api.md](api.md).)*
 - **FR-FILE-16** — The extractor MUST be a sidecar from the same
   image with no data mounts, dropped capabilities and CPU, memory, time and
@@ -5233,9 +5246,12 @@ packages.
   `share-links.json` is ignored by older builds and links default off;
   `.naslos/index/` is ignored and rebuilt from files. *(C2 tests:
   `node_settings::tests::v8_document_migrates_to_v9_with_empty_datasets_and_rollback_backup`,
-  `node_settings::tests::a_v9_document_roundtrips_dataset_indexing_settings_without_keys`)*
+  `node_settings::tests::a_v9_document_roundtrips_dataset_indexing_settings_without_keys`,
+  `node_settings::tests::a_newer_document_fails_closed_and_is_never_overwritten`;
+  live N-1→N upgrade/rollback drill pending in
+  [1.0.0-candidate.md](1.0.0-candidate.md))*
 
-### 3.22 Share links (`FR-LINK`)
+### 3.22 Share links (`FR-LINK`) — implemented
 
 Share links are download-only links to a file or a folder zip; anonymous upload
 is out of scope. Public reach is an admin opt-in on a managed domain; otherwise
@@ -5245,7 +5261,7 @@ reach is LAN and NetBird only.
   `naslos-api` listener on `:8081` whose router mounts only `/s/*`; admin and
   `/api` routes MUST NOT exist on it, and no Authelia bypass MAY be added to
   the `/api` rules. Pages MUST be small server-rendered HTML with no SPA.
-  *(B1 tests: `tests/share_links.rs::share_router_mounts_only_s_routes_without_api_or_auth`, `server::share_links::tests` and the chart assertions in `scripts/audit.sh`)*
+  *(B1 tests: `tests/share_links.rs::share_router_mounts_only_s_routes_without_api_or_auth`, `server::share_links::tests::audit_unavailable_refuses_link_creation_fail_closed`, `server::share_links::tests::public_share_domain_selection_requires_public_app_records`, `server::share_links::tests::share_public_dns_cleanup_is_scoped_to_the_changed_domain`, and the chart assertions in `scripts/audit.sh`)*
 - **FR-LINK-02** — On LAN and NetBird, `https://<naslos host>/s/<token>`
   MUST route to `:8081` with an `ipAllowList` of LAN and NetBird CIDRs. Public
   reach MUST be an admin opt-in: `https://share.<domain>/s/<token>` MUST be
@@ -5328,8 +5344,12 @@ access through MCP, and browsing ZFS snapshots.
   Mistral, Gemini, OpenRouter, Ollama and Custom; each preset's current API
   MUST be verified before shipping. A provider without embeddings MAY be used
   only for answers.
-  *(C1 tests: `rust/api/src/ai/mod.rs` preset/validation tests,
-  `rust/api/src/ai/client.rs` request/response tests,
+  *(C1 tests: `ai::tests::presets_encode_verified_urls_models_and_dimensions`,
+  `ai::tests::validation_allows_answer_only_and_embedding_only_and_rejects_garbage`,
+  `ai::tests::a_provider_without_embeddings_is_answers_only`,
+  `ai::tests::private_opt_in_is_only_for_own_server_presets`,
+  `ai::client::tests::openai_compatible_request_shapes`,
+  `ai::client::tests::embeddings_response_orders_and_validates_vectors`,
   `ui/tests/ai-settings.spec.ts`; presets verified 2026-12-31 in
   `docs/search.md`.)*
 - **FR-RAG-02** — Model connection metadata MUST live in a new `ai`
@@ -5337,7 +5357,9 @@ access through MCP, and browsing ZFS snapshots.
   Secrets in `naslos-keys` and MUST NEVER be returned, logged or exported.
   *(C1 tests: `node_settings::tests::ai_section_migrates_from_v7_roundtrips_without_keys_and_preserves_rollback_backup`,
   `server::ai::tests::api_key_is_written_to_a_secret_and_never_returned_or_exported`,
-  `config_export`/`config_import` AI round-trip tests.)*
+  `node_settings::tests::a_v9_document_roundtrips_dataset_indexing_settings_without_keys`,
+  `server::config_export::tests::secret_material_is_never_exported` and the
+  config-import API-owned skip assertions.)*
 - **FR-RAG-03** — Provider URLs MUST reuse the connect-time pinned
   resolver from `cloud/net.rs`: cloud endpoints MUST use HTTPS on 443 to
   public addresses only; an own server MUST require an explicit "private
@@ -5347,12 +5369,18 @@ access through MCP, and browsing ZFS snapshots.
   `naslos-api-ai-egress` TCP 443 policy by default; the LAN remains reachable
   through `nodeCIDR` across web upgrades, and no Helm toggle MAY be added for
   it.
-  *(C1 tests: `ai::egress::tests::*` URL/resolver/redirect matrix and
-  `scripts/audit.sh` `check_security_rendering` chart assertions for
+  *(C1 tests: `ai::egress::tests::cloud_requires_https_443_and_public_addresses`,
+  `ai::egress::tests::loopback_metadata_node_ip_and_cluster_are_blocked_even_with_opt_in`,
+  `ai::egress::tests::private_opt_in_is_limited_to_node_cidr_or_app_service`,
+  `ai::egress::tests::private_http_is_accepted_with_a_warning_and_service_shapes_parse`,
+  `ai::egress::tests::redirects_are_revalidated_and_cannot_downgrade_or_reach_blocked_targets`,
+  and `scripts/audit.sh` `check_security_rendering` chart assertions for
   `naslos-api-ai-egress` and the `AI_*` resolver env.)*
 - **FR-RAG-04** — "Test connection" MUST check the embedding
   dimension and, when configured, a short answer.
-  *(C1 tests: `ai::tests::test_connection_*` mapping tests and
+  *(C1 tests: `ai::tests::test_connection_reports_embedding_and_answer_success`,
+  `ai::tests::test_connection_maps_dimension_mismatch_and_auth_failure`,
+  `ai::tests::test_connection_maps_blocked_targets`, and
   `ui/tests/ai-settings.spec.ts` success/dimension-mismatch UI coverage.)*
 - **FR-RAG-05** — Each dataset's indexing MUST be admin-controlled:
   enable, embedding connection/model, optional answer connection/model, OCR
@@ -5525,7 +5553,7 @@ access through MCP, and browsing ZFS snapshots.
 | `/api/virt/vms/{name}/snapshots` | GET, POST | List / create a ZFS snapshot of the VM dataset |
 | `/api/virt/vms/{name}/snapshots/{snap}/restore` | POST | `zfs rollback -r` (`?confirm=<name>`; fail closed unless vmd reports `stopped`; newer snapshots lost) |
 | `/api/virt/images?pool=` | GET | Per-pool library listing (imports + last errors included) |
-| `/api/virt/images/upload?pool=&name=&offset=&final=` | POST | One upload chunk (`application/octet-stream`, the only non-JSON body) |
+| `/api/virt/images/upload?pool=&name=&offset=&final=` | POST | One upload chunk (`application/octet-stream`; one of the two binary-body exemptions with the FR-FILE upload chunk route, FR-FILE-11) |
 | `/api/virt/images/import` | POST | Server-side URL import (202; SSRF-guarded in the supervisor) |
 | `/api/virt/images/{name}?pool=` | DELETE | Delete a library file |
 | `/api/ws/vm/{name}/vnc` | GET | Console preflight (plain) / RFB bridge (websocket upgrade) |
@@ -5578,13 +5606,14 @@ access through MCP, and browsing ZFS snapshots.
 
 FR-RBAC Phase 2 is enforced by one `require_role` middleware after
 `require_auth`: every route in this table except `/api/health`, `/api/ready`,
-`/api/auth/me`, `/api/dashboard`, `/api/metrics` and the self-authenticating
-Buddy/MCP surfaces remains **admin-only** (`naslos_admins`). The authoritative
+`/api/auth/me`, `/api/dashboard`, `/api/metrics`, the signed-in baseline file /
+share-link / search routes below and the self-authenticating Buddy/MCP
+surfaces remains **admin-only** (`naslos_admins`). The authoritative
 per-route table is `rust/api/src/rbac.rs`; the intended Phase 4
 read-only/operator classification is in
 [`docs/rbac-audit.md`](rbac-audit.md) §3–§4. Until that reclassification lands,
-operator and read-only users receive `403` on owner routes. When implemented,
-the new routes' tiers are:
+operator and read-only users receive `403` on owner routes. The implemented
+new routes' tiers are:
 - FR-FILE `/api/files/*` — signed-in baseline and MCP tokens refused
   (FR-FILE-08);
 - FR-LINK `/api/share-links/*` — signed-in baseline, with users managing their
@@ -5637,7 +5666,7 @@ the `/api/files/*` handlers (A2), `/api/share-links/*` (B1),
 - **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" }, "selfTest"?: { "device", "lastShortStarted"?, "lastLongStarted"?, "lastShort"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "lastLong"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "pending"?: { "kind", "startedAt" } } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03); `selfTest` is present only after the scheduler has touched the disk (FR-DHK-07).
 - **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
-- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "level", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool }, "setup": { "completed": bool, "completedAt": string|null, "steps": {}, "defaultMode": "easy"|"advanced" }, "server": { "displayName": string, "timezone": string } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). Import consumes this exact shape (FR-CFG-04); app records are validated but reported skipped because installing them needs the catalog path.
+- **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "level", "localOnly", "protectedPaths": [], "internet", "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "ups": { "enabled": bool, "host": string, "port": number, "upsName": string, "shutdownTrigger": string, "batteryPercent": number, "onBatterySeconds": number, "gracefulVmTimeoutSeconds": number }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool }, "dr": { "enabled": bool, "cadence": string, "runAt": string, "keep": number, "cloudDestinations": [], "buddyReceivers": [] }, "setup": { "completed": bool, "completedAt": string|null, "steps": {}, "defaultMode": "easy"|"advanced" }, "server": { "displayName": string, "timezone": string }, "ai": { "connections": [{ "id": string, "name": string, "provider": string, "baseUrl": string, "embeddingModel": string, "embeddingDimension": number|null, "answerModel": string, "privateNetwork": bool, "enabled": bool }], "datasets": [settings without API keys] } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). The `nodeSettings.ai` section carries secret-free connection metadata and per-dataset indexing/consent settings (no `apiKey`, no `hasApiKey`); `shareLinks`/`remoteAccess` are live node toggles and are not exported. Import consumes this exact shape (FR-CFG-04); app records and API-owned `nodeSettings` are validated/reported skipped because installing them needs the catalog or `/api/ai/*` path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).
 - **DM-11 CloudDestination / DestinationInput / Chain**: `Destination = { "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle": bool, "allowInsecureHttp": bool, "enabled": bool, "credentialsManaged": bool, "hasAccessKey": bool, "hasSecretKey": bool, "hasSessionToken": bool, "conditionalCreate": bool, "createdAt", "lastTestAt"?, "lastError"? }`; `DestinationInput` is the editable fields plus write-only `accessKeyId?`, `secretAccessKey?`, `sessionToken?`, `credentialsSecret?` (blank keeps; there is no clear-token flag in WP-1). `Chain = { "chain", "lineage", "kind": "full"|"incremental", "fromSnapshot", "toSnapshot", "fromGuid", "toGuid", "sequence", "createdAt", "chunks", "plainBytes", "raw": bool }` — `chain` is the link id used by restore/verify, `lineage` the full's id; `raw` means a dataset key is required to restore (FR-REP-11/12).
 - **DM-12 CloudJob / CloudSchedule**: `CloudJob = { "id", "kind": "send"|"restore"|"verify", "destination", "source", "dataset"?, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "error"?, "progress": { "chunk", "totalChunks"?, "plainBytes", "uploaded", "skipped", "link"?, "links"? }, "result"?: { "chain", "snapshot", "kind", "plainBytes", "pruned"?, "chunks"?, "missingIndices"?: { [chain]: number[] }, "badIndices"?: { [chain]: number[] } } }`; `CloudSchedule = { "id", "dataset", "destinations": [id], "cadence": "hourly"|"daily"|"weekly", "runAt"?, "keepLineages", "enabled", "lastRun"?, "lastResult"?, "lastError"?, "nextRun"?, "destinationResults"?: { [id]: "ok"|"failed: <category>" } }`. One running job per `(destination, source)`; restore also holds its target dataset (FR-REP-11/13).
@@ -5650,7 +5679,7 @@ the `/api/files/*` handlers (A2), `/api/share-links/*` (B1),
   (FR-MET-02/08). UI auto-refresh MUST NOT stack requests.
 - **NFR-2 Talos compatibility** — Talos upgrades MUST remain clean; Naslos
   MUST NOT modify the Talos base image.
-- **NFR-3 Security** — see §2.2 (SEC-1…SEC-17).
+- **NFR-3 Security** — see §2.2 (SEC-1…SEC-22).
 - **NFR-4 Resilience** — The API MUST return usable (non-crashing) responses
   when a dependency is down: LDAP failures yield `503` with the underlying
   cause (FR-IDN-11) while non-identity features keep working (FR-IDN-12); the
@@ -5715,7 +5744,10 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `setup.spec.ts` — first-run setup and Easy/Advanced shell | FR-EASY-03/04 (admins redirect to `/setup` only while incomplete, non-admins see setup-in-progress, failed identity is not non-admin, focus refresh recovers both sides, Skip setup completes and releases the redirect, Settings re-runs the wizard only for admins, Easy/Advanced nav and the server-side preference toggle; all shell APIs mocked so the spec is deterministic on a `completed=true` node) |
 | `a11y.spec.ts` — easy/advanced shell and setup page | FR-EASY-04 (axe-clean in dark and light themes in both modes) |
 | `folders.spec.ts` — Easy Folders page (mocked) | FR-EASY-08 (Easy nav reaches `/folders`, folders and advanced datasets listed, wizard preset/permission/keep-versions request, pool retry, protocol from payload, API error only in top alert, rollback left-behind error shown, typed-confirmation delete, axe-clean in both themes; every API mocked, preview skip guard) |
-| `files.spec.ts` — file browser and role-filtered navigation (mocked) | FR-FILE-15, FR-EASY-04 non-admin sidebar, FR-LINK-08 UI (loading/error+Retry/empty states, folder browse and breadcrumbs, table/grid views, paged Load more, locked-dataset deep link guard, keyboard navigation and multi-select, preview including HTML/SVG download-only safety, mkdir/rename/copy/move-job/delete operations, chunked upload queue with pause/resume/cancel and reload resume, drag-and-drop upload, trash list/restore/typed-empty, My links create with one-time URL/list including existing links/revoke with maxDownloads, non-admin sidebar only Dashboard/Files/Search/Account in Easy and Advanced while admin navigation stays, Datasets/Folders/Shares links to `/files`, mobile layout, axe-clean in both themes; every API mocked with preview skip guard) |
+| `files.spec.ts` — file browser and role-filtered navigation (mocked) | FR-FILE-15, FR-EASY-04 non-admin sidebar, FR-LINK-08 UI (loading/error+Retry/empty states, folder browse and breadcrumbs, table/grid views, paged Load more, locked-dataset deep link guard, keyboard navigation and multi-select, preview including HTML/SVG download-only safety, mkdir/rename/copy/move-job/delete operations, chunked upload queue with pause/resume/cancel and reload resume, drag-and-drop upload, trash list/restore/typed-empty, My links create with one-time URL/list including existing links/revoke with maxDownloads, admin share-link controls save enable/public reach/max expiry, non-admin sidebar only Dashboard/Files/Search/Account in Easy and Advanced while admin navigation stays, Datasets/Folders/Shares links to `/files`, mobile layout, axe-clean in both themes; every API mocked with preview skip guard) |
+| `search.spec.ts` — search and cited Ask (mocked) | FR-RAG-16…21 UI (non-admin search, single/all scope, kind and Cloud/Local badges, Open in Files links, Load more, notices, empty/error states, streamed Ask with citations and browser-only history, disabled Ask without an answer model and consent/disabled-indexing states, injection/HTML escaping with no external image/links, stale-request cancellation, offset-cap paging, long-history truncation, selector disabled while streaming, axe-clean in both themes, keyboard/mobile; every provider/API mocked) |
+| `ai-settings.spec.ts` — model connections (mocked) | FR-RAG-01…04 UI (settings-hub link, add/edit/delete, preset prefill, private-network warning, write-only key masking, draft/saved test success and dimension mismatch, axe-clean) |
+| `ai-indexing.spec.ts` — per-dataset indexing (mocked) | FR-RAG-05/06/11/14 UI (dry scan counts, encrypted warning, cloud consent naming provider+dataset, separate answer-provider consent, local provider without consent, disable + delete index, read-only refusal, chunk-cap warning, OCR language selection, accessibility) |
 | `easy-home.spec.ts` — Easy Home health cards (mocked) | FR-EASY-20 (five cards with plain-language statuses and links, per-card loading/error+Retry/empty states, degraded/locked/UPS/update variants, no-update-check neutral state, blocked-reason warn state with "Up to date" absent, backup source composition with all `503` sources treated as not configured and no partial note, partial notification-channel failure note, non-admin degradation with admin endpoints mocked `403` and asserted unrequested plus the admin-only alert settings note, Advanced dashboard unchanged, axe-clean in both themes) |
 | `setup-wizard.spec.ts` — first-run setup wizard (mocked) | FR-EASY-10/11/12/13/14/15 (welcome health cards and partial-failure retry, focus moves to step headings, `aria-current="step"`, keyboard stepper, server basics/timezone helpers, resume and skip (optional steps only; Finish has no Skip button), per-serial erase consent and prototype-named serial safety with no unticked serial sent, zero-data plan without eraseConsent, 409 re-plan, running-job 409, expired-token refresh, exact start-fresh confirmation, import with keep box and selection reconciliation, job progress polling/transient error recovery/404 stop, folder presets and load-error retry, people and partial-failure refresh, alerts SMTP save/test-send, starter-pack filtering against the catalog and Easy install defaults, installed-list retry, finish/complete/dashboard, axe-clean every distinct step layout in both themes; every API mocked, preview skip guard) |
 | `easy-apps.spec.ts` — Easy Apps curated grid and exposure (mocked) | FR-EASY-21/22 (curated order, Advanced apps page unchanged, catalog/folder loading/error/empty states, domain loading/failure+Retry/no-base-domain states, app-detail empty state for an empty body and a 404, enabled/browseable exact-mountpoint SMB folder rule including subfolder/disabled/non-browseable/NFS exclusion mixed-case and supplementary-character code-point tie-break, registry-name payload mapping and disabled unregistered/locked/occupied folders, PUID/PGID override only with a folder, Local/Public mapping onto `localOnly`, unsafe Public exposure with `auth: false` and explicit confirmation, Public and Private disabled when auth and TLS are both off even with N4 support and posted `localOnly: true` with no `level`, disabled Private with "Needs Remote access" and both `exposure.levels`/`exposure.level` N4 seams plus `level: 'public'` still defaulting to Local, privileged confirmation, install error, axe-clean grid and dialog in both themes) |
@@ -5743,6 +5775,15 @@ are additionally verified against the live VM (not by Playwright):
 | Configure the Notifications SMTP relay, enrol a TOTP device, and receive the elevated-session code by email | FR-IDN-22 (`smtp` notifier; the filesystem code path is no longer used) |
 | Remove the SMTP relay, enrol a second account, and read the code from `/config/notification.txt` | FR-IDN-22 (filesystem fallback stays safe) |
 | Lock an admin out (clear the password + second factor) and recover from the recovery ZIP per `docs/operations.md` | FR-IDN-23 |
+
+The file browser, share links and per-dataset search/Ask suites are
+`rust/files/src/` unit tests, `rust/files/tests/permissions.rs` and
+`worker_process.rs`, `rust/api/src/ai/`, `rag.rs`, `search.rs`,
+`server/file_api.rs`, `server/files.rs`, `server/share_links.rs`,
+`server/rag.rs`, `server/search.rs`, `share_links.rs`, `files.rs`,
+`rust/api/tests/share_links.rs`, and the mocked Playwright specs above
+(`cd ui && npm run test:mocked`); the live-drill and 7-day soak gates are
+tracked in [1.0.0-candidate.md](1.0.0-candidate.md).
 
 Rust tests cover the parts that need no node: `rust/identity/src/lib.rs`
 (NT-hash known vectors against OpenSSL-computed values);
@@ -6003,7 +6044,8 @@ corresponding test in the same PR.
 ## 8. Versioning & conformance
 
 - **VER-1** — The spec version matches the product version in `charts/naslos`
-  values (`0.1.0` at time of writing).
+  values (`0.9.0` at time of writing; the 1.0.0 bump follows the candidate
+  drills and soak in [1.0.0-candidate.md](1.0.0-candidate.md)).
 - **VER-2** — Deployed images carry build suffixes (`naslos-api:0.1.0-r10`,
   `naslos-ui:0.1.0-r11`) because the registry reuses tags with
   `imagePullPolicy: IfNotPresent`; each deploy MUST retag to a fresh suffix
