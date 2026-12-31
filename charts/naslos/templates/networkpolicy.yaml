@@ -522,7 +522,14 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/part-of: naslos
 spec:
-  podSelector: {}
+  # Select every pod except naslos-files, whose dedicated DNS+LDAP-only egress
+  # policy must not be widened here (also when workloadNamespace == release).
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - naslos-files
   policyTypes:
     - Egress
   egress:
@@ -898,7 +905,14 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/part-of: naslos
 spec:
-  endpointSelector: {}
+  # naslos-files has its own egress policy (DNS + LDAP only) and is excluded
+  # here too, including when workloadNamespace == release.
+  endpointSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - naslos-files
   egress:
     # P-1/R5: node-local services, narrowed to the ports a pod actually dials:
     # the API server (6443) and kubelet (10250) for every workload, and the

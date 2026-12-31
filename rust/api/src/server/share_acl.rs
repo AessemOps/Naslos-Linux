@@ -193,12 +193,25 @@ async fn resolve_group_gid(state: &AppState, name: &str) -> Result<u32, String> 
     } else {
         crate::identity::canonical_group_gid(name).max(0) as u32
     };
-    if gid == 0 || (gid != 10000 && !(20000..=27999).contains(&gid)) {
+    if !valid_ldap_group_gid(name, gid) {
         return Err(format!(
-            "group {name:?} does not resolve to a POSIX gid in 10000 or 20000-27999 (got {gid})"
+            "group {name:?} does not resolve to a POSIX gid in 10000, 20000-27999 or a canonical group<gid> name (got {gid})"
         ));
     }
     Ok(gid)
+}
+
+/// A resolved LDAP group gid is valid when it is the shared primary group gid
+/// (10000), the hashed extrausers range (20000-27999), or the literal gid
+/// encoded by a canonical `group<gid>` primary-group name.
+fn valid_ldap_group_gid(name: &str, gid: u32) -> bool {
+    if gid == 0 {
+        return false;
+    }
+    if gid == 10000 || (20000..=27999).contains(&gid) {
+        return true;
+    }
+    crate::identity::canonical_primary_group_gid(name) == Some(gid as i32)
 }
 
 /// Resolve a username to its numeric uid/gid through LDAP.
@@ -1469,6 +1482,18 @@ mod tests {
             stricter_requirement(AccessRequirement::ReadWrite, PosixPermission::READ_EXECUTE),
             AccessRequirement::ReadWrite
         );
+    }
+
+    #[test]
+    fn ldap_group_gid_validation_accepts_canonical_primary_group_names() {
+        assert!(valid_ldap_group_gid("naslos_users", 10000));
+        assert!(valid_ldap_group_gid("naslos_admins", 23170));
+        assert!(valid_ldap_group_gid("group10042", 10042));
+        assert_eq!(crate::identity::canonical_group_gid("group10042"), 10042);
+        assert!(!valid_ldap_group_gid("group10042", 10043));
+        assert!(!valid_ldap_group_gid("naslos_users", 10001));
+        assert!(!valid_ldap_group_gid("some_group", 10042));
+        assert!(!valid_ldap_group_gid("naslos_users", 0));
     }
 
     #[test]

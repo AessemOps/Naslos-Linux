@@ -108,7 +108,18 @@ pub fn ensure_naslos_fd(
         }
     };
 
-    fchmod(naslos.as_raw_fd(), NASLOS_MODE)?;
+    // Only chmod when needed: a subsequent ensure on an already-immutable
+    // `.naslos/` whose mode matches must not call fchmod (EPERM).
+    let current = fstat(naslos.as_raw_fd())?;
+    if mode_of(&current) != NASLOS_MODE {
+        if is_immutable_fd(naslos.as_raw_fd()).unwrap_or(false) {
+            return Err(format!(
+                "{NASLOS_DIR} is immutable with mode {:o}, expected {NASLOS_MODE:#o}",
+                mode_of(&current)
+            ));
+        }
+        fchmod(naslos.as_raw_fd(), NASLOS_MODE)?;
+    }
 
     // The immutable flag on `.naslos/` also blocks creating top-level entries
     // inside it, so both fixed subfolders are created before the flag is set;
@@ -592,6 +603,23 @@ mod tests {
             "{err}"
         );
         assert!(ensure_naslos_as(dir.path(), uid, gid, Purpose::Trash { uid: 0, gid: 0 }).is_err());
+    }
+
+    #[test]
+    fn second_ensure_accepts_an_already_immutable_naslos() {
+        let dir = tempfile::tempdir().unwrap();
+        let (uid, gid) = current_ids();
+        ensure_naslos_as(dir.path(), uid, gid, Purpose::Index).unwrap();
+        let naslos = dir.path().join(".naslos");
+        let fd = open_dir_nofollow(&naslos).unwrap();
+        if set_immutable_fd(fd.as_raw_fd(), true).is_ok() {
+            drop(fd);
+            let again = ensure_naslos_as(dir.path(), uid, gid, Purpose::Index).unwrap();
+            assert!(!again.created);
+            assert!(!again.rebuilt);
+            let fd = open_dir_nofollow(&naslos).unwrap();
+            let _ = set_immutable_fd(fd.as_raw_fd(), false);
+        }
     }
 
     #[test]
