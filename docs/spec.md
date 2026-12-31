@@ -189,7 +189,7 @@ unmodified Talos installation, administered through a web UI.
   removed before touching a user path (umask `0007`). An unprivileged
   extractor sidecar with no data mounts, dropped capabilities and CPU, memory,
   time and output limits MUST parse hostile documents; they MUST NEVER be
-  parsed as root. *(tests: `server::tests::every_api_route_requires_the_token`,
+  parsed as root. *(tests: `server::handlers::tests::every_api_route_requires_the_token`,
   `worker::tests::rejects_any_residual_capability_or_wrong_identity`,
   `extract::tests::unix_socket_roundtrip_and_limits`, and the rendered
   chart/sidecar assertions in `scripts/audit.sh`)*
@@ -5122,7 +5122,7 @@ operator approval; see [1.0.0-candidate.md](1.0.0-candidate.md).
   with the minimum capabilities (including `CAP_LINUX_IMMUTABLE`), a read-only
   root filesystem and `/var/mnt` read-write with `HostToContainer`; its
   ingress MUST be allowed only from the API pod, and it MUST have no Internet
-  egress. *(A1 tests: `server::tests::health_and_ready_are_public`, `server::tests::every_api_route_requires_the_token`, `server::tests::tls_path_installs_a_process_crypto_provider`, `api::files::tests::quiesce_posts_the_dataset_and_operation_with_the_token`, `scripts/audit.sh` files chart assertions; broker endpoints/tests in `rust/files/`)*
+  egress. *(A1 tests: `server::handlers::tests::health_and_ready_are_public`, `server::handlers::tests::every_api_route_requires_the_token`, `server::tests::tls_path_installs_a_process_crypto_provider`, `api::files::tests::quiesce_posts_the_dataset_and_operation_with_the_token`, `scripts/audit.sh` files chart assertions; broker endpoints/tests in `rust/files/`)*
 - **FR-FILE-02** — Each user request MUST run in a worker process
   for that identity (one process per identity, never switching identity per
   thread inside the broker). Before touching any user path the worker MUST
