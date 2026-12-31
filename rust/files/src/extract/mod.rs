@@ -529,13 +529,32 @@ fn run_tool(
     max_output: usize,
 ) -> Result<ToolResult, ExtractFailure> {
     let started = Instant::now();
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| ExtractFailure::new("tool_unavailable", format!("starting {program}: {e}")))?;
+    let mut child = {
+        let mut attempt = 0;
+        loop {
+            match Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => break child,
+                // ETXTBSY can race in multi-threaded test processes that write
+                // temporary fake tools immediately before executing them.
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 10 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(ExtractFailure::new(
+                        "tool_unavailable",
+                        format!("starting {program}: {e}"),
+                    ))
+                }
+            }
+        }
+    };
     let stdout = child
         .stdout
         .take()

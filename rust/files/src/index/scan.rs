@@ -754,12 +754,19 @@ pub async fn sync_dataset(
             report.unchanged += 1;
             continue;
         }
-        if changed_processed >= batch {
-            more = true;
-            break;
+        // Retrying an unchanged failed file is useful for transient sidecar or
+        // provider problems, but it must not consume the changed-file batch or
+        // set `more`; otherwise >batch bad files loop forever in the API.
+        let unchanged_failed = existing
+            .is_some_and(|record| metadata_matches(record, file) && record.status == "failed");
+        if !unchanged_failed {
+            if changed_processed >= batch {
+                more = true;
+                break;
+            }
+            changed_processed += 1;
+            report.changed += 1;
         }
-        changed_processed += 1;
-        report.changed += 1;
         if cap_reached {
             // Chunks stay at the cap; new/non-indexed files remain name-only.
             // An already indexed file keeps its chunks and vectors untouched.
@@ -1717,6 +1724,111 @@ mod tests {
         assert_eq!(new_file.status, "indexed");
         assert!(new_file.chunks >= 1);
         let status = manager.status("tank/docs").unwrap();
+        assert!(status.counts.chunks >= 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_retries_do_not_block_the_batch_with_sidecar_down() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        for i in 0..20 {
+            write_file(
+                root,
+                &format!("tank/docs/f{i:02}.txt"),
+                format!("content {i}").as_bytes(),
+            );
+        }
+        // Simulate the extractor sidecar going away.
+        server.abort();
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                batch: Some(16),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 16);
+        assert!(report.more);
+
+        // The next pass retries the failed files without counting them toward
+        // the batch and processes the remaining four new files; it converges.
+        let report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                batch: Some(16),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 20);
+        assert!(!report.more, "failed retries must not keep `more` true");
+        assert_eq!(report.changed, 4);
+        assert_eq!(report.extracted, 0);
+        let status = manager.status("tank/docs").unwrap();
+        assert_eq!(status.counts.failed_files, 20);
+    }
+
+    #[tokio::test]
+    async fn many_corrupt_files_do_not_starve_later_good_files() {
+        let (dir, manager, extractor, server) = setup().await;
+        let root = dir.path();
+        for i in 0..20 {
+            write_file(
+                root,
+                &format!("tank/docs/bad{i:02}.docx"),
+                format!("not a zip {i}").as_bytes(),
+            );
+        }
+        write_file(root, "tank/docs/z-good.txt", b"later good file");
+        let mut report = sync_dataset(
+            &manager,
+            &extractor,
+            &SyncRequest {
+                dataset: "tank/docs".into(),
+                settings: settings(),
+                batch: Some(16),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut passes = 1;
+        while report.more && passes < 10 {
+            report = sync_dataset(
+                &manager,
+                &extractor,
+                &SyncRequest {
+                    dataset: "tank/docs".into(),
+                    settings: settings(),
+                    batch: Some(16),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            passes += 1;
+        }
+        assert!(!report.more, "sync must converge ({passes} passes)");
+        assert!(passes <= 2, "failed retries must not add passes: {passes}");
+        let good = manager
+            .with_store("tank/docs", None, 4, |store| {
+                store.file_by_path("z-good.txt")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(good.status, "indexed");
+        let status = manager.status("tank/docs").unwrap();
+        assert_eq!(status.counts.failed_files, 20);
         assert!(status.counts.chunks >= 1);
         server.abort();
     }
