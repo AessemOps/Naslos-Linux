@@ -37,13 +37,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// v2 added the SMART self-test section (FR-DHK-07), v3 added the UPS NUT client
 /// section (FR-UPS), v4 added the disaster-recovery config-backup section
-/// (FR-CFG-08), v5 added first-run setup state (FR-EASY-01) and v6 added the
-/// NetBird remote-access section (FR-NB-01) and v7 added the server display
-/// name/timezone section (FR-EASY-11); the sections are defaulted, so an older
-/// document loads and is backed up before the rewrite. A document with no
-/// setup record is seeded from whether a pool already exists
-/// ([`SetupSettings::seeded`]).
-pub const SCHEMA_VERSION: u32 = 7;
+/// (FR-CFG-08), v5 added first-run setup state (FR-EASY-01), v6 added the
+/// NetBird remote-access section (FR-NB-01), v7 added the server display
+/// name/timezone section (FR-EASY-11) and v8 added AI model-connection
+/// metadata (FR-RAG-02); the sections are defaulted, so an older document loads
+/// and is backed up before the rewrite. A document with no setup record is
+/// seeded from whether a pool already exists ([`SetupSettings::seeded`]).
+///
+/// Rollback: the v7 (N-1) build refuses a version newer than 7, so rolling back
+/// after a v8 file has been written requires restoring the
+/// `node-settings.json.pre-migrate-*` copy made on the v7→v8 rewrite (documented
+/// in docs/search.md and docs/operations.md).
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// The default NetBird management server (NetBird Cloud, D7).
 pub const DEFAULT_NETBIRD_MANAGEMENT_URL: &str = "https://api.netbird.io:443";
@@ -92,6 +97,98 @@ pub struct NodeSettings {
     /// Secret in the key-custody namespace.
     #[serde(default)]
     pub remote_access: RemoteAccessSettings,
+    /// AI model-connection metadata (FR-RAG-02), additive in v8. API keys are
+    /// never stored here: they live in Secrets in the key-custody namespace.
+    #[serde(default)]
+    pub ai: AiSettings,
+}
+
+/// The OpenAI-compatible provider presets (FR-RAG-01). Values are serialized
+/// lowercase and are part of the API contract.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProvider {
+    Openai,
+    Mistral,
+    Gemini,
+    Openrouter,
+    Ollama,
+    #[default]
+    Custom,
+}
+
+impl AiProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AiProvider::Openai => "openai",
+            AiProvider::Mistral => "mistral",
+            AiProvider::Gemini => "gemini",
+            AiProvider::Openrouter => "openrouter",
+            AiProvider::Ollama => "ollama",
+            AiProvider::Custom => "custom",
+        }
+    }
+}
+
+/// One saved model connection. Metadata only: `hasApiKey` is a server-owned
+/// flag mirroring the presence of the connection's Secret (like
+/// [`UpsSettings::credentials_set`]); the key itself never enters this file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConnection {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub provider: AiProvider,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub embedding_model: String,
+    #[serde(default)]
+    pub embedding_dimension: Option<u32>,
+    #[serde(default)]
+    pub answer_model: String,
+    #[serde(default)]
+    pub private_network: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    /// Server-owned: whether the connection's key Secret exists. A save body
+    /// cannot set it and an export never carries it.
+    #[serde(default)]
+    pub has_api_key: bool,
+}
+
+/// The `ai` section of node settings (FR-RAG-02), additive in schema v8.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSettings {
+    #[serde(default)]
+    pub connections: Vec<AiConnection>,
+}
+
+/// The secret-free AI projection included in the config export. Keys and the
+/// server-owned `hasApiKey` flag are omitted; an import does not apply this
+/// section (it is API-owned via `/api/ai/connections`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportAi {
+    pub connections: Vec<ExportAiConnection>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportAiConnection {
+    pub id: String,
+    pub name: String,
+    pub provider: AiProvider,
+    pub base_url: String,
+    pub embedding_model: String,
+    pub embedding_dimension: Option<u32>,
+    pub answer_model: String,
+    pub private_network: bool,
+    pub enabled: bool,
 }
 
 /// The longest accepted server display name (Unicode scalar values).
@@ -683,6 +780,9 @@ pub struct Export {
     pub setup: SetupSettings,
     /// Server display name and timezone (FR-EASY-11). No secrets.
     pub server: ServerSettings,
+    /// AI model-connection metadata (FR-RAG-02). No keys or key presence flags.
+    #[serde(default)]
+    pub ai: ExportAi,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -758,6 +858,24 @@ impl NodeSettings {
             },
             setup: self.setup_state(),
             server: self.server.clone(),
+            ai: ExportAi {
+                connections: self
+                    .ai
+                    .connections
+                    .iter()
+                    .map(|connection| ExportAiConnection {
+                        id: connection.id.clone(),
+                        name: connection.name.clone(),
+                        provider: connection.provider,
+                        base_url: connection.base_url.clone(),
+                        embedding_model: connection.embedding_model.clone(),
+                        embedding_dimension: connection.embedding_dimension,
+                        answer_model: connection.answer_model.clone(),
+                        private_network: connection.private_network,
+                        enabled: connection.enabled,
+                    })
+                    .collect(),
+            },
         }
     }
 }
@@ -817,6 +935,7 @@ impl Seed {
             setup: None,
             server: ServerSettings::default(),
             remote_access: RemoteAccessSettings::default(),
+            ai: AiSettings::default(),
         }
     }
 }
@@ -1125,6 +1244,26 @@ impl Store {
     /// The NetBird remote-access section (FR-NB-01).
     pub fn remote_access(&self) -> RemoteAccessSettings {
         self.inner.lock().unwrap().remote_access.clone()
+    }
+
+    /// The AI model-connection metadata section (FR-RAG-02).
+    pub fn ai(&self) -> AiSettings {
+        self.inner.lock().unwrap().ai.clone()
+    }
+
+    /// Replace the AI model-connection metadata section. Deliberately does not
+    /// bump the Buddy CAS generation or the UPS generation: an unrelated save
+    /// must not abort a reconcile. Key Secrets are written separately by the
+    /// handler so the store never sees or logs a key.
+    pub fn update_ai(&self, settings: AiSettings) -> Result<(), String> {
+        self.require_loaded()?;
+        let mut current = self.inner.lock().unwrap();
+        let mut candidate = current.clone();
+        candidate.version = SCHEMA_VERSION;
+        candidate.ai = settings;
+        self.save_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
     }
 
     /// Replace the NetBird remote-access section. Deliberately does not bump
@@ -2836,8 +2975,9 @@ mod tests {
         let (store, _) = open_store_with_pool(&dir, true);
         assert!(store.loaded());
         assert_eq!(store.get().version, SCHEMA_VERSION);
-        // The new v7 server section starts empty and every older section survives.
+        // The new server/ai sections start empty and every older section survives.
         assert_eq!(store.server(), ServerSettings::default());
+        assert_eq!(store.ai(), AiSettings::default());
         assert!(store.buddy().receive_enabled);
         assert_eq!(store.buddy().receive_dataset, "tank/buddy");
         assert!(store.ups().enabled);
@@ -2854,7 +2994,7 @@ mod tests {
         );
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(rewritten["version"], 7);
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
         assert_eq!(rewritten["server"]["displayName"], "");
         assert_eq!(rewritten["server"]["timezone"], "");
         let backups = std::fs::read_dir(dir.path())
@@ -2938,6 +3078,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.server(), ServerSettings::default());
+        assert_eq!(store.ai(), AiSettings::default());
     }
 
     #[test]
@@ -3019,7 +3160,7 @@ mod tests {
         assert_eq!(setup.steps.get("storage"), Some(&StepStatus::Done));
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(rewritten["version"], 7);
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
         assert_eq!(
             rewritten["remoteAccess"]["managementUrl"],
             DEFAULT_NETBIRD_MANAGEMENT_URL
@@ -3063,9 +3204,10 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let store = open_store(&dir);
         assert!(store.loaded());
-        assert_eq!(SCHEMA_VERSION, 7);
-        assert_eq!(store.get().version, 7);
+        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(store.get().version, SCHEMA_VERSION);
         assert_eq!(store.server(), ServerSettings::default());
+        assert_eq!(store.ai(), AiSettings::default());
         let remote = store.remote_access();
         assert!(remote.enabled);
         assert_eq!(remote.management_url, "https://netbird.example");
@@ -3079,7 +3221,7 @@ mod tests {
         assert_eq!(setup.steps.get("server"), Some(&StepStatus::Done));
         let rewritten: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(rewritten["version"], 7);
+        assert_eq!(rewritten["version"], SCHEMA_VERSION);
         assert_eq!(rewritten["server"]["displayName"], "");
         assert_eq!(rewritten["server"]["timezone"], "");
         assert_eq!(rewritten["remoteAccess"]["enabled"], true);
@@ -3094,5 +3236,122 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1, "the v6 document must be backed up");
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn ai_section_migrates_from_v7_roundtrips_without_keys_and_preserves_rollback_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let original = serde_json::json!({
+            "version": 7,
+            "buddy": {"receiveEnabled": false, "receiveDataset": "tank/buddy"},
+            "server": {"displayName": "Home", "timezone": "Etc/GMT+2"},
+            "remoteAccess": {"enabled": false, "managementUrl": "https://netbird.example"},
+            "setup": {"completed": true, "steps": {}, "defaultMode": "advanced"}
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(store.get().version, 8);
+        assert_eq!(store.ai(), AiSettings::default());
+        assert_eq!(store.server().display_name, "Home");
+        // The pre-migrate copy is the v7 document, which is the documented
+        // rollback artifact (the N-1 build refuses a version newer than 7).
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("pre-migrate"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), bytes);
+        let backup: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(backups[0].path()).unwrap()).unwrap();
+        assert_eq!(backup["version"], 7);
+        assert!(backup.get("ai").is_none());
+
+        let generation = store.generation();
+        let connection = AiConnection {
+            id: "aic-test".into(),
+            name: "OpenAI".into(),
+            provider: AiProvider::Openai,
+            base_url: "https://api.openai.com/v1".into(),
+            embedding_model: "text-embedding-3-small".into(),
+            embedding_dimension: Some(1536),
+            answer_model: "gpt-6-luna".into(),
+            private_network: false,
+            enabled: true,
+            has_api_key: true,
+        };
+        store
+            .update_ai(AiSettings {
+                connections: vec![connection.clone()],
+            })
+            .unwrap();
+        assert_eq!(
+            store.generation(),
+            generation,
+            "AI metadata must not touch the Buddy CAS generation"
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"ai\""));
+        assert!(raw.contains("aic-test"));
+        assert!(!raw.contains("apiKey"));
+        assert!(!raw.contains("sk-"));
+
+        // Export carries metadata without keys or the server-owned hasApiKey flag.
+        let export = serde_json::to_value(store.get().export()).unwrap();
+        assert_eq!(export["ai"]["connections"][0]["id"], "aic-test");
+        assert_eq!(export["ai"]["connections"][0]["provider"], "openai");
+        assert!(export["ai"]["connections"][0].get("hasApiKey").is_none());
+        assert!(export["ai"]["connections"][0].get("apiKey").is_none());
+
+        // Export round-trips into the importer's strict record.
+        let record: crate::server::config_import::NodeSettingsAiRecord = serde_json::from_value(
+            serde_json::json!({ "connections": export["ai"]["connections"] }),
+        )
+        .unwrap();
+        assert_eq!(record.connections.len(), 1);
+        assert_eq!(record.connections[0].name, "OpenAI");
+        // An import carrying a key is refused (keys are write-only and never imported).
+        let with_key = serde_json::json!({
+            "connections": [{
+                "id": "aic-test", "name": "OpenAI", "provider": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "embeddingModel": "text-embedding-3-small", "embeddingDimension": 1536,
+                "answerModel": "gpt-6-luna", "privateNetwork": false, "enabled": true,
+                "apiKey": "sk-must-not-import"
+            }]
+        });
+        assert!(
+            serde_json::from_value::<crate::server::config_import::NodeSettingsAiRecord>(with_key)
+                .is_err()
+        );
+
+        let reloaded = open_store(&dir);
+        assert_eq!(reloaded.ai().connections, vec![connection]);
+    }
+
+    #[test]
+    fn a_v8_document_without_ai_section_defaults_and_newer_versions_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-settings.json");
+        let minimal = serde_json::json!({"version": 8});
+        std::fs::write(&path, serde_json::to_vec(&minimal).unwrap()).unwrap();
+        let store = open_store(&dir);
+        assert!(store.loaded());
+        assert_eq!(store.ai(), AiSettings::default());
+
+        let future = serde_json::json!({"version": 9, "ai": {"connections": []}});
+        std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
+        let store = open_store(&dir);
+        assert!(!store.loaded());
+        assert!(store.load_error().unwrap_or_default().contains("newer"));
+        assert!(store.update_ai(AiSettings::default()).is_err());
+        // The unreadable newer file was not overwritten.
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["version"], 9);
     }
 }

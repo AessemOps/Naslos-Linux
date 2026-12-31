@@ -636,6 +636,31 @@ spec:
             {{- with .Values.networkPolicy.serviceCIDR }}{{ $cloudBlocked = append $cloudBlocked . }}{{ end }}
             - name: CLOUD_BLOCKED_CIDRS
               value: {{ join "," $cloudBlocked | quote }}
+            # AI model connections (FR-RAG-03): the resolver allowlist inputs.
+            # AI_PRIVATE_CIDRS is networkPolicy.nodeCIDR (the LAN own-server
+            # opt-in); pod/service CIDRs stay blocked except for a Service in a
+            # Naslos app namespace. Always rendered, no AI-specific Helm toggle.
+            - name: AI_PRIVATE_CIDRS
+              value: {{ include "naslos.cidrCsv" .Values.networkPolicy.nodeCIDR | default "" | quote }}
+            {{- $aiCluster := list }}
+            {{- with .Values.networkPolicy.podCIDR }}{{ $aiCluster = append $aiCluster . }}{{ end }}
+            {{- with .Values.networkPolicy.serviceCIDR }}{{ $aiCluster = append $aiCluster . }}{{ end }}
+            - name: AI_CLUSTER_CIDRS
+              value: {{ join "," $aiCluster | quote }}
+            {{- $aiApps := list (.Values.apps.namespace | default "naslos-apps") (.Values.apps.privilegedNamespace | default "naslos-apps-priv") }}
+            {{- if .Values.apps.isolation.enabled }}
+            {{- $aiIsoPrefix := .Values.apps.isolation.namePrefix | default "naslos-app" }}
+            {{- range $i := until (int (.Values.apps.isolation.namespaces | default 32)) }}
+            {{- $aiApps = append $aiApps (printf "%s-%d" $aiIsoPrefix (add $i 1)) }}
+            {{- end }}
+            {{- range $i := until (int (.Values.apps.isolation.privilegedNamespaces | default 4)) }}
+            {{- $aiApps = append $aiApps (printf "%s-p%d" $aiIsoPrefix (add $i 1)) }}
+            {{- end }}
+            {{- end }}
+            - name: AI_APP_NAMESPACES
+              value: {{ join "," (uniq $aiApps) | quote }}
+            - name: AI_CLUSTER_DOMAIN
+              value: "cluster.local"
             # Buddy Backup receive side (docs/buddy-backup.md). The receiver
             # capability is ALWAYS rendered; the API-owned node settings decide
             # whether it is enabled and which dataset it uses, so a web upgrade

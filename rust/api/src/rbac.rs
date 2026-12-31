@@ -176,6 +176,13 @@ pub static ROUTES: &[RouteRule] = &[
     route!("DELETE", "/api/ddns/{id}", ADMIN),
     // System.
     route!("GET", "/api/system/version", ADMIN),
+    // AI model connections (FR-RAG): admin-only; also refused for MCP tokens.
+    route!("GET", "/api/ai/connections", ADMIN),
+    route!("POST", "/api/ai/connections", ADMIN),
+    route!("POST", "/api/ai/connections/test", ADMIN),
+    route!("PUT", "/api/ai/connections/{id}", ADMIN),
+    route!("DELETE", "/api/ai/connections/{id}", ADMIN),
+    route!("POST", "/api/ai/connections/{id}/test", ADMIN),
     route!("GET", "/api/system/settings", ADMIN),
     route!("PUT", "/api/system/settings", ADMIN),
     route!("POST", "/api/system/ups/test", ADMIN),

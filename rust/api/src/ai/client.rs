@@ -1,0 +1,479 @@
+//! One OpenAI-compatible client for `/embeddings` and `/chat/completions`
+//! (FR-RAG-01/04). Every request uses a connect-time pinned resolver and
+//! explicitly validated redirects; provider error bodies are never echoed, so
+//! a response can never leak the API key or a prompt.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ai::egress::{http_client, validate_redirect_from_url, AiNetConfig, ValidatedEndpoint};
+
+const MAX_RESPONSE_BYTES: usize = 16 << 20;
+const MAX_REDIRECTS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientError {
+    /// DNS, TLS or connection failure. The message never contains headers.
+    Unreachable(String),
+    /// The target (or a redirect target) violates the egress policy.
+    Blocked(String),
+    /// The provider answered with a non-2xx status. The body is discarded.
+    ProviderStatus { status: u16 },
+    /// 2xx without a usable JSON shape.
+    InvalidResponse(String),
+}
+
+impl ClientError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            ClientError::Unreachable(_) => "unreachable",
+            ClientError::Blocked(_) => "blocked_address",
+            ClientError::ProviderStatus { status } if *status == 401 || *status == 403 => "auth",
+            ClientError::ProviderStatus { .. } => "provider_status",
+            ClientError::InvalidResponse(_) => "invalid_response",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            ClientError::Unreachable(e) => format!("could not reach the provider: {e}"),
+            ClientError::Blocked(e) => e.clone(),
+            ClientError::ProviderStatus { status } if *status == 401 || *status == 403 => {
+                format!("the provider rejected the credentials (HTTP {status})")
+            }
+            ClientError::ProviderStatus { status } => {
+                format!("the provider returned HTTP {status}")
+            }
+            ClientError::InvalidResponse(e) => format!("invalid provider response: {e}"),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EmbeddingsRequest<'a> {
+    model: &'a str,
+    input: &'a [String],
+}
+
+#[derive(Serialize)]
+struct ChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct EmbeddingsResponse {
+    #[serde(default)]
+    data: Vec<EmbeddingDatum>,
+}
+
+#[derive(Deserialize)]
+struct EmbeddingDatum {
+    #[serde(default)]
+    embedding: Vec<f32>,
+    #[serde(default)]
+    index: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ChatResponse {
+    #[serde(default)]
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    #[serde(default)]
+    message: Option<ChatChoiceMessage>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoiceMessage {
+    #[serde(default)]
+    content: Option<Value>,
+}
+
+/// The OpenAI-compatible request body for embeddings (also used by tests).
+pub fn embeddings_request_body(model: &str, inputs: &[String]) -> Value {
+    serde_json::to_value(EmbeddingsRequest {
+        model,
+        input: inputs,
+    })
+    .expect("serialize")
+}
+
+/// The OpenAI-compatible request body for chat completions (also used by tests).
+pub fn chat_request_body(model: &str, prompt: &str) -> Value {
+    serde_json::to_value(ChatRequest {
+        model,
+        messages: vec![ChatMessage {
+            role: "user",
+            content: prompt,
+        }],
+    })
+    .expect("serialize")
+}
+
+/// Parse an embeddings response into ordered vectors. Pure so the request and
+/// response contract can be tested without a network.
+pub fn parse_embeddings_response(
+    value: &Value,
+    expected_count: usize,
+) -> Result<Vec<Vec<f32>>, ClientError> {
+    let parsed: EmbeddingsResponse = serde_json::from_value(value.clone())
+        .map_err(|e| ClientError::InvalidResponse(e.to_string()))?;
+    if parsed.data.is_empty() {
+        return Err(ClientError::InvalidResponse(
+            "response has no embeddings".to_string(),
+        ));
+    }
+    let mut indexed: Vec<(usize, Vec<f32>)> = parsed
+        .data
+        .into_iter()
+        .enumerate()
+        .map(|(position, datum)| (datum.index.unwrap_or(position), datum.embedding))
+        .collect();
+    indexed.sort_by_key(|(index, _)| *index);
+    let vectors: Vec<Vec<f32>> = indexed
+        .into_iter()
+        .map(|(_, embedding)| embedding)
+        .collect();
+    if vectors.len() != expected_count {
+        return Err(ClientError::InvalidResponse(format!(
+            "expected {expected_count} embedding vector(s), got {}",
+            vectors.len()
+        )));
+    }
+    if vectors.iter().any(Vec::is_empty) {
+        return Err(ClientError::InvalidResponse(
+            "provider returned an empty embedding".to_string(),
+        ));
+    }
+    Ok(vectors)
+}
+
+/// Parse a chat-completions response into the first assistant reply.
+pub fn parse_chat_response(value: &Value) -> Result<String, ClientError> {
+    let parsed: ChatResponse = serde_json::from_value(value.clone())
+        .map_err(|e| ClientError::InvalidResponse(e.to_string()))?;
+    let message = parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.message)
+        .ok_or_else(|| ClientError::InvalidResponse("response has no choices".to_string()))?;
+    let content = match message.content {
+        Some(Value::String(text)) => text,
+        Some(Value::Array(parts)) => parts
+            .into_iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str).map(str::to_string))
+            .collect::<Vec<_>>()
+            .join(""),
+        Some(Value::Null) | None => String::new(),
+        Some(_) => {
+            return Err(ClientError::InvalidResponse(
+                "invalid message content".to_string(),
+            ))
+        }
+    };
+    let content = content.trim().to_string();
+    if content.is_empty() {
+        return Err(ClientError::InvalidResponse(
+            "response has an empty answer".to_string(),
+        ));
+    }
+    Ok(content)
+}
+
+fn classify_transport(error: reqwest::Error) -> ClientError {
+    let text = format!("{error}");
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("blocked")
+        || lower.contains("allowlisted")
+        || lower.contains("private range")
+        || lower.contains("loopback")
+        || lower.contains("blocked or non-allowlisted")
+    {
+        ClientError::Blocked(format!(
+            "the model endpoint is blocked by the egress policy: {text}"
+        ))
+    } else {
+        ClientError::Unreachable(text)
+    }
+}
+
+/// A single OpenAI-compatible client for one normalized connection. The key
+/// is held only for the request and never included in errors or Debug output.
+pub struct ModelClient<'a> {
+    endpoint: ValidatedEndpoint,
+    config: &'a AiNetConfig,
+    api_key: Option<&'a str>,
+}
+
+impl<'a> ModelClient<'a> {
+    pub fn new(
+        endpoint: ValidatedEndpoint,
+        config: &'a AiNetConfig,
+        api_key: Option<&'a str>,
+    ) -> Self {
+        Self {
+            endpoint,
+            config,
+            api_key,
+        }
+    }
+
+    /// POST a JSON body to `base_url + path`, following at most three
+    /// same-policy-validated 307/308 redirects.
+    async fn post(&self, path: &str, body: &Value) -> Result<Value, ClientError> {
+        let mut endpoint = self.endpoint.clone();
+        let mut request_url = format!("{}{}", endpoint.base_url, path);
+        let mut redirects = 0usize;
+        loop {
+            let client = http_client(&endpoint, self.config).map_err(ClientError::Unreachable)?;
+            let mut request = client
+                .post(&request_url)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(body)
+                        .map_err(|e| ClientError::InvalidResponse(e.to_string()))?,
+                );
+            if let Some(key) = self.api_key.filter(|key| !key.is_empty()) {
+                request = request.bearer_auth(key);
+            }
+            let response = request.send().await.map_err(classify_transport)?;
+            let status = response.status();
+            if status.is_success() {
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|e| ClientError::Unreachable(e.to_string()))?;
+                if bytes.len() > MAX_RESPONSE_BYTES {
+                    return Err(ClientError::InvalidResponse(
+                        "provider response is too large".to_string(),
+                    ));
+                }
+                return serde_json::from_slice(&bytes)
+                    .map_err(|e| ClientError::InvalidResponse(e.to_string()));
+            }
+            if matches!(status.as_u16(), 307 | 308) {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| {
+                        ClientError::InvalidResponse("redirect has no Location header".to_string())
+                    })?;
+                if redirects >= MAX_REDIRECTS {
+                    return Err(ClientError::InvalidResponse(
+                        "too many redirects".to_string(),
+                    ));
+                }
+                let next =
+                    validate_redirect_from_url(&endpoint, &request_url, location, self.config)
+                        .map_err(ClientError::Blocked)?;
+                // Rebuild the target path from the redirect location; the next
+                // request is sent to the validated absolute target.
+                let current = reqwest::Url::parse(&request_url)
+                    .map_err(|_| ClientError::InvalidResponse("invalid request URL".to_string()))?;
+                let target = current
+                    .join(location.trim())
+                    .map_err(|e| ClientError::InvalidResponse(format!("invalid redirect: {e}")))?;
+                request_url = target.to_string();
+                endpoint = next;
+                redirects += 1;
+                continue;
+            }
+            return Err(ClientError::ProviderStatus {
+                status: status.as_u16(),
+            });
+        }
+    }
+
+    /// `/embeddings` for one or more input strings.
+    pub async fn embed(
+        &self,
+        model: &str,
+        inputs: &[String],
+    ) -> Result<Vec<Vec<f32>>, ClientError> {
+        if model.trim().is_empty() {
+            return Err(ClientError::InvalidResponse(
+                "no embedding model configured".to_string(),
+            ));
+        }
+        if inputs.is_empty() {
+            return Err(ClientError::InvalidResponse(
+                "no embedding input supplied".to_string(),
+            ));
+        }
+        let body = embeddings_request_body(model, inputs);
+        let value = self.post("/embeddings", &body).await?;
+        parse_embeddings_response(&value, inputs.len())
+    }
+
+    /// `/chat/completions` with a single user message.
+    pub async fn chat(&self, model: &str, prompt: &str) -> Result<String, ClientError> {
+        if model.trim().is_empty() {
+            return Err(ClientError::InvalidResponse(
+                "no answer model configured".to_string(),
+            ));
+        }
+        let body = chat_request_body(model, prompt);
+        let value = self.post("/chat/completions", &body).await?;
+        parse_chat_response(&value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::egress::validate_url;
+    use crate::cloud::net::parse_cidr_list;
+
+    fn cfg_with_loopback() -> AiNetConfig {
+        AiNetConfig {
+            private_cidrs: parse_cidr_list("10.20.30.0/24").unwrap(),
+            cluster_cidrs: parse_cidr_list("10.244.0.0/16,10.96.0.0/12").unwrap(),
+            app_namespaces: vec!["naslos-apps".into()],
+            cluster_domain: "cluster.local".into(),
+            node_ip: None,
+            allow_loopback_for_tests: true,
+        }
+    }
+
+    #[test]
+    fn openai_compatible_request_shapes() {
+        let embed = embeddings_request_body("text-embedding-3-small", &["hello".into()]);
+        assert_eq!(embed["model"], "text-embedding-3-small");
+        assert_eq!(embed["input"], serde_json::json!(["hello"]));
+        assert!(embed.get("dimensions").is_none());
+
+        let chat = chat_request_body("gpt-test", "Reply with OK.");
+        assert_eq!(chat["model"], "gpt-test");
+        assert_eq!(chat["messages"][0]["role"], "user");
+        assert_eq!(chat["messages"][0]["content"], "Reply with OK.");
+    }
+
+    #[test]
+    fn embeddings_response_orders_and_validates_vectors() {
+        let body = serde_json::json!({
+            "data": [
+                {"index": 1, "embedding": [0.2, 0.3]},
+                {"index": 0, "embedding": [0.1]}
+            ]
+        });
+        let vectors = parse_embeddings_response(&body, 2).unwrap();
+        assert_eq!(vectors, vec![vec![0.1f32], vec![0.2, 0.3]]);
+        assert!(matches!(
+            parse_embeddings_response(&body, 1),
+            Err(ClientError::InvalidResponse(_))
+        ));
+        let empty = serde_json::json!({"data": [{"index": 0, "embedding": []}]});
+        assert!(matches!(
+            parse_embeddings_response(&empty, 1),
+            Err(ClientError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            parse_embeddings_response(&serde_json::json!({"data": []}), 1),
+            Err(ClientError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn chat_response_accepts_string_and_text_parts() {
+        let string = serde_json::json!({"choices": [{"message": {"content": " OK "}}]});
+        assert_eq!(parse_chat_response(&string).unwrap(), "OK");
+        let parts = serde_json::json!({"choices": [{"message": {"content": [
+            {"type": "text", "text": "O"},
+            {"type": "text", "text": "K"}
+        ]}}]});
+        assert_eq!(parse_chat_response(&parts).unwrap(), "OK");
+        let empty = serde_json::json!({"choices": [{"message": {"content": "  "}}]});
+        assert!(matches!(
+            parse_chat_response(&empty),
+            Err(ClientError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            parse_chat_response(&serde_json::json!({"choices": []})),
+            Err(ClientError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn error_codes_map_auth_status_and_blocked_addresses() {
+        assert_eq!(ClientError::ProviderStatus { status: 401 }.code(), "auth");
+        assert_eq!(ClientError::ProviderStatus { status: 403 }.code(), "auth");
+        assert_eq!(
+            ClientError::ProviderStatus { status: 500 }.code(),
+            "provider_status"
+        );
+        assert_eq!(
+            ClientError::Blocked("blocked".into()).code(),
+            "blocked_address"
+        );
+        assert_eq!(
+            ClientError::Unreachable("timeout".into()).code(),
+            "unreachable"
+        );
+        let message = ClientError::ProviderStatus { status: 401 }.message();
+        assert!(message.contains("HTTP 401"));
+        assert!(!message.contains("sk-"));
+    }
+
+    async fn spawn_mock(responses: Vec<String>) -> (String, tokio::sync::oneshot::Sender<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+            let _ = rx.try_recv();
+        });
+        (format!("http://127.0.0.1:{}/v1", addr.port()), tx)
+    }
+
+    #[tokio::test]
+    async fn client_sends_requests_and_parses_responses_over_test_loopback() {
+        let body = r#"{"data":[{"index":0,"embedding":[0.1,0.2,0.3]}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (base, _tx) = spawn_mock(vec![response]).await;
+        let config = cfg_with_loopback();
+        let endpoint = validate_url(&base, true, &config).unwrap();
+        let client = ModelClient::new(endpoint, &config, Some("sk-test"));
+        let vectors = client
+            .embed("text-embedding-3-small", &["hello".into()])
+            .await
+            .unwrap();
+        assert_eq!(vectors, vec![vec![0.1f32, 0.2, 0.3]]);
+    }
+
+    #[tokio::test]
+    async fn client_rejects_a_redirect_to_a_blocked_address() {
+        let response = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let (base, _tx) = spawn_mock(vec![response]).await;
+        let config = cfg_with_loopback();
+        let endpoint = validate_url(&base, true, &config).unwrap();
+        let client = ModelClient::new(endpoint, &config, Some("sk-test"));
+        let err = client.embed("m", &["x".into()]).await.unwrap_err();
+        assert_eq!(err.code(), "blocked_address");
+    }
+}

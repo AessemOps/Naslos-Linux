@@ -1039,7 +1039,8 @@ See [disaster-recovery.md](disaster-recovery.md) for the end-to-end story.
             "cloudDestinations": [], "buddyReceivers": [] },
     "setup": { "completed": true, "completedAt": "2026-12-18T10:00:00Z",
                "steps": {}, "defaultMode": "advanced" },
-    "server": { "displayName": "", "timezone": "" }
+    "server": { "displayName": "", "timezone": "" },
+    "ai": { "connections": [] }
   }
 }
 ```
@@ -1050,6 +1051,14 @@ unavailable; `nodeSettings` is the one object section. Runtime state is not expo
 `conditionalCreate` and server-owned timestamps are omitted. Cloud destinations
 are exported without credentials or the Secret name, and a created destination
 is listed in the report's top-level `requiresCredentials`.
+
+`nodeSettings.ai.connections` carries only secret-free connection metadata
+(`id`, `name`, `provider`, `baseUrl`, models, dimension, `privateNetwork`,
+`enabled`); neither the API key nor the server-owned `hasApiKey` flag is
+exported. The import accepts that shape for round-tripping, refuses any
+credential-shaped/unknown field such as `apiKey`, reports `ai` as API-owned/
+skipped, and never imports keys — re-enter them via `/api/ai/connections`.
+`backupGaps` lists the `naslos-ai-*` Secrets.
 
 The export is **not** a Secret dump and the API never reads a Kubernetes Secret
 or the Buddy identity/KEK file. It excludes passwords, API/ntfy tokens, DDNS and
@@ -1279,6 +1288,52 @@ routes are ordinary owner routes:
 | POST | `/api/mcp/tokens` | `{name, scope, expiresInDays?}` — create a token; the plaintext is in this response only |
 | DELETE | `/api/mcp/tokens/{id}` | Revoke a token |
 
+### AI model connections (FR-RAG-01…05, C1)
+
+Admin-only model-connection management for per-dataset search and answers. The
+API key is write-only and lives in a Kubernetes Secret in `naslos-keys`; no
+response, export, log or audit record contains it. MCP tokens are refused with
+`403` on every route here, and saves/deletes/tests are audited. Details,
+presets and egress policy: [search.md](search.md).
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/ai/connections` | `{connections:[…], presets:[…]}` — metadata plus `hasApiKey`, `scope:"cloud"\|"local"` and a private-HTTP `warning`; presets carry defaults and docs URLs |
+| POST | `/api/ai/connections` | Create (`201 {connection}`). Body: `{name, provider, baseUrl, embeddingModel?, embeddingDimension?, answerModel?, privateNetwork?, enabled?, apiKey?}`; at least one model is required |
+| PUT | `/api/ai/connections/{id}` | Update. Blank/omitted `apiKey` keeps the stored Secret; `clearApiKey:true` removes it; sending both is `400` |
+| DELETE | `/api/ai/connections/{id}` | Delete metadata and the managed key Secret |
+| POST | `/api/ai/connections/test` | Test a form draft (same body plus optional `id`); a blank `apiKey` with `id` reuses the stored Secret |
+| POST | `/api/ai/connections/{id}/test` | Test the saved connection |
+
+Test response (`200` even when a provider check fails):
+
+```json
+{
+  "ok": false,
+  "error": "Embeddings: embedding dimension mismatch: expected 1536, provider returned 768",
+  "embeddings": {
+    "configured": true, "ok": false, "model": "text-embedding-3-small",
+    "expectedDimension": 1536, "actualDimension": 768,
+    "code": "dimension_mismatch", "error": "embedding dimension mismatch: expected 1536, provider returned 768"
+  },
+  "answer": { "configured": false, "ok": true }
+}
+```
+
+Failure codes: `dimension_mismatch`, `auth` (HTTP 401/403), `provider_status`
+(other non-2xx; body discarded), `blocked_address` (egress/redirect policy),
+`unreachable`, `invalid_response`. Invalid URLs/private opt-in on a cloud preset
+and malformed bodies are `400`; an unknown id is `404`; a missing Kubernetes
+client when a key must be stored/read is `503`. Provider error bodies, prompts,
+answers and keys are never returned by the API or logged.
+
+Validation: `provider` is one of `openai`, `mistral`, `gemini`, `openrouter`,
+`ollama`, `custom`; `privateNetwork` is allowed only for `ollama`/`custom`;
+`baseUrl` has no userinfo/query/fragment and no `.`/`..` path segments;
+`embeddingDimension` is 1–65536 and required with an embedding model (must be
+absent/`null` without one). Cloud URLs require HTTPS on 443; private paths are
+limited to `networkPolicy.nodeCIDR` or a Service in a Naslos app namespace.
+
 ### Audit trail (admin-only)
 
 | Method | Path | Description |
@@ -1361,7 +1416,7 @@ rule, client configuration).
 | `NASLOS_NAMESPACE` | — | Namespace injected by the Helm chart |
 | `KUBECONFIG` | — | Path to kubeconfig (default: in-cluster) |
 | `BUDDY_NAME` | `naslos` | Name this instance reports to backup peers |
-| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1). Buddy receive enablement/dataset, UPS/SMART/DR settings, first-run setup state, the server display name/timezone and the secret-free NetBird `remoteAccess` section live here and survive a web upgrade |
+| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1; schema v8). Buddy receive enablement/dataset, UPS/SMART/DR settings, first-run setup state, the server display name/timezone, the secret-free NetBird `remoteAccess` section and the secret-free `ai` model-connection metadata live here and survive a web upgrade (API keys are Secrets, never here; see [search.md](search.md) for v8 rollback) |
 | `ACCOUNT_PREFERENCES_PATH` | `/var/lib/naslos/account-preferences.json` | Per-user Easy/Advanced interface preference keyed by uid (FR-EASY-03); falls back to `setup.defaultMode` |
 | `NASLOS_BUDDY_POOL_HOST_ROOT` | `/var/mnt` | Host path of the ZFS pools root. A receive dataset must be a child of it |
 | `NASLOS_BUDDY_MOUNT_ROOT` | `/pools` | In-pod mount of that root (fixed read-write hostPath, `HostToContainer`); the API maps a validated dataset's mountpoint here and enforces the subpath. The pod also carries group 10000, so this mount can write every share dataset (accepted residual; docs/buddy-backup.md) |
@@ -1380,8 +1435,12 @@ rule, client configuration).
 | `CLOUD_FULL_EVERY` | `30` | Start a new full lineage after this many links (also when incrementals reach the base size) |
 | `CLOUD_PRIVATE_CIDRS` | — | `cidr:port` allowlist for private S3 endpoints (from `networkPolicy.cloudPrivateEndpoints`) |
 | `CLOUD_BLOCKED_CIDRS` | pod + service CIDRs | Always-blocked endpoint ranges; the node IP (`NASLOS_NODE_IP`) is also always refused |
+| `AI_PRIVATE_CIDRS` | `networkPolicy.nodeCIDR` | Node CIDR(s) allowed only for an own-server model connection with `privateNetwork: true` (FR-RAG-03) |
+| `AI_CLUSTER_CIDRS` | pod + service CIDRs | Cluster ranges always blocked for model connections, except a Service hostname in a Naslos app namespace on the private path |
+| `AI_APP_NAMESPACES` | shared/privileged/isolated app namespaces | Naslos app namespaces whose Service hostnames are accepted on the private model path |
+| `AI_CLUSTER_DOMAIN` | `cluster.local` | Cluster DNS suffix accepted for Service FQDNs (`svc.ns.svc.<domain>`) |
 | `APPS_NAMESPACE` | `naslos-apps` | Namespace user-installed apps run in |
-| `DATASET_KEYS_NAMESPACE` | `naslos-keys` | Key-custody namespace: per-dataset encryption key Secrets (FR-ENC-03), cloud-destination credentials (`naslos-cloud-cred-*`), DDNS provider credentials (`naslos-ddns-*`, FR-DNS-04) and the NetBird setup key (`naslos-netbird-setup`, FR-NB-02). The chart grants the API Secret CRUD only there |
+| `DATASET_KEYS_NAMESPACE` | `naslos-keys` | Key-custody namespace: per-dataset encryption key Secrets (FR-ENC-03), cloud-destination credentials (`naslos-cloud-cred-*`), DDNS provider credentials (`naslos-ddns-*`, FR-DNS-04), AI model-connection API keys (`naslos-ai-*`, FR-RAG-02) and the NetBird setup key (`naslos-netbird-setup`, FR-NB-02). The chart grants the API Secret CRUD only there |
 | `APPS_PRIVILEGED_NAMESPACE` | `naslos-apps-priv` | Namespace for apps that declare `privileged: true` |
 | `APPS_CONFIG` | `/var/lib/naslos/apps.json` | Installed-app records |
 | `SOURCES_CONFIG` | `/var/lib/naslos/sources.json` | Configured chart repositories |

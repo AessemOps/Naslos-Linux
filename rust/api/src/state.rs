@@ -111,6 +111,8 @@ pub struct AppState {
     pub datasets_registry: Arc<crate::datasets::Registry>,
     /// API-owned node settings (D1): toggles that survive a web upgrade.
     pub node_settings: Arc<crate::node_settings::Store>,
+    /// Model-connection egress policy inputs (FR-RAG-03), from chart env.
+    pub ai_net: crate::ai::AiNetConfig,
     /// NetBird remote-access guarded apply, status and alert state (FR-NB).
     pub remote_access: Arc<crate::remote_access::Manager>,
     /// Per-user Easy/Advanced preferences keyed by uid (FR-EASY-03).
@@ -389,6 +391,7 @@ impl AppState {
             network,
             datasets_registry,
             node_settings: node_settings.clone(),
+            ai_net: crate::ai::AiNetConfig::from_env(),
             remote_access,
             account_preferences: Arc::new(crate::account_preferences::Preferences::from_env()),
             ups: Arc::new({
@@ -473,6 +476,15 @@ impl AppState {
             network: crate::network::Manager::new("", Arc::new(crate::network::UnavailableNode)),
             datasets_registry: Arc::new(crate::datasets::Registry::new("", "")),
             node_settings: Arc::new(crate::node_settings::Store::new("")),
+            ai_net: crate::ai::AiNetConfig {
+                private_cidrs: Vec::new(),
+                cluster_cidrs: crate::cloud::net::parse_cidr_list("10.244.0.0/16,10.96.0.0/12")
+                    .unwrap_or_default(),
+                app_namespaces: vec!["naslos-apps".into(), "naslos-apps-priv".into()],
+                cluster_domain: "cluster.local".into(),
+                node_ip: None,
+                allow_loopback_for_tests: false,
+            },
             remote_access: crate::remote_access::Manager::unavailable(),
             account_preferences: Arc::new(crate::account_preferences::Preferences::new("")),
             ups: Arc::new(crate::ups::Runtime::new(
