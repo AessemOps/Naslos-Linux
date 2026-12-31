@@ -105,6 +105,28 @@ pub static ROUTES: &[RouteRule] = &[
     // redirect an admin and show non-admins the setup-in-progress page; the
     // writes are admin-only and audited (FR-EASY-02).
     route!("GET", "/api/setup/state", BASELINE),
+    // File browser (FR-FILE-08): signed-in baseline; every file route is also
+    // refused for MCP tokens in the handlers (they have no POSIX identity).
+    route!("GET", "/api/files/roots", BASELINE),
+    route!("GET", "/api/files/list", BASELINE),
+    route!("GET", "/api/files/stat", BASELINE),
+    route!("GET", "/api/files/download", BASELINE),
+    route!("GET", "/api/files/preview", BASELINE),
+    route!("POST", "/api/files/mkdir", BASELINE),
+    route!("POST", "/api/files/rename", BASELINE),
+    route!("POST", "/api/files/move", BASELINE),
+    route!("POST", "/api/files/copy", BASELINE),
+    route!("POST", "/api/files/delete", BASELINE),
+    route!("GET", "/api/files/trash", BASELINE),
+    route!("POST", "/api/files/trash/restore", BASELINE),
+    route!("POST", "/api/files/trash/empty", BASELINE),
+    route!("POST", "/api/files/upload/begin", BASELINE),
+    route!("PUT", "/api/files/upload/{sessionId}/chunk", BASELINE),
+    route!("POST", "/api/files/upload/{sessionId}/commit", BASELINE),
+    route!("DELETE", "/api/files/upload/{sessionId}", BASELINE),
+    route!("GET", "/api/files/jobs", BASELINE),
+    route!("GET", "/api/files/jobs/{id}", BASELINE),
+    route!("DELETE", "/api/files/jobs/{id}", BASELINE),
     route!("PUT", "/api/setup/steps/{step}", ADMIN),
     route!("POST", "/api/setup/complete", ADMIN),
     route!("POST", "/api/setup/rerun", ADMIN),
@@ -542,6 +564,15 @@ fn is_action_verb(segment: &str) -> bool {
         segment,
         "apply"
             | "attach"
+            | "begin"
+            | "cancel"
+            | "commit"
+            | "copy"
+            | "delete"
+            | "empty"
+            | "mkdir"
+            | "move"
+            | "rename"
             | "check"
             | "complete"
             | "detach"
@@ -837,6 +868,63 @@ mod tests {
         assert_eq!(
             minimum_role(&Method::OPTIONS, "/api/auth/me"),
             Role::Baseline
+        );
+    }
+    #[test]
+    fn file_routes_are_baseline_and_actions_are_stable() {
+        for (method, path) in [
+            (Method::GET, "/api/files/roots"),
+            (Method::GET, "/api/files/list"),
+            (Method::GET, "/api/files/stat"),
+            (Method::GET, "/api/files/download"),
+            (Method::GET, "/api/files/preview"),
+            (Method::POST, "/api/files/mkdir"),
+            (Method::POST, "/api/files/rename"),
+            (Method::POST, "/api/files/move"),
+            (Method::POST, "/api/files/copy"),
+            (Method::POST, "/api/files/delete"),
+            (Method::GET, "/api/files/trash"),
+            (Method::POST, "/api/files/trash/restore"),
+            (Method::POST, "/api/files/trash/empty"),
+            (Method::POST, "/api/files/upload/begin"),
+            (Method::PUT, "/api/files/upload/abc123/chunk"),
+            (Method::POST, "/api/files/upload/abc123/commit"),
+            (Method::DELETE, "/api/files/upload/abc123"),
+            (Method::GET, "/api/files/jobs"),
+            (Method::GET, "/api/files/jobs/j-1"),
+            (Method::DELETE, "/api/files/jobs/j-1"),
+        ] {
+            assert_eq!(
+                minimum_role(&method, path),
+                Role::Baseline,
+                "{method} {path}"
+            );
+            assert!(is_explicitly_classified(&method, path), "{method} {path}");
+        }
+        assert_eq!(
+            action_name(&Method::POST, "/api/files/upload/begin"),
+            "files.upload.begin"
+        );
+        assert_eq!(
+            action_name(&Method::POST, "/api/files/upload/{sessionId}/commit"),
+            "files.upload.commit"
+        );
+        assert_eq!(
+            action_name(&Method::DELETE, "/api/files/upload/{sessionId}"),
+            "files.upload"
+        );
+        assert_eq!(
+            action_name(&Method::POST, "/api/files/mkdir"),
+            "files.mkdir"
+        );
+        assert_eq!(
+            action_name(&Method::POST, "/api/files/trash/empty"),
+            "files.trash.empty"
+        );
+        // Literal begin must not be captured as a session id.
+        assert_eq!(
+            route_template(&Method::POST, "/api/files/upload/begin"),
+            "/api/files/upload/begin"
         );
     }
 }

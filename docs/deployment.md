@@ -217,7 +217,7 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
 | `naslos-nfs` | Debian slim | ~153 MB | NFS-Ganesha + VFS FSAL (not packaged for Alpine). |
 | `naslos-openldap` | Debian slim | ~213 MB | slapd + the Debian entrypoint paths/schema layout. |
 | `naslos-buddy-receiver` | distroless static | ~17 MB | Static binary, no shell; the image is already minimal. |
-| `naslos-files` | Debian slim | (A1 skeleton; measure on first build) | Root file broker from `rust/files/`; no extra runtime packages beyond the Debian base. |
+| `naslos-files` | Debian slim | (measure on first build) | Root file broker from `rust/files/` (A1/A2); no extra runtime packages beyond the Debian base. |
 
 The Debian images run `apt-get dist-upgrade` on purpose (security pocket) and
 `--no-install-recommends`; packages nothing in the entrypoints/config uses are
@@ -730,7 +730,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 | `api.*` | enabled, 1 replica, port 8080 | ClusterIP service |
 | `ui.*` | enabled, 1 replica, port 80 | ClusterIP service |
 | `agent.*` | privileged, host mounts | DaemonSet per node; `agent.smartctl.*` bundles the static SMART reader and mounts `/sys` read-only |
-| `files.*` | enabled, image `ghcr.io/aessemops/naslos-files`, TLS on, token generated | file broker in `naslos-privileged` (FR-FILE, A1 skeleton): pod-network Service :9092, `/var/mnt` RW HostToContainer, read-only rootfs, min caps incl. `LINUX_IMMUTABLE`, token/TLS secrets + workload copy `naslos-files-ldap` (LDAP password+CA), ingress from API only, no Internet egress and excluded from shared workload egress; see [files.md](files.md) |
+| `files.*` | enabled, image `ghcr.io/aessemops/naslos-files`, TLS on, token generated | file broker in `naslos-privileged` (FR-FILE, A1/A2): pod-network Service :9092, `/var/mnt` RW HostToContainer, read-only rootfs, min caps incl. `LINUX_IMMUTABLE`, token/TLS secrets + workload copy `naslos-files-ldap` (LDAP password+CA), ingress from API only, no Internet egress and excluded from shared workload egress; see [files.md](files.md) |
 | `diskHealth.*` | enabled, 55 °C, 80 % | per-disk SMART/ZFS notification thresholds |
 | `shares.*` | SMB/NFS on, AFP off | see [shares.md](shares.md) |
 | `traefik.*` | web :80, websecure :443 | LoadBalancer service, dashboard API on with `basePath: /traefik`; `values-vm` adds `ports.*.hostPort` |

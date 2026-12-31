@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2026-12-30.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2026-12-31.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `rust/files/Cargo.toml`, `rust/identity/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -64,7 +64,9 @@ binaries (tar streaming, a PTY for terminal exec). The QEMU supervisor
 adds the same set plus the agent-pattern token/TLS server. The file broker
 (`rust/files`, `naslos-files`) and the shared LDAP identity crate
 (`rust/identity`, `naslos-identity`) reuse ldap3, rustls, axum/axum-server,
-tokio, serde, subtle and libc; no new direct dependency or base image was
+tokio, serde, subtle and libc; A2 added `futures-util` (streaming response
+bodies) and `sha2` (verified cross-dataset copy) to the file broker, both
+already present in the workspace lock and listed below — no new base image was
 introduced. Direct dependencies:
 
 | Component | Version | License (SPDX) | Upstream |
@@ -80,7 +82,7 @@ introduced. Direct dependencies:
 | clap | 4 | MIT OR Apache-2.0 | https://github.com/clap-rs/clap |
 | ed25519-dalek | 3 | BSD-3-Clause | https://github.com/dalek-cryptography/ed25519-dalek |
 | flate2 | 1 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
-| futures | 0.3 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
+| futures / futures-util | 0.3 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
 | http | 1 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
 | http-body-util | 0.1 | MIT | https://github.com/hyperium/http-body |
 | hyper-util | 0.1 | MIT | https://github.com/hyperium/hyper-util |

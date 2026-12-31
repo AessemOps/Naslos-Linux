@@ -122,7 +122,18 @@ pub fn validate_dataset_name(name: &str) -> Result<(), PathError> {
 /// Open `raw` relative to `root_fd` with the full confinement mask.
 pub fn open_beneath(root_fd: RawFd, raw: &str, flags: i32) -> Result<OwnedFd, PathError> {
     let normalized = normalize_relative_path(raw)?;
-    openat2_at(root_fd, &normalized, flags, RESOLVE_MASK)
+    openat2_at(root_fd, &normalized, flags, 0, RESOLVE_MASK)
+}
+
+/// Like [`open_beneath`] but allows `O_CREAT` with an explicit `mode`.
+pub(crate) fn open_beneath_mode(
+    root_fd: RawFd,
+    raw: &str,
+    flags: i32,
+    mode: u32,
+) -> Result<OwnedFd, PathError> {
+    let normalized = normalize_relative_path(raw)?;
+    openat2_at(root_fd, &normalized, flags, mode, RESOLVE_MASK)
 }
 
 /// Broker-internal child open (`.naslos/`, `index/`, `trash/`): still confined
@@ -134,7 +145,7 @@ pub(crate) fn open_internal_beneath(
     flags: i32,
 ) -> Result<OwnedFd, PathError> {
     let normalized = normalize_internal_relative(raw)?;
-    openat2_at(root_fd, &normalized, flags, RESOLVE_MASK)
+    openat2_at(root_fd, &normalized, flags, 0, RESOLVE_MASK)
 }
 
 pub(crate) fn normalize_internal_relative(raw: &str) -> Result<String, PathError> {
@@ -168,6 +179,7 @@ fn openat2_at(
     root_fd: RawFd,
     normalized: &str,
     flags: i32,
+    mode: u32,
     resolve: u64,
 ) -> Result<OwnedFd, PathError> {
     let path = if normalized.is_empty() {
@@ -178,7 +190,7 @@ fn openat2_at(
     let c_path = CString::new(path).map_err(|_| PathError::Invalid("path contains NUL".into()))?;
     let how = OpenHow {
         flags: (flags as u64) | libc::O_CLOEXEC as u64,
-        mode: 0,
+        mode: mode as u64,
         resolve,
     };
     let fd = unsafe {

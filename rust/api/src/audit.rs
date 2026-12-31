@@ -1766,6 +1766,10 @@ fn is_security_read(method: &Method, path: &str) -> bool {
 /// Whether a request must produce a durable begin/end pair: everything unsafe
 /// plus the security-relevant audit reads (FR-AUD-09).
 fn should_audit(method: &Method, path: &str) -> bool {
+    // FR-FILE-11: upload begin/commit/cancel are audited, not each 8 MiB chunk.
+    if *method == Method::PUT && crate::auth::is_files_upload_chunk_path(path) {
+        return false;
+    }
     crate::rbac::is_unsafe(method) || is_security_read(method, path)
 }
 

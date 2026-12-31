@@ -110,6 +110,14 @@ async fn main() {
         ));
     }
 
+    // Daily trash (>30 day) and stale upload-part cleanup on the file broker.
+    {
+        let purge_state = state.clone();
+        tokio::spawn(async move {
+            naslos_api::server::file_api::run_trash_purge_loop(purge_state).await;
+        });
+    }
+
     // Dynamic-DNS reconcile loop (port of ddns.Manager.Start).
     if let Some(ddns) = state.ddns.clone() {
         tokio::spawn(async move { ddns.run_loop().await });

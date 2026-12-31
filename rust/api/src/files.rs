@@ -46,6 +46,22 @@ pub struct LifecycleReport {
     pub files_closed: usize,
 }
 
+fn response_error(status: u16, body: &[u8]) -> FilesError {
+    let raw = String::from_utf8_lossy(body);
+    let mut msg = raw.trim().to_string();
+    if let Ok(payload) = serde_json::from_slice::<std::collections::HashMap<String, String>>(body) {
+        if let Some(inner) = payload.get("error") {
+            if !inner.is_empty() {
+                msg = inner.clone();
+            }
+        }
+    }
+    FilesError {
+        status,
+        message: msg,
+    }
+}
+
 pub struct Client {
     base_url: String,
     token: String,
@@ -196,6 +212,124 @@ impl Client {
         self.post_json(
             "/api/v1/resume",
             &serde_json::json!({ "dataset": dataset, "operation": operation }),
+        )
+        .await
+    }
+
+    /// Generic JSON POST to a broker route (viewer/roots/file operations).
+    pub async fn post_json_value(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, FilesError> {
+        self.post_json(path, body).await
+    }
+
+    /// Generic JSON GET to a broker route.
+    pub async fn get_json_value(&self, path: &str) -> Result<serde_json::Value, FilesError> {
+        let mut rb = self.http.get(self.url(path));
+        if !self.token.is_empty() {
+            rb = rb.bearer_auth(&self.token);
+        }
+        let resp = rb.send().await.map_err(|e| FilesError {
+            status: 0,
+            message: format!("contacting the files broker at {}: {e}", self.base_url),
+        })?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(|e| FilesError {
+            status: 0,
+            message: format!("reading the files broker response: {e}"),
+        })?;
+        if !(200..300).contains(&status) {
+            return Err(response_error(status, &body));
+        }
+        serde_json::from_slice(&body).map_err(|e| FilesError {
+            status: 0,
+            message: format!("decoding the files broker response: {e}"),
+        })
+    }
+
+    /// Generic JSON DELETE to a broker route.
+    pub async fn delete_json_value(&self, path: &str) -> Result<serde_json::Value, FilesError> {
+        let mut rb = self.http.delete(self.url(path));
+        if !self.token.is_empty() {
+            rb = rb.bearer_auth(&self.token);
+        }
+        let resp = rb.send().await.map_err(|e| FilesError {
+            status: 0,
+            message: format!("contacting the files broker at {}: {e}", self.base_url),
+        })?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(|e| FilesError {
+            status: 0,
+            message: format!("reading the files broker response: {e}"),
+        })?;
+        if !(200..300).contains(&status) {
+            return Err(response_error(status, &body));
+        }
+        Ok(serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Streamed GET (download/preview): 200/206/304 pass through with headers
+    /// and body intact; error statuses become `FilesError`.
+    pub async fn stream_get(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<reqwest::Response, FilesError> {
+        let mut rb = self.http.get(self.url(path));
+        if !self.token.is_empty() {
+            rb = rb.bearer_auth(&self.token);
+        }
+        for (name, value) in headers {
+            rb = rb.header(*name, *value);
+        }
+        let resp = rb.send().await.map_err(|e| FilesError {
+            status: 0,
+            message: format!("contacting the files broker at {}: {e}", self.base_url),
+        })?;
+        let status = resp.status().as_u16();
+        if status == 200 || status == 206 || status == 304 {
+            return Ok(resp);
+        }
+        let body = resp.bytes().await.unwrap_or_default();
+        Err(response_error(status, &body))
+    }
+
+    /// Stream an upload chunk through to the broker (FR-FILE-10/11).
+    pub async fn put_stream(
+        &self,
+        path: &str,
+        body: reqwest::Body,
+    ) -> Result<serde_json::Value, FilesError> {
+        let mut rb = self
+            .http
+            .put(self.url(path))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        if !self.token.is_empty() {
+            rb = rb.bearer_auth(&self.token);
+        }
+        let resp = rb.send().await.map_err(|e| FilesError {
+            status: 0,
+            message: format!("contacting the files broker at {}: {e}", self.base_url),
+        })?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(|e| FilesError {
+            status: 0,
+            message: format!("reading the files broker response: {e}"),
+        })?;
+        if !(200..300).contains(&status) {
+            return Err(response_error(status, &body));
+        }
+        Ok(serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Purge >30-day trash and stale upload parts on the listed datasets.
+    pub async fn purge_trash(&self, datasets: &[String]) -> Result<serde_json::Value, FilesError> {
+        self.post_json_value(
+            "/api/v1/files/trash/purge",
+            &serde_json::json!({ "datasets": datasets }),
         )
         .await
     }

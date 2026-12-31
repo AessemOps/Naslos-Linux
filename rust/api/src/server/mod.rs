@@ -22,6 +22,7 @@ pub mod dataset_registry;
 pub mod ddns;
 pub mod disks;
 pub mod domains;
+pub mod file_api;
 pub mod files;
 pub mod folders;
 pub mod handlers;
@@ -50,7 +51,7 @@ use crate::state::AppState;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::Response;
-use axum::routing::{any, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::Router;
 use std::sync::Arc;
 
@@ -73,6 +74,42 @@ fn user_routes() -> Router<Arc<AppState>> {
         // First-run setup state is readable by every authenticated user so the
         // shell can gate admins and explain setup to non-admins (FR-EASY-02).
         .route("/api/setup/state", get(setup::setup_state_get))
+        // File browser (FR-FILE-08): signed-in baseline, MCP tokens refused in
+        // the handlers. Literal routes precede parameterized ones.
+        .route("/api/files/roots", get(file_api::roots_get))
+        .route("/api/files/list", get(file_api::list_get))
+        .route("/api/files/stat", get(file_api::stat_get))
+        .route("/api/files/download", get(file_api::download_get))
+        .route("/api/files/preview", get(file_api::preview_get))
+        .route("/api/files/mkdir", post(file_api::mkdir_post))
+        .route("/api/files/rename", post(file_api::rename_post))
+        .route("/api/files/move", post(file_api::move_post))
+        .route("/api/files/copy", post(file_api::copy_post))
+        .route("/api/files/delete", post(file_api::delete_post))
+        .route("/api/files/trash", get(file_api::trash_get))
+        .route(
+            "/api/files/trash/restore",
+            post(file_api::trash_restore_post),
+        )
+        .route("/api/files/trash/empty", post(file_api::trash_empty_post))
+        .route("/api/files/upload/begin", post(file_api::upload_begin_post))
+        .route(
+            "/api/files/upload/{sessionId}/chunk",
+            put(file_api::upload_chunk_put),
+        )
+        .route(
+            "/api/files/upload/{sessionId}/commit",
+            post(file_api::upload_commit_post),
+        )
+        .route(
+            "/api/files/upload/{sessionId}",
+            delete(file_api::upload_cancel_delete),
+        )
+        .route("/api/files/jobs", get(file_api::jobs_get))
+        .route(
+            "/api/files/jobs/{id}",
+            get(file_api::job_get).delete(file_api::job_delete),
+        )
 }
 
 /// Admin-only owner routes. Handlers not in S1 answer 501. No auth layers for
@@ -959,6 +996,50 @@ mod tests {
                 axum::http::Method::DELETE,
                 "/api/folders/mcp-probe".to_string(),
             ),
+            (axum::http::Method::GET, "/api/files/roots".to_string()),
+            (axum::http::Method::GET, "/api/files/list".to_string()),
+            (axum::http::Method::GET, "/api/files/stat".to_string()),
+            (axum::http::Method::GET, "/api/files/download".to_string()),
+            (axum::http::Method::GET, "/api/files/preview".to_string()),
+            (axum::http::Method::POST, "/api/files/mkdir".to_string()),
+            (axum::http::Method::POST, "/api/files/rename".to_string()),
+            (axum::http::Method::POST, "/api/files/move".to_string()),
+            (axum::http::Method::POST, "/api/files/copy".to_string()),
+            (axum::http::Method::POST, "/api/files/delete".to_string()),
+            (axum::http::Method::GET, "/api/files/trash".to_string()),
+            (
+                axum::http::Method::POST,
+                "/api/files/trash/restore".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/files/trash/empty".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/files/upload/begin".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/files/upload/mcp-probe/chunk?offset=0".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/files/upload/mcp-probe/commit".to_string(),
+            ),
+            (
+                axum::http::Method::DELETE,
+                "/api/files/upload/mcp-probe".to_string(),
+            ),
+            (axum::http::Method::GET, "/api/files/jobs".to_string()),
+            (
+                axum::http::Method::GET,
+                "/api/files/jobs/mcp-probe".to_string(),
+            ),
+            (
+                axum::http::Method::DELETE,
+                "/api/files/jobs/mcp-probe".to_string(),
+            ),
             (axum::http::Method::GET, "/api/setup/state".to_string()),
             (
                 axum::http::Method::PUT,
@@ -1018,6 +1099,7 @@ mod tests {
             || uri.starts_with("/api/dashboard")
             || uri.starts_with("/api/metrics")
             || uri.starts_with("/api/account/")
+            || uri.starts_with("/api/files/")
             || uri == "/api/setup/state"
     }
 

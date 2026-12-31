@@ -1169,8 +1169,11 @@ closed). Unsafe methods additionally require a same-origin browser context
 present, `Content-Type: application/json`; otherwise the API returns 403/415.
 Non-browser clients that send neither header are unaffected. The one exception
 is `POST /api/virt/images/upload`, which streams `application/octet-stream`
-chunks; the same-origin checks still apply and octet-stream is not a
-CORS-safelisted content type, so cross-origin posts still force a preflight.
+chunks, plus the FR-FILE upload chunk route
+`PUT /api/files/upload/{sessionId}/chunk` (exact method and path; no other
+`/api/files/*` route). The same-origin checks still apply and octet-stream is
+not a CORS-safelisted content type, so cross-origin requests still force a
+preflight.
 
 `/api/ws/logs` reads the pod log stream (tail 200 lines, follow); the Installed
 drawer uses it with a pod from `/api/apps/{name}/pods`. The API pod needs the
@@ -1218,17 +1221,19 @@ shell, never an arbitrary command.
 | DELETE | `/api/virt/images/{name}?pool=` | Delete a library file (409 while a running/starting VM attaches it) |
 | GET | `/api/ws/vm/{name}/vnc` | Console: plain GET = preflight (`vncPort`, per-boot `vncPassword`, `ready to attach`; 409 while stopped); websocket upgrade = RFB bridge to QEMU's loopback VNC (origin must be exactly the HTTPS request `Host`, per-VM attach rate limit, session caps like `/api/ws/exec`); audited begin/end and 503 while the audit log is degraded |
 
-### File browser and share links (`FR-FILE`/`FR-LINK`, planned)
+### File browser and share links (`FR-FILE`/`FR-LINK`)
 
-The `/files` UI (FR-FILE-15) is implemented against the planned `/api/files/*`
-and `/api/share-links/*` contract below, isolated in
-`ui/src/lib/files/api.ts` and exercised with a mocked Playwright suite
-(`ui/tests/files.spec.ts`). The broker/API routes themselves remain `[OPEN]`
-(FR-FILE-08, FR-LINK-08); when FR-FILE/FR-LINK land, update the client module
-and the mocked spec alongside the handlers. All `/api/files/*` and
-`/api/share-links/*` routes are signed-in baseline; `/api/share-links/*` lets
-users manage their own links and admins see/revoke all; all mutations and link
-creation are audited, and link creation refuses when audit is unavailable.
+The `/files` UI (FR-FILE-15) is implemented in `ui/src/lib/files/api.ts` and
+exercised with a mocked Playwright suite (`ui/tests/files.spec.ts`). The
+`/api/files/*` backend is implemented (A2, FR-FILE-08); `/api/share-links/*`
+remains `[OPEN]` (FR-LINK-08/B1). All `/api/files/*` routes are signed-in
+baseline; MCP tokens have no POSIX identity and are refused with `403`.
+`/api/share-links/*` will be baseline with users managing their own links and
+admins seeing/revoking all. All file mutations and link creation are audited;
+the upload chunk route is deliberately excluded (begin/commit/cancel are the
+audited upload events), and an unavailable audit log refuses every other
+mutation fail-closed. See [files.md](files.md) for the broker behavior and
+failure semantics.
 
 | Route | Methods | Notes |
 | --- | --- | --- |
@@ -1248,7 +1253,9 @@ creation are audited, and link creation refuses when audit is unavailable.
 | `/api/files/upload/{sessionId}/chunk` | PUT | `?offset=` with `application/octet-stream` body (8 MiB default chunks); the only binary body exemption on this route (FR-FILE-11) |
 | `/api/files/upload/{sessionId}/commit` | POST | `{overwrite?}` fsyncs and renames; returns `409` when the destination exists and `overwrite` is not set |
 | `/api/files/upload/{sessionId}` | DELETE | Cancels the upload session |
+| `/api/files/jobs` | GET | Caller's move/copy jobs |
 | `/api/files/jobs/{id}` | GET, DELETE | Job status `{id, kind, state: "running"\|"succeeded"\|"failed"\|"cancelled", progress?, error?}` / cancellation |
+| `/api/v1/files/*` (internal broker) | POST, GET, PUT, DELETE | Broker-side operations under `FILES_TOKEN`; not exposed outside the cluster (`docs/files.md`) |
 | `/api/share-links` | GET | JSON array of the caller's links (admins see all): `{id, name, dataset, path, kind: "file"\|"folder", createdAt, expiresAt, downloads, maxDownloads?, hasPassword?, owner?}`; never includes a URL/token |
 | `/api/share-links` | POST | `{dataset, path, expiresInDays?, password?, maxDownloads?}` → `{link, url}`; the URL/token is returned once and never again (FR-LINK-04) |
 | `/api/share-links/{id}` | DELETE | Revokes one link (own link, or any link for an admin) |

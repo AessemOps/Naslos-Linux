@@ -88,6 +88,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             identity,
             workers: Some(workers),
             root_probe: None,
+            in_process_ops: false,
         },
     );
 

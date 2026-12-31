@@ -5139,12 +5139,12 @@ packages.
   `.zfs` components and `.naslos` user paths MUST be refused. A `..` component
   that resolves inside the root is harmless to `openat2` but MUST be
   normalised before recording or authorizing so the stored and audited path
-  is unambiguous. *(A1 tests: `path::tests::normalizes_dot_segments_and_refuses_escapes`, `path::tests::refuses_absolute_reserved_and_control_paths`, `path::tests::open_beneath_confines_paths_on_linux`)*
+  is unambiguous. *(A1 tests: `path::tests::normalizes_dot_segments_and_refuses_escapes`, `path::tests::refuses_absolute_reserved_and_control_paths`, `path::tests::open_beneath_confines_paths_on_linux`, `fsops::tests::path_attacks_are_refused_and_symlinks_are_never_followed`, `fsops::tests::odd_and_non_utf8_names_are_skipped_or_refused_without_panicking`, `fsops::tests::hard_links_are_supported_without_escape`)*
 - **FR-FILE-05** — **[OPEN]** Visible datasets MUST hide the Buddy receive
   dataset, `<pool>/vms`, app storage (`<pool>/apps`), zvols and `.zfs`; a pool
   root MUST be listed only when it is the target of a share. Locked datasets
   MUST be shown as locked; unknown lock state means no access. Non-admins
-  MUST see only datasets whose root their worker can open. *(A1 tests: `dataset::tests::hides_reserved_zvol_and_dot_zfs_datasets`, `dataset::tests::pool_root_is_only_listed_when_it_is_a_share_target`, `dataset::tests::locked_is_shown_locked_and_unknown_has_no_access`, `dataset::tests::non_admins_only_see_roots_their_worker_can_open_and_admins_see_flags`, `dataset::tests::nested_datasets_are_separate_roots`)*
+  MUST see only datasets whose root their worker can open. *(A1 tests: `dataset::tests::hides_reserved_zvol_and_dot_zfs_datasets`, `dataset::tests::pool_root_is_only_listed_when_it_is_a_share_target`, `dataset::tests::locked_is_shown_locked_and_unknown_has_no_access`, `dataset::tests::non_admins_only_see_roots_their_worker_can_open_and_admins_see_flags`, `dataset::tests::nested_datasets_are_separate_roots`, `server::file_api::tests::file_api_maps_guid_proxies_streams_and_audits_upload_events`)*
 - **FR-FILE-06** — **[OPEN]** Each dataset's internal state MUST live in a
   root-owned `.naslos/` folder at the dataset root, holding `index/` (`0700`)
   and `trash/<uid>/` (`0700`, owned by the user). It inherits the dataset's
@@ -5156,49 +5156,49 @@ packages.
   remain writable; if the flag is unavailable, ownership MUST be verified on
   open and the folder recreated and rebuilt. `.naslos/` MUST be hidden in the
   browser and vetoed in Samba, and the docs MUST state that it appears over
-  NFS and is included in snapshots, replication and backups. *(A1 tests: `naslos::tests::creates_index_tree_and_verifies_ownership`, `naslos::tests::creates_trash_subdir_owned_by_the_user`, `naslos::tests::rejects_symlink_naslos_and_refuses_uid_zero_trash`, `shares::render::tests::every_samba_share_vetoes_the_naslos_state_directory`; NFS visibility and snapshot/backup inclusion documented in `docs/files.md`)*
+  NFS and is included in snapshots, replication and backups. *(A1 tests: `naslos::tests::creates_index_tree_and_verifies_ownership`, `naslos::tests::creates_trash_subdir_owned_by_the_user`, `naslos::tests::rejects_symlink_naslos_and_refuses_uid_zero_trash`, `shares::render::tests::every_samba_share_vetoes_the_naslos_state_directory`, `fsops::tests::mkdir_rename_move_copy_and_delete_behavior`, `fsops::tests::trash_purge_removes_only_items_older_than_thirty_days`; NFS visibility and snapshot/backup inclusion documented in `docs/files.md`)*
 - **FR-FILE-07** — **[OPEN]** Quiesce hook: before lock, unmount, rollback,
   destroy, promote or pool export, the API MUST tell the broker to stop jobs,
   end workers and close files for that dataset. Rollback and other maintenance
   MUST NOT proceed while a worker holds index files open (the A0 spike showed
   `zfs rollback` succeeding with an open SQLite handle and leaving old and new
   readers on different data); `.part` cleanup and any deferred rebuild MUST
-  run after unlock. *(A1 tests: `server::handlers::tests::quiesce_and_resume_track_state`, `api::files::tests::quiesce_posts_the_dataset_and_operation_with_the_token`, `worker::tests::job_tracker_stops_dataset_jobs`, `server::files::tests::unreachable_broker_fails_closed_with_503`, `server::files::tests::broker_quiesce_is_called_before_the_operation`; hooks wired in `rust/api/src/server/zfs.rs`)*
+  run after unlock. *(A1 tests: `server::handlers::tests::quiesce_and_resume_track_state`, `api::files::tests::quiesce_posts_the_dataset_and_operation_with_the_token`, `worker::tests::job_tracker_stops_dataset_jobs`, `server::files::tests::unreachable_broker_fails_closed_with_503`, `server::files::tests::broker_quiesce_is_called_before_the_operation`, `server::file_handlers::tests::quiesce_mid_upload_fails_clear_and_cleans_part_after_resume`, `server::file_handlers::tests::cross_dataset_copy_is_a_job_and_quiesce_cancels_it`; hooks wired in `rust/api/src/server/zfs.rs`)*
 - **FR-FILE-08** — **[OPEN]** Routes under `/api/files/*` MUST cover roots,
   paged list, stat, download, preview, mkdir, rename, move, copy, delete,
   trash (list, restore, empty), upload sessions and jobs. Each MUST be declared
   in `rbac.rs` at the signed-in baseline tier, and MCP tokens (which have no
-  POSIX identity) MUST be refused.
+  POSIX identity) MUST be refused. *(A2 tests: `rbac::tests::file_routes_are_baseline_and_actions_are_stable`, `server::file_api::tests::mcp_tokens_are_refused_on_file_routes`, `server::file_api::tests::file_api_maps_guid_proxies_streams_and_audits_upload_events`, `server::file_handlers::tests::file_routes_round_trip_upload_list_delete_restore_and_empty`, route inventory in `rust/api/src/server/mod.rs`)*
 - **FR-FILE-09** — **[OPEN]** Downloads MUST stream with `Range`, `ETag` and
   backpressure. Folder downloads MUST stream a ZIP64 archive with no staging
   on disk; unreadable entries MUST be skipped and listed in a manifest inside
-  the zip.
+  the zip. *(A2 tests: `fsops::tests::zip_manifest_lists_skipped_entries_and_is_zip64`, `server::file_handlers::tests::download_range_etag_preview_safety_and_zip_manifest`)*
 - **FR-FILE-10** — **[OPEN]** Uploads MUST be resumable sessions: begin, 8 MiB
   chunks at an explicit offset, commit and cancel. A session MUST survive a
   page reload. The broker MUST write a hidden `.part` file **in the destination
   folder** as the user so setgid, default ACLs and quotas apply; commit MUST
   fsync and rename without replacing, and overwrite needs explicit
   confirmation. Stale parts MUST be removed after 24 h. A failed or full
-  upload MUST remove the partial data and leave any original untouched.
+  upload MUST remove the partial data and leave any original untouched. *(A2 tests: `fsops::tests::uploads_create_hidden_part_resume_write_commit_and_overwrite`, `server::file_handlers::tests::file_routes_round_trip_upload_list_delete_restore_and_empty`, `tests/permissions.rs::new_file_and_directory_inherit_owner_group_mode_and_default_acl`, `tests/permissions.rs::permission_denied_blocks_write_and_read_without_bypassing_posix`)*
 - **FR-FILE-11** — **[OPEN]** The existing tight binary body exemption at the
   auth content-type guard (`rust/api/src/auth.rs:275`, currently
   `/api/virt/images/upload` for FR-VMT) MUST remain; the same single-route
   exemption MUST be extended to the FR-FILE upload chunk route, and no other
   route added. Audit MUST record upload begin, commit and cancel, not each
   chunk; every other file mutation MUST be audited, and an unavailable audit
-  log MUST refuse mutations (fail closed).
+  log MUST refuse mutations (fail closed). *(A2 tests: `auth::tests::files_upload_chunk_is_the_only_extra_binary_body_exemption`, `server::file_api::tests::file_api_maps_guid_proxies_streams_and_audits_upload_events`, `server::file_api::tests::degraded_audit_refuses_file_mutations_fail_closed`)*
 - **FR-FILE-12** — **[OPEN]** Moves and copies: same-dataset moves MUST be a
   rename. Cross-dataset moves MUST be cancellable jobs that delete the source
   only after a verified copy; cross-dataset copies MUST also be cancellable
-  jobs and MUST NOT modify the source.
+  jobs and MUST NOT modify the source. *(A2 tests: `fsops::tests::cross_dataset_copy_verifies_and_move_deletes_only_after_copy`, `server::file_handlers::tests::cross_dataset_copy_is_a_job_and_quiesce_cancels_it`, `jobs::tests::jobs_are_owner_scoped_and_cancellable`, `jobs::tests::quiesce_cancels_jobs_touching_the_dataset`, `jobs::tests::finish_records_progress_and_failure`)*
 - **FR-FILE-13** — **[OPEN]** Trash MUST rename the entry into
   `trash/<uid>/` with its original path recorded; if a rename to trash is not
   permitted the operation MUST return the error and NEVER fall back to
-  permanent deletion. A daily purge MUST remove items older than 30 days.
+  permanent deletion. A daily purge MUST remove items older than 30 days. *(A2 tests: `fsops::tests::mkdir_rename_move_copy_and_delete_behavior`, `fsops::tests::trash_failure_returns_error_never_permanent_delete`, `fsops::tests::trash_purge_removes_only_items_older_than_thirty_days`, `server::file_handlers::tests::file_routes_round_trip_upload_list_delete_restore_and_empty`)*
 - **FR-FILE-14** — **[OPEN]** Preview safety: user files share the admin UI's
   origin. Inline serving MUST be allowed only for raster images, audio, video,
   PDF and text served as `text/plain`; HTML and SVG MUST always download. File
-  responses MUST carry `nosniff` and a sandboxing CSP.
+  responses MUST carry `nosniff` and a sandboxing CSP. *(A2 tests: `fsops::tests::preview_classification_never_inlines_html_or_svg`, `server::file_handlers::tests::download_range_etag_preview_safety_and_zip_manifest`)*
 - **FR-FILE-15** — The UI MUST provide `/files` in both Easy and Advanced
   modes with breadcrumbs, table/grid views, multi-select, drag-and-drop, an
   upload queue, preview, trash and "My links", with keyboard and mobile
@@ -5217,7 +5217,7 @@ packages.
   audit is unavailable, mutations (including link creation) MUST be refused;
   a dataset locked mid-transfer MUST end the transfer with a clear error and
   run `.part` cleanup after unlock; a full pool or quota MUST fail the upload,
-  remove partial data and leave the original untouched.
+  remove partial data and leave the original untouched. *(A2 tests: `server::file_handlers::tests::quiesce_mid_upload_fails_clear_and_cleans_part_after_resume`, `server::file_api::tests::broker_outage_is_a_clear_503_for_files_only`, `server::file_api::tests::degraded_audit_refuses_file_mutations_fail_closed`, `tests/permissions.rs::permission_denied_blocks_write_and_read_without_bypassing_posix`)*
 - **FR-FILE-18** — **[OPEN]** Upgrades and rollback: upgrades MUST add no Helm
   keys to the eight preserved installer keys; all toggles live in node
   settings. The browser is on after upgrade; share links, public reach and
@@ -5510,7 +5510,7 @@ access through MCP, and browsing ZFS snapshots.
 | `/api/mcp/tokens` | POST | Create a scoped bearer token; the plaintext is shown once (§3.14, SEC-17) |
 | `/api/mcp/tokens/{id}` | DELETE | Revoke a token |
 | `/mcp` | POST, GET | The MCP endpoint itself: Streamable HTTP, bearer-token guarded, no Authelia (§3.14) |
-| `/api/files/*` | GET, POST, PUT, DELETE | File browser (FR-FILE; `[OPEN]`): roots, paged list, stat, download/preview, mkdir/rename/move/copy/delete, trash list/restore/empty, upload sessions, jobs; baseline, MCP refused |
+| `/api/files/*` | GET, POST, PUT, DELETE | File browser (FR-FILE; A2 implemented, FR-LINK/RAG remain `[OPEN]`): roots, paged list, stat, download/preview, mkdir/rename/move/copy/delete, trash list/restore/empty, upload sessions, jobs; baseline, MCP refused |
 | `/api/share-links/*` | GET, POST, DELETE | Share links (FR-LINK; `[OPEN]`): users manage their own, admins see/revoke all; audited; never returns a lost token |
 | `/api/search` | POST | Search one dataset or all readable datasets (FR-RAG; `[OPEN]`) |
 | `/api/search/ask` | POST | Streamed cited answer for one dataset (FR-RAG; `[OPEN]`) |
@@ -5537,11 +5537,10 @@ the new routes' tiers are:
   stays admin-only;
 - `/s/*` on `:8081` — not behind Authelia (SEC-21).
 
-The `/files` UI is already implemented against the planned request shapes
-documented in
-[api.md](api.md#file-browser-and-share-links-fr-filefr-link-planned) and
-isolated in `ui/src/lib/files/api.ts`; the live `/api/files/*` and
-`/api/share-links/*` handlers remain `[OPEN]`.
+The `/files` UI is implemented in `ui/src/lib/files/api.ts` against the
+request shapes in [api.md](api.md#file-browser-and-share-links-fr-filefr-link);
+the `/api/files/*` handlers are implemented (A2) and
+`/api/share-links/*` remains `[OPEN]`.
 
 ### 4.3 `naslos-agent` routes (host-level)
 

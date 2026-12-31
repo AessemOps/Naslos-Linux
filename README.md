@@ -217,11 +217,14 @@ extensions). Nothing is forked.
   vhdx with a fixed allow-list) and stopped-VM disk export, and ZFS
   snapshots/rollback per VM (see
   [docs/virtual-machines.md](docs/virtual-machines.md)).
-- **File browser (in progress).** A1 ships the `naslos-files` broker skeleton
-  and `rust/files/`: worker-process isolation, LDAP identity resolution with a
-  bounded cache, dataset visibility, `.naslos/` state and the quiesce hook
-  (see [docs/files.md](docs/files.md)); browser routes, share links and
-  per-dataset search remain `[OPEN]` until A2/B1/C.
+- **File browser API and broker.** `naslos-files` (`rust/files/`) plus the
+  `/api/files/*` routes in `naslos-api` implement the file browser backend:
+  worker-process isolation, LDAP identity resolution, `openat2`-confined
+  paged listing, streamed Range/ETag downloads and ZIP64 folder archives,
+  safe previews, resumable 8 MiB chunk uploads, per-user trash with a 30-day
+  purge, cross-dataset move/copy jobs and the quiesce hook (see
+  [docs/files.md](docs/files.md)); share links and per-dataset search remain
+  `[OPEN]` until B1/C.
 - **A light and dark UI.** Svelte 5 + Tailwind design tokens, self-hosted Fira
   Sans/Fira Code, a persisted theme with a no-FOUC bootstrap, a grouped
   sidebar with a responsive off-canvas drawer, shared
@@ -240,10 +243,11 @@ extensions). Nothing is forked.
   URLs. Datasets, Folders and Shares link to it. Non-admin accounts see only
   Dashboard, Files, Search and Account in the sidebar; administrators keep the
   existing navigation with Files and Search added. The UI is implemented
-  against the planned `/api/files/*` and `/api/share-links/*` contract in
-  [`docs/api.md`](docs/api.md#file-browser-and-share-links-fr-filefr-link-planned)
-  with a fully mocked Playwright suite (`ui/tests/files.spec.ts`); the broker
-  and share-link backend remain `[OPEN]` (FR-FILE/FR-LINK).
+  against the `/api/files/*` contract in
+  [`docs/api.md`](docs/api.md#file-browser-and-share-links-fr-filefr-link)
+  with a fully mocked Playwright suite (`ui/tests/files.spec.ts`); the file
+  API/broker is implemented (A2) and the share-link backend remains `[OPEN]`
+  (FR-LINK).
 - **Easy mode and first-run setup.** A per-user Easy/Advanced toggle in the
   sidebar footer switches between a short household navigation (Home, Files,
   Search, Folders, Apps, Remote access, Backup, Users, Settings for admins; non-admins
@@ -333,7 +337,7 @@ rust/agent/  Rust DaemonSet, privileged: the only process that runs zpool/zfs vi
 rust/api/    Rust API: Talos/K8s/ZFS orchestration + buddyctl/buddy-receiver
 rust/vmd/    Rust QEMU/KVM supervisor (naslos-vmd), privileged and QMP-controlled
 rust/identity/ shared LDAP identity client + primary-group helpers (Samba/files)
-rust/files/  Rust file broker skeleton (naslos-files, FR-FILE A1)
+rust/files/  Rust file broker (naslos-files, FR-FILE A1/A2)
 ui/          SvelteKit + Tailwind: dashboard, wizards, terminal, VM console
 charts/      naslos umbrella chart (api, ui, agent, vmd, files, openldap, samba, nfs, terminal, Traefik/Authelia)
 samba/       Samba image + config

@@ -898,11 +898,12 @@ local-path provisioner in `local-path-storage` and a
 previous behaviour. The dataset selector is separate: it controls the app's
 media/data claim, not its persistence PVCs.
 
-## File broker (`naslos-files`, FR-FILE A1)
+## File broker (`naslos-files`, FR-FILE A1/A2)
 
-The file browser broker is an A1 skeleton: it has no browser UI or `/api/files/*`
-routes yet, and the production node does not deploy it until a release is cut.
-See [files.md](files.md) for the full architecture.
+The file broker and the `/api/files/*` API routes are implemented (A2) and the
+web UI (A3) uses them; the production node deploys the broker only after a
+release carrying these images is cut. See [files.md](files.md) for the full
+architecture, API and failure semantics.
 
 - Pod: `deploy/naslos-files` in `naslos-privileged` (pod-network, never
   `hostNetwork`), Service `naslos-files:9092`, root with minimum caps and a
