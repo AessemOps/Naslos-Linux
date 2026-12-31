@@ -1249,7 +1249,7 @@ failure semantics.
 
 | Route | Methods | Notes |
 | --- | --- | --- |
-| `/api/files/roots` | GET | Visible readable datasets as a JSON array: `{dataset, name, datasetName?, locked?, writable?}` (`dataset` is the dataset GUID used by every file route, FR-FILE-04/05) |
+| `/api/files/roots` | GET | Visible readable datasets as a JSON array: `{dataset, name, datasetName?, locked?, writable?, scope?: "cloud"\|"local", indexingEnabled?}` (`dataset` is the dataset GUID used by every file route, FR-FILE-04/05; `scope` drives the FR-RAG-05 Cloud/Local badge) |
 | `/api/files/list` | GET | Paged list: `?dataset=&path=&offset=&limit=` → `{entries, total, offset, limit}`; each entry is `{name, path, kind: "file"\|"dir"\|"symlink"\|"other", size, mtime, mime?, previewable?, target?}` |
 | `/api/files/stat` | GET | `?dataset=&path=` → one entry object |
 | `/api/files/download` | GET | `?dataset=&path=`; streams a file, or a ZIP64 archive for a folder, with `Range`, `ETag` and backpressure (FR-FILE-09) |
@@ -1268,6 +1268,7 @@ failure semantics.
 | `/api/files/jobs` | GET | Caller's move/copy jobs |
 | `/api/files/jobs/{id}` | GET, DELETE | Job status `{id, kind, state: "running"\|"succeeded"\|"failed"\|"cancelled", progress?, error?}` / cancellation |
 | `/api/v1/files/*` (internal broker) | POST, GET, PUT, DELETE | Broker-side operations under `FILES_TOKEN`; not exposed outside the cluster (`docs/files.md`) |
+| `/api/v1/index/*` (internal broker) | POST | Per-dataset dry-scan, sync, pending chunks, vectors, status, internal search, delete and model-change build/start/swap/discard under `FILES_TOKEN`; never exposed outside the cluster (`docs/files.md`) |
 | `/api/share-links` | GET | JSON array of the caller's links (admins see all): `{id, name, dataset, path, kind: "file"\|"folder", createdAt, expiresAt, downloads, maxDownloads?, hasPassword?, owner?}`; never includes a URL/token |
 | `/api/share-links` | POST | `{dataset, path, expiresInDays?, password?, maxDownloads?}` → `{link, url}`; the URL/token (256 bits, 64 lowercase hex) is returned once and never again (FR-LINK-04); default expiry 7 days, capped by the admin maximum (default 90), Argon2id password (4–256 characters), optional download limit; `503` while share links are disabled or audit is unavailable |
 | `/api/share-links/{id}` | DELETE | Revokes one link (own link, or any link for an admin; otherwise `404`) |
@@ -1320,7 +1321,7 @@ routes are ordinary owner routes:
 | POST | `/api/mcp/tokens` | `{name, scope, expiresInDays?}` — create a token; the plaintext is in this response only |
 | DELETE | `/api/mcp/tokens/{id}` | Revoke a token |
 
-### AI model connections (FR-RAG-01…05, C1)
+### AI model connections and dataset indexing (FR-RAG-01…15/21, C1/C2)
 
 Admin-only model-connection management for per-dataset search and answers. The
 API key is write-only and lives in a Kubernetes Secret in `naslos-keys`; no
@@ -1365,6 +1366,32 @@ Validation: `provider` is one of `openai`, `mistral`, `gemini`, `openrouter`,
 `embeddingDimension` is 1–65536 and required with an embedding model (must be
 absent/`null` without one). Cloud URLs require HTTPS on 443; private paths are
 limited to `networkPolicy.nodeCIDR` or a Service in a Naslos app namespace.
+
+#### Per-dataset indexing settings (FR-RAG-05/06/15, C2)
+
+All routes are admin-only, refuse MCP tokens with `403`, and are audited (the
+dataset GUID or name in the path is the audit target). Responses never include
+an API key. Settings are stored in `node-settings.json` schema v9 under
+`ai.datasets[]` (see [search.md](search.md#node-settings-migration-and-rollback)).
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/ai/datasets` | `{datasets:[…], connections:[…], ocrLanguages:[{code,label,default}], defaults}`; each dataset has `{dataset, guid, name, displayName, encrypted, encryptedWarning, readOnly, enabled, scope, settings:{enabled, embeddingConnectionId, embeddingModel, answerConnectionId, answerModel, ocrLanguages, excludedFolders, maxFileBytes, monthlyTokenCap, cloudConsent, provider, providerLabel, consentRequired}, runtime:{phase, reason, backoffUntil, consecutiveFailures, alertSent, building, lastScanAt, lastSuccessAt, lastError}, index: <status|null>, statusError}` |
+| GET | `/api/ai/datasets/{id}` | One dataset view (`id` = dataset GUID or name) |
+| PUT | `/api/ai/datasets/{id}` | Save the full settings body `{enabled, embeddingConnectionId, embeddingModel, answerConnectionId, answerModel, ocrLanguages, excludedFolders, maxFileBytes, monthlyTokenCap, acceptCloudConsent, deleteIndex}`. Enabling requires an enabled connection with an embedding model/dimension; `400` on validation errors; `409 {consentRequired:true, provider, providerLabel, dataset, datasetGuid, error}` when a cloud provider needs consent; `409` for a read-only dataset; `deleteIndex:true` deletes the index after saving (when disabling) |
+| POST | `/api/ai/datasets/{id}/dry-scan` | Optional `{excludedFolders, maxFileBytes, ocrLanguages}` preview → `{files, totalBytes, extractableFiles, nameOnlyFiles, tooLargeFiles, excludedEntries, estimatedTokens, encrypted, encryptedWarning, readOnly, readOnlyRefused}`. Never includes or shows a price |
+| POST | `/api/ai/datasets/{id}/rescan` | Queue an immediate rescan (`202 {status:"queued"}`), `409` if disabled |
+| DELETE | `/api/ai/datasets/{id}/index` | Delete the dataset's index (`{deleted:true, dataset:<view>}`); files are untouched |
+
+`scope` is derived from the selected embedding connection (`cloud` or
+`local`). Cloud consent names provider and dataset, is bound to that provider
+and dataset, is recorded as an `ai.index.consent` audit record (provider,
+connection id, dataset name/GUID, acceptedAt), and changing provider asks
+again. `index` mirrors the internal status (counts, `chunkCap`, `capReached`,
+`tokensThisMonth`, `needsRebuild`, `corruptRecovered`, `building`,
+`keywordAvailable`, `semanticAvailable`, `fallback`). Internal broker routes
+`/api/v1/index/*` are **not** public API; only `naslos-api` calls them under
+`FILES_TOKEN`.
 
 ### Audit trail (admin-only)
 
@@ -1448,7 +1475,7 @@ rule, client configuration).
 | `NASLOS_NAMESPACE` | — | Namespace injected by the Helm chart |
 | `KUBECONFIG` | — | Path to kubeconfig (default: in-cluster) |
 | `BUDDY_NAME` | `naslos` | Name this instance reports to backup peers |
-| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1; schema v8). Buddy receive enablement/dataset, UPS/SMART/DR settings, first-run setup state, the server display name/timezone, the secret-free NetBird `remoteAccess` section, the secret-free `ai` model-connection metadata and `shareLinks` live here and survive a web upgrade (API keys are Secrets, never here; see [search.md](search.md) for v8 rollback) |
+| `NODE_SETTINGS_PATH` | `/var/lib/naslos/node-settings.json` | Versioned API-owned node settings (D1; schema v9). Buddy receive enablement/dataset, UPS/SMART/DR settings, first-run setup state, the server display name/timezone, the secret-free NetBird `remoteAccess` section, the secret-free `ai` model-connection metadata + per-dataset indexing settings/cloud consent, and `shareLinks` live here and survive a web upgrade (API keys are Secrets, never here; see [search.md](search.md) for v9 rollback) |
 | `SHARE_LINKS_LISTEN` | `:8081` | Isolated share-link listener address (only `/s/*`; FR-LINK-01) |
 | `SHARE_LINKS_PORT` | `8081` | API service port rendered into the public `share.<domain>` route |
 | `SHARE_LINKS_API_SERVICE` | `naslos-api` | API Service name rendered into the public share route |
@@ -1475,6 +1502,15 @@ rule, client configuration).
 | `AI_CLUSTER_CIDRS` | pod + service CIDRs | Cluster ranges always blocked for model connections, except a Service hostname in a Naslos app namespace on the private path |
 | `AI_APP_NAMESPACES` | shared/privileged/isolated app namespaces | Naslos app namespaces whose Service hostnames are accepted on the private model path |
 | `AI_CLUSTER_DOMAIN` | `cluster.local` | Cluster DNS suffix accepted for Service FQDNs (`svc.ns.svc.<domain>`) |
+| `RAG_RESCAN_INTERVAL_SECS` | `3600` | Default hourly per-dataset indexing rescan interval; browser mutations trigger an immediate wake |
+| `RAG_MIN_POOL_FREE_BYTES` | `1073741824` | Pause indexing when the dataset's pool free space falls below this threshold |
+| `EXTRACTOR_SOCKET` | `/run/naslos-extract/extract.sock` | Unix socket of the unprivileged extractor sidecar (broker) |
+| `EXTRACTOR_CLIENT_TIMEOUT_MS` | `90000` | Broker-side timeout for one extractor request |
+| `EXTRACTOR_TIMEOUT_MS` | `30000` | Extractor time limit per file |
+| `EXTRACTOR_MAX_PAGES` | `500` | Extractor PDF page limit |
+| `EXTRACTOR_MAX_PIXELS` | `40000000` | Extractor image pixel limit |
+| `EXTRACTOR_MAX_DECOMPRESSION_RATIO` | `100` | Extractor ZIP decompression-ratio limit |
+| `EXTRACTOR_MAX_OUTPUT_BYTES` | `4194304` | Extractor text output limit per file |
 | `APPS_NAMESPACE` | `naslos-apps` | Namespace user-installed apps run in |
 | `DATASET_KEYS_NAMESPACE` | `naslos-keys` | Key-custody namespace: per-dataset encryption key Secrets (FR-ENC-03), cloud-destination credentials (`naslos-cloud-cred-*`), DDNS provider credentials (`naslos-ddns-*`, FR-DNS-04), AI model-connection API keys (`naslos-ai-*`, FR-RAG-02) and the NetBird setup key (`naslos-netbird-setup`, FR-NB-02). The chart grants the API Secret CRUD only there |
 | `APPS_PRIVILEGED_NAMESPACE` | `naslos-apps-priv` | Namespace for apps that declare `privileged: true` |

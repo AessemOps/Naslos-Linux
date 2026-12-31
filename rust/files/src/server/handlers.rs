@@ -171,12 +171,16 @@ pub async fn quiesce(State(state): State<Arc<AppState>>, body: Body) -> Response
         Some(workers) => workers.quiesce_dataset(&req.dataset).await,
         None => 0,
     };
+    // Close every open SQLite index handle so an open handle cannot survive a
+    // snapshot/rollback and split-brain (FR-RAG-07/21, A0 spike).
+    let index_handles_closed = state.index.quiesce(&req.dataset);
     tracing::info!(
-        "quiesced {} for {} (jobs={}, workers={})",
+        "quiesced {} for {} (jobs={}, workers={}, indexHandles={})",
         req.dataset,
         operation,
         jobs_stopped,
-        workers_ended
+        workers_ended,
+        index_handles_closed
     );
     json_response(
         StatusCode::OK,
@@ -187,6 +191,7 @@ pub async fn quiesce(State(state): State<Arc<AppState>>, body: Body) -> Response
             "jobsStopped": jobs_stopped,
             "workersEnded": workers_ended,
             "filesClosed": workers_ended,
+            "indexHandlesClosed": index_handles_closed,
         }),
     )
 }
@@ -205,6 +210,7 @@ pub async fn resume(State(state): State<Arc<AppState>>, body: Body) -> Response 
         workers.resume_dataset(&req.dataset).await;
     }
     let deferred_cleanup = super::file_handlers::resume_dataset_files(&state, &req.dataset).await;
+    let rebuild_queued = state.index.resume(&req.dataset);
     let operation = if req.operation.trim().is_empty() {
         "unlock".to_string()
     } else {
@@ -217,7 +223,7 @@ pub async fn resume(State(state): State<Arc<AppState>>, body: Body) -> Response 
             "dataset": req.dataset,
             "operation": operation,
             "deferredCleanup": deferred_cleanup,
-            "rebuildQueued": false,
+            "rebuildQueued": rebuild_queued,
         }),
     )
 }

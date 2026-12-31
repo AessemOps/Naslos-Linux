@@ -15,6 +15,9 @@ export interface FileRoot {
   datasetName?: string;
   locked?: boolean;
   writable?: boolean;
+  /** Cloud/Local indexing scope badge (FR-RAG-05), when indexing is configured. */
+  scope?: 'cloud' | 'local';
+  indexingEnabled?: boolean;
 }
 
 export interface FileEntry {

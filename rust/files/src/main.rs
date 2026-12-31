@@ -16,6 +16,13 @@ struct Cli {
     /// Internal worker-process mode. The broker spawns itself per identity.
     #[arg(long = "files-worker", hide = true)]
     files_worker: bool,
+    /// Unprivileged extractor sidecar mode (FR-RAG-08/10/12). Runs from the
+    /// same image with no data mounts and dropped capabilities.
+    #[arg(long = "extract-server", hide = true)]
+    extract_server: bool,
+    /// Unix socket path for extractor sidecar mode.
+    #[arg(long = "extract-socket", default_value = naslos_files::extract::DEFAULT_SOCKET)]
+    extract_socket: String,
 }
 
 fn main() {
@@ -27,6 +34,21 @@ fn main() {
     // privileged.
     if cli.files_worker {
         std::process::exit(run_worker_main());
+    }
+    if cli.extract_server {
+        let runtime = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                eprintln!("naslos-files extractor: {e}");
+                std::process::exit(1);
+            }
+        };
+        let path = PathBuf::from(&cli.extract_socket);
+        if let Err(e) = runtime.block_on(naslos_files::extract::run_extractor_server(&path)) {
+            eprintln!("naslos-files extractor: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     if let Err(e) = run(cli) {
@@ -89,6 +111,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             workers: Some(workers),
             root_probe: None,
             in_process_ops: false,
+            index_owner: None,
+            extractor_socket: None,
         },
     );
 

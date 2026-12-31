@@ -66,8 +66,22 @@ interface UploadSession {
 }
 
 const ROOTS = [
-  { dataset: 'ds-docs', name: 'Documents', datasetName: 'tank/Documents', writable: true },
-  { dataset: 'ds-media', name: 'Media', datasetName: 'tank/Media', writable: true }
+  {
+    dataset: 'ds-docs',
+    name: 'Documents',
+    datasetName: 'tank/Documents',
+    writable: true,
+    scope: 'local',
+    indexingEnabled: true
+  },
+  {
+    dataset: 'ds-media',
+    name: 'Media',
+    datasetName: 'tank/Media',
+    writable: true,
+    scope: 'cloud',
+    indexingEnabled: true
+  }
 ];
 
 const FIXED_TIME = '2026-12-20T10:00:00Z';
@@ -669,6 +683,16 @@ test('paged folder listings reach entries past the first page with Load more', a
   await expect(page.getByRole('button', { name: /Load more/ })).toHaveCount(0);
   await expect(page.getByText('Showing 4 of 4 items in this folder.')).toBeVisible();
   expect(mock.requests.filter((r) => r.path === '/api/files/list').length).toBe(2);
+});
+
+test('shows the Cloud/Local indexing badge for the selected dataset', async ({ page }) => {
+  await mockFiles(page);
+  await page.goto('/files');
+  const badge = page.getByTestId('dataset-scope-badge');
+  await expect(badge).toBeVisible();
+  await expect(badge).toContainText('Local');
+  await page.getByLabel('Dataset').selectOption('ds-media');
+  await expect(badge).toContainText('Cloud');
 });
 
 test('a locked dataset deep link shows the lock without requesting its contents', async ({

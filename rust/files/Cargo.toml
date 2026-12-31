@@ -19,19 +19,25 @@ anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+getrandom = "0.4"
 hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio"] }
 libc = "0.2"
 naslos-identity = { path = "../identity", version = "0.1.0" }
+quick-xml = "0.42"
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+sqlite-vec = "=0.1.9"
 subtle = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -5210,7 +5210,7 @@ packages.
 - **FR-FILE-16** — **[OPEN]** The extractor MUST be a sidecar from the same
   image with no data mounts, dropped capabilities and CPU, memory, time and
   output limits. The broker MUST pass file bytes over a Unix socket; hostile
-  documents MUST NEVER be parsed as root.
+  documents MUST NEVER be parsed as root. *(C2 tests: `extract::tests::unix_socket_roundtrip_and_limits`, `extract::tests::size_pixels_ratio_pages_and_time_guards_return_reasons`, `scripts/audit.sh` rendered extractor-sidecar assertions: same image, no data mounts, non-root, dropped ALL caps, CPU/memory limits, socket-only shared volume; `files/Dockerfile` pinned tooling check)*
 - **FR-FILE-17** — **[OPEN]** Failure semantics: when `naslos-files` is down,
   files, links and search MUST show unavailable while SMB/NFS and the rest of
   the UI are unaffected; when LDAP is down, file access MUST be refused; when
@@ -5225,11 +5225,15 @@ packages.
   when a dataset first uses trash or indexing. Rolling back leaves user files
   untouched, old builds ignore `.naslos/` and `share-links.json`, and the
   bumped `node_settings` schema MUST be confirmed readable by the N-1 build
-  (or the rollback step documented). For the schema-v8 share-link section the
-  rollback step is documented in `docs/operations.md` / `docs/deployment.md`
-  (restore the pre-migrate `node-settings.json` backup or remove `shareLinks`
-  and set `version: 7` before starting an N-1 build); `share-links.json` is
-  ignored by older builds and links default off.
+  (or the rollback step documented). For the schema-v8 share-link section
+  (and schema-v9 `ai.datasets` indexing section) the rollback step is
+  documented in `docs/operations.md` / `docs/deployment.md` (restore the
+  pre-migrate `node-settings.json` backup, or remove `shareLinks` / `ai.datasets`
+  and set `version: 7` / `version: 8` before starting an N-1 build);
+  `share-links.json` is ignored by older builds and links default off;
+  `.naslos/index/` is ignored and rebuilt from files. *(C2 tests:
+  `node_settings::tests::v8_document_migrates_to_v9_with_empty_datasets_and_rollback_backup`,
+  `node_settings::tests::a_v9_document_roundtrips_dataset_indexing_settings_without_keys`)*
 
 ### 3.22 Share links (`FR-LINK`)
 
@@ -5354,39 +5358,40 @@ access through MCP, and browsing ZFS snapshots.
   enable, embedding connection/model, optional answer connection/model, OCR
   languages, excluded folders, maximum file size and optional monthly token
   cap. Users MUST see a Cloud/Local badge for the dataset. Read-only datasets
-  MUST be refused.
+  MUST be refused. *(C2 tests: `server::rag::tests::admin_settings_dry_scan_consent_read_only_disabled_and_delete_flow`, `node_settings::tests::dataset_index_settings_are_normalized_validated_and_persisted_with_consent`, `rag::tests::consent_matches_provider_and_dataset_and_rejects_provider_change`, `ui/tests/ai-indexing.spec.ts`, `ui/tests/files.spec.ts` badge; API/UI routes `server::rag`, `ui/src/routes/settings/ai/+page.svelte`)*
 - **FR-RAG-06** — **[OPEN]** Before enabling, a dry scan MUST show file count,
   size and estimated tokens (never a price). Cloud consent MUST name the
   provider and dataset and be recorded in the audit log; changing to a
   different provider MUST ask again; encrypted datasets MUST get an extra
   warning that text leaves the encrypted boundary. Disabling MUST offer to
-  delete the index.
+  delete the index. *(C2 tests: `server::rag::tests::admin_settings_dry_scan_consent_read_only_disabled_and_delete_flow`, `rag::tests::encrypted_dataset_detection_and_warning_text`, `ui/tests/ai-indexing.spec.ts` dry scan/consent/encrypted/disable-delete)*
 - **FR-RAG-07** — **[OPEN]** The index MUST be one SQLite file per dataset with
   FTS5 and `sqlite-vec` pinned to stable `0.1.9` (not the alpha `0.1.10`),
   behind a `VectorStore` trait, and MUST always be rebuildable from the files.
+  *(C2 tests: `index::store::tests::sqlite_vec_is_pinned_to_stable_0_1_9_and_fts5_works`, `index::store::tests::signature_dimension_mismatch_is_refused_and_clear_resets`, `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`, `scripts/audit.sh` `check_files_extractor_tooling`)*
 - **FR-RAG-08** — **[OPEN]** The pipeline MUST be: broker scans and stores;
   extractor produces text; API requests embeddings and returns vectors. API
-  keys MUST NEVER reach the root pod.
+  keys MUST NEVER reach the root pod. *(C2 tests: `extract::tests::unix_socket_roundtrip_and_limits`, `server::rag::tests::pipeline_embeds_with_api_key_never_sent_to_broker_and_resumes_after_failure`, `scripts/audit.sh` extractor-sidecar chart assertions)*
 - **FR-RAG-09** — **[OPEN]** Change detection MUST use inode, size, mtime and
   ctime, then a content hash to skip re-embedding; deleted files MUST be
-  removed from the index.
+  removed from the index. *(C2 tests: `index::scan::tests::change_detection_hashes_skips_reembedding_and_removes_deleted`)*
 - **FR-RAG-10** — **[OPEN]** Indexed formats MUST include text, Markdown, code,
   CSV, HTML, PDF, DOCX/XLSX/PPTX, ODT/ODS/ODP and EPUB. Tesseract MUST be used
   for images and for PDF pages with no text layer. All other files are
-  searchable by name only.
+  searchable by name only. *(C2 tests: `extract::tests::text_html_csv_and_code_extract_under_output_limit`, `extract::tests::office_odf_and_epub_documents_extract_text`, `extract::tests::pdf_text_layer_and_ocr_fallback_use_languages`)*
 - **FR-RAG-11** — **[OPEN]** OCR languages shipped MUST be English, Ukrainian,
   French, German, Spanish, Italian, Portuguese, Polish and Dutch; an admin
-  picks them per dataset with English as the default.
+  picks them per dataset with English as the default. *(C2 tests: `extract::tests::pdf_text_layer_and_ocr_fallback_use_languages`, `node_settings::tests::dataset_index_settings_are_normalized_validated_and_persisted_with_consent`, `files/Dockerfile` pinned language-pack check in `scripts/audit.sh`; `ui/tests/ai-indexing.spec.ts` OCR language selection)*
 - **FR-RAG-12** — **[OPEN]** Extraction MUST enforce limits on size, pages,
   pixels, decompression ratio and time. One bad file MUST be recorded with a
   reason and MUST NEVER stop the job; parsing runs in the unprivileged
-  extractor (FR-FILE-16), never as root.
+  extractor (FR-FILE-16), never as root. *(C2 tests: `extract::tests::size_pixels_ratio_pages_and_time_guards_return_reasons`, `extract::tests::corrupt_documents_fail_with_a_reason_and_name_only_is_no_text`, `index::scan::tests::one_bad_file_is_recorded_and_does_not_stop_the_job`)*
 - **FR-RAG-13** — **[OPEN]** Indexing load control: one dataset at a time, low
   CPU/IO priority, bounded batches, provider backoff, paused during scrub or
   resilver, resumable after restart, stopped when pool free space is low or
   the token cap is reached. Indexing covers one dataset, never its child
   datasets. Rescan is hourly by default and immediate for changes made in the
-  browser.
+  browser. *(C2 tests: `rag::tests::load_control_pauses_for_scrub_resilver_and_low_free_space`, `rag::tests::browser_change_marks_dirty_and_notifies`, `server::rag::tests::load_control_pauses_during_scrub_without_embedding`, `server::rag::tests::token_cap_stops_embeddings_and_cap_chunk_status_pauses`, `index::scan::tests::read_only_dataset_is_refused_by_dry_scan_and_sync`, `files` `EXTRACTOR_*`/`RAG_*` env vars)*
 - **FR-RAG-14** — **[OPEN]** Vector search is a linear scan, so each dataset
   MUST have a chunk cap derived from the A0 benchmark:
   `max_chunks = min(100_000, floor(38_400_000 / embedding_dimension))`
@@ -5394,9 +5399,10 @@ access through MCP, and browsing ZFS snapshots.
   of float32 vectors, ~157–166 MiB SQLite on disk including WAL, and
   ~275 ms p95 for a k=10 query on the 4 vCPU / 8 GiB scratch VM). At the cap,
   name and keyword search MUST stay available and the UI MUST show a warning.
+  *(C2 tests: `index::tests::chunk_cap_matches_the_a0_benchmark_formula`, `index::scan::tests::chunk_cap_stops_embeddings_but_keeps_names_searchable`, `ui/tests/ai-indexing.spec.ts` chunk-cap warning)*
 - **FR-RAG-15** — **[OPEN]** Changing the embedding model MUST build a new
   index alongside the old one and then swap. If the provider is down, search
-  MUST fall back to keywords and say so.
+  MUST fall back to keywords and say so. *(C2 tests: `index::scan::tests::model_change_builds_alongside_then_swaps`, `server::rag::tests::model_change_builds_alongside_and_swaps`, `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`)*
 - **FR-RAG-16** — **[OPEN]** `POST /api/search` MUST search one dataset or all
   datasets the user can read, merging keyword and vector results with
   reciprocal rank fusion per dataset (vectors from different models are not
@@ -5423,7 +5429,7 @@ access through MCP, and browsing ZFS snapshots.
   aside and rebuilt, with keyword/semantic search unavailable meanwhile; a
   provider error or bad key MUST pause indexing with a reason and an alert
   while keyword search continues; a provider outage during search MUST fall
-  back to keywords and say so.
+  back to keywords and say so. *(C2 tests: `index::scan::tests::corrupt_index_is_moved_aside_and_rebuilt_and_quiesce_closes_handles`, `server::rag::tests::pipeline_embeds_with_api_key_never_sent_to_broker_and_resumes_after_failure`, `extract::tests::corrupt_documents_fail_with_a_reason_and_name_only_is_no_text`)*
 
 ## 4. API contracts (normative)
 

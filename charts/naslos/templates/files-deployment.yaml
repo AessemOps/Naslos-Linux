@@ -45,6 +45,10 @@ spec:
       hostNetwork: false
       hostPID: false
       hostIPC: false
+      # The extractor sidecar runs as the non-root `nonroot` uid; fsGroup lets
+      # it create its Unix socket in the shared emptyDir.
+      securityContext:
+        fsGroup: 65532
       containers:
         - name: files
           image: {{ include "naslos.image" $files.image }}
@@ -104,12 +108,31 @@ spec:
               value: /var/run/secrets/ldap/service-password
             - name: LDAP_CA_CERT
               value: /var/run/secrets/ldap/ca.crt
+            # Extraction requests go to the unprivileged sidecar over a Unix
+            # socket shared through an emptyDir (FR-RAG-08/12).
+            - name: EXTRACTOR_SOCKET
+              value: /run/naslos-extract/extract.sock
+            - name: EXTRACTOR_CLIENT_TIMEOUT_MS
+              value: "90000"
+            # Guard defaults applied by the broker to every extraction request.
+            - name: EXTRACTOR_TIMEOUT_MS
+              value: "30000"
+            - name: EXTRACTOR_MAX_PAGES
+              value: "500"
+            - name: EXTRACTOR_MAX_PIXELS
+              value: "40000000"
+            - name: EXTRACTOR_MAX_DECOMPRESSION_RATIO
+              value: "100"
+            - name: EXTRACTOR_MAX_OUTPUT_BYTES
+              value: "4194304"
           volumeMounts:
             - name: host-var-mnt
               mountPath: /var/mnt
               mountPropagation: HostToContainer
             - name: tmp
               mountPath: /tmp
+            - name: extract-sock
+              mountPath: /run/naslos-extract
             {{- if $filesTLS.enabled }}
             - name: files-tls
               mountPath: /etc/naslos/files-tls
@@ -138,6 +161,36 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml $files.resources | nindent 12 }}
+        - name: extractor
+          image: {{ include "naslos.image" $files.image }}
+          imagePullPolicy: {{ $files.image.pullPolicy }}
+          command:
+            - /app/naslos-files
+            - --extract-server
+            - --extract-socket
+            - /run/naslos-extract/extract.sock
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            # Only the socket + scratch space: no /var/mnt, no data mounts.
+            - name: extract-sock
+              mountPath: /run/naslos-extract
+            - name: extract-tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml ($files.extractor.resources | default (dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "cpu" "500m" "memory" "512Mi"))) | nindent 12 }}
       volumes:
         - name: host-var-mnt
           hostPath:
@@ -145,6 +198,11 @@ spec:
             type: Directory
         - name: tmp
           emptyDir: {}
+        - name: extract-sock
+          emptyDir: {}
+        - name: extract-tmp
+          emptyDir:
+            sizeLimit: 256Mi
         {{- if $filesTLS.enabled }}
         - name: files-tls
           secret:

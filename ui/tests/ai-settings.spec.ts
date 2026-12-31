@@ -223,6 +223,17 @@ function createAiMock() {
         return json({ connection: created }, 201);
       }
     }
+    if (path === '/api/ai/datasets' && method === 'GET') {
+      return json({
+        datasets: [],
+        connections: state.connections,
+        ocrLanguages: [
+          { code: 'eng', label: 'English', default: true },
+          { code: 'ukr', label: 'Ukrainian' }
+        ],
+        defaults: { maxFileBytes: 52428800, ocrLanguages: ['eng'] }
+      });
+    }
     if (path === '/api/ai/connections/test' && method === 'POST') {
       state.draftTests.push(body);
       return json(state.draftResult ?? defaultResult());

@@ -1645,8 +1645,9 @@ pub async fn upload_commit(
     };
     match exec_json(&state, &identity, op).await {
         Ok(_) => {
+            let dataset = session.dataset.clone();
             state.uploads.lock().await.remove(&session_id);
-            json_response(StatusCode::OK, &json!({ "ok": true }))
+            json_response(StatusCode::OK, &json!({ "ok": true, "dataset": dataset }))
         }
         Err(e) => {
             if e.status != 409 {

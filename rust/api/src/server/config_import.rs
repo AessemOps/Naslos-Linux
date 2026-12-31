@@ -254,6 +254,9 @@ pub struct NodeSettingsRecord {
 pub struct NodeSettingsAiRecord {
     #[serde(default)]
     pub connections: Vec<AiConnectionRecord>,
+    /// Per-dataset indexing settings (FR-RAG-05/06), additive in schema v9.
+    #[serde(default)]
+    pub datasets: Vec<crate::node_settings::DatasetIndexSettings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1959,11 +1962,12 @@ fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Vec<SkipRe
                         || incoming.answer_model != existing.answer_model
                         || incoming.private_network != existing.private_network
                         || incoming.enabled != existing.enabled
-                });
+                })
+            || ai_record.datasets != current.datasets;
         if differs {
             skips.push(SkipReport {
                 entry: "ai".to_string(),
-                reason: "model connections are API-owned; apply them with /api/ai/connections after the import (API keys are never in an export and must be re-entered)"
+                reason: "model connections and per-dataset indexing settings are API-owned; apply them with /api/ai/* after the import (API keys are never in an export and must be re-entered)"
                     .to_string(),
             });
         }
@@ -3062,7 +3066,7 @@ fn build_report(plan: &Plan, schema_version: u32, dry_run: bool) -> ImportReport
     }
     if !plan.node_settings.is_empty() {
         node_settings.notes.push(
-            "node settings are API-owned and are not applied by config import; use PUT /api/system/settings to choose the Buddy receive dataset and the UPS target, and /api/ai/connections for model connections (credentials and API keys are never in an export)"
+            "node settings are API-owned and are not applied by config import; use PUT /api/system/settings to choose the Buddy receive dataset and the UPS target, and /api/ai/connections for model connections and per-dataset indexing (credentials and API keys are never in an export)"
                 .to_string(),
         );
     }

@@ -470,10 +470,21 @@ toggle. `node-settings.json` gains an API-owned `shareLinks` section (schema
 v8) whose `enabled` and `publicReach` default `false` after upgrade, and the
 API listener/Service port `8081` is always rendered. Share-link records and
 the owned public DNS state live in `/var/lib/naslos/share-links.json` (mode
-`0600`, atomic). Rolling back to an N-1 schema-v7 build requires restoring the
-pre-migrate `node-settings.json` backup (or removing `shareLinks` and setting
-`version: 7`) before the older API starts; user files and `share-links.json`
-are untouched.
+`0600`, atomic).
+
+Per-dataset indexing (FR-RAG C2) is likewise API-owned state with no installer
+key or pack field: `node-settings.json` schema **v9** adds `ai.datasets[]`
+(settings: enable, embedding/answer connection+model, OCR languages, excluded
+folders, max file size, monthly token cap; cloud consent names provider and
+dataset) and `ai.connections[]` was added in v8. Index databases live at
+`<dataset>/.naslos/index/index.sqlite` and are rebuildable from files. The
+`naslos-files` image already embeds the extractor sidecar (`--extract-server`
+in the same image) and its Tesseract/Poppler/sqlite-vec tooling; the chart
+mounts no data volume into it. `files.extractor.resources` has chart defaults
+and is not an installer-preserved key. Rolling back one schema step requires
+restoring the pre-migrate `node-settings.json` backup (or removing the newer
+section and lowering `version` by one) before the older API starts; user
+files, `share-links.json` and `.naslos/index/` are untouched.
 
 ### 7.7 API surface
 

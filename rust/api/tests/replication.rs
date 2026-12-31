@@ -312,6 +312,7 @@ fn state_with_agent_and_kube(
         datasets_registry: Arc::new(naslos_api::datasets::Registry::new("", "")),
         node_settings: std::sync::Arc::new(naslos_api::node_settings::Store::new("")),
         ai_net: naslos_api::ai::AiNetConfig::default(),
+        rag: Arc::new(naslos_api::rag::RagManager::new()),
         remote_access: naslos_api::remote_access::Manager::unavailable(),
         account_preferences: std::sync::Arc::new(
             naslos_api::account_preferences::Preferences::new(""),

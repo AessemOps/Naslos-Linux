@@ -383,6 +383,33 @@ files_vols = {v["name"]: v for v in files_pod.get("volumes", [])}
 assert files_vols["host-var-mnt"]["hostPath"]["path"] == "/var/mnt", files_vols
 files_svc = find("Service", "naslos-files")
 assert files_svc and files_svc["spec"]["type"] == "ClusterIP", files_svc
+# FR-RAG-08/10/12: unprivileged extractor sidecar from the same image, no data
+# mounts, dropped caps, non-root, CPU/memory limits, shared socket only.
+extractors = [c for c in files_pod["containers"] if c.get("name") == "extractor"]
+assert len(extractors) == 1, [c.get("name") for c in files_pod["containers"]]
+extractor = extractors[0]
+assert extractor.get("image") == files_ctr.get("image"), extractor.get("image")
+assert "--extract-server" in extractor.get("command", []), extractor.get("command")
+esc = extractor.get("securityContext", {})
+assert esc.get("runAsNonRoot") is True, esc
+assert esc.get("runAsUser") not in (None, 0), esc
+assert esc.get("allowPrivilegeEscalation") is False, esc
+assert esc.get("readOnlyRootFilesystem") is True, esc
+assert esc.get("capabilities", {}).get("drop") == ["ALL"], esc
+assert esc.get("seccompProfile", {}).get("type") == "RuntimeDefault", esc
+assert not esc.get("capabilities", {}).get("add"), esc
+emounts = {m["name"]: m for m in extractor.get("volumeMounts", [])}
+assert "host-var-mnt" not in emounts, emounts
+assert set(emounts) == {"extract-sock", "extract-tmp"}, emounts
+assert all(m.get("mountPath", "").startswith(("/run/naslos-extract", "/tmp")) for m in emounts.values()), emounts
+assert "extract-sock" in files_mounts, files_mounts
+assert files_mounts["extract-sock"]["mountPath"] == "/run/naslos-extract", files_mounts
+files_env = {e["name"]: e for e in files_ctr.get("env", [])}
+assert files_env.get("EXTRACTOR_SOCKET", {}).get("value") == "/run/naslos-extract/extract.sock", files_env.get("EXTRACTOR_SOCKET")
+assert "resources" in extractor and extractor["resources"].get("limits"), extractor.get("resources")
+assert extractor["resources"]["limits"].get("cpu") and extractor["resources"]["limits"].get("memory"), extractor["resources"]
+assert any(v.get("name") == "extract-sock" for v in files_vols.values()), files_vols
+assert any(v.get("name") == "extract-tmp" for v in files_vols.values()), files_vols
 assert [p["port"] for p in files_svc["spec"]["ports"]] == [9092], files_svc["spec"]["ports"]
 files_np = find("NetworkPolicy", "naslos-files-ingress")
 assert files_np, "naslos-files-ingress NetworkPolicy missing"
@@ -562,6 +589,29 @@ PY
 # The per-disk health page depends on a pinned smartctl inside the agent image
 # and a read-only /sys mount; a floating download or a missing mount would make
 # a fresh install silently lose SMART.
+# FR-RAG-07/10/11/12/16: the files image pins stable sqlite-vec 0.1.9 and the
+# extractor tooling (Tesseract + 9 language packs, Poppler) at audited versions.
+check_files_extractor_tooling() {
+  local ok=1 df="$root/files/Dockerfile"
+  grep -q 'sqlite-vec = "=0.1.9"' "$root/rust/files/Cargo.toml" || ok=0
+  for pkg in tesseract-ocr tesseract-ocr-eng tesseract-ocr-ukr tesseract-ocr-fra \
+    tesseract-ocr-deu tesseract-ocr-spa tesseract-ocr-ita tesseract-ocr-por \
+    tesseract-ocr-pol tesseract-ocr-nld poppler-utils; do
+    grep -q "$pkg=" "$df" || ok=0
+  done
+  grep -q 'tesseract-ocr=5.3.0-2' "$df" || ok=0
+  grep -q 'tesseract-ocr-eng=1:4.1.0-2' "$df" || ok=0
+  grep -q 'poppler-utils=22.12.0-2+deb12u3' "$df" || ok=0
+  grep -q 'tesseract --list-langs' "$df" || ok=0
+  grep -q 'pdfinfo -v 2>&1 | grep -qi poppler' "$df" || ok=0
+  grep -q 'rusqlite' "$root/rust/files/Cargo.toml" || ok=0
+  grep -q 'quick-xml' "$root/rust/files/Cargo.toml" || ok=0
+  grep -q 'zip = {' "$root/rust/files/Cargo.toml" || ok=0
+  grep -q 'tesseract-ocr' "$root/CREDITS.md" || ok=0
+  grep -q 'sqlite-vec' "$root/CREDITS.md" || ok=0
+  return $((1 - ok))
+}
+
 check_agent_smartctl() {
   ok=1
   grep -q 'SMARTMONTOOLS_VERSION=7.5' "$root/agent/Dockerfile.rust" || ok=0
@@ -1723,6 +1773,7 @@ if have helm; then
   run "api deployment renders with every optional feature off" check_all_off_volumes
   run "build integrity (checksums, host keys, lockfile)" check_build_integrity
   run "agent smartctl is pinned and /sys is mounted" check_agent_smartctl
+  run "files extractor tooling + sqlite-vec pins (FR-RAG)" check_files_extractor_tooling
 else
   skip "helm lint" "helm is not installed"
 fi

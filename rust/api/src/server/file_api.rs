@@ -313,13 +313,32 @@ pub async fn roots_get(
                 .map(|s| s.name.clone())
                 .or_else(|| name.rsplit('/').next().map(str::to_string))
                 .unwrap_or_else(|| name.clone());
-            j!({
+            let index = state.node_settings.ai();
+            let index_settings = index
+                .datasets
+                .iter()
+                .find(|entry| entry.dataset == guid || entry.dataset == name);
+            let scope = index_settings
+                .and_then(|settings| {
+                    index
+                        .connections
+                        .iter()
+                        .find(|connection| connection.id == settings.embedding_connection_id)
+                })
+                .map(crate::rag::connection_scope);
+            let mut root = j!({
                 "dataset": guid,
                 "name": display,
                 "datasetName": name,
                 "locked": locked,
                 "writable": accessible,
-            })
+            });
+            if let Some(scope) = scope {
+                root["scope"] = Value::String(scope);
+                root["indexingEnabled"] =
+                    Value::Bool(index_settings.is_some_and(|settings| settings.enabled));
+            }
+            root
         })
         .collect();
     json(StatusCode::OK, Value::Array(out))
@@ -437,7 +456,10 @@ pub async fn mkdir_post(
         "name": req.name,
     });
     match client.post_json_value("/api/v1/files/mkdir", &body).await {
-        Ok(_) => json(StatusCode::OK, j!({ "ok": true })),
+        Ok(_) => {
+            crate::rag::notify_browser_change(&state, &dataset.name);
+            json(StatusCode::OK, j!({ "ok": true }))
+        }
         Err(e) => broker_error(e),
     }
 }
@@ -469,7 +491,10 @@ pub async fn rename_post(
         "name": req.name,
     });
     match client.post_json_value("/api/v1/files/rename", &body).await {
-        Ok(_) => json(StatusCode::OK, j!({ "ok": true })),
+        Ok(_) => {
+            crate::rag::notify_browser_change(&state, &dataset.name);
+            json(StatusCode::OK, j!({ "ok": true }))
+        }
         Err(e) => broker_error(e),
     }
 }
@@ -521,6 +546,10 @@ async fn copy_or_move(
     });
     match client.post_json_value(endpoint, &body).await {
         Ok(value) => {
+            crate::rag::notify_browser_change(&state, &from.name);
+            if to.name != from.name {
+                crate::rag::notify_browser_change(&state, &to.name);
+            }
             if value.get("jobId").is_some() {
                 json(StatusCode::ACCEPTED, value)
             } else {
@@ -589,7 +618,10 @@ pub async fn delete_post(
         "path": req.path,
     });
     match client.post_json_value("/api/v1/files/delete", &body).await {
-        Ok(item) => json(StatusCode::OK, j!({ "ok": true, "item": item })),
+        Ok(item) => {
+            crate::rag::notify_browser_change(&state, &dataset.name);
+            json(StatusCode::OK, j!({ "ok": true, "item": item }))
+        }
         Err(e) => broker_error(e),
     }
 }
@@ -694,7 +726,10 @@ pub async fn trash_restore_post(
         .post_json_value("/api/v1/files/trash/restore", &body)
         .await
     {
-        Ok(_) => json(StatusCode::OK, j!({ "ok": true })),
+        Ok(_) => {
+            crate::rag::notify_browser_change(&state, &dataset.name);
+            json(StatusCode::OK, j!({ "ok": true }))
+        }
         Err(e) => broker_error(e),
     }
 }
@@ -764,6 +799,7 @@ pub async fn trash_empty_post(
         {
             Ok(value) => {
                 removed += value.get("removed").and_then(Value::as_u64).unwrap_or(0);
+                crate::rag::notify_browser_change(&state, &name);
             }
             Err(e) => return broker_error(e),
         }
@@ -926,7 +962,12 @@ pub async fn upload_commit_post(
         "overwrite": req.overwrite,
     });
     match client.post_json_value(&path, &body).await {
-        Ok(_) => json(StatusCode::OK, j!({ "ok": true })),
+        Ok(value) => {
+            if let Some(dataset) = value.get("dataset").and_then(Value::as_str) {
+                crate::rag::notify_browser_change(&state, dataset);
+            }
+            json(StatusCode::OK, j!({ "ok": true }))
+        }
         Err(e) => broker_error(e),
     }
 }

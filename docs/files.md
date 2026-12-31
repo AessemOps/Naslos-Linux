@@ -1,14 +1,15 @@
 # File browser, share links and per-dataset search (`FR-FILE`)
 
-Status: **A1 broker skeleton, A2 file API and B1 share links implemented;
-per-dataset RAG (C) remains `[OPEN]`.**
+Status: **A1 broker skeleton, A2 file API, B1 share links and C2
+extraction/index implemented; C3 search/ask remains `[OPEN]`.**
 
 A0 proved the security primitives and SQLite/RAG costs on a scratch VM
 ([file-browser-rag-spike.md](file-browser-rag-spike.md)); the requirements are
 `FR-FILE` in [spec.md](spec.md) §3.21–§3.23. This document describes the
 broker, its API routes and deployment. The browser UI (A3) is implemented
 against the `/api/files/*` and `/api/share-links/*` contracts; share links are
-implemented (B1, FR-LINK) and per-dataset RAG is not yet implemented.
+implemented (B1, FR-LINK); per-dataset extraction/index storage (C2) is
+implemented and the public search/ask endpoints remain C3.
 
 ## Architecture
 
@@ -20,7 +21,9 @@ browser ─▶ naslos-api (naslos)
           │ root broker, minimal caps, read-only rootfs, /var/mnt RW HostToContainer
           ├─ identity resolver ──▶ OpenLDAP :636 (per request, cache ≤60 s)
           ├─ one worker process per identity (uid/gid/groups dropped, caps zero, NNP=1)
-          └─ openat2 relative to dataset root GUID (BENEATH|NO_SYMLINKS|NO_MAGICLINKS|NO_XDEV)
+          ├─ openat2 relative to dataset root GUID (BENEATH|NO_SYMLINKS|NO_MAGICLINKS|NO_XDEV)
+          ├─ SQLite/FTS5/sqlite-vec index in <dataset>/.naslos/index/ (root, reached via the broker only)
+          └─ unprivileged extractor sidecar (same image, Unix socket, no data mounts)
 ```
 
 - Crate: `rust/files/` (`naslos-files`), image `files/Dockerfile`
@@ -52,6 +55,12 @@ and `/ready` are public probes.
 | `POST /api/v1/files/trash/list` `/restore` `/empty` `/purge` | per-user trash and the daily >30-day purge |
 | `POST /api/v1/files/upload/begin`, `PUT .../{id}/chunk`, `POST .../{id}/commit`, `DELETE .../{id}` | resumable upload sessions and stale-part sweep |
 | `GET /api/v1/files/jobs`, `GET/DELETE /api/v1/files/jobs/{id}` | cross-dataset move/copy job status and cancellation |
+| `POST /api/v1/index/dry-scan` | count files/bytes/estimated tokens, excludes and size limits (never writes `.naslos/` or a price) |
+| `POST /api/v1/index/sync` | one bounded dataset scan pass: change detection, extractor calls, chunk storage, deletions, chunk cap |
+| `POST /api/v1/index/pending` `/vectors` | read unembedded chunks / accept vectors + token usage from the API (the broker never sees an API key) |
+| `POST /api/v1/index/status` `/search` | per-dataset status/fallback flags and the internal keyword+vector search used by C3/tests |
+| `POST /api/v1/index/delete` | delete this dataset's index files (never user files) |
+| `POST /api/v1/index/build/start` `/swap` `/discard` | build a new index alongside the current one for an embedding-model change, then swap or discard |
 
 The public `/api/files/*` routes (FR-FILE-08) are in `naslos-api`, declared at
 the signed-in baseline tier in `rust/api/src/rbac.rs`, and refuse MCP tokens
@@ -64,7 +73,7 @@ request and runs the operation in that user's worker.
 
 | Route | Methods | Behavior |
 | --- | --- | --- |
-| `/api/files/roots` | GET | Visible readable roots as a JSON array: `{dataset: guid, name, datasetName, locked, writable}` |
+| `/api/files/roots` | GET | Visible readable roots as a JSON array: `{dataset: guid, name, datasetName, locked, writable}`; when indexing is configured the entry also carries `scope: "cloud"\|"local"` and `indexingEnabled` (FR-RAG-05 badge data) |
 | `/api/files/list` | GET | `?dataset=<guid>&path=&offset=&limit=` → `{entries, total, offset, limit}`; paged listing (limit clamped 1..=1000) |
 | `/api/files/stat` | GET | `?dataset=<guid>&path=` → one entry `{name, path, kind, size, mtime, mime?, previewable?, target?, etag?}` |
 | `/api/files/download` | GET | Streams a file with single-range `Range`, `206`/`416`, `ETag`/`If-None-Match`/`If-Range`, or a folder as a streamed ZIP64 (no disk staging) |
@@ -169,6 +178,78 @@ request and runs the operation in that user's worker.
 - All file routes are `Baseline` in `rust/api/src/rbac.rs` (signed-in users,
   including read-only/operator groups). MCP tokens (`mcp:*`) are refused with
   `403` by the handlers because they have no POSIX identity.
+
+## Per-dataset extraction and index (C2, FR-RAG-05…15/21)
+
+- **Admin API/UI.** `GET /api/ai/datasets`, `PUT /api/ai/datasets/{id}`,
+  `POST /api/ai/datasets/{id}/dry-scan`, `POST /api/ai/datasets/{id}/rescan`
+  and `DELETE /api/ai/datasets/{id}/index` are admin-only and audited (see
+  [search.md](search.md) and [api.md](api.md)). Settings live in
+  `node-settings.json` schema v9 (`ai.datasets[]`). A read-only dataset is
+  refused (`409`), cloud connections require an explicit provider+dataset
+  consent recorded as `ai.index.consent`, and encrypted datasets carry the
+  "text leaves the encrypted boundary" warning. The UI is on the existing
+  Settings → Model connections page (admin navigation/sidebar unchanged); the
+  `/files` header shows the selected dataset's Cloud/Local badge.
+- **Storage.** `<dataset>/.naslos/index/index.sqlite` is created through the
+  existing `.naslos` helper (owner-verified, immutable folder); one SQLite
+  database per dataset holds `files`, `chunks`, FTS5 tables and a `vec0` vector
+  table backed by **sqlite-vec 0.1.9** (the stable release, never the alpha
+  0.1.10), all behind the `VectorStore` trait. The database is always
+  rebuildable from files. A corrupt database is moved aside
+  (`index.sqlite.corrupt-*`) and a fresh index is created with
+  `needsRebuild`; keyword/semantic search reports unavailable until the next
+  complete sync. The embedding-model change flow creates
+  `build-<id>.sqlite` alongside the current index and swaps only when complete;
+  a provider failure or `discard` leaves the old index searchable (keyword
+  fallback).
+- **Change detection and load control.** A walk compares inode, size, mtime
+  and ctime, then a SHA-256 content hash, so unchanged files and
+  metadata-only changes do not re-embed; deleted files are removed from the
+  index. The walk uses `openat2` confinement, skips `.naslos`/`.zfs`, symlinks
+  and nested datasets (one dataset, never children), and respects excluded
+  folders and max file size. Indexing runs one dataset at a time with bounded
+  batches, low thread priority, hourly rescans + immediate browser-change
+  triggers, pauses during pool scrub/resilver or low pool free space, pauses
+  with exponential provider backoff + alert on provider errors, stops at the
+  monthly token cap or chunk cap, and resumes unfinished files/pending chunks
+  after restart. Unchanged failed files wait for a retry backoff
+  (`RAG_FAILED_RETRY_BACKOFF_SECS`, default 300 s) and share a separate bounded
+  per-pass retry budget, so many bad files cannot consume the changed-file
+  batch or make a pass grow quadratically.
+- **Chunk cap.** `max_chunks = min(100_000, floor(38_400_000 / dimension))`
+  (100k@384, 50k@768, 25k@1536). At the cap embeddings stop and newly seen
+  files remain name-only; name/keyword search stays available and the admin
+  status/UI shows the cap warning.
+- **Extractor sidecar (FR-FILE-16).** The same `naslos-files` image runs a
+  second container (`--extract-server`) sharing only an emptyDir Unix socket
+  (`EXTRACTOR_SOCKET=/run/naslos-extract/extract.sock`) and a small scratch
+  emptyDir; it has **no** `/var/mnt`/data mount, runs as uid 65532 non-root
+  with read-only rootfs, `drop: [ALL]`, seccomp `RuntimeDefault`, and CPU/
+  memory limits. Bytes are sent over the socket as a length-prefixed frame;
+  the sidecar enforces size, PDF pages, image pixels, ZIP decompression ratio,
+  time and output limits. Formats: text, Markdown, code, CSV, HTML, PDF
+  (`pdftotext` text layer, `pdftoppm`+Tesseract OCR fallback), DOCX/XLSX/PPTX,
+  ODT/ODS/ODP, EPUB, images (Tesseract); all others name-only. OCR languages
+  shipped: eng (default), ukr, fra, deu, spa, ita, por, pol, nld. One bad file
+  is recorded with a reason and the job continues.
+- **Embeddings.** The API requests embeddings with its own key custody and
+  posts only chunk ids + float vectors + token estimates back to the broker;
+  keys never reach the root broker pod. A chunk text never appears in the
+  vector request. Provider failures pause with a reason, backoff and alert
+  while keyword search continues.
+- **Quiesce (FR-FILE-07).** `POST /api/v1/quiesce` now also closes every open
+  SQLite index handle for the dataset (current and model-change build
+  handles), blocks index operations (409), and marks an interrupted job so
+  `POST /api/v1/resume` reports `rebuildQueued: true` and deferred cleanup
+  runs after unlock. This prevents an open SQLite connection from surviving a
+  ZFS rollback/snapshot split-brain (A0 spike).
+- **Tests.** `rust/files/src/index/store.rs`, `index/scan.rs` (change
+  detection, corrupt rebuild, quiesce close, chunk cap, model swap, read-only
+  refusal), `rust/files/src/extract/mod.rs` (formats, OCR languages, guards,
+  bad file, Unix socket), `rust/api/src/rag.rs`, `rust/api/src/server/rag.rs`,
+  `ui/tests/ai-indexing.spec.ts`, `ui/tests/files.spec.ts`, and the rendered
+  chart/tooling assertions in `scripts/audit.sh`.
 
 ## Security
 
@@ -401,12 +482,12 @@ chart assertions in `scripts/audit.sh`, and mocked UI coverage in
 
 ## Remaining limitations / follow-ups
 
-- Per-dataset RAG/search (`FR-RAG`, C) remains `[OPEN]`; the browser UI (A3)
-  is present against this API contract.
+- Public search/ask (`/api/search`, `/api/search/ask`) and the live per-user
+  permission re-check remain C3; C2 ships the internal broker search route and
+  status/fallback flags. The `.naslos/` index caller now exists (C2).
 - Quiesce still ends every worker process (not only workers for the dataset);
   it cancels jobs/upload sessions for the dataset and defers their cleanup.
-- `.naslos/` creation is exposed as a broker endpoint and unit-tested; the
-  index caller arrives with RAG. `.naslos/` is visible over NFS.
+- `.naslos/` is visible over NFS.
 - The immutable flag needs a filesystem that supports `FS_IOC_SETFLAGS` and
   `CAP_LINUX_IMMUTABLE`; if unavailable the ownership-check fallback applies.
 - Listing skips non-UTF-8 and control-character names (they cannot be addressed

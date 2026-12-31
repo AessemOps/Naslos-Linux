@@ -113,6 +113,8 @@ pub struct AppState {
     pub node_settings: Arc<crate::node_settings::Store>,
     /// Model-connection egress policy inputs (FR-RAG-03), from chart env.
     pub ai_net: crate::ai::AiNetConfig,
+    /// Per-dataset indexing runtime state and change triggers (FR-RAG, C2).
+    pub rag: Arc<crate::rag::RagManager>,
     /// NetBird remote-access guarded apply, status and alert state (FR-NB).
     pub remote_access: Arc<crate::remote_access::Manager>,
     /// Per-user Easy/Advanced preferences keyed by uid (FR-EASY-03).
@@ -396,6 +398,7 @@ impl AppState {
             datasets_registry,
             node_settings: node_settings.clone(),
             ai_net: crate::ai::AiNetConfig::from_env(),
+            rag: Arc::new(crate::rag::RagManager::new()),
             remote_access,
             account_preferences: Arc::new(crate::account_preferences::Preferences::from_env()),
             ups: Arc::new({
@@ -491,6 +494,7 @@ impl AppState {
                 node_ip: None,
                 allow_loopback_for_tests: false,
             },
+            rag: Arc::new(crate::rag::RagManager::new()),
             remote_access: crate::remote_access::Manager::unavailable(),
             account_preferences: Arc::new(crate::account_preferences::Preferences::new("")),
             ups: Arc::new(crate::ups::Runtime::new(

@@ -63,6 +63,120 @@
     answer: AnswerCheck;
   }
 
+  interface CloudConsentView {
+    provider: string;
+    connectionId: string;
+    dataset: string;
+    datasetName: string;
+    acceptedAt?: string | null;
+  }
+
+  interface DatasetSettingsView {
+    dataset: string;
+    enabled: boolean;
+    embeddingConnectionId: string;
+    embeddingModel: string;
+    answerConnectionId: string;
+    answerModel: string;
+    ocrLanguages: string[];
+    excludedFolders: string[];
+    maxFileBytes: number;
+    monthlyTokenCap: number | null;
+    cloudConsent?: CloudConsentView | null;
+    scope?: 'cloud' | 'local' | null;
+    provider?: string | null;
+    providerLabel?: string | null;
+    consentRequired?: boolean;
+  }
+
+  interface DatasetRuntimeView {
+    phase?: string;
+    reason?: string | null;
+    backoffUntil?: string | null;
+    consecutiveFailures?: number;
+    alertSent?: boolean;
+    building?: string | null;
+    lastScanAt?: string | null;
+    lastSuccessAt?: string | null;
+    lastError?: string | null;
+  }
+
+  interface DatasetIndexCounts {
+    files?: number;
+    indexedFiles?: number;
+    nameOnlyFiles?: number;
+    failedFiles?: number;
+    chunks?: number;
+    embeddedChunks?: number;
+  }
+
+  interface DatasetIndexStatus {
+    dataset?: string;
+    exists?: boolean;
+    signature?: string | null;
+    dimension?: number;
+    chunkCap?: number;
+    counts?: DatasetIndexCounts;
+    tokensThisMonth?: number;
+    month?: string;
+    needsRebuild?: boolean;
+    corruptRecovered?: boolean;
+    corruptMovedAside?: string | null;
+    readOnly?: boolean;
+    capReached?: boolean;
+    keywordAvailable?: boolean;
+    semanticAvailable?: boolean;
+    fallback?: string | null;
+    lastError?: string | null;
+    building?: { buildId: string; signature: string; dimension: number } | null;
+  }
+
+  interface DatasetView {
+    dataset: string;
+    guid: string;
+    name: string;
+    displayName: string;
+    mountpoint?: string;
+    encrypted: boolean;
+    encryptedWarning?: string | null;
+    readOnly: boolean;
+    settings: DatasetSettingsView;
+    enabled: boolean;
+    scope?: 'cloud' | 'local' | null;
+    runtime: DatasetRuntimeView;
+    index?: DatasetIndexStatus | null;
+    statusError?: string | null;
+  }
+
+  interface OcrLanguage {
+    code: string;
+    label: string;
+    default?: boolean;
+  }
+
+  interface DatasetsResponse {
+    datasets: DatasetView[];
+    connections: Connection[];
+    ocrLanguages: OcrLanguage[];
+    defaults: { maxFileBytes: number; ocrLanguages: string[] };
+  }
+
+  interface DryScanResult {
+    dataset: string;
+    datasetName: string;
+    encrypted: boolean;
+    encryptedWarning?: string | null;
+    files: number;
+    totalBytes: number;
+    extractableFiles: number;
+    nameOnlyFiles: number;
+    tooLargeFiles: number;
+    excludedEntries: number;
+    estimatedTokens: number;
+    readOnly: boolean;
+    readOnlyRefused?: boolean;
+  }
+
   interface ConnectionsResponse {
     connections: Connection[];
     presets: Preset[];
@@ -96,6 +210,33 @@
   let testingId = '';
   let listTest: { id: string; result: TestResult } | null = null;
   let deletingId = '';
+
+  let datasets: DatasetView[] = [];
+  let ocrLanguages: OcrLanguage[] = [];
+  let indexingLoading = true;
+  let indexingLoaded = false;
+  let indexingError = '';
+  let indexingActionError = '';
+  let indexingSaved = '';
+  let showIndexForm = false;
+  let indexEditing: DatasetView | null = null;
+  let idxEnabled = false;
+  let idxEmbeddingId = '';
+  let idxEmbeddingModel = '';
+  let idxAnswerId = '';
+  let idxAnswerModel = '';
+  let idxOcrLanguages: string[] = ['eng'];
+  let idxExcludedFolders = '';
+  let idxMaxMb = '50';
+  let idxTokenCap = '';
+  let idxConsent = false;
+  let idxDeleteIndex = false;
+  let idxFormError = '';
+  let idxSaving = false;
+  let idxDryScanning = false;
+  let idxDryScan: DryScanResult | null = null;
+  let idxRescanning = '';
+  let idxDeleting = '';
 
   function message(e: unknown, fallback: string): string {
     return e instanceof ApiError || e instanceof Error ? e.message : fallback;
@@ -145,6 +286,256 @@
       }
     } finally {
       loading = false;
+    }
+  }
+
+  async function loadDatasets(silent = false) {
+    if (!silent) indexingLoading = true;
+    indexingError = '';
+    try {
+      const data = await api<DatasetsResponse>('/api/ai/datasets');
+      datasets = data.datasets ?? [];
+      ocrLanguages =
+        data.ocrLanguages && data.ocrLanguages.length > 0
+          ? data.ocrLanguages
+          : [
+              { code: 'eng', label: 'English', default: true },
+              { code: 'ukr', label: 'Ukrainian' },
+              { code: 'fra', label: 'French' },
+              { code: 'deu', label: 'German' },
+              { code: 'spa', label: 'Spanish' },
+              { code: 'ita', label: 'Italian' },
+              { code: 'por', label: 'Portuguese' },
+              { code: 'pol', label: 'Polish' },
+              { code: 'nld', label: 'Dutch' }
+            ];
+      indexingLoaded = true;
+    } catch (e) {
+      const text = 'Failed to load dataset indexing: ' + message(e, 'request failed');
+      if (silent && indexingLoaded) {
+        indexingActionError = 'Could not refresh dataset indexing: ' + text;
+      } else {
+        indexingError = text;
+        indexingLoaded = false;
+      }
+    } finally {
+      indexingLoading = false;
+    }
+  }
+
+  function formatBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let value = bytes;
+    let index = 0;
+    while (value >= 1024 && index < units.length - 1) {
+      value /= 1024;
+      index += 1;
+    }
+    return `${value >= 10 || index === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+  }
+
+  function scopeLabel(dataset: DatasetView): string {
+    const scope = dataset.scope ?? dataset.settings.scope;
+    return scope === 'local' ? 'Local' : scope === 'cloud' ? 'Cloud' : 'Not configured';
+  }
+
+  function openIndexConfigure(dataset: DatasetView) {
+    indexEditing = dataset;
+    const settings = dataset.settings;
+    idxEnabled = settings.enabled;
+    idxEmbeddingId = settings.embeddingConnectionId || '';
+    idxEmbeddingModel = settings.embeddingModel || '';
+    idxAnswerId = settings.answerConnectionId || '';
+    idxAnswerModel = settings.answerModel || '';
+    idxOcrLanguages =
+      settings.ocrLanguages && settings.ocrLanguages.length > 0
+        ? [...settings.ocrLanguages]
+        : ['eng'];
+    idxExcludedFolders = (settings.excludedFolders ?? []).join('\n');
+    idxMaxMb = String(Math.round(((settings.maxFileBytes || 50 * 1024 * 1024) / (1024 * 1024)) * 1000) / 1000);
+    idxTokenCap = settings.monthlyTokenCap == null ? '' : String(settings.monthlyTokenCap);
+    idxConsent = false;
+    idxDeleteIndex = false;
+    idxFormError = '';
+    idxDryScan = null;
+    showIndexForm = true;
+  }
+
+  function onIndexEmbeddingChange(event: Event) {
+    idxEmbeddingId = (event.currentTarget as HTMLSelectElement).value;
+    const connection = connections.find((c) => c.id === idxEmbeddingId);
+    if (connection) {
+      idxEmbeddingModel = connection.embeddingModel;
+    }
+    idxConsent = false;
+  }
+
+  function onIndexAnswerChange(event: Event) {
+    idxAnswerId = (event.currentTarget as HTMLSelectElement).value;
+    const connection = connections.find((c) => c.id === idxAnswerId);
+    idxAnswerModel = connection?.answerModel ?? '';
+  }
+
+  function toggleOcrLanguage(code: string, checked: boolean) {
+    if (checked) {
+      if (!idxOcrLanguages.includes(code)) idxOcrLanguages = [...idxOcrLanguages, code];
+    } else {
+      const next = idxOcrLanguages.filter((item) => item !== code);
+      idxOcrLanguages = next;
+    }
+  }
+
+  function indexParsedFolders(): string[] {
+    return idxExcludedFolders
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  }
+
+  function indexMaxBytes(): number | null {
+    const raw = String(idxMaxMb ?? '').trim();
+    if (!/^\d+(\.\d+)?$/.test(raw)) return null;
+    const mb = Number(raw);
+    if (!Number.isFinite(mb) || mb <= 0 || mb > 1024) return null;
+    return Math.round(mb * 1024 * 1024);
+  }
+
+  function indexTokenCapValue(): number | null | 'invalid' {
+    const raw = String(idxTokenCap ?? '').trim();
+    if (!raw) return null;
+    if (!/^\d+$/.test(raw) || Number(raw) < 1) return 'invalid';
+    return Number(raw);
+  }
+
+  $: idxSelectedConnection = connections.find((c) => c.id === idxEmbeddingId);
+  $: idxSelectedScope = idxSelectedConnection?.scope;
+  $: idxConsentMatches =
+    indexEditing?.settings.cloudConsent?.provider === idxSelectedConnection?.provider &&
+    indexEditing?.settings.cloudConsent?.datasetName === indexEditing?.name &&
+    Boolean(indexEditing?.settings.cloudConsent?.acceptedAt);
+  $: idxNeedsConsent = idxEnabled && idxSelectedScope === 'cloud' && !idxConsentMatches;
+  $: idxWasEnabled = Boolean(indexEditing?.enabled);
+
+  async function runDryScan() {
+    if (!indexEditing) return;
+    idxFormError = '';
+    const maxBytes = indexMaxBytes();
+    if (maxBytes == null) {
+      idxFormError = 'Maximum file size must be between 0.001 and 1024 MiB.';
+      return;
+    }
+    idxDryScanning = true;
+    idxDryScan = null;
+    try {
+      idxDryScan = await api<DryScanResult>(
+        `/api/ai/datasets/${encodeURIComponent(indexEditing.dataset)}/dry-scan`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            excludedFolders: indexParsedFolders(),
+            maxFileBytes: maxBytes,
+            ocrLanguages: idxOcrLanguages.length > 0 ? idxOcrLanguages : ['eng']
+          })
+        }
+      );
+    } catch (e) {
+      idxFormError = message(e, 'Failed to dry scan the dataset.');
+    } finally {
+      idxDryScanning = false;
+    }
+  }
+
+  async function saveIndexing() {
+    if (!indexEditing) return;
+    idxFormError = '';
+    if (idxEnabled && !idxEmbeddingId) {
+      idxFormError = 'Choose an embedding connection to enable indexing.';
+      return;
+    }
+    if (idxNeedsConsent && !idxConsent) {
+      idxFormError = 'Cloud consent is required before enabling a cloud provider.';
+      return;
+    }
+    const maxBytes = indexMaxBytes();
+    if (maxBytes == null) {
+      idxFormError = 'Maximum file size must be between 0.001 and 1024 MiB.';
+      return;
+    }
+    const tokenCap = indexTokenCapValue();
+    if (tokenCap === 'invalid') {
+      idxFormError = 'Monthly token cap must be a positive whole number or empty.';
+      return;
+    }
+    idxSaving = true;
+    try {
+      await api(`/api/ai/datasets/${encodeURIComponent(indexEditing.dataset)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: idxEnabled,
+          embeddingConnectionId: idxEmbeddingId,
+          embeddingModel: idxEmbeddingModel.trim(),
+          answerConnectionId: idxAnswerId,
+          answerModel: idxAnswerModel.trim(),
+          ocrLanguages: idxOcrLanguages.length > 0 ? idxOcrLanguages : ['eng'],
+          excludedFolders: indexParsedFolders(),
+          maxFileBytes: maxBytes,
+          monthlyTokenCap: tokenCap,
+          acceptCloudConsent: idxConsent,
+          deleteIndex: idxWasEnabled && !idxEnabled && idxDeleteIndex
+        })
+      });
+      indexingSaved = idxEnabled
+        ? `Indexing saved for ${indexEditing.name}.`
+        : `Indexing disabled for ${indexEditing.name}.`;
+      showIndexForm = false;
+      indexEditing = null;
+      await loadDatasets(true);
+    } catch (e) {
+      idxFormError = message(e, 'Failed to save indexing settings.');
+    } finally {
+      idxSaving = false;
+    }
+  }
+
+  async function rescanDataset(dataset: DatasetView) {
+    idxRescanning = dataset.dataset;
+    indexingActionError = '';
+    try {
+      await api(`/api/ai/datasets/${encodeURIComponent(dataset.dataset)}/rescan`, {
+        method: 'POST'
+      });
+      indexingSaved = `Rescan queued for ${dataset.displayName}.`;
+      await loadDatasets(true);
+    } catch (e) {
+      indexingActionError = 'Could not queue a rescan: ' + message(e, 'request failed');
+    } finally {
+      idxRescanning = '';
+    }
+  }
+
+  async function deleteDatasetIndex(dataset: DatasetView) {
+    const ok = await confirmAction({
+      title: 'Delete dataset index',
+      message: `Delete the search index for “${dataset.displayName}”? The files are not touched; the index is rebuilt from files when indexing runs again.`,
+      confirmLabel: 'Delete index',
+      tone: 'danger'
+    });
+    if (!ok) return;
+    idxDeleting = dataset.dataset;
+    indexingActionError = '';
+    try {
+      await api(`/api/ai/datasets/${encodeURIComponent(dataset.dataset)}/index`, {
+        method: 'DELETE'
+      });
+      indexingSaved = `Deleted the index for ${dataset.displayName}.`;
+      await loadDatasets(true);
+    } catch (e) {
+      indexingActionError = 'Could not delete the index: ' + message(e, 'request failed');
+    } finally {
+      idxDeleting = '';
     }
   }
 
@@ -252,6 +643,7 @@
       showForm = false;
       editing = null;
       await load(true);
+      await loadDatasets(true);
     } catch (e) {
       formError = message(e, 'Failed to save the model connection.');
     } finally {
@@ -316,6 +708,7 @@
       });
       saved = `Deleted ${connection.name}.`;
       await load(true);
+      await loadDatasets(true);
     } catch (e) {
       actionError = 'Could not delete the connection: ' + message(e, 'request failed');
     } finally {
@@ -328,7 +721,10 @@
   $: httpWarning =
     formPrivateNetwork && formBaseUrl.trim().toLowerCase().startsWith('http://');
 
-  onMount(() => load());
+  onMount(() => {
+    void load();
+    void loadDatasets();
+  });
 </script>
 
 <div class="mx-auto max-w-5xl">
@@ -494,6 +890,172 @@
                     on:click={() => remove(connection)}
                   >
                     Delete
+                  </Button>
+                </div>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+    <section class="card mb-6" aria-labelledby="dataset-indexing">
+      <div class="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 id="dataset-indexing" class="text-lg font-bold">Dataset indexing</h2>
+          <p class="mt-1 text-sm text-gray-400">
+            Per-dataset extraction and search index. Dry scan first, then enable. Cloud datasets
+            leave the encrypted boundary when a cloud provider is selected; local providers stay on
+            the NAS.
+          </p>
+        </div>
+        <Button variant="secondary" size="sm" loading={indexingLoading} on:click={() => loadDatasets()}>
+          Refresh
+        </Button>
+      </div>
+
+      {#if indexingActionError}
+        <div class="callout callout-bad mb-3" role="alert">{indexingActionError}</div>
+      {/if}
+      {#if indexingSaved}
+        <div class="callout mb-3 text-sm" role="status">{indexingSaved}</div>
+      {/if}
+      {#if indexingError && !indexingLoaded}
+        <div class="callout callout-bad flex flex-wrap items-center justify-between gap-3" role="alert">
+          <span>{indexingError}</span>
+          <Button variant="secondary" size="sm" on:click={() => loadDatasets()}>Retry</Button>
+        </div>
+      {:else if indexingLoading && !indexingLoaded}
+        <p class="text-sm text-gray-400">Loading dataset indexing…</p>
+      {:else if datasets.length === 0}
+        <div class="rounded border border-dashed border-naslos-border p-6 text-center">
+          <p class="font-medium">No datasets yet</p>
+          <p class="mt-1 text-sm text-gray-400">
+            Create a dataset before configuring its search index.
+          </p>
+        </div>
+      {:else}
+        <div class="space-y-3">
+          {#each datasets as dataset (dataset.dataset)}
+            <div
+              class="rounded-lg border border-naslos-border p-4"
+              data-testid="ai-dataset"
+              data-dataset-id={dataset.dataset}
+            >
+              <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h3 class="font-bold">{dataset.displayName}</h3>
+                    <span class="font-mono text-xs text-gray-400">{dataset.name}</span>
+                    <span data-testid="ai-dataset-scope">
+                      <StatusBadge
+                        label={scopeLabel(dataset)}
+                        tone={dataset.scope === 'local' ? 'neutral' : dataset.scope === 'cloud' ? 'info' : 'neutral'}
+                      />
+                    </span>
+                    <StatusBadge
+                      label={dataset.enabled ? 'enabled' : 'disabled'}
+                      tone={dataset.enabled ? 'ok' : 'neutral'}
+                    />
+                    {#if dataset.encrypted}
+                      <StatusBadge label="encrypted" tone="warn" />
+                    {/if}
+                    {#if dataset.readOnly}
+                      <StatusBadge label="read-only" tone="warn" />
+                    {/if}
+                  </div>
+                  {#if dataset.encrypted}
+                    <div class="callout callout-warn mt-3 flex items-start gap-2 text-xs" role="note">
+                      <div class="mt-0.5 shrink-0" aria-hidden="true">
+                        <Icon name="triangle-alert" size={16} />
+                      </div>
+                      <p>
+                        {dataset.encryptedWarning ||
+                          'This dataset is encrypted. Extracted text and embeddings leave the encrypted boundary and are stored outside the encrypted storage.'}
+                      </p>
+                    </div>
+                  {/if}
+                  {#if dataset.readOnly}
+                    <p class="mt-2 text-xs text-amber-300">Read-only datasets are refused indexing.</p>
+                  {/if}
+                  <div
+                    class="mt-3 grid gap-2 text-sm sm:grid-cols-2"
+                    data-testid="ai-dataset-status"
+                  >
+                    <div>
+                      <span class="text-xs text-gray-500">Status: </span>
+                      <span>{dataset.runtime?.phase || (dataset.enabled ? 'idle' : 'disabled')}</span>
+                      {#if dataset.runtime?.reason}
+                        <span class="block text-xs text-gray-400">{dataset.runtime.reason}</span>
+                      {/if}
+                    </div>
+                    <div class="text-xs text-gray-400">
+                      {#if dataset.index?.counts}
+                        {dataset.index.counts.indexedFiles ?? 0} indexed files ·
+                        {dataset.index.counts.chunks ?? 0} chunks
+                        {#if dataset.index.chunkCap}
+                          / {dataset.index.chunkCap}
+                        {/if}
+                        {#if (dataset.index.counts.failedFiles ?? 0) > 0}
+                          · {dataset.index.counts.failedFiles} failed
+                        {/if}
+                      {:else if dataset.statusError}
+                        Index status unavailable: {dataset.statusError}
+                      {:else}
+                        No index yet
+                      {/if}
+                    </div>
+                  </div>
+                  {#if dataset.index?.capReached || dataset.runtime?.phase === 'cap_reached'}
+                    <div class="callout callout-warn mt-3 text-xs" role="status" data-testid="ai-chunk-cap-warning">
+                      Chunk cap reached. Name and keyword search stay available; embeddings are
+                      stopped. Delete the index or change the embedding model to rebuild.
+                    </div>
+                  {/if}
+                  {#if dataset.runtime?.phase === 'paused' && dataset.runtime?.reason}
+                    <div class="callout callout-warn mt-3 text-xs" role="status" data-testid="ai-index-paused">
+                      Indexing paused: {dataset.runtime.reason}
+                      {#if dataset.runtime.backoffUntil}
+                        (retry after {dataset.runtime.backoffUntil})
+                      {/if}
+                    </div>
+                  {/if}
+                  {#if dataset.index?.needsRebuild || dataset.index?.corruptRecovered}
+                    <div class="callout callout-warn mt-3 text-xs" role="status">
+                      The index was corrupt or needs a rebuild; keyword and semantic search are
+                      unavailable until the rebuild completes.
+                    </div>
+                  {/if}
+                  {#if dataset.index?.building}
+                    <div class="callout mt-3 text-xs" role="status">
+                      Rebuilding alongside the current index for a new embedding model (build
+                      {dataset.index.building.buildId}). Keyword search remains available until the swap.
+                    </div>
+                  {/if}
+                  {#if dataset.index?.fallback}
+                    <p class="mt-2 text-xs text-gray-400">{dataset.index.fallback}</p>
+                  {/if}
+                </div>
+                <div class="flex shrink-0 flex-wrap items-center gap-2">
+                  <Button variant="secondary" size="sm" on:click={() => openIndexConfigure(dataset)}>
+                    Configure
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={idxRescanning === dataset.dataset}
+                    disabled={!dataset.enabled}
+                    on:click={() => rescanDataset(dataset)}
+                  >
+                    Rescan now
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    loading={idxDeleting === dataset.dataset}
+                    on:click={() => deleteDatasetIndex(dataset)}
+                  >
+                    Delete index
                   </Button>
                 </div>
               </div>
@@ -745,6 +1307,246 @@
       <Button variant="secondary" loading={testing} on:click={testDraft}>Test connection</Button>
       <Button loading={submitting} on:click={save}>
         {editing ? 'Save changes' : 'Add connection'}
+      </Button>
+    </div>
+  </Modal>
+{/if}
+
+{#if showIndexForm && indexEditing}
+  <Modal
+    title={`Indexing for ${indexEditing.displayName}`}
+    size="lg"
+    onClose={() => {
+      showIndexForm = false;
+      indexEditing = null;
+    }}
+  >
+    <form id="ai-index-form" class="space-y-4" on:submit|preventDefault={saveIndexing}>
+      {#if idxFormError}
+        <p role="alert" class="text-sm text-red-300">{idxFormError}</p>
+      {/if}
+      {#if indexEditing.readOnly}
+        <div class="callout callout-warn text-xs" role="note">
+          This dataset is read-only. Enabling indexing will be refused by the API.
+        </div>
+      {/if}
+      {#if indexEditing.encrypted}
+        <div class="callout callout-warn flex items-start gap-2 text-xs" role="note">
+          <div class="mt-0.5 shrink-0" aria-hidden="true">
+            <Icon name="triangle-alert" size={16} />
+          </div>
+          <p>
+            {indexEditing.encryptedWarning ||
+              'This dataset is encrypted. Extracted text and embeddings leave the encrypted boundary and are stored outside the encrypted storage.'}
+          </p>
+        </div>
+      {/if}
+
+      <label class="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          bind:checked={idxEnabled}
+          disabled={indexEditing.readOnly}
+          on:change={(event) => {
+            if ((event.currentTarget as HTMLInputElement).checked) idxDeleteIndex = false;
+          }}
+        />
+        Enable indexing for this dataset
+      </label>
+
+      <div class="grid gap-4 sm:grid-cols-2">
+        <FormField label="Embedding connection" id="idx-embedding-connection" required={idxEnabled}>
+          <select
+            id="idx-embedding-connection"
+            class="input w-full"
+            bind:value={idxEmbeddingId}
+            on:change={onIndexEmbeddingChange}
+          >
+            <option value="">Choose a connection…</option>
+            {#each connections as connection (connection.id)}
+              <option value={connection.id} disabled={!connection.enabled || !connection.embeddingModel}>
+                {connection.name} ({connection.scope === 'local' ? 'Local' : 'Cloud'}
+                {connection.enabled ? '' : ', disabled'}
+                {connection.embeddingModel ? '' : ', no embeddings'})
+              </option>
+            {/each}
+          </select>
+        </FormField>
+        <FormField
+          label="Embedding model"
+          id="idx-embedding-model"
+          hint="Defaults to the connection's embedding model."
+        >
+          <input
+            id="idx-embedding-model"
+            class="input w-full"
+            type="text"
+            bind:value={idxEmbeddingModel}
+          />
+        </FormField>
+      </div>
+
+      <div class="grid gap-4 sm:grid-cols-2">
+        <FormField label="Answer connection (optional)" id="idx-answer-connection">
+          <select
+            id="idx-answer-connection"
+            class="input w-full"
+            bind:value={idxAnswerId}
+            on:change={onIndexAnswerChange}
+          >
+            <option value="">No answer model</option>
+            {#each connections as connection (connection.id)}
+              <option value={connection.id} disabled={!connection.enabled || !connection.answerModel}>
+                {connection.name}
+              </option>
+            {/each}
+          </select>
+        </FormField>
+        <FormField label="Answer model" id="idx-answer-model">
+          <input
+            id="idx-answer-model"
+            class="input w-full"
+            type="text"
+            bind:value={idxAnswerModel}
+            disabled={!idxAnswerId}
+          />
+        </FormField>
+      </div>
+
+      <fieldset>
+        <legend class="label">OCR languages</legend>
+        <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
+          {#each ocrLanguages as language (language.code)}
+            <label class="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={idxOcrLanguages.includes(language.code)}
+                on:change={(event) =>
+                  toggleOcrLanguage(language.code, (event.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{language.label} <span class="font-mono text-xs text-gray-500">{language.code}</span></span>
+            </label>
+          {/each}
+        </div>
+        <p class="mt-1 text-xs text-gray-500">English is the default OCR language.</p>
+      </fieldset>
+
+      <FormField
+        label="Excluded folders"
+        id="idx-excluded-folders"
+        hint="One dataset-relative folder per line (for example Private or Archive/old)."
+      >
+        <textarea
+          id="idx-excluded-folders"
+          class="input min-h-20 w-full font-mono text-sm"
+          bind:value={idxExcludedFolders}
+        ></textarea>
+      </FormField>
+
+      <div class="grid gap-4 sm:grid-cols-2">
+        <FormField
+          label="Maximum file size (MiB)"
+          id="idx-max-file-mb"
+          hint="Files larger than this are searchable by name only."
+        >
+          <input
+            id="idx-max-file-mb"
+            class="input w-full"
+            type="number"
+            min="0.001"
+            max="1024"
+            step="any"
+            bind:value={idxMaxMb}
+          />
+        </FormField>
+        <FormField
+          label="Monthly token cap (optional)"
+          id="idx-token-cap"
+          hint="Stops embeddings when reached; leave empty for no cap."
+        >
+          <input
+            id="idx-token-cap"
+            class="input w-full"
+            type="number"
+            min="1"
+            step="1"
+            bind:value={idxTokenCap}
+          />
+        </FormField>
+      </div>
+
+      {#if idxNeedsConsent}
+        <div class="callout callout-warn space-y-2 text-xs" role="note">
+          <p>
+            <strong>Cloud consent:</strong> allow extracted text from
+            <span class="font-mono">{indexEditing.name}</span> to be sent to
+            <strong>{idxSelectedConnection?.name} ({providerLabel(idxSelectedConnection?.provider ?? '')})</strong>.
+            Leaving the NAS means the data leaves this dataset's encrypted boundary.
+          </p>
+          <label class="flex items-start gap-2 text-sm">
+            <input type="checkbox" class="mt-1" bind:checked={idxConsent} />
+            <span>
+              I consent to sending extracted text from {indexEditing.name} to
+              {providerLabel(idxSelectedConnection?.provider ?? '')} for indexing.
+            </span>
+          </label>
+        </div>
+      {/if}
+
+      {#if idxWasEnabled && !idxEnabled}
+        <div class="rounded border border-naslos-border p-3">
+          <label class="flex items-start gap-2 text-sm">
+            <input type="checkbox" class="mt-1" bind:checked={idxDeleteIndex} />
+            <span>
+              Delete the index when disabling
+              <span class="mt-1 block text-xs text-gray-400">
+                The files are untouched; the index is rebuilt from files if indexing is enabled again.
+              </span>
+            </span>
+          </label>
+        </div>
+      {/if}
+
+      {#if idxDryScan}
+        <div
+          class="rounded border border-naslos-border p-3 text-sm"
+          role="status"
+          data-testid="ai-dry-scan-result"
+        >
+          <p class="font-medium">Dry scan (no index written)</p>
+          <dl class="mt-2 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+            <div><dt class="text-gray-500">Files</dt><dd>{idxDryScan.files}</dd></div>
+            <div><dt class="text-gray-500">Size</dt><dd>{formatBytes(idxDryScan.totalBytes)}</dd></div>
+            <div><dt class="text-gray-500">Estimated tokens</dt><dd>{idxDryScan.estimatedTokens}</dd></div>
+            <div><dt class="text-gray-500">Extractable</dt><dd>{idxDryScan.extractableFiles}</dd></div>
+            <div><dt class="text-gray-500">Name only</dt><dd>{idxDryScan.nameOnlyFiles}</dd></div>
+            <div><dt class="text-gray-500">Too large</dt><dd>{idxDryScan.tooLargeFiles}</dd></div>
+            <div><dt class="text-gray-500">Excluded</dt><dd>{idxDryScan.excludedEntries}</dd></div>
+          </dl>
+          {#if idxDryScan.encrypted && idxDryScan.encryptedWarning}
+            <p class="mt-2 text-xs text-amber-300">{idxDryScan.encryptedWarning}</p>
+          {/if}
+          {#if idxDryScan.readOnly}
+            <p class="mt-2 text-xs text-amber-300">
+              This dataset is read-only; indexing will be refused.
+            </p>
+          {/if}
+        </div>
+      {/if}
+    </form>
+    <div slot="footer">
+      <Button
+        variant="secondary"
+        on:click={() => {
+          showIndexForm = false;
+          indexEditing = null;
+        }}
+      >
+        Cancel
+      </Button>
+      <Button variant="secondary" loading={idxDryScanning} on:click={runDryScan}>Dry scan</Button>
+      <Button loading={idxSaving} disabled={indexEditing.readOnly} on:click={saveIndexing}>
+        Save indexing
       </Button>
     </div>
   </Modal>
