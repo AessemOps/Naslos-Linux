@@ -375,16 +375,17 @@ limits + concurrent cap, router isolation, settings/expiry/public reach),
 chart assertions in `scripts/audit.sh`, and mocked UI coverage in
 `ui/tests/files.spec.ts`.
 
-## Deployment and operations (A1)
+## Deployment and operations (A1/A2/A3/B1)
 
 - `files.image.repository/tag/digest` in `values.yaml`,
   `values-installer.yaml` and `values-vm.yaml`; `scripts/pin-installer-values.py`,
   the release workflow digest/stale maps, `scripts/audit.sh`, and the Makefile
   all include the image (9 chart images).
-- **Operator action on the first release:** make the new
-  `ghcr.io/aessemops/naslos-files` GHCR package **public**, like the other
-  chart packages; the provisioned node has no imagePullSecret. No release has
-  been cut and the broker is not deployed to the production node by A1.
+- **Operator action on the 0.8.0 release:** make the new
+  `ghcr.io/aessemops/naslos-files` GHCR package **public**, like the other 8
+  chart packages; the provisioned node has no imagePullSecret. No 0.8.0 release
+  has been tagged or deployed yet, and the production node remains on 0.7.90
+  until an approved release and deployment.
 - The chart generates `naslos-files` (token) and `naslos-files-tls` /
   `naslos-files-tls-ca`. Because Secrets cannot cross namespaces,
   `openldap-secrets.yaml` also renders `naslos-files-ldap` in the workload

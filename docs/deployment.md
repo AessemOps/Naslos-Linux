@@ -127,12 +127,21 @@ For the end-user install, first-setup and recovery walkthrough, see the
 
 ## Images
 
+The 10 CI images are listed in `.github/image-matrix.json`; 9 are chart images
+(everything except the standalone `buddy-receiver`):
+
 | Image | Where it comes from |
 | --- | --- |
 | `ghcr.io/aessemops/naslos-api` | `.github/image-matrix.json` → `rust/api/Dockerfile` |
-| `ghcr.io/aessemops/naslos-ui` | `ui/Dockerfile` |
 | `ghcr.io/aessemops/naslos-agent` | `agent/Dockerfile.rust` |
+| `ghcr.io/aessemops/naslos-ui` | `ui/Dockerfile` |
+| `ghcr.io/aessemops/naslos-samba` | `samba/image/Dockerfile` |
+| `ghcr.io/aessemops/naslos-nfs` | `nfs/image/Dockerfile` |
+| `ghcr.io/aessemops/naslos-terminal` | `terminal/image/Dockerfile` |
 | `ghcr.io/aessemops/naslos-openldap` | `openldap/image/Dockerfile` |
+| `ghcr.io/aessemops/naslos-vmd` | `vmd/Dockerfile` |
+| `ghcr.io/aessemops/naslos-files` | `files/Dockerfile` |
+| `ghcr.io/aessemops/naslos-buddy-receiver` | `rust/api/Dockerfile.receiver` (standalone; not in the chart) |
 
 The GHCR packages are public, so a node needs no `imagePullSecret`. Pull a
 specific build by its immutable `:sha-<commit>` tag (a dry-run release) or by
@@ -187,12 +196,14 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
 - `.github/workflows/release.yml` runs on a strict-semver **`vX.Y.Z`** tag:
   `guard` (the tag must equal `charts/naslos/Chart.yaml` `version`/`appVersion`
   and `ui/package.json` `version`; `scripts/check-release-version.sh` also
-  requires every image tag in `values.yaml` and `values-installer.yaml` to match
-  `appVersion`) → build + push all 10 images to
-  `ghcr.io/aessemops/naslos-*` (linux/amd64) → build the install pack with every
-  chart image **pinned by digest** (FR-INSTALL-13) → require green
-  `audit`/`supply-chain`/`gitleaks` check runs for the commit, verify the pack
-  checksum → attach the pack to the GitHub release → dispatch
+  requires every image tag in `values.yaml`, `values-installer.yaml` and
+  `values-vm.yaml` to match `appVersion`, plus the `release.naslosVersion`/
+  `chartVersion` facts; the tag must point at a commit on `master`, and a
+  `publish=true` release refuses stale digests in `values-vm.yaml`) → build +
+  push all 10 images to `ghcr.io/aessemops/naslos-*` (linux/amd64) → build the
+  install pack with all 9 chart images **pinned by digest** (FR-INSTALL-13) →
+  require green `audit`/`supply-chain`/`gitleaks` check runs for the commit,
+  verify the pack checksum → attach the pack to the GitHub release → dispatch
   `AessemOps/Naslos-Installer` (`naslos-release`). `publish=true` is rejected on
   `workflow_dispatch`, so a dry run cannot mint a release tag; release runs are
   serialized globally.
@@ -205,14 +216,44 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
   attaching the pack, delete the tag before retrying so the installer cannot
   resolve a packless tag.
 - **Operator prerequisites** (not code): the `INSTALLER_DISPATCH_TOKEN` secret
-  (fine-grained PAT with `Contents: read and write` on `AessemOps/Naslos-Installer`;
-  without it the dispatch is skipped), and the 9 chart GHCR packages made **public** (including the new `naslos-files` package)
-  (one-time, per package → Settings → visibility). `GITHUB_TOKEN` with
+  (fine-grained PAT with `Contents: read and write` on
+  `AessemOps/Naslos-Installer`; without it the dispatch is skipped), and the
+  9 chart GHCR packages made **public** (one-time, per package → Settings →
+  visibility), including `naslos-files` for the 0.8.0 wave. `GITHUB_TOKEN` with
   `packages: write` can publish but cannot change package visibility, so a
   `publish=true` release verifies anonymous pullability and fails if a package
   is still private. The image *tags* also live in GHCR as
   `naslos-<component>:<version>` and `:sha-<commit>`; the pack pins the immutable
   digests.
+- **Same-version installer rule:** the installer release version MUST equal the
+  Naslos version (`vX.Y.Z` ↔ `naslos-vX.Y.Z`, app and engine `X.Y.Z`). Never
+  publish an installer-only patch; bump Naslos, release `vX.Y.Z`, then rebuild
+  the installer at `X.Y.Z`.
+
+### Release checklist (operator)
+
+Nothing is tagged, published, or deployed by merging a release PR; the operator
+approves each publishing/deployment step.
+
+1. On the release branch, bump `Chart.yaml` `version`/`appVersion`,
+   `ui/package.json` (+ lockfile), every chart image tag in
+   `values.yaml`/`values-installer.yaml`/`values-vm.yaml`, and `values-vm.yaml`
+   `release.*`; clear the overlay's digest pins in the release commit. Run
+   `scripts/check-release-version.sh X.Y.Z`, `sh scripts/audit.sh`, both
+   `helm lint` profiles, and `make -n install-vm`.
+2. Confirm the 9 chart GHCR packages (including `naslos-files`) are public and
+   `INSTALLER_DISPATCH_TOKEN` is set.
+3. Merge the release PR to `master`, then create and push `vX.Y.Z` from that
+   commit (never a throwaway semver tag). The guard rejects a tag that does not
+   point at `master` or does not match the version/image tags.
+4. Watch `release` publish the 10 images, build/verify the digest-pinned pack,
+   attach it to `vX.Y.Z`, and dispatch `AessemOps/Naslos-Installer`. Confirm the
+   same-version `naslos-vX.Y.Z` installer release, then open the follow-up pin
+   PR recording the published digests in `values-vm.yaml`.
+5. Before deploying to a node, take a backup/snapshot and get explicit
+   operator/user approval. Verify `rollout status deploy/naslos-api`,
+   `/api/health`, and the relevant Playwright/live drills. The release workflow
+   never deploys to a node.
 
 ### Image footprint (2026-10-24 audit)
 
@@ -225,6 +266,7 @@ them anonymously; a dry run publishes `:sha-<commit>` only:
 | `naslos-samba` | Debian slim | ~264 MB | Samba + VFS modules; Debian is required because musl has no NSS module loading, so `libnss-extrausers` (the LDAP uid mirror) cannot work on Alpine. |
 | `naslos-nfs` | Debian slim | ~153 MB | NFS-Ganesha + VFS FSAL (not packaged for Alpine). |
 | `naslos-openldap` | Debian slim | ~213 MB | slapd + the Debian entrypoint paths/schema layout. |
+| `naslos-vmd` | Debian bookworm slim | (measure on first build) | QEMU/KVM supervisor from `rust/vmd/`; needs the bookworm runtime for the QEMU/NAT helpers. |
 | `naslos-buddy-receiver` | distroless static | ~17 MB | Static binary, no shell; the image is already minimal. |
 | `naslos-files` | Debian slim | (measure on first build) | Root file broker from `rust/files/` (A1/A2); no extra runtime packages beyond the Debian base. |
 
