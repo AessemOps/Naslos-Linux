@@ -16,27 +16,44 @@ rules and conventions are in [`AGENTS.md`](AGENTS.md).
 
 A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 
-## Production instance (2026-12-30)
+## Production instance (2026-12-31)
 
-- **Release 0.9.1 (Talos v1.15.0) is prepared on `master` and not yet tagged,
-  published or deployed:** the production node below is still the 0.7.90 deploy
-  on Talos v1.14.8. The rollout needs an etcd snapshot, a `volumestatus`
-  TPM-ready preflight and explicit operator approval; see the 0.9.1 rollout
-  notes in [docs/operations.md](docs/operations.md) and the open 1.0 drills.
 - **Hardware:** the production NAS is the bare-metal node `talos-zgr-9yg` at
-  `192.168.1.38` (Talos v1.14.8, Kubernetes v1.37.0, control-plane Ready). The
-  old `192.168.1.117` VM is powered off. The recovery bundle imported into
+  `192.168.1.38` (Talos **v1.15.0**, Kubernetes v1.37.0, control-plane Ready).
+  The old `192.168.1.117` VM is powered off. The recovery bundle imported into
   `bootstrap/vm/` points at `.38`; the `vm` names (`bootstrap/vm/*`,
   `values-vm.yaml`, `install-vm`, `deploy-vm.sh`) are historical paths for the
   single node, not a VM.
-- **Deployed release:** Helm `naslos` chart **`naslos-0.7.90`**, revision 97
-  (2026-12-30 00:28 CET, `make install-vm VM_IP=<node-ip>` from `master`, then
-  `talosctl upgrade` to the NetBird schematic), every image digest-pinned by
-  `values-vm.yaml` (digests are under "Latest release" below), every
-  `naslos`/`naslos-privileged` pod Running. The node runs Talos **v1.14.8**
-  (schematic `e9b08940…0c21`: `zfs 2.4.4-v1.14.8` + `netbird 0.82.0`;
-  `machine.install.image` patched to the v1.14.8 installer image). Revision 96
-  ran 0.7.89, 95 ran 0.7.88, 94 ran 0.7.87, and 89 ran 0.7.80.
+- **Deployed release:** Helm `naslos` chart **`naslos-0.9.1`**, revision 98
+  (2026-12-31 20:40 CET, `make install-vm VM_IP=<node-ip>` from `master` after
+  the v0.9.1 release), every image digest-pinned by `values-vm.yaml` (digests
+  under "Latest release" below), every `naslos`/`naslos-privileged` pod
+  Running. The node runs Talos **v1.15.0** (schematic `e9b08940…0c21`:
+  `zfs 2.4.5-v1.15.0` + `netbird 0.85.0`, kernel 7.3.10, containerd 2.3.9;
+  `machine.install.image` patched to
+  `factory.talos.dev/metal-installer/e9b08940…0c21:v1.15.0`). The node was
+  upgraded v1.14.7 (old ZFS-only `4dd8…` schematic) → v1.14.9 checkpoint with
+  the NetBird schematic → **v1.15.0**, after an etcd snapshot and `volumestatus`
+  preflight; the saved legacy machine config validated on 1.15 and had the
+  etcd `advertisedSubnets`/`listenSubnets` pins (`192.168.1.0/24`) applied via
+  `cluster.etcd`. Revision 97 ran 0.7.90 (Talos v1.14.7/4dd8 at the actual
+  pre-upgrade state), 96 ran 0.7.89, 95 ran 0.7.88, 94 ran 0.7.87, and 89 ran
+  0.7.80.
+- **Live drills (2026-12-31, 0.9.1 / Talos v1.15.0):**
+  - `talosctl get version` = v1.15.0; `get extensions` = zfs 2.4.5-v1.15.0 +
+    netbird 0.85.0 + schematic `e9b08940…0c21`; `get volumestatus` all ready
+    (STATE/EPHEMERAL/CRI); K8s node Ready v1.37.0; all platform pods Running;
+    `/api/health` 200; `/api/system/version` reports 0.9.1 / Talos v1.15.0 /
+    schematic / K8s v1.37.0; `/api/datasets` mounted;
+    `/api/remote-access/netbird` reports `enabled: false`, `serviceState: absent`.
+  - Full live Playwright: **156 passed / 0 failed / 167 skipped**; the skips
+    are mocked-only and environment-conditional specs.
+  - Pre-upgrade: etcd snapshot at
+    `~/naslos-backups/etcd-pre-0.9.1-20261231T195310Z.db` (44 MB) and
+    `machineconfig-pre-0.9.1.yaml`; both upgrades used
+    `talosctl upgrade --image factory.talos.dev/metal-installer/e9b08940…0c21:<v>
+    --wait=true --drain=false` (the stream resets after reboot; the node came
+    back on the target version each time).
 - **Live drills (2026-12-06, 0.7.79/0.7.80 — the 1.0 P0 wave):**
 
   | Drill | Result |
@@ -73,11 +90,13 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     (v1.37.0) so `gen config` does not default to 1.38.0. talosctl v1.15.0 is
     built with go1.27.5 + x/net v0.64.0, so the talosctl x/net trivy ignores
     are dropped (only kubectl/helm remain). Naslos-Installer must be rebuilt at
-    the same version with the v1.15.0 pins (lockstep). Merged on `master`;
-    **not yet tagged, published or deployed**; no live scratch-VM or production
-    drill has been run yet (drill plan in the local implementation plan /
-    `docs/operations.md`). Version is 0.9.1 because the untagged 0.9.0 wave is
-    included.
+    the same version with the v1.15.0 pins (lockstep). **Tagged and released
+    `v0.9.1` (pack attached) and deployed to production as Helm revision 98
+    with the digest-pinned values-vm overlay**; the dispatched
+    Naslos-Installer build published `naslos-v0.9.1`. Production verified as
+    above; scratch-VM N-1→N / rollback / fresh-install drills and the 0.9.0
+    live feature drills are still owed. Version is 0.9.1 because it carries
+    the 0.9.0 wave.
   - `0.9.0` (2026-12-31) — **File browser, share links, model connections and
     per-dataset search + cited Ask (1.0; A1–A3/B1/C1–C3).** The 1.0 wave in one
     release: `naslos-files` broker (A1: new image, chart wiring, LDAP identity
@@ -260,28 +279,25 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release candidate:** `v0.9.1` (2026-12-31), the 0.9.0 wave (file
-  browser, share links, model connections and per-dataset search + cited Ask;
-  the 1.0 A1–A3/B1/C1–C3 wave) plus the **Talos v1.15.0** upgrade (schematic
-  `e9b08940…0c21`, `zfs 2.4.5-v1.15.0` + `netbird 0.85.0`, Kubernetes stays
-  v1.37.0, installer image `factory.talos.dev/metal-installer/...`).
-  **Merged/committed on `master` and not yet tagged or deployed** (tag
-  creation, publishing, image pushes and deployment require explicit
-  user/operator approval). The production node remains on
-  `v0.7.90`: Helm revision 97 (2026-12-30 00:28 CET), every image on the
-  pinned 0.7.90 digest (api `b64e3836…`, ui `9d5a5509…`, agent `a08a3e1e…`,
-  vmd `e8ed45c8…`, samba `f9f12c5c…`, nfs `8977da8a…`, terminal `28591855…`,
-  openldap `8b466fc5…`). The node runs
-  Talos v1.14.8 with schematic `e9b08940…0c21` (zfs 2.4.4-v1.14.8 + netbird
-  0.82.0). Prior revision 96 ran 0.7.89 (2026-12-14 08:02Z, digests
-  api `c1fa02ac…`, ui `301d59bb…`, agent `a02d01a7…`, vmd `de9af7ce…`,
-  samba `076cfb95…`, nfs `6359aaa4…`, terminal `e1489ddb…`, openldap
-  `75053b0b…`), 95 ran 0.7.88 and 94 ran 0.7.87. Earlier fix releases: `smartctl`/KEK fixes (0.7.84), DR payload kind (0.7.85), backups a11y
-  (0.7.86) and SMART scheduler state tracking (0.7.87). Packs are attached for
-  each tag and the node overlay digests are pinned. `v0.7.82` (2026-12-10) was
-  the 1.0 P0-wave release; `0.7.83` was abandoned (a stale overlay digest was
-  caught only after `:0.7.83` images published — the guard now refuses that
-  before pushing).
+- **Latest release:** `v0.9.1` (2026-12-31), **released `v0.9.1` and
+  deployed to production** as Helm revision 98 (2026-12-31 20:40 CET). It
+  carries the 0.9.0 wave (file browser, share links, model connections,
+  per-dataset search + cited Ask) plus the **Talos v1.15.0** upgrade
+  (schematic `e9b08940…0c21`, `zfs 2.4.5-v1.15.0` + `netbird 0.85.0`,
+  Kubernetes stays v1.37.0, installer image `metal-installer`). Published
+  release pack digests (pinned in `values-vm.yaml`): api `8c63cb4d…`, agent
+  `a52e8d72…`, ui `2645271a…`, samba `a72bac1c…`, nfs `66ec04cc…`, terminal
+  `4aa8695b…`, vmd `8e17932a…`, files `87c8ff94…`, openldap `1edb5cdb…`.
+  The dispatched installer build published `naslos-v0.9.1`.
+  Prior revision 97 ran 0.7.90 on Talos v1.14.7 with the old ZFS-only `4dd8…`
+  schematic (the earlier handoff's v1.14.8/e9b claim was not the actual node
+  state); revision 96 ran 0.7.89 (digests api `c1fa02ac…`, ui `301d59bb…`,
+  agent `a02d01a7…`, vmd `de9af7ce…`, samba `076cfb95…`, nfs `6359aaa4…`,
+  terminal `e1489ddb…`, openldap `75053b0b…`), 95 ran 0.7.88 and 94 ran
+  0.7.87. Packs are attached for each tag and the node overlay digests are
+  pinned. `v0.7.82` (2026-12-10) was the 1.0 P0-wave release; `0.7.83` was
+  abandoned (a stale overlay digest was caught only after `:0.7.83` images
+  published — the guard now refuses that before pushing).
 
 ### File browser, share links, model connections and search (0.9.0 — merged on master, not tagged or deployed)
 
@@ -329,21 +345,12 @@ The 1.0.0 version bump/tag comes only after those gates. See
   manifest must be applied with `talosctl apply-config --mode=no-reboot` (or
   equivalent) before `talosctl upgrade-k8s --to v1.38.0`; `upgrade-k8s` has no
   automatic rollback — dry-run first and take an etcd snapshot.
-- **Talos 1.15.0 rollout/drill (0.9.1) owed:** scratch-VM N-1→N web-upgrade,
-  rollback, and fresh-install drills from the 0.9.1 pack; then production
-  preflight (`talosctl etcd snapshot`, `get volumestatus` ready), optional
-  v1.14.9 checkpoint, `make install-vm` + `talosctl upgrade --image
-  factory.talos.dev/metal-installer/e9b08940…0c21:v1.15.0 --wait=true
-  --drain=false`, manual `machine.install.image` patch to the metal-installer
-  ref, and post-upgrade verification. **Naslos-Installer lockstep** at the
-  identical version (0.9.1): the installer repo checked on 2026-12-31 still
-  pins fallback Talos v1.14.1 (`cmd/naslos-install/main.go` `ExpectedTalosVersion`,
-  `Makefile`, `scripts/build-sidecar.sh`, `desktop/ui/src/lib/steps.ts`) and
-  `pkg/machinery` v1.14.8 in `go.mod`, and its repo-local
-  `installpack/metadata.json` is from 0.7.89. Refresh those plus the
-  `ExpectedSchematicID`/tests and machinery to v1.15.0 (explicit
-  `kubernetesVersion` v1.37.0, UIC strip, updated template) in the same-version
-  installer release before tagging 0.9.1.
+- **0.9.1 / Talos 1.15.0 follow-ups:** production rollout and verification are
+  **done** (see production instance). Still owed: scratch-VM N-1→N web-upgrade,
+  rollback, and fresh-install drills from the 0.9.1 pack; the 0.9.0/0.9.1 live
+  feature drills and soak; and confirming the published `naslos-v0.9.1`
+  installer bundles the v1.15.0 contract (the dispatched release run was
+  green).
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
   (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82
   and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
@@ -879,7 +886,10 @@ sh scripts/audit.sh
     `EtcdMemberConfig`.** `gen config` emits both documents; a patch carrying
     `.cluster.etcd` fails validation. Put `advertisedSubnets`/`listenSubnets`
     on an `EtcdMemberConfig` document (both bootstrap patches do; `audit.sh`
-    asserts it and that `cluster:` is gone).
+    asserts it and that `cluster:` is gone). A **saved legacy config** (only
+    the top-level `cluster.etcd`, as production had) still validates and boots
+    on 1.15; it can be patched through `cluster.etcd` (the 2026-12-31
+    production fix applied the LAN subnet pins that way).
 27. **Talos 1.15 installer image path is `factory.talos.dev/metal-installer/…`.**
     The legacy `/installer/` registry path still resolves at v1.15.0 but is
     deprecated. Every builder must move together: the

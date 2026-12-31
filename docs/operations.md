@@ -323,6 +323,11 @@ The admin password is only required while the `admin` step is still pending.
   Cilium 1.21.0 GA; the inline Cilium manifest lives in existing nodes' saved
   machine config, so updating it requires an explicit `apply-config` before
   `upgrade-k8s`.
+- **Rolled out (2026-12-31):** production went v1.14.7 (old ZFS-only
+  schematic) → v1.14.9 checkpoint with the NetBird schematic → v1.15.0, chart
+  0.9.1 revision 98, with the legacy saved `cluster.etcd` config pinned to the
+  LAN subnet via a no-reboot patch; see `AI_Handoff.md` for the verification
+  results.
 
 ### 0.9.0 rollout notes
 
