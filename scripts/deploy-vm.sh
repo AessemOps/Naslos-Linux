@@ -390,7 +390,7 @@ kubectl create secret generic naslos-talosconfig -n naslos \
 # pulling a tag that no longer exists (ErrImagePull on a fresh install).
 # A digest pin wins over a tag in the chart's image helper, so every
 # `*.image.digest` in values-vm.yaml must be cleared here as well; clearing only
-# virt.image.digest silently kept the six other images on their pinned digests.
+# virt.image.digest silently kept the other images on their pinned digests.
 echo "=== Installing Naslos on the VM ==="
 make install-vm VM_IP="$VM_IP" HELM_FLAGS="$HELM_FLAGS \
   --set api.image.repository=$REGISTRY/naslos-api \
@@ -414,6 +414,9 @@ make install-vm VM_IP="$VM_IP" HELM_FLAGS="$HELM_FLAGS \
   --set virt.image.repository=$REGISTRY/naslos-vmd \
   --set virt.image.tag=$IMAGE_TAG \
   --set virt.image.digest= \
+  --set files.image.repository=$REGISTRY/naslos-files \
+  --set files.image.tag=$IMAGE_TAG \
+  --set files.image.digest= \
   --set openldap.image=$REGISTRY/naslos-openldap:$IMAGE_TAG"
 
 echo ""

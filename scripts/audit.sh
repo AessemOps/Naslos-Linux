@@ -300,6 +300,7 @@ for kind, name in [
     ("StatefulSet", "naslos-openldap"),
     ("DaemonSet", "naslos-samba"),
     ("DaemonSet", "naslos-nfs"),
+    ("Deployment", "naslos-files"),
 ]:
     doc = find(kind, name)
     assert doc, f"{kind}/{name} missing"
@@ -320,6 +321,94 @@ for name in ("naslos-samba", "naslos-nfs"):
     assert "/tmp" in mounts, (name, mounts)
     if name == "naslos-samba":
         assert "/etc/avahi" in mounts, (name, mounts)
+# FR-FILE-01: the file broker is a root pod-network Service in the privileged
+# namespace, read-only rootfs, minimal caps (incl. LINUX_IMMUTABLE), /var/mnt
+# RW HostToContainer, ingress from the API pod only, egress has no Internet.
+files = find("Deployment", "naslos-files")
+assert files, "naslos-files Deployment missing"
+assert files["metadata"].get("namespace") == "naslos-privileged", files["metadata"]
+files_pod = files["spec"]["template"]["spec"]
+assert files_pod.get("hostNetwork") is False, files_pod
+assert files_pod.get("hostPID") is False and files_pod.get("hostIPC") is False, files_pod
+assert files_pod.get("automountServiceAccountToken") is False, files_pod
+files_ctr = files_pod["containers"][0]
+files_sc = files_ctr.get("securityContext", {})
+assert files_sc.get("readOnlyRootFilesystem") is True, files_sc
+assert files_sc.get("allowPrivilegeEscalation") is False, files_sc
+assert files_sc.get("runAsUser") == 0, files_sc
+caps = files_sc.get("capabilities", {})
+assert caps.get("drop") == ["ALL"], caps
+added = set(caps.get("add", []))
+assert "LINUX_IMMUTABLE" in added, caps
+assert "SYS_ADMIN" not in added and "NET_ADMIN" not in added, caps
+files_mounts = {m["name"]: m for m in files_ctr.get("volumeMounts", [])}
+assert "host-var-mnt" in files_mounts, files_mounts
+assert files_mounts["host-var-mnt"]["mountPath"] == "/var/mnt", files_mounts
+assert files_mounts["host-var-mnt"].get("mountPropagation") == "HostToContainer", files_mounts
+files_vols = {v["name"]: v for v in files_pod.get("volumes", [])}
+assert files_vols["host-var-mnt"]["hostPath"]["path"] == "/var/mnt", files_vols
+files_svc = find("Service", "naslos-files")
+assert files_svc and files_svc["spec"]["type"] == "ClusterIP", files_svc
+assert [p["port"] for p in files_svc["spec"]["ports"]] == [9092], files_svc["spec"]["ports"]
+files_np = find("NetworkPolicy", "naslos-files-ingress")
+assert files_np, "naslos-files-ingress NetworkPolicy missing"
+np_ingress = files_np["spec"]["ingress"]
+assert len(np_ingress) == 1, np_ingress
+peers = np_ingress[0].get("from", [])
+api_peers = [p for p in peers if p.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/name") == "naslos-api"]
+assert len(api_peers) == 1, peers
+assert all(p.get("ipBlock", {}).get("cidr") != "0.0.0.0/0" for p in peers), peers
+files_eg = find("NetworkPolicy", "naslos-files-egress")
+assert files_eg and "Egress" in files_eg["spec"]["policyTypes"], files_eg
+for rule in files_eg["spec"].get("egress", []):
+    for target in rule.get("to", []):
+        cidr = target.get("ipBlock", {}).get("cidr", "")
+        assert cidr not in ("0.0.0.0/0", "::/0"), "files must have no Internet egress"
+        assert "podSelector" in target and target.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/name") != "naslos-api" or "ipBlock" in target, rule
+# Files broker token/TLS Secrets exist in both namespaces (API and broker).
+for secret_name, namespaces in [
+    ("naslos-files", {"naslos-privileged", "naslos"}),
+    ("naslos-files-tls", {"naslos-privileged"}),
+    ("naslos-files-tls-ca", {"naslos"}),
+    ("naslos-files-ldap", {"naslos-privileged"}),
+]:
+    got = {d["metadata"].get("namespace") for d in docs if d.get("kind") == "Secret" and d["metadata"]["name"] == secret_name}
+    assert got == namespaces, (secret_name, got)
+for env_name in ("FILES_BASE_URL", "FILES_TOKEN", "FILES_CA_FILE"):
+    assert env_name in env, f"the API deployment must wire {env_name}"
+# The broker's LDAP credential comes from a file, never an env literal; its
+# workload-namespace copy of the password+CA must exist and the host must be
+# the cross-namespace FQDN whose SAN is in the OpenLDAP certificate.
+files_env = {e["name"]: e for e in files_ctr.get("env", [])}
+assert "LDAP_BIND_PASS_FILE" in files_env and "LDAP_BIND_PASS" not in files_env, files_env
+assert files_env["LDAP_HOST"]["value"].endswith(".svc.cluster.local"), files_env["LDAP_HOST"]
+ldap_secret = [d for d in docs if d.get("kind") == "Secret" and d["metadata"]["name"] == "naslos-files-ldap" and d["metadata"].get("namespace") == "naslos-privileged"]
+assert ldap_secret, "naslos-files-ldap Secret missing in naslos-privileged"
+ldap_data = ldap_secret[0].get("stringData") or ldap_secret[0].get("data") or {}
+assert "service-password" in ldap_data and "ca.crt" in ldap_data, ldap_data.keys()
+assert any(v.get("name") == "files-ldap" for v in files_vols.values()), files_vols
+# The shared privileged-namespace egress policy must exclude naslos-files so
+# the broker's dedicated DNS+LDAP-only policy is the effective egress bound.
+for ns_name in ("naslos", "naslos-privileged"):
+    wingress = [d for d in docs if d.get("kind") == "NetworkPolicy" and d.get("metadata", {}).get("namespace") == ns_name and d.get("metadata", {}).get("name") == "naslos-workload-egress"]
+    assert wingress, f"workload egress missing in {ns_name}"
+    sel = wingress[0]["spec"]["podSelector"]
+    assert any(
+        e.get("key") == "app.kubernetes.io/name" and e.get("operator") == "NotIn" and "naslos-files" in e.get("values", [])
+        for e in sel.get("matchExpressions", [])
+    ), (ns_name, sel)
+    cilium_host = [d for d in docs if d.get("kind") == "CiliumNetworkPolicy" and d.get("metadata", {}).get("namespace") == ns_name and d.get("metadata", {}).get("name") == "naslos-allow-host"]
+    assert cilium_host, f"Cilium allow-host policy missing in {ns_name}"
+    csel = cilium_host[0]["spec"]["endpointSelector"]
+    assert any(
+        e.get("key") == "app.kubernetes.io/name" and e.get("operator") == "NotIn" and "naslos-files" in e.get("values", [])
+        for e in csel.get("matchExpressions", [])
+    ), (ns_name, csel)
+# The openldap ingress policy admits the files broker for identity resolution.
+for d in docs:
+    if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == "naslos-openldap-ingress":
+        raw = yaml.safe_dump(d)
+        assert "naslos-files" in raw, "OpenLDAP ingress must allow the files broker"
 # R-034 chart side: vmd keeps hostNetwork (NAT forwards) but no host PID/IPC,
 # no service-account token and no VNC port in any Service or containerPort.
 vmd = find("Deployment", "naslos-vmd")
@@ -427,7 +516,7 @@ PY
   grep -q 'health_watch::run' "$root/rust/api/src/main.rs" || ok=0
   grep -q 'refresh_all().await' "$root/rust/api/src/main.rs" || ok=0
   grep -q 'overlaps_buddy' "$root/rust/api/src/server/dataset_registry.rs" || ok=0
-  grep -q 'LDAP_BIND_PASS_FILE' "$root/rust/api/src/identity.rs" || ok=0
+  grep -q 'LDAP_BIND_PASS_FILE' "$root/rust/identity/src/lib.rs" || ok=0
   grep -q 'rev-parse' "$root/rust/api/src/chartsrepo.rs" || ok=0
   grep -q 'storage_schedules::run_scheduler' "$root/rust/api/src/main.rs" || ok=0
   grep -q 'SNAPSHOT_NAME_PREFIX' "$root/rust/api/src/server/storage_schedules.rs" || ok=0
@@ -722,13 +811,14 @@ priv_workloads = {
 for kind, name in [
     ("DaemonSet", "naslos-agent"), ("DaemonSet", "naslos-samba"),
     ("DaemonSet", "naslos-nfs"), ("Deployment", "naslos-terminal"),
+    ("Deployment", "naslos-files"),
 ]:
     assert (kind, name) in priv_workloads, f"{name} is not in naslos-privileged"
 
 # The release namespace must NOT still run OUR hostNetwork/privileged workloads.
 # Scoped to this chart's own names (naslos-*): anything else (a user-added
 # subchart, say) is not one of the workloads the split moves.
-split_names = {"naslos-agent", "naslos-samba", "naslos-nfs", "naslos-terminal"}
+split_names = {"naslos-agent", "naslos-samba", "naslos-nfs", "naslos-terminal", "naslos-files"}
 for d in docs:
     name = d["metadata"]["name"]
     if (
@@ -1342,13 +1432,14 @@ check_image_digest_render() {
     --set shares.nfs.image.digest="sha256:$hex" \
     --set terminal.image.digest="sha256:$hex" \
     --set virt.image.digest="sha256:$hex" \
+    --set files.image.digest="sha256:$hex" \
     --set openldap.image="ghcr.io/aessemops/naslos-openldap@sha256:$hex" \
     >"$f" 2>/dev/null; then
     rm -f "$f"
     return 1
   fi
   ok=1
-  for repo in naslos-api naslos-agent naslos-ui naslos-samba naslos-nfs naslos-terminal naslos-vmd naslos-openldap; do
+  for repo in naslos-api naslos-agent naslos-ui naslos-samba naslos-nfs naslos-terminal naslos-vmd naslos-files naslos-openldap; do
     grep -qF "ghcr.io/aessemops/${repo}@sha256:${hex}" "$f" || ok=0
   done
   # The digest must win over the tag: the installer profile's tag must be gone.
@@ -1373,6 +1464,7 @@ check_pack_digest_pinning() {
   "nfs": "ghcr.io/aessemops/naslos-nfs@sha256:${hex}",
   "terminal": "ghcr.io/aessemops/naslos-terminal@sha256:${hex}",
   "vmd": "ghcr.io/aessemops/naslos-vmd@sha256:${hex}",
+  "files": "ghcr.io/aessemops/naslos-files@sha256:${hex}",
   "openldap": "ghcr.io/aessemops/naslos-openldap@sha256:${hex}"
 }
 EOF
@@ -1392,7 +1484,7 @@ root = glob.glob(os.path.join(d, "x", "naslos-install-pack-*"))[0]
 m = json.load(open(os.path.join(root, "metadata.json")))
 assert m["formatVersion"] == 1, "the images map must be additive (formatVersion stays 1)"
 images = m.get("images")
-assert isinstance(images, dict) and len(images) == 8, f"metadata.images must pin 8 images: {images!r}"
+assert isinstance(images, dict) and len(images) == 9, f"metadata.images must pin 9 images: {images!r}"
 for comp, ref in images.items():
     assert ref == f"ghcr.io/aessemops/naslos-{comp}@sha256:{hex}", f"bad metadata image {comp}: {ref}"
 
@@ -1400,7 +1492,7 @@ v = yaml.safe_load(open(os.path.join(root, "charts/naslos/values-installer.yaml"
 for comp, path in [("api", ("api", "image")), ("agent", ("agent", "image")),
                    ("ui", ("ui", "image")), ("samba", ("shares", "smb", "image")),
                    ("nfs", ("shares", "nfs", "image")), ("terminal", ("terminal", "image")),
-                   ("vmd", ("virt", "image"))]:
+                   ("vmd", ("virt", "image")), ("files", ("files", "image"))]:
     node = v
     for key in path:
         node = node[key]

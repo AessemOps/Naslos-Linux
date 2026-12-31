@@ -201,6 +201,78 @@ pub fn is_person_enabled(shadow_expire: &str) -> bool {
     expire > today
 }
 
+/// Minimum POSIX id a quota may target. Ids below this are node/system
+/// accounts and never appear as directory quota entries.
+pub const MIN_QUOTA_ID: u32 = 1000;
+
+/// A stable gid for a group name (FNV-1a, range 20000..28000).
+///
+/// Shared by the Samba extrausers renderer (`render_group`), the share ACL
+/// resolver and the `naslos-files` worker identity so the web and SMB can never
+/// disagree on a group's numeric id.
+pub fn group_gid(name: &str) -> i32 {
+    let mut hash: u32 = 0x811c9dc5;
+    for b in name.bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    20000 + (hash % 8000) as i32
+}
+
+/// The primary gid used for a user: the LDAP `gidNumber` when positive, else
+/// the shared `naslos_users` gid 10000 (the Samba extrausers rule).
+pub fn effective_primary_gid(gid_number: i32) -> i32 {
+    if gid_number <= 0 {
+        10000
+    } else {
+        gid_number
+    }
+}
+
+/// The extrausers group name that carries a primary gid: `naslos_users` for
+/// 10000 and `group<gid>` otherwise. Shared so a web/worker identity and the
+/// Samba group render cannot drift.
+pub fn primary_group_name(gid: i32) -> String {
+    if gid == 10000 {
+        "naslos_users".to_string()
+    } else {
+        format!("group{gid}")
+    }
+}
+
+/// Canonical gid for a group name, independent of the caller's primary gid.
+///
+/// The `extrausers` renderer keys its map by group **name**, so the primary
+/// group entries (`naslos_users` -> 10000, `group<gid>` -> gid) always win
+/// over an LDAP group of the same name. Applying that rule here keeps the
+/// web/worker/Samba views consistent even when a user with a custom primary
+/// gid belongs to an LDAP group named `naslos_users`.
+pub fn canonical_primary_group_gid(name: &str) -> Option<i32> {
+    if name == "naslos_users" {
+        return Some(10000);
+    }
+    if let Some(rest) = name.strip_prefix("group") {
+        if let Ok(gid) = rest.parse::<i32>() {
+            if gid > 0 && gid != 10000 {
+                return Some(gid);
+            }
+        }
+    }
+    None
+}
+
+/// Canonical gid for a group name: primary-group names always map to their
+/// primary gid, other names use the stable FNV-hash rule.
+pub fn canonical_group_gid(name: &str) -> i32 {
+    canonical_primary_group_gid(name).unwrap_or_else(|| group_gid(name))
+}
+
+/// Resolve a group name to a gid with the shared name-keyed rule (the
+/// primary-group name is canonical independent of the caller's primary gid).
+pub fn resolved_group_gid(name: &str, _primary_gid: i32) -> i32 {
+    canonical_group_gid(name)
+}
+
 /// An LDAP operation, so the retry-once logic lives in one place.
 enum Op {
     Search {
@@ -584,12 +656,24 @@ fn set1(value: &str) -> HashSet<String> {
     s
 }
 
+/// Install ring as the process-level rustls crypto provider and return it.
+/// Idempotent, like the API and vmd helpers.
+fn rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    #[allow(deprecated)]
+    let fallback = || Arc::new(rustls::crypto::ring::default_provider());
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(fallback)
+}
+
 /// Build a rustls client config that trusts only `ca_cert_path` (fail closed).
 fn build_tls_config(
     server_name: &str,
     ca_cert_path: &str,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = crate::rustls_crypto_provider();
+    let provider = rustls_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     if !ca_cert_path.is_empty() {
         let pem = std::fs::read(ca_cert_path)
@@ -980,5 +1064,42 @@ mod tests {
             err.contains("CA certificate"),
             "the error must say the CA certificate could not be parsed, got {err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_group_tests {
+    use super::*;
+
+    #[test]
+    fn primary_group_helpers_match_the_samba_render_rule() {
+        assert_eq!(effective_primary_gid(0), 10000);
+        assert_eq!(effective_primary_gid(-1), 10000);
+        assert_eq!(effective_primary_gid(10000), 10000);
+        assert_eq!(effective_primary_gid(10042), 10042);
+        assert_eq!(primary_group_name(effective_primary_gid(0)), "naslos_users");
+        assert_eq!(
+            primary_group_name(effective_primary_gid(10042)),
+            "group10042"
+        );
+    }
+
+    #[test]
+    fn canonical_primary_names_do_not_depend_on_the_callers_primary_gid() {
+        assert_eq!(canonical_group_gid("naslos_users"), 10000);
+        assert_eq!(resolved_group_gid("naslos_users", 10042), 10000);
+        assert_eq!(canonical_group_gid("group10042"), 10042);
+        assert_eq!(resolved_group_gid("group10042", 10000), 10042);
+        assert_eq!(
+            resolved_group_gid("naslos_admins", 10042),
+            group_gid("naslos_admins")
+        );
+    }
+
+    #[test]
+    fn group_gid_is_stable_and_in_the_extrausers_range() {
+        let gid = group_gid("naslos_admins");
+        assert_eq!(gid, group_gid("naslos_admins"));
+        assert!((20000..28000).contains(&gid));
     }
 }

@@ -371,10 +371,12 @@ pub async fn vm_detail_delete(
         Ok(vm) => vm,
         Err(e) => return bad_request(&e),
     };
-    if let Err(e) = agent
-        .destroy_dataset(&virt::vm_dataset(&removed.pool, &removed.name), true)
-        .await
-    {
+    let vm_dataset = virt::vm_dataset(&removed.pool, &removed.name);
+    if let Err(resp) = super::files::quiesce(&state, &vm_dataset, "destroy").await {
+        let _ = state.vms.create(removed.clone());
+        return resp;
+    }
+    if let Err(e) = agent.destroy_dataset(&vm_dataset, true).await {
         let _ = state.vms.create(removed.clone());
         return json(
             StatusCode::BAD_GATEWAY,
@@ -733,10 +735,11 @@ pub async fn vm_snapshot_restore_post(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    match agent
-        .rollback_snapshot(&virt::vm_dataset(&spec.pool, &spec.name), &snap)
-        .await
-    {
+    let vm_dataset = virt::vm_dataset(&spec.pool, &spec.name);
+    if let Err(resp) = super::files::quiesce(&state, &vm_dataset, "rollback").await {
+        return resp;
+    }
+    match agent.rollback_snapshot(&vm_dataset, &snap).await {
         Ok(()) => json(
             StatusCode::OK,
             serde_json::json!({

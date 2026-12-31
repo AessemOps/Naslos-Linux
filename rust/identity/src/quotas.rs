@@ -25,7 +25,7 @@ pub fn posix_people_from_entries(entries: &[SearchEntry]) -> Vec<(String, u32)> 
         let Ok(id) = value.trim().parse::<u32>() else {
             continue;
         };
-        if id < crate::server::quotas::MIN_QUOTA_ID {
+        if id < MIN_QUOTA_ID {
             continue;
         }
         people.push((uid, id));

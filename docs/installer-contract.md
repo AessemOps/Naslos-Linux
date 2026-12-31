@@ -63,7 +63,7 @@ naslos-install-pack-<version>/
 | `isoUrls` | `{"metal-amd64": "https://factory.talos.dev/image/<schematicId>/<talosVersion>/metal-amd64.iso"}` |
 | `generatedAt` | UTC build timestamp |
 | `checksums` | map of every other member path → sha256 |
-| `images` | (additive; released packs) map of chart component → `ghcr.io/aessemops/naslos-<component>@sha256:…` for `api`, `agent`, `ui`, `samba`, `nfs`, `terminal`, `openldap`. The installer's parser ignores unknown fields, so its absence (a local pack) is fine |
+| `images` | (additive; released packs) map of chart component → `ghcr.io/aessemops/naslos-<component>@sha256:…` for `api`, `agent`, `ui`, `samba`, `nfs`, `terminal`, `openldap`, `vmd`, `files`. The installer's parser ignores unknown fields, so its absence (a local pack) is fine |
 
 The packed `values-installer.yaml` also carries a `release` block with the same
 version facts plus the Kubernetes pin; the web upgrader reads it (§7).
@@ -145,7 +145,7 @@ mdb database on first boot.
 ## 2. Cluster objects the installer depends on
 
 Namespaces: `naslos` (authenticated services), `naslos-privileged` (agent,
-samba, nfs, **terminal**), `naslos-apps`, `naslos-apps-priv`, and `naslos-keys`
+samba, nfs, vmd, **terminal**, naslos-files), `naslos-apps`, `naslos-apps-priv`, and `naslos-keys`
 (dataset encryption and key-custody Secrets, FR-ENC-03/FR-NB-02; kept across
 uninstall).
 
@@ -159,6 +159,7 @@ uninstall).
 | `secret/naslos-openldap` (`admin-password`, `service-password`, `authelia-password`) | `naslos` | chart-generated LDAP credentials; `service-password` is the API write bind, `authelia-password` the read-only Authelia bind (FR-IDN-17) |
 | `secret/naslos-openldap-tls` (`ca.crt`, `ldap.crt`, `ldap.key`) | `naslos` | chart-generated LDAP TLS |
 | `deploy/naslos-api`, `secret/naslos-talosconfig` | `naslos` | health + node management |
+| `deploy/naslos-files` (pod-network Service :9092), `secret/naslos-files` (`token`), `secret/naslos-files-tls-ca` (`ca.crt`), `secret/naslos-files-ldap` (`service-password`/`ca.crt` workload copy) | `naslos-privileged` / `naslos` | file broker (FR-FILE, A1 skeleton); secret/tls Secrets exist in both namespaces. The `ghcr.io/aessemops/naslos-files` GHCR package MUST be made **public** before a release (operator step, like the other chart images) |
 
 ### 2.1 cert-manager and the OVH webhook
 

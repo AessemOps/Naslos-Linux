@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::backup_corrupt_store;
+pub use crate::identity::group_gid;
 
 /// The placeholder Samba uses for "no LAN Manager hash".
 const NO_LM_HASH: &str = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
@@ -357,11 +358,7 @@ impl SambaUserStore {
             if u.uid_number <= 0 {
                 continue;
             }
-            let gid = if u.gid_number <= 0 {
-                10000
-            } else {
-                u.gid_number
-            };
+            let gid = crate::identity::effective_primary_gid(u.gid_number);
             let gecos = if u.gecos.is_empty() {
                 u.uid.clone()
             } else {
@@ -392,16 +389,8 @@ impl SambaUserStore {
             if u.uid_number <= 0 {
                 continue;
             }
-            let gid = if u.gid_number <= 0 {
-                10000
-            } else {
-                u.gid_number
-            };
-            let name = if gid == 10000 {
-                "naslos_users".to_string()
-            } else {
-                format!("group{gid}")
-            };
+            let gid = crate::identity::effective_primary_gid(u.gid_number);
+            let name = crate::identity::primary_group_name(gid);
             groups
                 .entry(name)
                 .or_insert_with(|| Entry {
@@ -417,7 +406,13 @@ impl SambaUserStore {
             if name.is_empty() {
                 continue;
             }
-            let gid = if g.gid <= 0 { group_gid(&name) } else { g.gid };
+            let gid = crate::identity::canonical_primary_group_gid(&name).unwrap_or_else(|| {
+                if g.gid <= 0 {
+                    group_gid(&name)
+                } else {
+                    g.gid
+                }
+            });
             let entry = groups.entry(name).or_insert_with(|| Entry {
                 gid,
                 members: std::collections::BTreeSet::new(),
@@ -492,16 +487,6 @@ pub fn normalize_nt_hash(nt_hash: &str) -> Result<String, String> {
         return Err(format!("NT hash must be hexadecimal, found {c:?}"));
     }
     Ok(trimmed.to_uppercase())
-}
-
-/// A stable gid for a group name (FNV-1a, range 20000..28000).
-pub fn group_gid(name: &str) -> i32 {
-    let mut hash: u32 = 0x811c9dc5;
-    for b in name.bytes() {
-        hash ^= b as u32;
-        hash = hash.wrapping_mul(0x01000193);
-    }
-    20000 + (hash % 8000) as i32
 }
 
 fn validate_no_control_chars(kind: &str, value: &str) -> Result<(), String> {
@@ -777,6 +762,97 @@ mod tests {
             out.contains("naslos_users:x:10000:elisa,florentin\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn canonical_group_gid_matches_render_group_for_custom_primary_users() {
+        // A user with primary gid 10042 in LDAP group `naslos_users` and an
+        // LDAP group named `group10042` must agree with render_group's
+        // name-keyed primary entries.
+        assert_eq!(crate::identity::canonical_group_gid("naslos_users"), 10000);
+        assert_eq!(crate::identity::canonical_group_gid("group10042"), 10042);
+        assert_eq!(
+            crate::identity::resolved_group_gid("naslos_users", 10042),
+            10000
+        );
+        assert_eq!(
+            crate::identity::resolved_group_gid("naslos_admins", 10042),
+            crate::shares::group_gid("naslos_admins")
+        );
+        let mut store = SambaUserStore::new("");
+        store
+            .upsert(
+                &PosixIdentity {
+                    uid: "carol".into(),
+                    uid_num: 10044,
+                    gid_num: 10042,
+                    ..Default::default()
+                },
+                "8846F7EAEE8FB117AD06BDD830B7586C",
+            )
+            .unwrap();
+        let rendered = store.render_group(&[NssGroup {
+            name: "naslos_users".into(),
+            gid: crate::shares::group_gid("naslos_users"),
+            members: vec!["carol".into()],
+        }]);
+        assert!(
+            rendered.contains("naslos_users:x:10000:carol"),
+            "render_group must keep naslos_users at gid 10000: {rendered}"
+        );
+        assert!(
+            rendered.contains("group10042:x:10042:carol"),
+            "render_group must carry the custom primary group: {rendered}"
+        );
+    }
+
+    #[test]
+    fn web_and_worker_primary_group_resolution_matches_render_group() {
+        let mut store = SambaUserStore::new("");
+        store
+            .upsert(
+                &PosixIdentity {
+                    uid: "alice".into(),
+                    uid_num: 10042,
+                    gid_num: 10000,
+                    ..Default::default()
+                },
+                "8846F7EAEE8FB117AD06BDD830B7586C",
+            )
+            .unwrap();
+        store
+            .upsert(
+                &PosixIdentity {
+                    uid: "bob".into(),
+                    uid_num: 10043,
+                    gid_num: 10042,
+                    ..Default::default()
+                },
+                "8846F7EAEE8FB117AD06BDD830B7586C",
+            )
+            .unwrap();
+        let rendered = store.render_group(&[NssGroup {
+            name: "naslos_admins".into(),
+            gid: crate::shares::group_gid("naslos_admins"),
+            members: vec!["alice".into()],
+        }]);
+        // Same helpers the files worker resolver uses (FR-FILE-03).
+        for (name, gid) in [("alice", 10000), ("bob", 10042)] {
+            let effective = crate::identity::effective_primary_gid(gid);
+            let group = crate::identity::primary_group_name(effective);
+            assert!(
+                rendered.contains(&format!("{group}:x:{effective}:{name}")),
+                "render_group must carry {name}'s primary group {group}:{effective}: {rendered}"
+            );
+        }
+        // The LDAP naslos_users name maps to the primary gid, not its hash.
+        assert_eq!(
+            crate::identity::resolved_group_gid("naslos_users", 10000),
+            10000
+        );
+        let admin_gid = crate::identity::resolved_group_gid("naslos_admins", 10000);
+        assert_eq!(admin_gid, crate::shares::group_gid("naslos_admins"));
+        assert!(rendered.contains(&format!("naslos_admins:x:{admin_gid}:alice")));
     }
 
     #[test]

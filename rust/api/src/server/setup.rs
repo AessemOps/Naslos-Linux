@@ -1969,6 +1969,15 @@ async fn run_create_job(
                 .agent
                 .as_ref()
                 .ok_or_else(|| "agent client not configured".to_string())?;
+            if let Err((_, message)) =
+                super::files::quiesce_pair(state, &target, "pool-destroy").await
+            {
+                let message = format!(
+                    "quiescing the file broker before destroying pool {target:?}: {message}"
+                );
+                job.fail_step("destroy-existing", &message);
+                return Err(message);
+            }
             if let Err(error) = client.delete_pool(&target, true).await {
                 let (_, message) = super::zfs::agent_failure(&error);
                 let message = format!("destroying existing pool {target:?}: {message}");

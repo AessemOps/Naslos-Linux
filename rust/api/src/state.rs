@@ -48,6 +48,11 @@ pub struct AppState {
     /// The QEMU supervisor client (FR-VMT). Absent when `VMD_TOKEN` is unset
     /// (virt disabled).
     pub vmd: Option<Arc<crate::vmd::Client>>,
+    /// The file broker client (FR-FILE). Absent when unconfigured or when
+    /// construction failed; `files_config_error` records the latter so quiesce
+    /// hooks fail closed instead of skipping.
+    pub files: Option<Arc<crate::files::Client>>,
+    pub files_config_error: Option<String>,
     /// The VM records (vms.json on the state PVC).
     pub vms: Arc<crate::virt::Store>,
     /// The share definitions (S3b); interior-mutable for the CRUD handlers.
@@ -316,6 +321,14 @@ impl AppState {
             node_config_lock,
             remote_pending,
         );
+        let (files, files_config_error) = match crate::files::Client::from_env() {
+            Ok(Some(client)) => (Some(Arc::new(client)), None),
+            Ok(None) => (None, None),
+            Err(e) => {
+                tracing::error!("files broker client configuration error: {e}");
+                (None, Some(e))
+            }
+        };
         Ok(Self {
             proxy_secret,
             trusted_cidrs,
@@ -330,6 +343,8 @@ impl AppState {
                     None
                 }
             },
+            files,
+            files_config_error,
             vms: Arc::new(crate::virt::Store::from_env()),
             shares: std::sync::Mutex::new(crate::shares::Manager::from_env()),
             samba_users: std::sync::Mutex::new(crate::shares::SambaUserStore::from_env()),
@@ -428,6 +443,8 @@ impl AppState {
             talos: None,
             agent: None,
             vmd: None,
+            files: None,
+            files_config_error: None,
             vms: Arc::new(crate::virt::Store::new("")),
             shares: std::sync::Mutex::new(crate::shares::Manager::new("", "/var/mnt")),
             samba_users: std::sync::Mutex::new(crate::shares::SambaUserStore::new("")),

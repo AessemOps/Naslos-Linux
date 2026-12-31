@@ -64,6 +64,10 @@ virt:
   image:
     repository: ghcr.io/aessemops/naslos-vmd
     tag: "0.7.90"
+files:
+  image:
+    repository: ghcr.io/aessemops/naslos-files
+    tag: "0.7.90"
 openldap:
   image: ghcr.io/aessemops/naslos-openldap:0.7.90
 

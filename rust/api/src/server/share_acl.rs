@@ -169,8 +169,9 @@ pub struct EffectiveAccess {
 /// share access lists use.
 ///
 /// The node has no LDAP NSS, so a group the agent could name is either one of
-/// the seeded NAS groups or an LDAP `groupOfNames` whose POSIX gid is derived
-/// by `shares::group_gid` (the `extrausers` renderer's rule).
+/// the seeded NAS groups or an LDAP `groupOfNames` whose POSIX gid follows the
+/// shared `canonical_group_gid` rule (the same name-keyed merge `render_group`
+/// and the files worker use).
 async fn resolve_group_gid(state: &AppState, name: &str) -> Result<u32, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -182,7 +183,7 @@ async fn resolve_group_gid(state: &AppState, name: &str) -> Result<u32, String> 
             .await
             .map_err(|e| format!("reading LDAP groups to resolve {name:?}: {e}"))?;
         match groups.iter().find(|g| g.cn == name) {
-            Some(group) => crate::shares::group_gid(&group.cn).max(0) as u32,
+            Some(group) => crate::identity::canonical_group_gid(&group.cn).max(0) as u32,
             None => {
                 return Err(format!(
                     "group {name:?} is not an LDAP group; pick a group from the group list"
@@ -190,14 +191,27 @@ async fn resolve_group_gid(state: &AppState, name: &str) -> Result<u32, String> 
             }
         }
     } else {
-        crate::shares::group_gid(name).max(0) as u32
+        crate::identity::canonical_group_gid(name).max(0) as u32
     };
-    if gid == 0 || !(20000..=27999).contains(&gid) {
+    if !valid_ldap_group_gid(name, gid) {
         return Err(format!(
-            "group {name:?} does not resolve to a POSIX gid in the 20000-27999 range (got {gid})"
+            "group {name:?} does not resolve to a POSIX gid in 10000, 20000-27999 or a canonical group<gid> name (got {gid})"
         ));
     }
     Ok(gid)
+}
+
+/// A resolved LDAP group gid is valid when it is the shared primary group gid
+/// (10000), the hashed extrausers range (20000-27999), or the literal gid
+/// encoded by a canonical `group<gid>` primary-group name.
+fn valid_ldap_group_gid(name: &str, gid: u32) -> bool {
+    if gid == 0 {
+        return false;
+    }
+    if gid == 10000 || (20000..=27999).contains(&gid) {
+        return true;
+    }
+    crate::identity::canonical_primary_group_gid(name) == Some(gid as i32)
 }
 
 /// Resolve a username to its numeric uid/gid through LDAP.
@@ -212,18 +226,19 @@ async fn resolve_user(state: &AppState, username: &str) -> Result<(u32, u32, Vec
         .get_posix_ids(username)
         .await
         .map_err(|e| format!("resolving the POSIX ids of {username:?}: {e}"))?;
-    let mut gids = vec![primary_gid.max(0) as u32];
+    let effective_primary = crate::identity::effective_primary_gid(primary_gid);
+    let mut gids = vec![effective_primary.max(0) as u32];
     for group in identity
         .get_person_groups(username)
         .await
         .map_err(|e| format!("reading the groups of {username:?}: {e}"))?
     {
-        let gid = crate::shares::group_gid(&group).max(0) as u32;
+        let gid = crate::identity::resolved_group_gid(&group, effective_primary).max(0) as u32;
         if !gids.contains(&gid) {
             gids.push(gid);
         }
     }
-    Ok((uid.max(0) as u32, primary_gid.max(0) as u32, gids))
+    Ok((uid.max(0) as u32, effective_primary.max(0) as u32, gids))
 }
 
 /// The share-level decision: does the share's Samba/NFS allow-list admit
@@ -467,7 +482,12 @@ async fn attach_group_names(state: &AppState, response: &mut AclResponse) {
         Some(identity) => match identity.list_groups().await {
             Ok(groups) => groups
                 .into_iter()
-                .map(|g| (crate::shares::group_gid(&g.cn).max(0) as u32, g.cn))
+                .map(|g| {
+                    (
+                        crate::identity::canonical_group_gid(&g.cn).max(0) as u32,
+                        g.cn,
+                    )
+                })
                 .collect(),
             Err(_) => std::collections::HashMap::new(),
         },
@@ -1462,6 +1482,18 @@ mod tests {
             stricter_requirement(AccessRequirement::ReadWrite, PosixPermission::READ_EXECUTE),
             AccessRequirement::ReadWrite
         );
+    }
+
+    #[test]
+    fn ldap_group_gid_validation_accepts_canonical_primary_group_names() {
+        assert!(valid_ldap_group_gid("naslos_users", 10000));
+        assert!(valid_ldap_group_gid("naslos_admins", 23170));
+        assert!(valid_ldap_group_gid("group10042", 10042));
+        assert_eq!(crate::identity::canonical_group_gid("group10042"), 10042);
+        assert!(!valid_ldap_group_gid("group10042", 10043));
+        assert!(!valid_ldap_group_gid("naslos_users", 10001));
+        assert!(!valid_ldap_group_gid("some_group", 10042));
+        assert!(!valid_ldap_group_gid("naslos_users", 0));
     }
 
     #[test]

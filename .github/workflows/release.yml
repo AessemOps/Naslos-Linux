@@ -13,7 +13,7 @@
 #   - `INSTALLER_DISPATCH_TOKEN`: fine-grained PAT with `Contents: read and
 #     write` (or `Actions: write`) on AessemOps/Naslos-Installer. Absent => the
 #     dispatch step is skipped, the pack still publishes.
-#   - The 8 GHCR packages made public (one-time, per package): the provisioned
+#   - The 9 chart GHCR packages made public (one-time, per package): the provisioned
 #     node has no imagePullSecret and pulls anonymously. `GITHUB_TOKEN` +
 #     `packages: write` can publish but cannot change visibility. A `publish=true`
 #     release fails if they are not anonymously pullable.
@@ -147,6 +147,7 @@ jobs:
               "nfs": vm["shares"]["nfs"]["image"],
               "terminal": vm["terminal"]["image"],
               "vmd": vm["virt"]["image"],
+              "files": vm["files"]["image"],
               "openldap": vm["openldap"],
           }
           stale = []
@@ -286,7 +287,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Assemble the image digest map
-        # Only the 8 chart images go into the pack; buddy-receiver is published
+        # Only the 9 chart images go into the pack; buddy-receiver is published
         # for the standalone Docker use case and is not part of the chart.
         run: |
           scripts/collect-image-digests.sh \
@@ -297,7 +298,8 @@ jobs:
             dist/digests/digest-nfs.txt \
             dist/digests/digest-terminal.txt \
             dist/digests/digest-openldap.txt \
-            dist/digests/digest-vmd.txt > dist/image-digests.json
+            dist/digests/digest-vmd.txt \
+            dist/digests/digest-files.txt > dist/image-digests.json
           cat dist/image-digests.json
 
       # C-6: values-vm.yaml is the overlay `make install-vm` applies to the
@@ -334,6 +336,7 @@ jobs:
               "nfs": vm["shares"]["nfs"]["image"],
               "terminal": vm["terminal"]["image"],
               "vmd": vm["virt"]["image"],
+              "files": vm["files"]["image"],
               "openldap": vm["openldap"],
           }
 

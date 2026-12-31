@@ -1983,6 +1983,7 @@ dependencies = [
  "jsonschema",
  "ldap3",
  "libc",
+ "naslos-identity",
  "naslos-vmd",
  "object_store",
  "portable-pty",
@@ -2008,6 +2009,44 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+]
+
+[[package]]
+name = "naslos-files"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "axum-server",
+ "clap",
+ "hyper-util",
+ "libc",
+ "naslos-identity",
+ "rustls",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "naslos-identity"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "getrandom 0.4.4",
+ "ldap3",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

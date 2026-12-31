@@ -22,6 +22,7 @@ pub mod dataset_registry;
 pub mod ddns;
 pub mod disks;
 pub mod domains;
+pub mod files;
 pub mod folders;
 pub mod handlers;
 pub mod mcp;

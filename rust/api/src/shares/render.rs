@@ -98,6 +98,11 @@ impl Manager {
             } else {
                 "   browseable = no\n"
             });
+            // FR-FILE-06: `.naslos/` is internal broker state. Veto it in every
+            // SMB/AFP share so it is neither listed nor reachable (NFS still
+            // shows it; see docs/files.md).
+            sb.push_str("   veto files = /.naslos/\n");
+            sb.push_str("   delete veto files = no\n");
 
             let clients = effective_clients(&share);
             if !has_wildcard(&clients) {
@@ -402,6 +407,24 @@ mod tests {
         assert!(a < z, "shares must render sorted by name");
         assert!(conf.contains("   path = /var/mnt/tank/aaa\n"));
         assert!(conf.contains("   hosts deny = all\n"));
+    }
+
+    #[test]
+    fn every_samba_share_vetoes_the_naslos_state_directory() {
+        let m = manager_with(vec![
+            req("plain", "/var/mnt/tank/plain", Protocol::Smb),
+            req("audited", "/var/mnt/tank/audited", Protocol::Smb),
+        ]);
+        let conf = m.generate_samba_config();
+        let stanzas: Vec<&str> = conf.split("\n[").skip(1).collect();
+        assert!(!stanzas.is_empty());
+        for stanza in stanzas {
+            assert!(
+                stanza.contains("   veto files = /.naslos/\n"),
+                "share stanza lacks the .naslos veto: {stanza}"
+            );
+            assert!(stanza.contains("   delete veto files = no\n"), "{stanza}");
+        }
     }
 
     #[test]

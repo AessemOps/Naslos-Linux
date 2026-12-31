@@ -8,6 +8,7 @@
 {{- $externalBindSecret := get $externalDirectory "bindPasswordSecret" | default dict }}
 {{- $externalCASecret := get $externalDirectory "caSecret" | default dict }}
 {{- $externalUseTLS := dig "useTLS" true $externalDirectory }}
+{{- $files := get .Values "files" | default dict }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -237,6 +238,21 @@ spec:
               value: {{ dig "virtConsole" "idleTimeoutSecs" 600 .Values.api | quote }}
             - name: VIRT_CONSOLE_MAX_SESSIONS
               value: {{ dig "virtConsole" "maxSessions" 4 .Values.api | quote }}
+            {{- end }}
+            {{- if $files.enabled }}
+            # File broker (FR-FILE). The broker runs in the privileged
+            # workload namespace; the API pins its CA and sends the token.
+            - name: FILES_BASE_URL
+              value: {{ .Values.api.filesBaseURL | default (printf "%s://naslos-files.%s.svc.cluster.local:%v" (ternary "https" "http" $files.tls.enabled) (include "naslos.workloadNamespace" .) (dig "service" "port" 9092 $files)) | quote }}
+            - name: FILES_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $files.tokenSecret | default "naslos-files" }}
+                  key: token
+            {{- if $files.tls.enabled }}
+            - name: FILES_CA_FILE
+              value: /etc/naslos/files-tls/ca.crt
+            {{- end }}
             {{- end }}
             # Per-disk SMART/ZFS alert thresholds (health_watch.rs).
             - name: DISK_HEALTH_ENABLED
@@ -689,6 +705,11 @@ spec:
               mountPath: /etc/naslos/vmd-tls
               readOnly: true
             {{- end }}
+            {{- if and $files.enabled $files.tls.enabled }}
+            - name: files-tls
+              mountPath: /etc/naslos/files-tls
+              readOnly: true
+            {{- end }}
             {{- if .Values.api.talosConfigSecret }}
             - name: talosconfig
               mountPath: /var/run/secrets/talos.dev
@@ -792,6 +813,16 @@ spec:
             # CA-only copy in the API namespace (the vmd server key stays in
             # the privileged namespace).
             secretName: {{ .Values.virt.tls.secretName | default "naslos-vmd-tls" }}-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- if and $files.enabled $files.tls.enabled }}
+        - name: files-tls
+          secret:
+            # CA-only copy in the API namespace (the broker server key stays in
+            # the privileged namespace).
+            secretName: {{ $files.tls.secretName | default "naslos-files-tls" }}-ca
             items:
               - key: ca.crt
                 path: ca.crt

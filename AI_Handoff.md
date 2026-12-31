@@ -217,6 +217,16 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   caught only after `:0.7.83` images published — the guard now refuses that
   before pushing).
 
+### File browser (FR-FILE) — A1 skeleton pending merge (not deployed)
+
+The A1 `feature/a1-naslos-files` work adds `rust/files/` + `rust/identity/`,
+the `naslos-files` image/chart wiring (9th chart image, digest map and audit
+updated), LDAP identity cache, worker isolation, dataset visibility,
+`.naslos/` state and the quiesce hooks in the API. It is **not deployed**: the
+production node stays on revision 97 and the 0.7.90 image digests above. The
+operator must make the new `ghcr.io/aessemops/naslos-files` GHCR package public
+when a release including it is cut; see [docs/files.md](docs/files.md).
+
 ### Open items
 
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3

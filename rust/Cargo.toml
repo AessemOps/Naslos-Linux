@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["agent", "api", "vmd"]
+members = ["agent", "api", "identity", "files", "vmd"]
 
 [workspace.package]
 version = "0.1.0"

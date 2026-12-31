@@ -141,6 +141,85 @@ spec:
           port: 9091
 {{- end }}
 ---
+# Files broker (FR-FILE-01): pod-network Service in the privileged namespace.
+# Ingress is allowed only from the API pod (and kubelet probes when probeCIDR
+# is configured); the broker never runs hostNetwork.
+{{- $files := get .Values "files" | default dict }}
+{{- if $files.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: naslos-files-ingress
+  namespace: {{ $wns }}
+  labels:
+    app.kubernetes.io/name: naslos-files
+    app.kubernetes.io/component: files
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: naslos-files
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ns }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: naslos-api
+        {{- with $probeCIDR }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 9092
+---
+# Files broker egress: only LDAP (OpenLDAP :636) and cluster DNS. The
+# namespace-wide egress policy above has no Internet allowance either, so the
+# broker has no path off the node.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: naslos-files-egress
+  namespace: {{ $wns }}
+  labels:
+    app.kubernetes.io/name: naslos-files
+    app.kubernetes.io/component: files
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: naslos-files
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: {{ $dnsCIDR | quote }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ns }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: naslos-openldap
+      ports:
+        - protocol: TCP
+          port: 636
+{{- end }}
+---
 # Traefik: the single entry point (hostPort 80/443). Under default-deny its own
 # inbound must be allowed or the proxy serves nothing once a policy CNI lands.
 # hostPort traffic arrives from the node address, so that is expressed as the
@@ -337,6 +416,19 @@ spec:
             matchLabels:
               app.kubernetes.io/name: naslos-samba
         {{- end }}
+        # The files broker resolves per-request identities from LDAP (FR-FILE-03).
+        {{- if $split }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $wns }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: naslos-files
+        {{- else }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: naslos-files
+        {{- end }}
       ports:
         - protocol: TCP
           port: 636
@@ -430,7 +522,14 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/part-of: naslos
 spec:
-  podSelector: {}
+  # Select every pod except naslos-files, whose dedicated DNS+LDAP-only egress
+  # policy must not be widened here (also when workloadNamespace == release).
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - naslos-files
   policyTypes:
     - Egress
   egress:
@@ -712,7 +811,14 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/part-of: naslos
 spec:
-  podSelector: {}
+  # Select every privileged workload except naslos-files, whose dedicated
+  # egress policy (DNS + LDAP only) must not be widened by this shared allow.
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - naslos-files
   policyTypes:
     - Egress
   egress:
@@ -799,7 +905,14 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/part-of: naslos
 spec:
-  endpointSelector: {}
+  # naslos-files has its own egress policy (DNS + LDAP only) and is excluded
+  # here too, including when workloadNamespace == release.
+  endpointSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - naslos-files
   egress:
     # P-1/R5: node-local services, narrowed to the ports a pod actually dials:
     # the API server (6443) and kubelet (10250) for every workload, and the
@@ -843,7 +956,14 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/part-of: naslos
 spec:
-  endpointSelector: {}
+  # naslos-files is excluded: its dedicated egress policy only allows cluster
+  # DNS and OpenLDAP, and it never dials the host/API server.
+  endpointSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - naslos-files
   egress:
     - toEntities:
         - host
