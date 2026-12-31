@@ -35,6 +35,17 @@ Enabled by default. Set networkPolicy.enabled=false to skip rendering entirely.
 {{- $dnsCIDR := .Values.networkPolicy.dnsCIDR | default "169.254.0.0/16" }}
 {{- $nodeCIDRs := include "naslos.cidrList" (.Values.networkPolicy.nodeCIDR | default "") | fromJsonArray }}
 {{- $serviceCIDR := .Values.networkPolicy.serviceCIDR | default "10.96.0.0/12" }}
+{{- $aiAppNamespaces := list (.Values.apps.namespace | default "naslos-apps") (.Values.apps.privilegedNamespace | default "naslos-apps-priv") }}
+{{- if .Values.apps.isolation.enabled }}
+{{- $aiIsoPrefix := .Values.apps.isolation.namePrefix | default "naslos-app" }}
+{{- range $i := until (int (.Values.apps.isolation.namespaces | default 32)) }}
+{{- $aiAppNamespaces = append $aiAppNamespaces (printf "%s-%d" $aiIsoPrefix (add $i 1)) }}
+{{- end }}
+{{- range $i := until (int (.Values.apps.isolation.privilegedNamespaces | default 4)) }}
+{{- $aiAppNamespaces = append $aiAppNamespaces (printf "%s-p%d" $aiIsoPrefix (add $i 1)) }}
+{{- end }}
+{{- end }}
+{{- $aiAppNamespaces = uniq $aiAppNamespaces }}
 ---
 # Default deny for every pod in the namespace. Every rule below is an additive
 # allow; a pod with no matching policy is confined to its own namespace peers,
@@ -701,6 +712,51 @@ spec:
           port: {{ .port }}
     {{- end }}
 {{- end }}
+---
+# AI model connections (FR-RAG-03, gotcha 20): always rendered by default with
+# no AI-specific Helm toggle. Public provider endpoints are HTTPS 443 only; the
+# opt-in own-server path may reach the chart nodeCIDR (all ports; includes the
+# LAN node subnet across web upgrades because nodeCIDR is rendered from the
+# installer profile) or a Service in a Naslos app namespace. The API resolver
+# still refuses loopback, metadata, the node IP and all other cluster/private
+# addresses, and revalidates every redirect target.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: naslos-api-ai-egress
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: naslos-api
+    app.kubernetes.io/component: api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: naslos-api
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: "0.0.0.0/0"
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- range $nodeCIDRs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
+        - protocol: TCP
+    {{- end }}
+    - to:
+        {{- range $aiAppNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+
 ---
 # C-1c: the web-upgrade operation's fallback path. The Job normally reads the
 # API's already-verified pack from the shared state volume (no network); this

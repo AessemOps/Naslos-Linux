@@ -293,6 +293,19 @@ The admin password is only required while the `admin` step is still pending.
   ```
   The upgrader does this automatically; do it by hand only if the Job itself
   failed or the API is gone.
+- **Rolling back across node-settings schema v8 (FR-RAG C1 / FR-FILE-18)**:
+  the v8 API adds the `ai` model-connection section. A pre-v8 API refuses a
+  version newer than 7 and will report node settings unreadable (it never
+  overwrites the file). Before rolling back to a build without FR-RAG C1,
+  restore the v7 backup made at migration:
+  ```bash
+  kubectl -n naslos exec deploy/naslos-api -- sh -c \
+    'ls -1 /var/lib/naslos/node-settings.json.pre-migrate-*'
+  # copy the newest pre-migrate copy over node-settings.json (settings changed
+  # after the v8 migration are lost; re-apply them in the older UI)
+  ```
+  API keys live outside node settings in `naslos-keys` Secrets and are not
+  exported; re-enter them after rolling forward.
 - **`Apply failed with 1 conflict` on a Naslos upgrade**: the release was
   first installed by the desktop engine, whose server-side apply owns fields
   this release changes. The upgrader forces conflicts on `helm upgrade` and
@@ -926,6 +939,15 @@ architecture, API and failure semantics.
   open and a bad folder is rebuilt.
 - First release: make the `ghcr.io/aessemops/naslos-files` GHCR package public
   before deploying, like the other chart images.
+
+## AI model connections (FR-RAG C1)
+
+Settings → **Model connections** (admin-only, both Easy and Advanced) manages
+OpenAI-compatible embeddings/answer providers. API keys are write-only in
+`naslos-keys` Secrets (`naslos-ai-*`); they never appear in API responses, logs,
+audit records or config exports. The chart always renders
+`naslos-api-ai-egress` and the API enforces the connect-time policy (see
+[search.md](search.md)). Per-dataset indexing/search remains C2/C3.
 
 ## Privileged workloads and why (AUDIT-L3)
 

@@ -78,6 +78,7 @@ pub const BACKUP_GAPS: &[&str] = &[
     "app values the catalog marks secret",
     "Buddy peer identity and KEK",
     "UPS NUT server credentials (Kubernetes Secret `naslos-ups-credentials`)",
+    "AI model-connection API keys (Kubernetes Secrets `naslos-ai-*` in the naslos-keys namespace)",
 ];
 
 /// A share definition without the server-owned `createdAt` timestamp.

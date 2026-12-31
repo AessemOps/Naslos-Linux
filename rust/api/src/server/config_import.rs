@@ -241,6 +241,37 @@ pub struct NodeSettingsRecord {
     /// (`PUT /api/system/settings`).
     #[serde(default)]
     pub server: Option<NodeSettingsServerRecord>,
+    /// AI model-connection metadata (FR-RAG-02), additive in v8. Accepted so an
+    /// export round-trips; changing it is API-owned (`/api/ai/connections`).
+    /// Keys are never exported and are deliberately refused here as unknown
+    /// fields rather than accepted and scrubbed.
+    #[serde(default)]
+    pub ai: Option<NodeSettingsAiRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSettingsAiRecord {
+    #[serde(default)]
+    pub connections: Vec<AiConnectionRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AiConnectionRecord {
+    pub id: String,
+    pub name: String,
+    pub provider: crate::node_settings::AiProvider,
+    pub base_url: String,
+    #[serde(default)]
+    pub embedding_model: String,
+    #[serde(default)]
+    pub embedding_dimension: Option<u32>,
+    #[serde(default)]
+    pub answer_model: String,
+    #[serde(default)]
+    pub private_network: bool,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1909,6 +1940,34 @@ fn plan_node_settings(document: &ImportDocument, state: &AppState) -> Vec<SkipRe
             });
         }
     }
+    // AI model connections are API-owned (FR-RAG-02); keys are never exported
+    // and an import cannot restore them. Compare the secret-free metadata.
+    if let Some(ai_record) = record.ai.as_ref() {
+        let current = state.node_settings.get().export().ai;
+        let differs = ai_record.connections.len() != current.connections.len()
+            || ai_record
+                .connections
+                .iter()
+                .zip(current.connections.iter())
+                .any(|(incoming, existing)| {
+                    incoming.id != existing.id
+                        || incoming.name != existing.name
+                        || incoming.provider != existing.provider
+                        || incoming.base_url != existing.base_url
+                        || incoming.embedding_model != existing.embedding_model
+                        || incoming.embedding_dimension != existing.embedding_dimension
+                        || incoming.answer_model != existing.answer_model
+                        || incoming.private_network != existing.private_network
+                        || incoming.enabled != existing.enabled
+                });
+        if differs {
+            skips.push(SkipReport {
+                entry: "ai".to_string(),
+                reason: "model connections are API-owned; apply them with /api/ai/connections after the import (API keys are never in an export and must be re-entered)"
+                    .to_string(),
+            });
+        }
+    }
     // The disaster-recovery schedule/targets are API-owned too (FR-CFG-08).
     if let Some(dr_record) = record.dr.as_ref() {
         let dr = state.node_settings.dr();
@@ -2980,7 +3039,7 @@ fn build_report(plan: &Plan, schema_version: u32, dry_run: bool) -> ImportReport
     }
     if !plan.node_settings.is_empty() {
         node_settings.notes.push(
-            "node settings are API-owned and are not applied by config import; use PUT /api/system/settings to choose the Buddy receive dataset and the UPS target (credentials are never in an export)"
+            "node settings are API-owned and are not applied by config import; use PUT /api/system/settings to choose the Buddy receive dataset and the UPS target, and /api/ai/connections for model connections (credentials and API keys are never in an export)"
                 .to_string(),
         );
     }

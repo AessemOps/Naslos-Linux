@@ -5290,9 +5290,16 @@ access through MCP, and browsing ZFS snapshots.
   Mistral, Gemini, OpenRouter, Ollama and Custom; each preset's current API
   MUST be verified before shipping. A provider without embeddings MAY be used
   only for answers.
+  *(C1 tests: `rust/api/src/ai/mod.rs` preset/validation tests,
+  `rust/api/src/ai/client.rs` request/response tests,
+  `ui/tests/ai-settings.spec.ts`; presets verified 2026-12-31 in
+  `docs/search.md`.)*
 - **FR-RAG-02** — **[OPEN]** Model connection metadata MUST live in a new `ai`
   section of `node_settings` (schema bumped); keys MUST live in Kubernetes
   Secrets in `naslos-keys` and MUST NEVER be returned, logged or exported.
+  *(C1 tests: `node_settings::tests::ai_section_migrates_from_v7_roundtrips_without_keys_and_preserves_rollback_backup`,
+  `server::ai::tests::api_key_is_written_to_a_secret_and_never_returned_or_exported`,
+  `config_export`/`config_import` AI round-trip tests.)*
 - **FR-RAG-03** — **[OPEN]** Provider URLs MUST reuse the connect-time pinned
   resolver from `cloud/net.rs`: cloud endpoints MUST use HTTPS on 443 to
   public addresses only; an own server MUST require an explicit "private
@@ -5302,8 +5309,13 @@ access through MCP, and browsing ZFS snapshots.
   `naslos-api-ai-egress` TCP 443 policy by default; the LAN remains reachable
   through `nodeCIDR` across web upgrades, and no Helm toggle MAY be added for
   it.
+  *(C1 tests: `ai::egress::tests::*` URL/resolver/redirect matrix and
+  `scripts/audit.sh` `check_security_rendering` chart assertions for
+  `naslos-api-ai-egress` and the `AI_*` resolver env.)*
 - **FR-RAG-04** — **[OPEN]** "Test connection" MUST check the embedding
   dimension and, when configured, a short answer.
+  *(C1 tests: `ai::tests::test_connection_*` mapping tests and
+  `ui/tests/ai-settings.spec.ts` success/dimension-mismatch UI coverage.)*
 - **FR-RAG-05** — **[OPEN]** Each dataset's indexing MUST be admin-controlled:
   enable, embedding connection/model, optional answer connection/model, OCR
   languages, excluded folders, maximum file size and optional monthly token
