@@ -349,6 +349,7 @@ pub async fn roots_get(
                         settings.answer_model.trim()
                     };
                     !model.is_empty()
+                        && crate::rag::connection_consent_ok(settings, connection, &guid, &name)
                 });
             let mut root = j!({
                 "dataset": guid,

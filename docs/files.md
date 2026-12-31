@@ -58,7 +58,7 @@ and `/ready` are public probes.
 | `POST /api/v1/index/dry-scan` | count files/bytes/estimated tokens, excludes and size limits (never writes `.naslos/` or a price) |
 | `POST /api/v1/index/sync` | one bounded dataset scan pass: change detection, extractor calls, chunk storage, deletions, chunk cap |
 | `POST /api/v1/index/pending` `/vectors` | read unembedded chunks / accept vectors + token usage from the API (the broker never sees an API key) |
-| `POST /api/v1/index/status` `/search` | per-dataset status/fallback flags; `/search` requires `uid`, runs keyword/name + vector search, fuses them with reciprocal rank fusion **per dataset**, and re-opens every candidate hit in that user's worker (`checkRead`) before returning a paginated, permission-filtered page (`hasMore` only; never a hidden-hit count) |
+| `POST /api/v1/index/status` `/search` | per-dataset status/fallback flags; `/search` requires `uid`, runs keyword/name + vector search (store deduplicates paths before its unique-file limit), fuses them with reciprocal rank fusion **per dataset**, re-opens every candidate hit in that user's worker (`checkRead`), aligns paging with the public caps (offset 0–400, page 1–500, candidate ceiling 2000) and returns a paginated, permission-filtered page with explicit raw-candidate exhaustion (`hasMore` only; never a hidden-hit count) |
 | `POST /api/v1/index/delete` | delete this dataset's index files (never user files) |
 | `POST /api/v1/index/build/start` `/swap` `/discard` | build a new index alongside the current one for an embedding-model change, then swap or discard |
 
@@ -279,13 +279,19 @@ request and runs the operation in that user's worker.
 - **Ask.** Retrieves at most 5 permission-checked hits, builds citations from
   those hits only, and streams the configured answer model's response as SSE
   (`meta`, `delta`, `done`, `error`) with no tools and untrusted-data prompt
-  instructions. Prior turns are browser-only. No answer model -> `409`; hidden
-  files never reach the model or citations. Provider/key errors are generic and
-  never include secrets or provider bodies.
+  instructions. Prior turns are browser-only and clamped client-side. No answer
+  model -> `409`; cloud answer providers require matching FR-RAG-06 consent
+  (`409 consent_required` otherwise; `askAvailable` reflects it); hidden files
+  never reach the model or citations. Provider/key errors are generic and never
+  include secrets or provider bodies. The retrieval query is clamped to the
+  broker's 1024-char limit; all-readable search caches one query embedding per
+  `(connection, model, dimension)`; cloud embedding connections also require
+  matching consent before the provider call.
 - **Tests.** `rust/files/src/index/scan.rs::rrf_tests::*`,
   `rust/files/src/server/index_handlers.rs::tests::*` (direct ACL change,
   disabled user, group change without reindex, nested path/symlink/odd names,
-  hidden-hit pagination; `check_readable` in `rust/files/src/fsops.rs`),
+  hidden-hit pagination, chunk-deduped candidate expansion, aligned paging
+  limits; `check_readable` in `rust/files/src/fsops.rs`),
   `rust/api/src/search.rs::tests::*`,
   `rust/api/src/ai/client.rs::tests::chat_stream_*`,
   `rust/api/src/server/search.rs::tests::*`, and `ui/tests/search.spec.ts`.
@@ -522,8 +528,8 @@ chart assertions in `scripts/audit.sh`, and mocked UI coverage in
 ## Remaining limitations / follow-ups
 
 - Public search/ask (`/api/search`, `/api/search/ask`) and the live per-user
-  permission re-check remain C3; C2 ships the internal broker search route and
-  status/fallback flags. The `.naslos/` index caller now exists (C2).
+  permission re-check are implemented in C3 (see the section above and
+  [search.md](search.md#c3-status-search-permissions-and-cited-ask)).
 - Quiesce still ends every worker process (not only workers for the dataset);
   it cancels jobs/upload sessions for the dataset and defers their cleanup.
 - `.naslos/` is visible over NFS.

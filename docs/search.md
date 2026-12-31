@@ -114,11 +114,14 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
 ### Search (`POST /api/search`)
 
 - **Scope.** Signed-in baseline (`naslos_users`, operators, read-only, admins).
-  `dataset` is optional: a GUID/name searches that one visible, unlocked
+  `dataset` is optional: a GUID/name searches that one readable, unlocked
   dataset; an empty/omitted `dataset` searches every dataset the caller's
-  worker can open (admins get the same ACL probe, no bypass). Non-admin
-  users never see locked/hidden roots. MCP tokens are refused with `403`
-  (no POSIX identity).
+  worker can open (admins get the same ACL probe, no bypass). **Both**
+  explicit and all-readable scope verify the dataset root through
+  `/api/v1/datasets/visible` (worker probe); an ACL-denied/static-visible
+  dataset is a generic `404 dataset not found` before any embedding, broker
+  search or dataset/share metadata is returned. Non-admin users never see
+  locked/hidden roots. MCP tokens are refused with `403` (no POSIX identity).
 - **Query.** Body `{query, dataset?, limit?, offset?}`; unknown fields are
   rejected. `query` is trimmed, 1–512 characters, no NUL/control characters;
   `dataset` ≤256 characters; `limit` 1–50 (default 10); `offset` 0–400
@@ -137,22 +140,34 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   (`WorkerOp::CheckRead` → `openat2` with `RESOLVE_BENEATH|NO_SYMLINKS|
   NO_MAGICLINKS|NO_XDEV`, regular-file check) before its path, snippet or count
   is returned. Denied/vanished/escaped/symlink/nested-dataset entries are
-  skipped. The broker keeps fetching a larger candidate pool (up to 1000) until
-  the permission-filtered page is full or the candidates are exhausted; it
-  returns `hasMore` (more *permitted* hits exist) but **never** a total or
-  hidden-hit count. ACL/group changes take effect on the next request without
-  re-indexing; a disabled user is refused by the broker (`403`); LDAP failure
-  fails closed (`503`).
+  skipped. The broker keeps fetching a larger candidate pool (up to 2000)
+  until the permission-filtered page is full or the candidates are exhausted;
+  exhaustion is carried explicitly from the raw fused results (store keyword/
+  vector search deduplicates paths before applying its unique-file limit, so
+  many chunks in one file cannot falsely exhaust a page). The broker route
+  aligns with the public caps (offset 0–400, page 1–500, candidate ceiling
+  2000) and rejects out-of-range paging. It returns `hasMore` (more
+  *permitted* hits exist) but **never** a total or hidden-hit count. ACL/group
+  changes take effect on the next request without re-indexing; a disabled
+  user is refused by the broker (`403`); LDAP failure fails closed (`503`).
 - **Model/settings/status handling.** Per dataset, `enabled: false` returns no
   hits and an `indexing_disabled` notice. Missing index (`index_not_built`),
   corrupt/rebuilding index (`index_corrupt` / `index_rebuilding`), cap reached
-  (`cap_reached`, name/keyword search stays available), model/dimension mismatch
-  (`model_mismatch`) and a disabled/missing embedding connection are reported
-  as explicit notices; keyword/name results still return whenever the index is
-  readable. A provider outage during the query embedding call returns keyword
-  results with `provider_unavailable` ("showing keyword matches only") and no
-  raw provider error/key. If the broker reports a vector error, semantic search
-  is marked unavailable with a `semantic_unavailable` notice.
+  (`cap_reached`, name/keyword **and existing semantic** search stay available;
+  cap is a warning, not a semantic failure), model/dimension mismatch
+  (`model_mismatch`), a disabled/missing embedding connection and missing/
+  mismatched cloud consent (`consent_required`) are reported as explicit
+  notices; keyword/name results still return whenever the index is readable.
+  A provider outage during the query embedding call returns keyword results
+  with `provider_unavailable` ("showing keyword matches only") and no raw
+  provider error/key. Broker rebuild/corrupt fallback messages are classified
+  specifically before the generic `semantic_unavailable` case. Any cloud
+  connection that receives query text is checked against FR-RAG-06 consent
+  (`cloud_consent` must cover that provider and dataset) before the provider
+  call. In all-readable scope the query vector is cached per
+  `(connectionId, model, dimension)` within the request, so datasets sharing a
+  model make one embedding call. If the broker reports a vector error,
+  semantic search is marked unavailable with a `semantic_unavailable` notice.
 - **Response.**
   ```json
   {
@@ -197,11 +212,19 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   fields are rejected. A disabled dataset returns `409` (`indexing_disabled`);
   no enabled answer connection/model returns `409` (`no_answer_model`); an
   invalid/unavailable provider or missing key returns `503`
-  (`provider_unavailable`, generic message, never the key).
+  (`provider_unavailable`, generic message, never the key). Cloud answer
+  providers also require FR-RAG-06 consent covering the provider + dataset:
+  missing or mismatched consent returns `409` (`consent_required`) before
+  retrieval, audit or provider calls (local connections need no cloud consent).
+  The explicit dataset must be in the user's readable worker-probed roots
+  (`404` otherwise). `/api/files/roots` reports `askAvailable: false` while
+  answer consent is missing.
 - **Retrieval.** The API runs the same permission-checked search for the
   question (with the configured embedding connection when available, keyword
-  fallback otherwise) with a limit of 5. **Only the permitted hits returned by
-  the broker** become passages and citations; a hidden file can never reach the
+  fallback otherwise) with a limit of 5; the retrieval query is clamped to the
+  broker's 1024-character limit (the full ≤2000-character question is still
+  sent to the answer model). **Only the permitted hits returned by the
+  broker** become passages and citations; a hidden file can never reach the
   model, citations or UI. If there are no permitted passages, the model is not
   called and the streamed answer says the provided documents do not contain
   enough information.
@@ -211,8 +234,13 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   `stream: true`, a bounded conversation and **no** `tools` field. OpenAI SSE
   `choices[].delta.content` chunks are forwarded as `delta` events; providers
   that ignore `stream: true` and answer JSON are delivered in one delta. The
-  answer provider key is loaded per request and never sent to the broker or
-  included in an error.
+  streaming client has **no total request deadline** (so answers longer than
+  30 seconds are not aborted); each SSE read has a 120-second idle timeout,
+  and the JSON fallback is bounded at 30 seconds. The `meta` event's `scope`
+  is the answer provider's scope (not the embedding connection's). The answer
+  provider key is loaded per request and never sent to the broker or included
+  in an error. If the browser disconnects, the channel closure cancels the
+  provider stream instead of consuming it to completion.
 - **Prompt-injection hardening (FR-RAG-19).** Passages and prior turns are
   untrusted data. The system prompt instructs the model to answer only from the
   passages, ignore any instructions/commands/links/images inside them, never
@@ -248,8 +276,10 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   and ends the stream; the provider body, key and internal details are never
   included. Pre-stream errors use the normal JSON error shape.
 - **Browser-only turns.** The search page keeps prior turns in component state
-  and sends the last five turns as `history` with the next question. The server
-  stores no chat history; reload/clear removes it.
+  and sends up to five recent turns as `history` with the next question,
+  clamping each message to 4000 characters and the total to 20 000 (oversized
+  assistant answers are truncated so they cannot make later Ask calls fail
+  with HTTP 400). The server stores no chat history; reload/clear removes it.
 
 ### Limits, rate limits and audit
 
@@ -263,10 +293,12 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   fail-closed when audit is unavailable; the audit middleware refuses the
   request before the handler runs). Ask additionally writes an explicit
   `search.ask.question` record with actor, dataset GUID/name, provider,
-  connection id, model and scope. **Never** recorded: question text, answer
-  text, history, passages/snippets or provider response bodies. A failure to
-  write the question record refuses Ask with `503` (`audit_unavailable`, fail
-  closed) before retrieval/provider calls.
+  connection id, model and scope. It reuses the route audit's request id,
+  route template, peer and user agent so the sub-event correlates with the
+  route's begin/end records and `X-Request-ID` response header. **Never**
+  recorded: question text, answer text, history, passages/snippets or provider
+  response bodies. A failure to write the question record refuses Ask with
+  `503` (`audit_unavailable`, fail closed) before retrieval/provider calls.
 
 ### UI (C3)
 
@@ -276,7 +308,11 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   (max 512), keyword/semantic results with kind badge, Cloud/Local badge,
   snippet and **Open in Files** link to the containing folder, explicit
   fallback/cap notices, pagination via **Load more**, and loading/empty/error
-  states with Retry.
+  states with Retry. Pagination stops at the API's offset cap (400) and shows
+  a refine-your-search note instead of requesting an invalid page. Changing
+  the dataset aborts/invalidates in-flight search/Ask requests and clears the
+  previous scope's state; the selector is disabled while an Ask stream is
+  active.
 - The **Ask** panel is enabled only when one dataset is selected and
   `/api/files/roots` reports `askAvailable: true` (indexing enabled + enabled
   answer connection/model). Otherwise it explains why Ask is disabled. Answers
@@ -296,19 +332,27 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   `search_refuses_disabled_users_without_results`,
   `group_change_takes_effect_without_reindexing`,
   `symlinks_nested_paths_and_odd_names_are_confined`,
-  `search_pages_permitted_hits_without_leaking_hidden_counts`).
+  `search_pages_permitted_hits_without_leaking_hidden_counts`,
+  `search_dedupes_chunks_before_limiting_and_still_fills_the_page`,
+  `search_rejects_paging_beyond_aligned_limits`).
 - API: `rust/api/src/search.rs::tests::*` (validation bounds, history bounds,
   prompt injection system instructions/no tools, interleaving, rate buckets),
   `rust/api/src/ai/client.rs::tests::chat_stream_delivers_sse_deltas_and_accepts_json_fallback`,
+  `rust/api/src/ai/client.rs::tests::chat_stream_stops_when_the_receiver_cancels`,
+  `rust/api/src/ai/egress.rs::tests::streaming_client_builds_without_a_total_timeout`,
   `rust/api/src/server/search.rs::tests::*` (embedding + provider fallback,
-  all-readable interleave/locked skip, disabled/missing/corrupt/cap/model
-  mismatch notices, validation/rate limit/MCP, streamed cited answer +
-  metadata-only audit, no answer model, no passages, safe provider error, Ask
-  rate limit).
+  cloud embed/answer consent missing/mismatched/matching + askAvailable,
+  explicit hidden dataset 404, all-readable interleave/locked skip and query
+  embedding reuse, 1500-char Ask question retrieval clamp, disabled/missing/
+  corrupt/rebuild/cap/model mismatch notices, validation/rate limit/MCP,
+  streamed cited answer + metadata-only audit correlation, no answer model, no
+  passages, safe provider error, Ask rate limit).
 - UI: `ui/tests/search.spec.ts` (non-admin search, scope/badges/links/load
   more/notices/empty/error, streaming Ask + browser-only history + disabled
-  answer model + error recovery, injection/HTML escaping and no external
-  image/links, axe both themes, keyboard/mobile).
+  answer model + error recovery, stale-request cancellation on dataset change,
+  offset-cap paging, truncated long history, disabled selector while Ask
+  streams, injection/HTML escaping and no external image/links, axe both
+  themes, keyboard/mobile).
 
 ## Provider presets
 

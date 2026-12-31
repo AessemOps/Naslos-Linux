@@ -4,6 +4,11 @@ import { ApiError, api } from '$lib/api';
 // /api/search/ask). UI components import only this module so payload, SSE
 // parsing and Naslos-built citation links stay aligned with the backend.
 
+export const MAX_SEARCH_OFFSET = 400;
+export const MAX_HISTORY_MESSAGE_CHARS = 4000;
+export const MAX_HISTORY_TOTAL_CHARS = 20000;
+export const MAX_HISTORY_TURNS = 10;
+
 export interface SearchNotice {
   code: string;
   message: string;
@@ -157,6 +162,52 @@ function fileName(path: string): string {
 
 export function hitFileName(path: string): string {
   return fileName(path);
+}
+
+export interface PagingState {
+  nextOffset: number;
+  hasMore: boolean;
+  capped: boolean;
+}
+
+/** Advance the page offset but stop at the API maximum offset. */
+export function nextPaging(offset: number, returned: number, hasMore: boolean): PagingState {
+  const nextOffset = offset + returned;
+  const capped = hasMore && nextOffset > MAX_SEARCH_OFFSET;
+  return { nextOffset, hasMore: hasMore && !capped, capped };
+}
+
+function truncateChars(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  return chars.length <= maxChars ? text : chars.slice(0, maxChars).join('');
+}
+
+/**
+ * Build a bounded browser-only history compatible with the server limits:
+ * at most 10 messages, each <=4000 characters and total <=20000 characters.
+ * Recent whole turns are kept; oversized answers are truncated so one long
+ * answer cannot make every following Ask fail with HTTP 400.
+ */
+export function buildAskHistory(
+  turns: Array<{ question: string; answer: string }>
+): AskHistoryTurn[] {
+  const out: AskHistoryTurn[] = [];
+  let total = 0;
+  const recent = turns.slice(-Math.floor(MAX_HISTORY_TURNS / 2));
+  for (let index = recent.length - 1; index >= 0; index--) {
+    const turn = recent[index];
+    const messages: AskHistoryTurn[] = [];
+    const question = truncateChars(turn.question.trim(), MAX_HISTORY_MESSAGE_CHARS);
+    if (question) messages.push({ role: 'user', content: question });
+    const answer = truncateChars(turn.answer.trim(), MAX_HISTORY_MESSAGE_CHARS);
+    if (answer) messages.push({ role: 'assistant', content: answer });
+    if (!messages.length || out.length + messages.length > MAX_HISTORY_TURNS) continue;
+    const cost = messages.reduce((sum, message) => sum + Array.from(message.content).length, 0);
+    if (total + cost > MAX_HISTORY_TOTAL_CHARS) continue;
+    out.unshift(...messages);
+    total += cost;
+  }
+  return out;
 }
 
 async function readErrorResponse(res: Response): Promise<ApiError> {

@@ -6,10 +6,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ai::egress::{http_client, validate_redirect_from_url, AiNetConfig, ValidatedEndpoint};
+use crate::ai::egress::{
+    http_client, http_client_streaming, validate_redirect_from_url, AiNetConfig, ValidatedEndpoint,
+};
 
 const MAX_RESPONSE_BYTES: usize = 16 << 20;
 const MAX_REDIRECTS: usize = 3;
+/// Per-chunk idle limit while reading an SSE answer (no total deadline).
+const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
@@ -21,6 +25,8 @@ pub enum ClientError {
     ProviderStatus { status: u16 },
     /// 2xx without a usable JSON shape.
     InvalidResponse(String),
+    /// The local receiver stopped reading (client disconnected/cancelled).
+    Cancelled,
 }
 
 impl ClientError {
@@ -31,6 +37,7 @@ impl ClientError {
             ClientError::ProviderStatus { status } if *status == 401 || *status == 403 => "auth",
             ClientError::ProviderStatus { .. } => "provider_status",
             ClientError::InvalidResponse(_) => "invalid_response",
+            ClientError::Cancelled => "cancelled",
         }
     }
 
@@ -45,6 +52,7 @@ impl ClientError {
                 format!("the provider returned HTTP {status}")
             }
             ClientError::InvalidResponse(e) => format!("invalid provider response: {e}"),
+            ClientError::Cancelled => "the answer stream was cancelled".to_string(),
         }
     }
 }
@@ -299,12 +307,18 @@ impl<'a> ModelClient<'a> {
         path: &str,
         body: &Value,
         accept: &str,
+        streaming: bool,
     ) -> Result<reqwest::Response, ClientError> {
         let mut endpoint = self.endpoint.clone();
         let mut request_url = format!("{}{}", endpoint.base_url, path);
         let mut redirects = 0usize;
         loop {
-            let client = http_client(&endpoint, self.config).map_err(ClientError::Unreachable)?;
+            let client = if streaming {
+                http_client_streaming(&endpoint, self.config)
+            } else {
+                http_client(&endpoint, self.config)
+            }
+            .map_err(ClientError::Unreachable)?;
             let mut request = client
                 .post(&request_url)
                 .header(reqwest::header::ACCEPT, accept)
@@ -380,7 +394,9 @@ impl<'a> ModelClient<'a> {
 
     /// POST a JSON body to `base_url + path` and decode a JSON response.
     async fn post(&self, path: &str, body: &Value) -> Result<Value, ClientError> {
-        let response = self.send_post(path, body, "application/json").await?;
+        let response = self
+            .send_post(path, body, "application/json", false)
+            .await?;
         Self::read_json_response(response).await
     }
 
@@ -427,7 +443,7 @@ impl<'a> ModelClient<'a> {
         mut on_delta: F,
     ) -> Result<String, ClientError>
     where
-        F: FnMut(&str),
+        F: FnMut(&str) -> bool,
     {
         if model.trim().is_empty() {
             return Err(ClientError::InvalidResponse(
@@ -445,6 +461,7 @@ impl<'a> ModelClient<'a> {
                 "/chat/completions",
                 &body,
                 "text/event-stream, application/json",
+                true,
             )
             .await?;
         let content_type = response
@@ -454,9 +471,16 @@ impl<'a> ModelClient<'a> {
             .unwrap_or("")
             .to_ascii_lowercase();
         if !content_type.contains("text/event-stream") {
-            let value = Self::read_json_response(response).await?;
+            let value = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                Self::read_json_response(response),
+            )
+            .await
+            .map_err(|_| ClientError::Unreachable("provider response timed out".to_string()))??;
             let content = parse_chat_response(&value)?;
-            on_delta(&content);
+            if !on_delta(&content) {
+                return Err(ClientError::Cancelled);
+            }
             return Ok(content);
         }
 
@@ -465,12 +489,15 @@ impl<'a> ModelClient<'a> {
         let mut total = 0usize;
         let mut done = false;
         'stream: loop {
-            let chunk = response
-                .chunk()
-                .await
-                .map_err(|e| ClientError::Unreachable(e.to_string()))?;
-            let Some(chunk) = chunk else {
-                break;
+            let chunk = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(ClientError::Unreachable(e.to_string())),
+                Err(_) => {
+                    return Err(ClientError::Unreachable(
+                        "provider stream timed out".to_string(),
+                    ))
+                }
             };
             total = total.saturating_add(chunk.len());
             if total > MAX_RESPONSE_BYTES {
@@ -497,7 +524,9 @@ impl<'a> ModelClient<'a> {
                     if let Some(text) = stream_chunk_text(&value)? {
                         if !text.is_empty() {
                             answer.push_str(&text);
-                            on_delta(&text);
+                            if !on_delta(&text) {
+                                return Err(ClientError::Cancelled);
+                            }
                         }
                     }
                 }
@@ -519,7 +548,9 @@ impl<'a> ModelClient<'a> {
                     if let Some(text) = stream_chunk_text(&value)? {
                         if !text.is_empty() {
                             answer.push_str(&text);
-                            on_delta(&text);
+                            if !on_delta(&text) {
+                                return Err(ClientError::Cancelled);
+                            }
                         }
                     }
                 }
@@ -700,7 +731,10 @@ mod tests {
                     ChatTurn::new("system", "rules"),
                     ChatTurn::new("user", "hi"),
                 ],
-                |delta| deltas.push(delta.to_string()),
+                |delta| {
+                    deltas.push(delta.to_string());
+                    true
+                },
             )
             .await
             .unwrap();
@@ -719,7 +753,8 @@ mod tests {
         let mut deltas = Vec::new();
         let answer = client
             .chat_stream("gpt-test", &[ChatTurn::new("user", "hi")], |delta| {
-                deltas.push(delta.to_string())
+                deltas.push(delta.to_string());
+                true
             })
             .await
             .unwrap();
@@ -733,6 +768,23 @@ mod tests {
             serde_json::json!({"choices":[{"delta":{"content":first}}]}),
             serde_json::json!({"choices":[{"delta":{"content":second}}]})
         )
+    }
+
+    #[tokio::test]
+    async fn chat_stream_stops_when_the_receiver_cancels() {
+        let (base, _tx) = spawn_mock(vec![sse_response("first", "second")]).await;
+        let config = cfg_with_loopback();
+        let endpoint = validate_url(&base, true, &config).unwrap();
+        let client = ModelClient::new(endpoint, &config, Some("sk-test"));
+        let mut deltas = Vec::new();
+        let result = client
+            .chat_stream("gpt-test", &[ChatTurn::new("user", "hi")], |delta| {
+                deltas.push(delta.to_string());
+                false
+            })
+            .await;
+        assert!(matches!(result, Err(ClientError::Cancelled)));
+        assert_eq!(deltas, vec!["first"]);
     }
 
     #[tokio::test]

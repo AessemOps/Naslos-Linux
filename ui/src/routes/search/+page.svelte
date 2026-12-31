@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { page } from '$app/state';
   import { ApiError } from '$lib/api';
   import Button from '$lib/components/Button.svelte';
@@ -13,11 +13,12 @@
   import { listRoots, type FileRoot } from '$lib/files/api';
   import {
     askQuestion,
+    buildAskHistory,
     citationLink,
     hitFileLink,
     hitFileName,
+    nextPaging,
     searchFiles,
-    type AskHistoryTurn,
     type Citation,
     type SearchHit,
     type SearchNotice
@@ -54,12 +55,16 @@
   let loadingMore = false;
   let loadMoreError = '';
   let error = '';
+  let pagingCapped = false;
   let searchSeq = 0;
+  let searchAbort: AbortController | null = null;
 
   let askInput = '';
   let turns: ConversationTurn[] = [];
   let asking = false;
   let turnSeq = 0;
+  let askSeq = 0;
+  let askAbort: AbortController | null = null;
 
   $: readableRoots = roots.filter((root) => !root.locked && root.writable !== false);
   $: currentRoot =
@@ -89,6 +94,11 @@
 
   onMount(() => {
     void loadRoots();
+  });
+
+  onDestroy(() => {
+    searchAbort?.abort();
+    askAbort?.abort();
   });
 
   async function loadRoots() {
@@ -121,9 +131,19 @@
     searchedQuery = '';
     loadMoreError = '';
     error = '';
+    pagingCapped = false;
   }
 
   function onDatasetChange() {
+    searchSeq += 1;
+    askSeq += 1;
+    searchAbort?.abort();
+    searchAbort = null;
+    askAbort?.abort();
+    askAbort = null;
+    loading = false;
+    loadingMore = false;
+    asking = false;
     resetSearchState();
     turns = [];
     askInput = '';
@@ -150,30 +170,41 @@
       searched = true;
       return;
     }
+    searchAbort?.abort();
+    const controller = new AbortController();
+    searchAbort = controller;
     const seq = ++searchSeq;
     loading = true;
     error = '';
     loadMoreError = '';
+    pagingCapped = false;
     try {
-      const response = await searchFiles({
-        query: trimmed,
-        dataset: selectedDataset === ALL_DATASETS ? undefined : selectedDataset,
-        limit: PAGE_LIMIT,
-        offset: 0
-      });
+      const response = await searchFiles(
+        {
+          query: trimmed,
+          dataset: selectedDataset === ALL_DATASETS ? undefined : selectedDataset,
+          limit: PAGE_LIMIT,
+          offset: 0
+        },
+        controller.signal
+      );
       if (seq !== searchSeq) return;
       hits = response.hits;
       notices = response.notices;
-      hasMore = response.hasMore;
-      nextOffset = response.offset + response.hits.length;
+      const paging = nextPaging(response.offset, response.hits.length, response.hasMore);
+      hasMore = paging.hasMore;
+      nextOffset = paging.nextOffset;
+      pagingCapped = paging.capped;
       searchedQuery = response.query;
       searched = true;
     } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return;
       if (seq !== searchSeq) return;
       hits = [];
       notices = [];
       hasMore = false;
       nextOffset = 0;
+      pagingCapped = false;
       error = e instanceof ApiError ? e.message : 'Search failed. Try again.';
       searched = true;
     } finally {
@@ -183,22 +214,31 @@
 
   async function loadMore() {
     if (loadingMore || !hasMore || loading) return;
+    searchAbort?.abort();
+    const controller = new AbortController();
+    searchAbort = controller;
     const seq = searchSeq;
     loadingMore = true;
     loadMoreError = '';
     try {
-      const response = await searchFiles({
-        query: searchedQuery,
-        dataset: selectedDataset === ALL_DATASETS ? undefined : selectedDataset,
-        limit: PAGE_LIMIT,
-        offset: nextOffset
-      });
+      const response = await searchFiles(
+        {
+          query: searchedQuery,
+          dataset: selectedDataset === ALL_DATASETS ? undefined : selectedDataset,
+          limit: PAGE_LIMIT,
+          offset: nextOffset
+        },
+        controller.signal
+      );
       if (seq !== searchSeq) return;
       hits = [...hits, ...response.hits];
       notices = mergeNotices(notices, response.notices);
-      hasMore = response.hasMore;
-      nextOffset = response.offset + response.hits.length;
+      const paging = nextPaging(response.offset, response.hits.length, response.hasMore);
+      hasMore = paging.hasMore;
+      nextOffset = paging.nextOffset;
+      pagingCapped = paging.capped;
     } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return;
       if (seq !== searchSeq) return;
       loadMoreError = e instanceof ApiError ? e.message : 'Could not load more results.';
     } finally {
@@ -210,22 +250,15 @@
     turns = turns.map((turn) => (turn.id === id ? patch(turn) : turn));
   }
 
-  function buildHistory(): AskHistoryTurn[] {
-    const history: AskHistoryTurn[] = [];
-    for (const turn of turns.slice(-5)) {
-      history.push({ role: 'user', content: turn.question });
-      if (turn.answer.trim()) {
-        history.push({ role: 'assistant', content: turn.answer });
-      }
-    }
-    return history;
-  }
-
   async function submitAsk() {
     const question = askInput.trim();
     if (!askAvailable || !askDataset || !question || asking) return;
+    askAbort?.abort();
+    const controller = new AbortController();
+    askAbort = controller;
+    const seq = ++askSeq;
     const id = ++turnSeq;
-    const history = buildHistory();
+    const history = buildAskHistory(turns);
     turns = [
       ...turns,
       {
@@ -262,13 +295,15 @@
           onError(message) {
             updateTurn(id, (turn) => ({ ...turn, pending: false, error: message }));
           }
-        }
+        },
+        controller.signal
       );
     } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return;
       const message = e instanceof ApiError ? e.message : 'Could not get an answer.';
       updateTurn(id, (turn) => ({ ...turn, pending: false, error: message }));
     } finally {
-      asking = false;
+      if (seq === askSeq) asking = false;
       updateTurn(id, (turn) => ({ ...turn, pending: false }));
     }
   }
@@ -325,7 +360,7 @@
               class="input w-full"
               bind:value={selectedDataset}
               on:change={onDatasetChange}
-              disabled={loading}
+              disabled={asking}
             >
               <option value={ALL_DATASETS}>All readable datasets</option>
               {#each readableRoots as root (root.dataset)}
@@ -432,6 +467,11 @@
           </ul>
           {#if loadMoreError}
             <div role="alert" class="callout callout-bad mt-4">{loadMoreError}</div>
+          {/if}
+          {#if pagingCapped}
+            <p class="callout callout-neutral mt-4" role="status" data-testid="search-paging-cap">
+              Showing the first {nextOffset} results. Refine the search to see more matches.
+            </p>
           {/if}
           {#if hasMore}
             <div class="mt-4 flex justify-center">

@@ -8,7 +8,7 @@
 //! streams a cited answer as server-sent events. Prior turns are supplied by
 //! the browser only; nothing is saved server-side.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -25,7 +25,7 @@ use crate::node_settings::{AiConnection, AiSettings, DatasetIndexSettings};
 use crate::rag::{self, BrokerStatus};
 use crate::search::{
     self, AnswerPassage, AskHistoryTurn, ASK_RETRIEVAL_LIMIT, DEFAULT_SEARCH_LIMIT,
-    MAX_ASK_HISTORY_TURNS, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
+    MAX_ASK_HISTORY_TURNS, MAX_BROKER_QUERY_CHARS, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use crate::state::AppState;
 
@@ -197,6 +197,39 @@ fn build_target(
     }
 }
 
+fn root_is_readable(root: &Value, dataset: &crate::agent::Dataset) -> bool {
+    let name = root.get("dataset").and_then(Value::as_str).unwrap_or("");
+    let guid = root.get("guid").and_then(Value::as_str).unwrap_or("");
+    let locked = root.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    let accessible = root
+        .get("accessible")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if locked || !accessible {
+        return false;
+    }
+    let key = crate::server::file_api::dataset_id(dataset);
+    name == dataset.name || (!guid.is_empty() && (guid == key || name == key))
+}
+
+/// Resolve one explicit dataset and verify the requesting user's worker can
+/// actually open its root (the same probe as all-readable scope; no admin
+/// bypass). A hidden/denied dataset is a generic 404 so existence and share
+/// display names do not leak.
+async fn resolve_readable_target(
+    state: &Arc<AppState>,
+    user: &UserInfo,
+    ai_settings: &AiSettings,
+    id: &str,
+) -> Result<DatasetTarget, Response> {
+    let dataset = crate::server::file_api::resolve_dataset(state, id).await?;
+    let roots = crate::server::file_api::visible_roots(state, user).await?;
+    if !roots.iter().any(|root| root_is_readable(root, &dataset)) {
+        return Err(err(StatusCode::NOT_FOUND, "dataset not found"));
+    }
+    Ok(build_target(state, ai_settings, &dataset))
+}
+
 async fn resolve_targets(
     state: &Arc<AppState>,
     user: &UserInfo,
@@ -204,8 +237,9 @@ async fn resolve_targets(
     ai_settings: &AiSettings,
 ) -> Result<Vec<DatasetTarget>, Response> {
     if let Some(id) = selector {
-        let dataset = crate::server::file_api::resolve_dataset(state, id).await?;
-        return Ok(vec![build_target(state, ai_settings, &dataset)]);
+        return Ok(vec![
+            resolve_readable_target(state, user, ai_settings, id).await?,
+        ]);
     }
     // All-readable scope: the broker's visibility probe returns only roots
     // this user's worker can open; admins are not bypassed either.
@@ -214,16 +248,18 @@ async fn resolve_targets(
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
     for root in roots {
-        let name = root.get("dataset").and_then(Value::as_str).unwrap_or("");
-        let guid = root.get("guid").and_then(Value::as_str).unwrap_or("");
-        let locked = root.get("locked").and_then(Value::as_bool).unwrap_or(false);
-        let accessible = root
-            .get("accessible")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if locked || !accessible {
+        if root.get("locked").and_then(Value::as_bool).unwrap_or(false) {
             continue;
         }
+        if !root
+            .get("accessible")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = root.get("dataset").and_then(Value::as_str).unwrap_or("");
+        let guid = root.get("guid").and_then(Value::as_str).unwrap_or("");
         let Some(dataset) = datasets.iter().find(|dataset| {
             dataset.name == name || crate::server::file_api::dataset_id(dataset) == guid
         }) else {
@@ -319,6 +355,8 @@ struct DatasetOutcome {
     notices: Vec<Notice>,
 }
 
+type EmbeddingCache = HashMap<String, Result<Vec<f32>, ()>>;
+
 async fn search_dataset(
     state: &Arc<AppState>,
     user: &UserInfo,
@@ -326,6 +364,7 @@ async fn search_dataset(
     query: &str,
     offset: usize,
     limit: usize,
+    embedding_cache: &mut EmbeddingCache,
 ) -> Result<DatasetOutcome, Response> {
     let dataset_name = target.dataset.name.as_str();
     let key = target.key.as_str();
@@ -462,31 +501,57 @@ async fn search_dataset(
 
     if semantic_available {
         if let Some(connection) = target.connection.as_ref() {
-            match query_embedding(state, connection, &embedding_model, query).await {
-                Ok(query_vector) => {
-                    let expected_dimension = connection.embedding_dimension.unwrap_or(0) as usize;
-                    if query_vector.len() != status.dimension as usize
-                        || query_vector.len() != expected_dimension
-                    {
+            if !rag::connection_consent_ok(&target.settings, connection, key, dataset_name) {
+                semantic_available = false;
+                add_notice(
+                    &mut notices,
+                    "consent_required",
+                    "Cloud consent is required before sending search queries to this embedding provider; showing keyword matches only.",
+                    key,
+                );
+            } else {
+                let cache_key = format!(
+                    "{}:{}:{}",
+                    connection.id,
+                    embedding_model,
+                    connection.embedding_dimension.unwrap_or(0)
+                );
+                let embedding = match embedding_cache.get(&cache_key) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let result =
+                            query_embedding(state, connection, &embedding_model, query).await;
+                        embedding_cache.insert(cache_key, result.clone());
+                        result
+                    }
+                };
+                match embedding {
+                    Ok(query_vector) => {
+                        let expected_dimension =
+                            connection.embedding_dimension.unwrap_or(0) as usize;
+                        if query_vector.len() != status.dimension as usize
+                            || query_vector.len() != expected_dimension
+                        {
+                            semantic_available = false;
+                            add_notice(
+                                &mut notices,
+                                "model_mismatch",
+                                "Semantic search is unavailable because the embedding dimension does not match the index.",
+                                key,
+                            );
+                        } else {
+                            vector = Some(query_vector);
+                        }
+                    }
+                    Err(()) => {
                         semantic_available = false;
                         add_notice(
                             &mut notices,
-                            "model_mismatch",
-                            "Semantic search is unavailable because the embedding dimension does not match the index.",
+                            "provider_unavailable",
+                            "The embedding provider is unavailable; showing keyword matches only.",
                             key,
                         );
-                    } else {
-                        vector = Some(query_vector);
                     }
-                }
-                Err(()) => {
-                    semantic_available = false;
-                    add_notice(
-                        &mut notices,
-                        "provider_unavailable",
-                        "The embedding provider is unavailable; showing keyword matches only.",
-                        key,
-                    );
                 }
             }
         }
@@ -522,28 +587,32 @@ async fn search_dataset(
     )
     .await?;
     keyword_available = response.keyword_available;
-    if vector.is_some() && (!response.semantic_available || response.fallback.is_some()) {
+    if vector.is_some() && !response.semantic_available {
         semantic_available = false;
     }
     if let Some(reason) = response.reason.as_deref() {
         add_notice(&mut notices, "index_unavailable", reason, key);
     }
     if let Some(fallback) = response.fallback.as_deref() {
-        let code = if fallback.contains("cap") {
+        let lower = fallback.to_ascii_lowercase();
+        let code = if lower.contains("cap") {
             "cap_reached"
-        } else if fallback.contains("semantic search unavailable") {
-            "semantic_unavailable"
-        } else if fallback.contains("rebuild") {
-            "index_rebuilding"
-        } else if fallback.contains("corrupt") {
+        } else if lower.contains("corrupt") {
             "index_corrupt"
+        } else if lower.contains("rebuild") {
+            "index_rebuilding"
+        } else if lower.contains("semantic search unavailable") {
+            "semantic_unavailable"
         } else {
             "index_unavailable"
         };
         if !notices.iter().any(|notice| notice.message == fallback) {
             add_notice(&mut notices, code, fallback, key);
         }
-        if code == "semantic_unavailable" {
+        if matches!(
+            code,
+            "semantic_unavailable" | "index_corrupt" | "index_rebuilding"
+        ) {
             semantic_available = false;
         }
     }
@@ -657,17 +726,27 @@ pub async fn search_post(
     let mut pages: Vec<Vec<HitResponse>> = Vec::new();
     let mut single_hits = Vec::new();
     let mut single_has_more = false;
+    let mut embedding_cache: EmbeddingCache = HashMap::new();
     for target in &targets {
         let (fetch_offset, fetch_limit) = if single {
             (offset, limit)
         } else {
             (0, offset.saturating_add(limit).saturating_add(1).min(1000))
         };
-        let outcome =
-            match search_dataset(&state, &user, target, &query, fetch_offset, fetch_limit).await {
-                Ok(outcome) => outcome,
-                Err(response) => return response,
-            };
+        let outcome = match search_dataset(
+            &state,
+            &user,
+            target,
+            &query,
+            fetch_offset,
+            fetch_limit,
+            &mut embedding_cache,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(response) => return response,
+        };
         notices.extend(outcome.notices);
         summaries.push(outcome.summary);
         if single {
@@ -771,12 +850,14 @@ fn answer_config(
 async fn record_question_audit(
     state: &Arc<AppState>,
     user: &UserInfo,
+    context: Option<&crate::audit::RequestContext>,
     target: &DatasetTarget,
     connection: &AiConnection,
     model: &str,
 ) -> Result<(), String> {
     let pending = crate::audit::Pending::user_event(
         user,
+        context,
         "/api/search/ask",
         "search.ask.question",
         Some(target.key.clone()),
@@ -803,6 +884,7 @@ async fn record_question_audit(
 pub async fn ask_post(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<Arc<UserInfo>>,
+    context: Option<Extension<crate::audit::RequestContext>>,
     body: Body,
 ) -> Response {
     if let Err(response) = crate::server::file_api::check_user(&user) {
@@ -837,11 +919,10 @@ pub async fn ask_post(
         return err(StatusCode::SERVICE_UNAVAILABLE, message);
     }
     let ai_settings = state.node_settings.ai();
-    let dataset = match crate::server::file_api::resolve_dataset(&state, &dataset_id).await {
-        Ok(dataset) => dataset,
+    let target = match resolve_readable_target(&state, &user, &ai_settings, &dataset_id).await {
+        Ok(target) => target,
         Err(response) => return response,
     };
-    let target = build_target(&state, &ai_settings, &dataset);
     if !target.settings.enabled {
         return err_code(
             StatusCode::CONFLICT,
@@ -857,6 +938,18 @@ pub async fn ask_post(
             "Ask is unavailable: no answer model is configured for this dataset",
         );
     };
+    if !rag::connection_consent_ok(
+        &target.settings,
+        &answer_connection,
+        &target.key,
+        &target.dataset.name,
+    ) {
+        return err_code(
+            StatusCode::CONFLICT,
+            "consent_required",
+            "Ask is unavailable: cloud consent is required for this answer provider",
+        );
+    }
     let validated = match rag::validated_connection(&state, &answer_connection) {
         Ok(validated) => validated,
         Err(_) => {
@@ -881,8 +974,16 @@ pub async fn ask_post(
     } else {
         None
     };
-    if let Err(message) =
-        record_question_audit(&state, &user, &target, &answer_connection, &answer_model).await
+    let audit_context = context.as_ref().map(|Extension(context)| context.clone());
+    if let Err(message) = record_question_audit(
+        &state,
+        &user,
+        audit_context.as_ref(),
+        &target,
+        &answer_connection,
+        &answer_model,
+    )
+    .await
     {
         return err_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -891,11 +992,22 @@ pub async fn ask_post(
         );
     }
 
-    let outcome =
-        match search_dataset(&state, &user, &target, &question, 0, ASK_RETRIEVAL_LIMIT).await {
-            Ok(outcome) => outcome,
-            Err(response) => return response,
-        };
+    let retrieval_query: String = question.chars().take(MAX_BROKER_QUERY_CHARS).collect();
+    let mut embedding_cache: EmbeddingCache = HashMap::new();
+    let outcome = match search_dataset(
+        &state,
+        &user,
+        &target,
+        &retrieval_query,
+        0,
+        ASK_RETRIEVAL_LIMIT,
+        &mut embedding_cache,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
     let hits = outcome.hits;
     let notices = outcome.notices;
     let citations: Vec<Citation> = hits
@@ -924,7 +1036,7 @@ pub async fn ask_post(
         .collect();
     let messages = search::build_answer_messages(&question, &passages, &history);
     let no_passages = hits.is_empty();
-    let scope = target.connection.as_ref().map(rag::connection_scope);
+    let scope = Some(rag::connection_scope(&answer_connection));
     let meta = json!({
         "dataset": target.key,
         "datasetName": target.dataset.name,
@@ -957,16 +1069,21 @@ pub async fn ask_post(
             return;
         }
         let client = ModelClient::new(endpoint, &ai_net, api_key.as_deref());
-        let result = client
-            .chat_stream(&answer_model, &messages, |text| {
-                let _ = tx.send(Ok(sse_event("delta", &json!({ "text": text }))));
-            })
-            .await;
+        let delta_tx = tx.clone();
+        let result = tokio::select! {
+            result = client.chat_stream(&answer_model, &messages, |text| {
+                delta_tx
+                    .send(Ok(sse_event("delta", &json!({ "text": text }))))
+                    .is_ok()
+            }) => Some(result),
+            _ = tx.closed() => None,
+        };
         match result {
-            Ok(_) => {
+            Some(Ok(_)) => {
                 let _ = tx.send(Ok(sse_event("done", &json!({ "finishReason": "stop" }))));
             }
-            Err(error) => {
+            Some(Err(ai::client::ClientError::Cancelled)) => {}
+            Some(Err(error)) => {
                 let _ = tx.send(Ok(sse_event(
                     "error",
                     &json!({
@@ -975,6 +1092,7 @@ pub async fn ask_post(
                     }),
                 )));
             }
+            None => {}
         }
     });
     response
@@ -1002,6 +1120,7 @@ mod tests {
         chat_requests: Arc<Mutex<Vec<Value>>>,
         fail_embed: Arc<Mutex<bool>>,
         fail_chat_status: Arc<Mutex<Option<u16>>>,
+        search_fallbacks: Arc<Mutex<HashMap<String, String>>>,
     }
 
     fn ok_json(value: Value) -> (StatusCode, Json<Value>) {
@@ -1105,12 +1224,13 @@ mod tests {
                         let offset = req["offset"].as_u64().unwrap_or(0) as usize;
                         let limit = req["limit"].as_u64().unwrap_or(10) as usize;
                         let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
-                        let semantic_available = req["vector"].is_array();
+                        let fallback = mock.search_fallbacks.lock().unwrap().get(&dataset).cloned();
+                        let semantic_available = req["vector"].is_array() && fallback.is_none();
                         ok_json(json!({
                             "hits": page,
                             "keywordAvailable": true,
                             "semanticAvailable": semantic_available,
-                            "fallback": null,
+                            "fallback": fallback,
                             "reason": null,
                             "hasMore": false
                         }))
@@ -1171,26 +1291,47 @@ mod tests {
         spawn_router(router).await
     }
 
-    fn connection(base_url: String, answer: bool) -> AiConnection {
+    fn connection_with(
+        id: &str,
+        base_url: String,
+        answer_model: &str,
+        private_network: bool,
+    ) -> AiConnection {
         AiConnection {
-            id: "aic-1".into(),
-            name: "Local test".into(),
+            id: id.into(),
+            name: "Test provider".into(),
             provider: crate::node_settings::AiProvider::Custom,
             base_url,
             embedding_model: "embed".into(),
             embedding_dimension: Some(3),
-            answer_model: if answer {
-                "answer".into()
-            } else {
-                String::new()
-            },
-            private_network: true,
+            answer_model: answer_model.into(),
+            private_network,
             enabled: true,
             has_api_key: false,
         }
     }
 
-    async fn test_state(mock: Mock, enabled: bool, answer: bool) -> Arc<AppState> {
+    fn cloud_consent(
+        provider: crate::node_settings::AiProvider,
+        dataset: &str,
+        name: &str,
+    ) -> crate::node_settings::CloudConsent {
+        crate::node_settings::CloudConsent {
+            provider,
+            connection_id: "aic-1".into(),
+            dataset: dataset.into(),
+            dataset_name: name.into(),
+            accepted_at: Some(chrono::Utc::now()),
+        }
+    }
+
+    async fn test_state_opts(
+        mock: Mock,
+        enabled: bool,
+        answer: bool,
+        cloud_embedding: bool,
+        cloud_answer: bool,
+    ) -> Arc<AppState> {
         let agent_url = mock_agent().await;
         let broker_url = mock_broker(mock.clone()).await;
         let provider_url = mock_provider(mock).await;
@@ -1202,14 +1343,46 @@ mod tests {
             crate::files::Client::new(&broker_url, "files-token", "").unwrap(),
         ));
         state.ai_net.allow_loopback_for_tests = true;
+        let embedding_base = if cloud_embedding {
+            "https://127.0.0.1:1/v1".to_string()
+        } else {
+            format!("{provider_url}/v1")
+        };
+        let answer_base = if cloud_answer {
+            "https://127.0.0.1:1/v1".to_string()
+        } else {
+            format!("{provider_url}/v1")
+        };
+        let mut connections = vec![connection_with(
+            "aic-1",
+            embedding_base,
+            if answer && !cloud_answer {
+                "answer"
+            } else {
+                ""
+            },
+            !cloud_embedding,
+        )];
+        if cloud_answer {
+            connections.push(connection_with("aic-cloud", answer_base, "answer", false));
+        }
         state
             .node_settings
             .update_ai(AiSettings {
-                connections: vec![connection(format!("{provider_url}/v1"), answer)],
+                connections,
                 datasets: Vec::new(),
             })
             .unwrap();
         for (dataset, enabled) in [("g-docs", enabled), ("g-media", enabled)] {
+            let answer_conn = if answer && dataset == "g-docs" {
+                if cloud_answer {
+                    "aic-cloud"
+                } else {
+                    "aic-1"
+                }
+            } else {
+                ""
+            };
             state
                 .node_settings
                 .update_ai_dataset(DatasetIndexSettings {
@@ -1217,11 +1390,7 @@ mod tests {
                     enabled,
                     embedding_connection_id: "aic-1".into(),
                     embedding_model: "embed".into(),
-                    answer_connection_id: if answer && dataset == "g-docs" {
-                        "aic-1".into()
-                    } else {
-                        String::new()
-                    },
+                    answer_connection_id: answer_conn.into(),
                     answer_model: if answer && dataset == "g-docs" {
                         "answer".into()
                     } else {
@@ -1234,7 +1403,16 @@ mod tests {
         Arc::new(state)
     }
 
-    fn signed(method: &str, uri: &str, body: Option<&str>) -> Request<Body> {
+    async fn test_state(mock: Mock, enabled: bool, answer: bool) -> Arc<AppState> {
+        test_state_opts(mock, enabled, answer, false, false).await
+    }
+
+    fn signed_with(
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> Request<Body> {
         let mut builder = Request::builder()
             .method(method)
             .uri(uri)
@@ -1245,6 +1423,9 @@ mod tests {
             .header(crate::auth::PROXY_SECRET_HEADER, "test-secret")
             .header("Remote-User", "alice")
             .header("Remote-Groups", "naslos_users");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
         }
@@ -1254,6 +1435,10 @@ mod tests {
                     .unwrap_or_else(Body::empty),
             )
             .unwrap()
+    }
+
+    fn signed(method: &str, uri: &str, body: Option<&str>) -> Request<Body> {
+        signed_with(method, uri, body, &[])
     }
 
     async fn body_json(response: Response) -> Value {
@@ -1452,6 +1637,12 @@ mod tests {
         let body = search(app.clone(), r#"{"query":"hello","dataset":"g-docs"}"#).await;
         assert_eq!(body["notices"][0]["code"], "cap_reached");
         assert_eq!(body["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(body["datasets"][0]["semanticAvailable"], true);
+        assert!(body["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|notice| notice["code"] != "semantic_unavailable"));
 
         set_status(json!({
             "building": {
@@ -1622,13 +1813,25 @@ mod tests {
         })
         .to_string();
         let resp = app
-            .oneshot(signed("POST", "/api/search/ask", Some(&request_body)))
+            .oneshot(signed_with(
+                "POST",
+                "/api/search/ask",
+                Some(&request_body),
+                &[
+                    ("x-request-id", "c3-correlation-123"),
+                    ("user-agent", "NaslosC3Test/1.0"),
+                ],
+            ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(header::CONTENT_TYPE).unwrap(),
             "text/event-stream; charset=utf-8"
+        );
+        assert_eq!(
+            resp.headers().get("x-request-id").unwrap(),
+            "c3-correlation-123"
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
@@ -1687,6 +1890,17 @@ mod tests {
         assert_eq!(asked["action"]["params"]["provider"], "custom");
         assert_eq!(asked["action"]["params"]["connectionId"], "aic-1");
         assert_eq!(asked["action"]["params"]["model"], "answer");
+        assert_eq!(asked["requestId"], "c3-correlation-123");
+        assert_eq!(asked["source"]["peer"], "127.0.0.1");
+        assert_eq!(asked["source"]["userAgent"], "NaslosC3Test/1.0");
+        assert_eq!(asked["source"]["route"], "/api/search/ask");
+        let route_record = records
+            .iter()
+            .find(|record| record["action"]["name"] == "search.ask.create")
+            .expect("route audit record");
+        assert_eq!(route_record["requestId"], "c3-correlation-123");
+        assert_eq!(route_record["source"]["peer"], "127.0.0.1");
+        assert_eq!(route_record["source"]["userAgent"], "NaslosC3Test/1.0");
         let serialized = serde_json::to_string(&records).unwrap();
         assert!(
             !serialized.contains(question),
@@ -1915,5 +2129,296 @@ mod tests {
         assert_eq!(events[2].0, "done");
         assert_eq!(mock.chat_requests.lock().unwrap().len(), chat_before);
         assert!(events[0].1["citations"].as_array().unwrap().is_empty());
+    }
+
+    async fn set_cloud_consent(state: &Arc<AppState>, provider: crate::node_settings::AiProvider) {
+        let mut settings = state
+            .node_settings
+            .ai()
+            .datasets
+            .into_iter()
+            .find(|settings| settings.dataset == "g-docs")
+            .expect("dataset settings");
+        settings.cloud_consent = Some(cloud_consent(provider, "g-docs", "tank/docs"));
+        state.node_settings.update_ai_dataset(settings).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_dataset_requires_a_readable_root_for_search_and_ask() {
+        let mock = base_mock();
+        mock.roots.lock().unwrap().clear();
+        let state = test_state(mock.clone(), true, true).await;
+        let app = build_router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(signed(
+                "POST",
+                "/api/search",
+                Some(r#"{"query":"hello","dataset":"g-docs"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(mock.searches.lock().unwrap().len(), 0);
+        assert_eq!(*mock.embed_calls.lock().unwrap(), 0);
+
+        let resp = app
+            .clone()
+            .oneshot(signed(
+                "POST",
+                "/api/search/ask",
+                Some(r#"{"dataset":"g-docs","question":"why?"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(mock.chat_requests.lock().unwrap().len(), 0);
+        let records = state
+            .audit
+            .query(&crate::audit::AuditQuery::default())
+            .unwrap()
+            .records;
+        assert!(records
+            .iter()
+            .all(|record| record["action"]["name"] != "search.ask.question"));
+
+        // A root the user's worker cannot open (admin or not) is hidden too.
+        mock.roots.lock().unwrap().push(json!({
+            "dataset": "tank/docs", "guid": "g-docs",
+            "mountpoint": "/var/mnt/tank/docs", "locked": false, "accessible": false
+        }));
+        let resp = app
+            .clone()
+            .oneshot(signed(
+                "POST",
+                "/api/search",
+                Some(r#"{"query":"hello","dataset":"g-docs"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        mock.roots.lock().unwrap().clear();
+        mock.roots.lock().unwrap().push(json!({
+            "dataset": "tank/docs", "guid": "g-docs",
+            "mountpoint": "/var/mnt/tank/docs", "locked": false, "accessible": true
+        }));
+        let resp = app
+            .oneshot(signed(
+                "POST",
+                "/api/search",
+                Some(r#"{"query":"hello","dataset":"g-docs"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["hits"][0]["path"], "notes.txt");
+    }
+
+    #[tokio::test]
+    async fn cloud_embedding_and_answer_require_matching_consent() {
+        // Cloud embedding: missing or mismatched consent skips the provider
+        // call and falls back to keywords with an explicit notice.
+        let mock = base_mock();
+        let state = test_state_opts(mock.clone(), true, false, true, false).await;
+        let app = build_router(state.clone());
+        let search = |app: Router| async move {
+            let resp = app
+                .oneshot(signed(
+                    "POST",
+                    "/api/search",
+                    Some(r#"{"query":"hello","dataset":"g-docs"}"#),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
+        };
+        let body = search(app.clone()).await;
+        assert_eq!(body["notices"][0]["code"], "consent_required");
+        assert_eq!(body["hits"][0]["path"], "notes.txt");
+        assert_eq!(body["datasets"][0]["semanticAvailable"], false);
+        assert_eq!(*mock.embed_calls.lock().unwrap(), 0);
+        assert!(mock.searches.lock().unwrap().last().unwrap()["vector"].is_null());
+
+        set_cloud_consent(&state, crate::node_settings::AiProvider::Mistral).await;
+        let body = search(app.clone()).await;
+        assert_eq!(body["notices"][0]["code"], "consent_required");
+        assert_eq!(*mock.embed_calls.lock().unwrap(), 0);
+
+        set_cloud_consent(&state, crate::node_settings::AiProvider::Custom).await;
+        let body = search(app.clone()).await;
+        assert_eq!(body["notices"][0]["code"], "provider_unavailable");
+        assert!(body["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|notice| notice["code"] != "consent_required"));
+
+        // Cloud answer: Ask refuses before retrieval/provider/audit without a
+        // matching consent, and reports the answer provider's scope when it
+        // proceeds.
+        let mock = base_mock();
+        let state = test_state_opts(mock.clone(), true, true, false, true).await;
+        let app = build_router(state.clone());
+        let ask_body = r#"{"dataset":"g-docs","question":"why?"}"#;
+        let resp = app
+            .clone()
+            .oneshot(signed("POST", "/api/search/ask", Some(ask_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(resp).await["code"], "consent_required");
+        assert_eq!(mock.chat_requests.lock().unwrap().len(), 0);
+
+        // Roots mark Ask unavailable while the answer consent is missing.
+        let resp = app
+            .clone()
+            .oneshot(signed("GET", "/api/files/roots", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let roots = body_json(resp).await;
+        assert_eq!(roots[0]["askAvailable"], false);
+
+        set_cloud_consent(&state, crate::node_settings::AiProvider::Mistral).await;
+        let resp = app
+            .clone()
+            .oneshot(signed("POST", "/api/search/ask", Some(ask_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(resp).await["code"], "consent_required");
+
+        set_cloud_consent(&state, crate::node_settings::AiProvider::Custom).await;
+        let resp = app
+            .clone()
+            .oneshot(signed("GET", "/api/files/roots", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let roots = body_json(resp).await;
+        assert_eq!(roots[0]["askAvailable"], true);
+
+        let resp = app
+            .oneshot(signed("POST", "/api/search/ask", Some(ask_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            axum::body::to_bytes(resp.into_body(), 1 << 20),
+        )
+        .await
+        .expect("stream ends after connection refusal")
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let events = parse_sse(&text);
+        assert_eq!(events[0].0, "meta");
+        assert_eq!(events[0].1["scope"], "cloud");
+        assert_eq!(events[0].1["provider"], "custom");
+        assert_eq!(events[0].1["connectionId"], "aic-cloud");
+        assert_eq!(events[0].1["model"], "answer");
+    }
+
+    #[tokio::test]
+    async fn all_readable_search_embeds_the_query_once_per_model() {
+        let mock = base_mock();
+        let state = test_state(mock.clone(), true, false).await;
+        let app = build_router(state);
+        let resp = app
+            .oneshot(signed(
+                "POST",
+                "/api/search",
+                Some(r#"{"query":"hello","dataset":""}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["hits"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            *mock.embed_calls.lock().unwrap(),
+            1,
+            "one embedding call for datasets sharing model/dimension"
+        );
+        let searches = mock.searches.lock().unwrap().clone();
+        assert_eq!(searches.len(), 2);
+        assert!(searches.iter().all(|search| search["vector"].is_array()));
+    }
+
+    #[tokio::test]
+    async fn ask_clamps_long_question_for_retrieval_but_keeps_it_for_the_model() {
+        let mock = base_mock();
+        let state = test_state(mock.clone(), true, true).await;
+        let app = build_router(state);
+        let question = "q".repeat(1500);
+        let body = json!({ "dataset": "g-docs", "question": question }).to_string();
+        let resp = app
+            .oneshot(signed("POST", "/api/search/ask", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let events = parse_sse(&String::from_utf8_lossy(&bytes));
+        assert_eq!(events[0].0, "meta");
+        assert_eq!(events.last().unwrap().0, "done");
+        let searches = mock.searches.lock().unwrap().clone();
+        assert_eq!(
+            searches.last().unwrap()["query"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            1024
+        );
+        let chat = mock.chat_requests.lock().unwrap().clone();
+        let user = chat[0]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(user.contains(&question));
+    }
+
+    #[tokio::test]
+    async fn broker_rebuild_and_corrupt_fallbacks_are_classified_before_semantic_unavailable() {
+        let mock = base_mock();
+        let state = test_state(mock.clone(), true, false).await;
+        let app = build_router(state);
+        for (message, code) in [
+            (
+                "index corrupt; keyword search available; semantic search unavailable",
+                "index_corrupt",
+            ),
+            (
+                "rebuilding the index for a new embedding model; semantic search unavailable until the swap",
+                "index_rebuilding",
+            ),
+        ] {
+            mock.search_fallbacks
+                .lock()
+                .unwrap()
+                .insert("tank/docs".into(), message.to_string());
+            let resp = app
+                .clone()
+                .oneshot(signed(
+                    "POST",
+                    "/api/search",
+                    Some(r#"{"query":"hello","dataset":"g-docs"}"#),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = body_json(resp).await;
+            let notices = body["notices"].as_array().unwrap();
+            assert_eq!(notices[0]["code"], code, "{body}");
+            assert!(notices
+                .iter()
+                .all(|notice| notice["code"] != "semantic_unavailable"));
+            assert_eq!(body["hits"].as_array().unwrap().len(), 1);
+        }
     }
 }

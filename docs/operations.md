@@ -1046,8 +1046,10 @@ the index; read-only datasets are refused.
   and `rag.rs` tests, `node_settings` v8→v9 migration tests,
   `ui/tests/ai-indexing.spec.ts`, `ui/tests/files.spec.ts`, and
   `scripts/audit.sh` (`check_files_extractor_tooling` + sidecar chart checks).
-- `/api/search` and `/api/search/ask` (C3) remain `[OPEN]`; C2 ships the
-  internal broker search route, status/fallback flags and keyword fallback.
+- Search and cited Ask (C3) are implemented: `/api/search` and
+  `/api/search/ask`, per-hit worker permission re-checks, per-dataset RRF,
+  keyword fallback/notices, rate limits and metadata-only question audit; see
+  [search.md](search.md) and [files.md](files.md).
 
 ## Privileged workloads and why (AUDIT-L3)
 

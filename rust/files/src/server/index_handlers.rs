@@ -222,9 +222,11 @@ pub async fn status(State(state): State<Arc<AppState>>, body: Body) -> Response 
     }
 }
 
-const MAX_SEARCH_PAGE: usize = 1000;
-const MAX_SEARCH_OFFSET: usize = 5000;
-const MAX_SEARCH_CANDIDATES: usize = 1000;
+// Aligned with the public API caps (offset 0..=400, page up to 500) so
+// `offset + limit + 1` always fits inside the broker candidate ceiling.
+const MAX_SEARCH_PAGE: usize = 500;
+const MAX_SEARCH_OFFSET: usize = 400;
+const MAX_SEARCH_CANDIDATES: usize = 2000;
 
 async fn hit_readable(
     state: &Arc<AppState>,
@@ -278,9 +280,30 @@ pub async fn search(State(state): State<Arc<AppState>>, body: Body) -> Response 
         Ok(identity) => identity,
         Err(resp) => return resp,
     };
-    let offset = req.offset.min(MAX_SEARCH_OFFSET);
-    let limit = req.limit.unwrap_or(10).clamp(1, MAX_SEARCH_PAGE);
+    if req.offset > MAX_SEARCH_OFFSET {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            format!("offset must be between 0 and {MAX_SEARCH_OFFSET}"),
+        );
+    }
+    let offset = req.offset;
+    let limit = match req.limit {
+        None => 10,
+        Some(limit) if (1..=MAX_SEARCH_PAGE).contains(&limit) => limit,
+        Some(_) => {
+            return write_error(
+                StatusCode::BAD_REQUEST,
+                format!("limit must be between 1 and {MAX_SEARCH_PAGE}"),
+            )
+        }
+    };
     let target = offset.saturating_add(limit).saturating_add(1);
+    if target > MAX_SEARCH_CANDIDATES {
+        return write_error(
+            StatusCode::BAD_REQUEST,
+            "the requested page window is too large",
+        );
+    }
     let mut candidate_limit = offset
         .saturating_add(limit)
         .saturating_mul(4)
@@ -303,7 +326,7 @@ pub async fn search(State(state): State<Arc<AppState>>, body: Body) -> Response 
             Ok(response) => response,
             Err(resp) => return resp,
         };
-        let fetched = response.hits.len();
+        let raw_has_more = response.has_more;
         let mut permitted: Vec<SearchHit> = Vec::new();
         for hit in &response.hits {
             let allowed = match decisions.get(&hit.path) {
@@ -323,7 +346,7 @@ pub async fn search(State(state): State<Arc<AppState>>, body: Body) -> Response 
                 }
             }
         }
-        let exhausted = fetched < candidate_limit || candidate_limit >= MAX_SEARCH_CANDIDATES;
+        let exhausted = !raw_has_more || candidate_limit >= MAX_SEARCH_CANDIDATES;
         if permitted.len() >= target || exhausted {
             let has_more = permitted.len() > offset.saturating_add(limit);
             response.has_more = has_more;
@@ -760,6 +783,101 @@ mod tests {
         assert!(!text.contains("secret.txt"));
         assert!(!text.contains("escape.txt"));
         let _ = std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[tokio::test]
+    async fn search_dedupes_chunks_before_limiting_and_still_fills_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path(), test_identity(true), Duration::from_secs(60));
+        let index = server.index_manager();
+        seed_index(
+            &index,
+            dir.path(),
+            "tank/docs",
+            &[
+                ("a-secret.txt", "needle hidden"),
+                ("b-public.txt", "needle visible"),
+            ],
+        );
+        // Replace the hidden file with 60 higher-ranked matching chunks so a
+        // SQL LIMIT applied before path dedupe would hide the visible file.
+        let paths = index.ensure_index_dir("tank/docs").unwrap();
+        let mut store = SqliteVectorStore::open(&paths.index_dir.join("index.sqlite"), 3).unwrap();
+        let id = store
+            .upsert_file(&FileRecord {
+                path: "a-secret.txt".into(),
+                content_hash: "many".into(),
+                kind: "text".into(),
+                status: "indexed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let chunks: Vec<(String, u64)> = (0..60)
+            .map(|i| (format!("needle needle needle hidden {i}"), 1))
+            .collect();
+        store.replace_chunks(id, "a-secret.txt", &chunks).unwrap();
+        store.flush().unwrap();
+        drop(store);
+
+        let secret = dir.path().join("tank/docs/a-secret.txt");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (status, body) = broker_search(&server, "alice", "needle", 1, 0).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["hits"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["hits"][0]["path"], "b-public.txt");
+        assert_eq!(body["hasMore"], false);
+        let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644));
+    }
+
+    #[tokio::test]
+    async fn search_rejects_paging_beyond_aligned_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path(), test_identity(true), Duration::from_secs(60));
+        let index = server.index_manager();
+        seed_index(&index, dir.path(), "tank/docs", &[("a.txt", "needle")]);
+        for (offset, limit) in [(401usize, 10usize), (0, 0), (0, 501)] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/index/search")
+                .header("authorization", "Bearer token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "dataset": "tank/docs",
+                        "uid": "alice",
+                        "query": "needle",
+                        "limit": limit,
+                        "offset": offset
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp = server.router().oneshot(request).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "offset={offset} limit={limit}"
+            );
+        }
+        // The aligned maximum window is accepted.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/index/search")
+            .header("authorization", "Bearer token")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "dataset": "tank/docs",
+                    "uid": "alice",
+                    "query": "needle",
+                    "limit": 500,
+                    "offset": 400
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = server.router().oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

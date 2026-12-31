@@ -336,8 +336,13 @@ live POSIX/ACL permission check as opening the file in the file browser.
   and snippets are rendered as plain text (no images, raw HTML or external
   links). Prior turns are kept only in the browser tab — reloading or choosing
   **Clear conversation** removes them. **Ask** is disabled with an explanation
-  when no answer model is configured for the selected dataset. Search and Ask
-  have per-user rate limits; an over-limit request shows a retry-later error.
+  when no answer model is configured for the selected dataset, or when cloud
+  consent does not cover the configured answer provider (local providers do
+  not need cloud consent). Search and Ask have per-user rate limits; an
+  over-limit request shows a retry-later error. Search notices also explain a
+  missing cloud consent, a disabled/missing/rebuilding index or a provider
+  outage while keyword results continue. Long conversations keep only recent
+  context (up to 4000 characters per message, 20 000 total).
 
 ### Home
 

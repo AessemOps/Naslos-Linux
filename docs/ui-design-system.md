@@ -312,7 +312,11 @@ shared retry state.
 The **Ask** panel is a real form with a labelled textarea; it is disabled with
 an explicit reason when no single dataset/answer model is available. Answers
 stream through the `meta`/`delta`/`done`/`error` SSE events into browser-only
-conversation turns with citation lists. Every model- or file-derived string
+conversation turns with citation lists. Prior history is clamped client-side
+to the server limits (4000 characters per message, 20 000 total, 10 turns), and
+pagination stops at the API offset cap (400) with a refine-your-search note.
+Changing the dataset aborts/invalidates in-flight requests and disables the
+selector while an Ask stream is active. Every model- or file-derived string
 (question, answer, snippet, citation text) is rendered as Svelte text — never
 `{@html}` — so injected HTML, `<script>`, remote `<img>` and external links
 stay literal text. The only anchors are Naslos-built `/files?dataset=…&path=…`

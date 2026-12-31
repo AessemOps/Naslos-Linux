@@ -1225,14 +1225,10 @@ pub fn search(manager: &IndexManager, request: &SearchRequest) -> Result<SearchR
             has_more: false,
         });
     }
-    let limit = request.limit.unwrap_or(10).clamp(1, 1000);
+    let limit = request.limit.unwrap_or(10).clamp(1, 2000);
     let keyword_available = status.keyword_available;
     let mut semantic_available = status.semantic_available;
     let mut fallback = status.fallback.clone();
-    if status.cap_reached && fallback.is_none() {
-        fallback =
-            Some("index chunk cap reached; newer files remain searchable by name only".to_string());
-    }
     if status.needs_rebuild
         && !fallback
             .as_deref()
@@ -1251,21 +1247,18 @@ pub fn search(manager: &IndexManager, request: &SearchRequest) -> Result<SearchR
     }
     let query = request.query.trim().to_string();
     let vector = request.vector.clone();
-    let mut semantic_used = false;
-    let hits = manager.with_store(&dataset, None, 0, |store| {
+    let fetch_limit = limit.saturating_add(1);
+    let (hits, has_more) = manager.with_store(&dataset, None, 0, |store| {
         let keyword_hits = if keyword_available && !query.is_empty() {
-            store.search_keyword(&query, limit)?
+            store.search_keyword(&query, fetch_limit)?
         } else {
             Vec::new()
         };
         let mut semantic_hits = Vec::new();
         if semantic_available {
             if let Some(vector) = vector.as_ref() {
-                match store.search_vector(vector, limit) {
-                    Ok(mut semantic) => {
-                        semantic_used = true;
-                        semantic_hits.append(&mut semantic);
-                    }
+                match store.search_vector(vector, fetch_limit) {
+                    Ok(semantic) => semantic_hits = semantic,
                     Err(e) => {
                         semantic_available = false;
                         fallback = Some(format!("semantic search unavailable: {e}"));
@@ -1273,16 +1266,18 @@ pub fn search(manager: &IndexManager, request: &SearchRequest) -> Result<SearchR
                 }
             }
         }
-        Ok(reciprocal_rank_fusion(&keyword_hits, &semantic_hits, limit))
+        let fused = reciprocal_rank_fusion(&keyword_hits, &semantic_hits, fetch_limit);
+        let has_more = fused.len() > limit;
+        let hits = fused.into_iter().take(limit).collect();
+        Ok((hits, has_more))
     })?;
-    let _ = semantic_used;
     Ok(SearchResponse {
         hits,
         keyword_available,
         semantic_available,
         fallback,
         reason: None,
-        has_more: false,
+        has_more,
     })
 }
 
@@ -2407,6 +2402,33 @@ mod rrf_tests {
         assert_eq!(response.hits[0].kind, "hybrid");
         assert!(response.hits.iter().any(|hit| hit.path == "a.txt"));
         assert!(response.hits.iter().any(|hit| hit.path == "c.txt"));
+
+        let more = search(
+            &manager,
+            &SearchRequest {
+                dataset: "tank/docs".into(),
+                query: "alpha".into(),
+                vector: None,
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(more.hits.len(), 1);
+        assert!(more.has_more, "raw candidate availability must be explicit");
+        let all = search(
+            &manager,
+            &SearchRequest {
+                dataset: "tank/docs".into(),
+                query: "alpha".into(),
+                vector: None,
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all.hits.len(), 2);
+        assert!(!all.has_more);
 
         let mismatch = search(
             &manager,

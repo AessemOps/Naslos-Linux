@@ -333,6 +333,25 @@ pub fn consent_valid(
     })
 }
 
+/// Whether a cloud connection may receive query/file text under the dataset's
+/// recorded FR-RAG-06 consent. Local connections never require cloud consent.
+pub fn connection_consent_ok(
+    settings: &DatasetIndexSettings,
+    connection: &AiConnection,
+    dataset_key: &str,
+    dataset_name: &str,
+) -> bool {
+    if connection_scope(connection) != "cloud" {
+        return true;
+    }
+    consent_valid(
+        settings.cloud_consent.as_ref(),
+        connection,
+        dataset_key,
+        dataset_name,
+    )
+}
+
 pub fn effective_embedding_model(
     settings: &DatasetIndexSettings,
     connection: &AiConnection,

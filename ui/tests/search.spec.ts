@@ -90,6 +90,7 @@ function sse(events: Array<[string, unknown]>): string {
 
 interface MockOptions {
   holdQuery?: { query: string; gate: Promise<void> };
+  holdAsk?: { question: string; gate: Promise<void> };
   failOnce?: boolean;
 }
 
@@ -167,6 +168,18 @@ async function mockSearch(page: Page, options: MockOptions = {}) {
           hasMore: false
         });
       }
+      if (body.query === 'cap') {
+        return json(route, {
+          query: body.query,
+          scope: 'all',
+          hits: [docHit('Boundary/result.md', 'A result at the offset cap.')],
+          datasets: [],
+          notices: [],
+          offset: 400,
+          limit: 10,
+          hasMore: true
+        });
+      }
       if (body.query === 'none') {
         return json(route, {
           query: body.query,
@@ -242,6 +255,9 @@ async function mockSearch(page: Page, options: MockOptions = {}) {
     if (pathName === '/api/search/ask' && method === 'POST') {
       const body = request.postDataJSON() as { dataset: string; question: string; history?: unknown[] };
       asks.push(body);
+      if (options.holdAsk && body.question === options.holdAsk.question) {
+        await options.holdAsk.gate;
+      }
       if (body.dataset !== 'ds-docs') {
         return json(route, { error: 'Ask is unavailable', code: 'no_answer_model' }, 409);
       }
@@ -274,9 +290,11 @@ async function mockSearch(page: Page, options: MockOptions = {}) {
       const citationSnippet = injection ? INJECTION : 'The project plan mentions alpha.';
       const answer = injection
         ? `Answer with ${INJECTION}`
-        : body.question.includes('second')
-          ? 'Second answer [1].'
-          : 'The plan says [1].';
+        : body.question.includes('long')
+          ? 'L'.repeat(4500)
+          : body.question.includes('second')
+            ? 'Second answer [1].'
+            : 'The plan says [1].';
       const events: Array<[string, unknown]> = [
         [
           'meta',
@@ -559,4 +577,80 @@ test('search and Ask work by keyboard on a mobile viewport without horizontal ov
     () => document.documentElement.scrollWidth - window.innerWidth
   );
   expect(overflow).toBeLessThanOrEqual(1);
+});
+
+
+test('stale search results are discarded after changing dataset', async ({ page }) => {
+  const gate = deferred();
+  const mock = await mockSearch(page, { holdQuery: { query: 'slow', gate: gate.promise } });
+  await page.goto('/search');
+  await page.getByLabel('Search query').fill('slow');
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await expect(page.getByText('Searching...')).toBeVisible();
+
+  // The dataset selector stays usable during a search; changing it cancels
+  // and invalidates the in-flight request.
+  await page.getByLabel('Dataset').selectOption('ds-docs');
+  gate.resolve();
+  await page.waitForTimeout(100);
+  await expect(page.getByTestId('search-hit')).toHaveCount(0);
+  await expect(page.getByTestId('search-summary')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeEnabled();
+
+  await searchFor(page, 'hello');
+  await expect(page.getByTestId('search-hit')).toHaveCount(1);
+  expect(mock.searches.at(-1).dataset).toBe('ds-docs');
+  expect(mock.searches.at(-1).offset).toBe(0);
+});
+
+test('pagination stops at the API offset cap without requesting an invalid page', async ({
+  page
+}) => {
+  const mock = await mockSearch(page);
+  await page.goto('/search');
+  await searchFor(page, 'cap');
+  await expect(page.getByTestId('search-hit')).toHaveCount(1);
+  await expect(page.getByTestId('search-paging-cap')).toContainText('Refine the search');
+  await expect(page.getByTestId('search-load-more')).toHaveCount(0);
+  expect(mock.searches).toHaveLength(1);
+  expect(mock.searches[0].offset).toBe(0);
+});
+
+test('long assistant answers are truncated to the server history limits', async ({ page }) => {
+  const mock = await mockSearch(page);
+  await page.goto('/search');
+  await page.getByLabel('Dataset').selectOption('ds-docs');
+  await page.getByLabel('Question').fill('long first question');
+  await page.getByTestId('ask-submit').click();
+  await expect
+    .poll(async () => (await page.getByTestId('ask-answer').first().textContent())?.length ?? 0)
+    .toBe(4500);
+
+  await page.getByLabel('Question').fill('second question');
+  await page.getByTestId('ask-submit').click();
+  await expect(page.getByTestId('ask-turn')).toHaveCount(2);
+  await expect(page.getByTestId('ask-answer').nth(1)).toHaveText('Second answer [1].');
+  expect(mock.asks).toHaveLength(2);
+  const history = mock.asks[1].history as Array<{ role: string; content: string }>;
+  expect(history.length).toBeGreaterThan(0);
+  expect(history.length).toBeLessThanOrEqual(10);
+  const total = history.reduce((sum, turn) => sum + Array.from(turn.content).length, 0);
+  expect(total).toBeLessThanOrEqual(20000);
+  const assistant = history.find((turn) => turn.role === 'assistant');
+  expect(assistant).toBeTruthy();
+  expect(Array.from(assistant!.content).length).toBeLessThanOrEqual(4000);
+});
+
+test('the dataset selector is disabled while Ask is streaming', async ({ page }) => {
+  const gate = deferred();
+  await mockSearch(page, { holdAsk: { question: 'held question', gate: gate.promise } });
+  await page.goto('/search');
+  await page.getByLabel('Dataset').selectOption('ds-docs');
+  await page.getByLabel('Question').fill('held question');
+  await page.getByTestId('ask-submit').click();
+  await expect(page.getByTestId('ask-turn')).toHaveCount(1);
+  await expect(page.getByLabel('Dataset')).toBeDisabled();
+  gate.resolve();
+  await expect(page.getByTestId('ask-answer')).toHaveText('The plan says [1].');
+  await expect(page.getByLabel('Dataset')).toBeEnabled();
 });

@@ -5,7 +5,7 @@
 //! chunks, keyword index and `vec0` vectors; it is always rebuildable from the
 //! dataset files. `sqlite-vec` is pinned to the stable `0.1.9` crate.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Once;
 
@@ -636,9 +636,11 @@ impl VectorStore for SqliteVectorStore {
         let Some(fts) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        let limit = limit.max(1) as i64;
+        let limit = limit.max(1);
         let mut hits: Vec<SearchHit> = Vec::new();
-        let mut seen = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let batch = (limit.saturating_mul(4)).max(16) as i64;
+        let mut offset = 0i64;
         {
             let mut stmt = self
                 .conn
@@ -648,34 +650,48 @@ impl VectorStore for SqliteVectorStore {
                        JOIN chunks c ON c.id = chunks_fts.rowid
                        JOIN files f ON f.id = c.file_id
                       WHERE chunks_fts MATCH ?1
-                      ORDER BY bm25(chunks_fts)
-                      LIMIT ?2",
+                      ORDER BY bm25(chunks_fts), c.id
+                      LIMIT ?2 OFFSET ?3",
                 )
                 .map_err(|e| format!("keyword search: {e}"))?;
-            let rows = stmt
-                .query_map(params![fts, limit], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, f64>(3)?,
-                    ))
-                })
-                .map_err(|e| format!("keyword search: {e}"))?;
-            for row in rows {
-                let (chunk_id, path, text, bm25) = row.map_err(|e| format!("keyword hit: {e}"))?;
-                if seen.insert(path.clone(), ()).is_none() {
-                    hits.push(SearchHit {
-                        path,
-                        chunk_id: Some(chunk_id),
-                        kind: "keyword".to_string(),
-                        snippet: snippet(&text, 800),
-                        score: bm25,
-                    });
+            'chunks: loop {
+                let rows = stmt
+                    .query_map(params![&fts, batch, offset], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, f64>(3)?,
+                        ))
+                    })
+                    .map_err(|e| format!("keyword search: {e}"))?;
+                let mut fetched = 0usize;
+                for row in rows {
+                    let (chunk_id, path, text, bm25) =
+                        row.map_err(|e| format!("keyword hit: {e}"))?;
+                    fetched += 1;
+                    if seen.insert(path.clone()) {
+                        hits.push(SearchHit {
+                            path,
+                            chunk_id: Some(chunk_id),
+                            kind: "keyword".to_string(),
+                            snippet: snippet(&text, 800),
+                            score: bm25,
+                        });
+                        if hits.len() >= limit {
+                            break 'chunks;
+                        }
+                    }
                 }
+                if fetched < batch as usize {
+                    break;
+                }
+                offset = offset.saturating_add(fetched as i64);
             }
         }
-        if hits.len() < limit as usize {
+        if hits.len() < limit {
+            let batch = (limit.saturating_sub(hits.len()).saturating_mul(4)).max(16) as i64;
+            let mut offset = 0i64;
             let mut stmt = self
                 .conn
                 .prepare(
@@ -684,29 +700,39 @@ impl VectorStore for SqliteVectorStore {
                        FROM files_fts
                        JOIN files f ON f.id = files_fts.rowid
                       WHERE files_fts MATCH ?1
-                      LIMIT ?2",
+                      LIMIT ?2 OFFSET ?3",
                 )
                 .map_err(|e| format!("name search: {e}"))?;
-            let remaining = limit as usize - hits.len();
-            let rows = stmt
-                .query_map(params![fts, remaining as i64], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|e| format!("name search: {e}"))?;
-            for row in rows {
-                let (path, text) = row.map_err(|e| format!("name hit: {e}"))?;
-                if seen.insert(path.clone(), ()).is_none() {
-                    hits.push(SearchHit {
-                        path,
-                        chunk_id: None,
-                        kind: "name".to_string(),
-                        snippet: snippet(&text, 800),
-                        score: 0.0,
-                    });
+            'names: loop {
+                let rows = stmt
+                    .query_map(params![&fts, batch, offset], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| format!("name search: {e}"))?;
+                let mut fetched = 0usize;
+                for row in rows {
+                    let (path, text) = row.map_err(|e| format!("name hit: {e}"))?;
+                    fetched += 1;
+                    if seen.insert(path.clone()) {
+                        hits.push(SearchHit {
+                            path,
+                            chunk_id: None,
+                            kind: "name".to_string(),
+                            snippet: snippet(&text, 800),
+                            score: 0.0,
+                        });
+                        if hits.len() >= limit {
+                            break 'names;
+                        }
+                    }
                 }
+                if fetched < batch as usize {
+                    break;
+                }
+                offset = offset.saturating_add(fetched as i64);
             }
         }
-        hits.truncate(limit as usize);
+        hits.truncate(limit);
         Ok(hits)
     }
 
@@ -718,43 +744,63 @@ impl VectorStore for SqliteVectorStore {
                 vector.len()
             ));
         }
-        let limit = limit.max(1) as i64;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT rowid, distance FROM chunk_vectors
-                  WHERE embedding MATCH ?1 AND k = ?2
-                  ORDER BY distance",
-            )
-            .map_err(|e| format!("vector search: {e}"))?;
-        let rows = stmt
-            .query_map(params![vector_blob(vector), limit], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-            })
-            .map_err(|e| format!("vector search: {e}"))?;
-        let mut hits = Vec::new();
-        for row in rows {
-            let (chunk_id, distance) = row.map_err(|e| format!("vector hit: {e}"))?;
-            let found: Option<(String, String)> = self
+        let limit = limit.max(1);
+        let mut hits: Vec<SearchHit> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut k = limit.saturating_mul(8).max(64);
+        loop {
+            let mut stmt = self
                 .conn
-                .query_row(
-                    "SELECT f.path, c.text FROM chunks c JOIN files f ON f.id = c.file_id
-                      WHERE c.id = ?1",
-                    params![chunk_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                .prepare(
+                    "SELECT rowid, distance FROM chunk_vectors
+                      WHERE embedding MATCH ?1 AND k = ?2
+                      ORDER BY distance",
                 )
-                .optional()
-                .map_err(|e| format!("reading vector hit: {e}"))?;
-            if let Some((path, text)) = found {
-                hits.push(SearchHit {
-                    path,
-                    chunk_id: Some(chunk_id),
-                    kind: "semantic".to_string(),
-                    snippet: snippet(&text, 800),
-                    score: distance,
-                });
+                .map_err(|e| format!("vector search: {e}"))?;
+            let rows = stmt
+                .query_map(params![vector_blob(vector), k as i64], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+                })
+                .map_err(|e| format!("vector search: {e}"))?;
+            let mut fetched = 0usize;
+            for row in rows {
+                let (chunk_id, distance) = row.map_err(|e| format!("vector hit: {e}"))?;
+                fetched += 1;
+                let found: Option<(String, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT f.path, c.text FROM chunks c JOIN files f ON f.id = c.file_id
+                          WHERE c.id = ?1",
+                        params![chunk_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| format!("reading vector hit: {e}"))?;
+                if let Some((path, text)) = found {
+                    if seen.insert(path.clone()) {
+                        hits.push(SearchHit {
+                            path,
+                            chunk_id: Some(chunk_id),
+                            kind: "semantic".to_string(),
+                            snippet: snippet(&text, 800),
+                            score: distance,
+                        });
+                        if hits.len() >= limit {
+                            break;
+                        }
+                    }
+                }
             }
+            if hits.len() >= limit || fetched < k {
+                break;
+            }
+            let next_k = k.saturating_mul(4).min(100_000);
+            if next_k == k {
+                break;
+            }
+            k = next_k;
         }
+        hits.truncate(limit);
         Ok(hits)
     }
 

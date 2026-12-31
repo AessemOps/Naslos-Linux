@@ -15,6 +15,9 @@ pub const MAX_QUERY_CHARS: usize = 512;
 pub const MAX_QUESTION_CHARS: usize = 2000;
 /// Maximum characters accepted for a dataset GUID/name selector.
 pub const MAX_DATASET_ID_CHARS: usize = 256;
+/// Maximum query characters accepted by the files broker internal search;
+/// longer Ask questions are clamped to this for retrieval only.
+pub const MAX_BROKER_QUERY_CHARS: usize = 1024;
 /// Search page size defaults and bounds.
 pub const DEFAULT_SEARCH_LIMIT: usize = 10;
 pub const MAX_SEARCH_LIMIT: usize = 50;
