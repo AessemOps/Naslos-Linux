@@ -251,9 +251,9 @@ approves each publishing/deployment step.
    same-version `naslos-vX.Y.Z` installer release, then open the follow-up pin
    PR recording the published digests in `values-vm.yaml`.
 5. Before deploying to a node, take a backup/snapshot and get explicit
-   operator/user approval. Verify `rollout status deploy/naslos-api`,
-   `/api/health`, and the relevant Playwright/live drills. The release workflow
-   never deploys to a node.
+   operator/user approval. Verify `kubectl -n naslos rollout status
+   deploy/naslos-api`, `/api/health`, and the relevant Playwright/live drills.
+   The release workflow never deploys to a node.
 
 ### Image footprint (2026-10-24 audit)
 
