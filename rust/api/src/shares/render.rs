@@ -36,6 +36,10 @@ impl Manager {
         }
         sb.push_str("   map to guest = Never\n");
         sb.push_str("   server min protocol = SMB3\n");
+        sb.push_str("   host msdfs = no\n");
+        sb.push_str("   access based share enum = yes\n");
+        sb.push_str("   interfaces = 0.0.0.0/0\n");
+        sb.push_str("   bind interfaces only = yes\n");
         sb.push_str(if multichannel {
             "   server multi channel support = yes\n"
         } else {
@@ -485,6 +489,16 @@ mod tests {
             m.create(&r).is_err(),
             "a newline in a field must be refused"
         );
+    }
+
+    #[test]
+    fn samba_globals_avoid_credential_prompt_loops() {
+        let m = Manager::new("", "/var/mnt");
+        let conf = m.render_samba_config(true);
+        assert!(conf.contains("   host msdfs = no\n"));
+        assert!(conf.contains("   access based share enum = yes\n"));
+        assert!(conf.contains("   interfaces = 0.0.0.0/0\n"));
+        assert!(conf.contains("   bind interfaces only = yes\n"));
     }
 
     #[test]
