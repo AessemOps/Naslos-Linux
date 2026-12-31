@@ -755,6 +755,9 @@ impl PasswordBackoff {
 pub struct DownloadSession {
     pub cookie: String,
     pub expires_at: Instant,
+    /// Next byte offset a Range continuation may request, or `None` when the
+    /// counted download has already reached the end of the response.
+    pub next_start: Option<u64>,
 }
 
 /// In-memory per-process limits for the share listener. None of this state is

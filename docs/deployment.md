@@ -106,6 +106,15 @@ For the end-user install, first-setup and recovery walkthrough, see the
 - **Datasets for apps.** `apps.datasets` publishes the host datasets root
   (default `/var/mnt`) as a static RWX `naslos-datasets` PV/PVC that baseline
   apps mount, because PSA `baseline` forbids `hostPath` in `naslos-apps`.
+- **AI model connections (FR-RAG-03).** The chart always renders
+  `naslos-api-ai-egress` (no Helm toggle): TCP 443 to public provider
+  endpoints, TCP to `networkPolicy.nodeCIDR` (the LAN own-server opt-in, kept
+  reachable across web upgrades because it comes from the installer profile)
+  and TCP to the Naslos app namespaces. The deployment passes the same lists to
+  the API as `AI_PRIVATE_CIDRS`, `AI_CLUSTER_CIDRS`, `AI_APP_NAMESPACES` and
+  `AI_CLUSTER_DOMAIN`; the API resolver enforces the real SSRF policy at
+  connect time (loopback, metadata, node IP and other cluster addresses are
+  refused even with the opt-in). See [search.md](search.md).
 - **UPS NUT client egress (FR-UPS-05).** The optional network NUT client
   (see [ups.md](ups.md)) needs `networkPolicy.upsCIDR` set to the UPS host's
   CIDR (`/32` for a single host); the default empty value emits **no** egress,
@@ -753,6 +762,7 @@ PLAYWRIGHT_BASE_URL=https://naslos.local ./node_modules/.bin/playwright test
 | `global.naslosOpenldapHost` | `naslos-openldap` | OpenLDAP Service name the parent chart passes to the vendored subcharts (the Authelia `wait-for-ldap` init container reads it); keep it equal to `openldap.serviceName` |
 | `cloud.*` | state files + 60 s tick + fullEvery 30 | cloud backup stores; rendered unconditionally ([cloud-backup.md](cloud-backup.md)) |
 | `networkPolicy.cloudEgress` | `true` | dedicated API egress: public HTTPS:443 (`cloudEgressCIDRs`, default `0.0.0.0/0`) plus each `cloudPrivateEndpoints` `{cidr, port}` |
+| `naslos-api-ai-egress` (always rendered) | no toggle | model connections: TCP 443 to public addresses plus `networkPolicy.nodeCIDR` and the Naslos app namespaces for the own-server private opt-in. No AI-specific Helm value exists; the API resolver re-checks loopback/metadata/node IP/cluster at connect time and revalidates redirects (FR-RAG-03, see [search.md](search.md)) |
 | `networkPolicy.cloudPrivateEndpoints` | `[]` | RFC1918 S3/MinIO endpoints; also feeds `CLOUD_PRIVATE_CIDRS`. Plaintext needs the destination's `allowInsecureHttp` acknowledgement |
 | `networkPolicy.podCIDR` | `10.244.0.0/16` | always blocked as a cloud endpoint (with `serviceCIDR` and the node IP) |
 | `networkPolicy.netbirdCIDR` | `100.64.0.0/10` | NetBird overlay CIDR(s) admitted to Traefik and the `nas.<domain>`/raw-IP dashboard allowlist (RFC 6598 CGNAT, not public). `nodeCIDR`, `ingressPluginsCIDR`, `publicIngressCIDR`, `nfsClientCIDR`, `apps.localOnlyCIDR` and `netbirdCIDR` accept a scalar or a list (FR-NB-10) |

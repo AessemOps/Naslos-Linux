@@ -6,6 +6,7 @@
 //! route surface (and its auth) already matches Go.
 
 pub mod account;
+pub mod ai;
 pub mod app_jobs;
 pub mod apps;
 pub mod buddy;
@@ -190,6 +191,21 @@ fn owner_routes() -> Router<Arc<AppState>> {
             get(ddns::ddns_detail_get)
                 .put(ddns::ddns_detail_put)
                 .delete(ddns::ddns_detail_delete),
+        )
+        // AI model connections (FR-RAG-01..05, C1): admin-only, audited by the
+        // middleware. Literal test route before `{id}`.
+        .route(
+            "/api/ai/connections",
+            get(ai::connections_get).post(ai::connection_post),
+        )
+        .route("/api/ai/connections/test", post(ai::connection_test_draft))
+        .route(
+            "/api/ai/connections/{id}",
+            put(ai::connection_put).delete(ai::connection_delete),
+        )
+        .route(
+            "/api/ai/connections/{id}/test",
+            post(ai::connection_test_saved),
         )
         .route("/api/system/version", get(system::version))
         // API-owned node settings (D1): toggles that survive web upgrades.
@@ -849,6 +865,24 @@ mod tests {
                 "/api/system/dr/restore".to_string(),
             ),
             (axum::http::Method::PUT, "/api/system/dr/ack".to_string()),
+            (axum::http::Method::GET, "/api/ai/connections".to_string()),
+            (axum::http::Method::POST, "/api/ai/connections".to_string()),
+            (
+                axum::http::Method::POST,
+                "/api/ai/connections/test".to_string(),
+            ),
+            (
+                axum::http::Method::PUT,
+                "/api/ai/connections/mcp-probe".to_string(),
+            ),
+            (
+                axum::http::Method::DELETE,
+                "/api/ai/connections/mcp-probe".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/ai/connections/mcp-probe/test".to_string(),
+            ),
             (axum::http::Method::GET, "/api/mcp".to_string()),
             (axum::http::Method::PUT, "/api/mcp".to_string()),
             (axum::http::Method::POST, "/api/mcp/tokens".to_string()),

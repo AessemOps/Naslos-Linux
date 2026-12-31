@@ -148,12 +148,29 @@ async fn mock_broker(state: BrokerState) -> String {
                         )
                             .into_response();
                     }
-                    let range_requested = range.is_some();
-                    let (status, body, content_range, content_length) = if range_requested {
-                        (StatusCode::PARTIAL_CONTENT, "hel", Some("bytes 0-2/5"), "3")
+                    let (status, body, content_range) = if let Some(raw) = range.as_deref() {
+                        let spec = raw.strip_prefix("bytes=").unwrap_or("");
+                        let (start_s, end_s) = spec.split_once('-').unwrap_or((spec, ""));
+                        let start = start_s.trim().parse::<usize>().unwrap_or(0).min(5);
+                        let end = end_s
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                            .map(|v| v.min(4))
+                            .unwrap_or(4);
+                        if start > end || start >= 5 {
+                            (StatusCode::RANGE_NOT_SATISFIABLE, String::new(), None)
+                        } else {
+                            (
+                                StatusCode::PARTIAL_CONTENT,
+                                "hello"[start..=end].to_string(),
+                                Some(format!("bytes {start}-{end}/5")),
+                            )
+                        }
                     } else {
-                        (StatusCode::OK, "hello", None, "5")
+                        (StatusCode::OK, "hello".to_string(), None)
                     };
+                    let content_length = body.len().to_string();
                     let mut resp = Response::new(Body::from(body));
                     *resp.status_mut() = status;
                     resp.headers_mut().insert(
@@ -162,7 +179,7 @@ async fn mock_broker(state: BrokerState) -> String {
                     );
                     resp.headers_mut().insert(
                         header::CONTENT_LENGTH,
-                        HeaderValue::from_str(content_length).unwrap(),
+                        HeaderValue::from_str(&content_length).unwrap(),
                     );
                     resp.headers_mut()
                         .insert(header::ETAG, HeaderValue::from_static("\"e1\""));
@@ -174,7 +191,7 @@ async fn mock_broker(state: BrokerState) -> String {
                     );
                     if let Some(cr) = content_range {
                         resp.headers_mut()
-                            .insert(header::CONTENT_RANGE, HeaderValue::from_static(cr));
+                            .insert(header::CONTENT_RANGE, HeaderValue::from_str(&cr).unwrap());
                     }
                     resp
                 },
@@ -775,8 +792,15 @@ async fn download_counts_on_first_byte_and_range_continuations_do_not_recount() 
     let _ = body_bytes(page).await;
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 0);
 
-    let first = share_get(&state, &format!("/s/{token}/download"), &[]).await;
-    assert_eq!(first.status(), StatusCode::OK);
+    // First byte served via a partial Range counts once and opens a session
+    // whose expected next offset is 2.
+    let first = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("range", "bytes=0-1")],
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
     let session_attrs = cookie_attrs(&first);
     assert!(
         session_attrs.contains(&format!("Path=/s/{token}")),
@@ -787,7 +811,7 @@ async fn download_counts_on_first_byte_and_range_continuations_do_not_recount() 
         session_cookie.starts_with("naslos_share_session="),
         "{session_cookie}"
     );
-    assert_eq!(&body_bytes(first).await[..], b"hello");
+    assert_eq!(&body_bytes(first).await[..], b"he");
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 1);
 
     // The broker got the bound inode/device.
@@ -804,7 +828,8 @@ async fn download_counts_on_first_byte_and_range_continuations_do_not_recount() 
     assert_eq!(call["query"]["dataset"], "tank/data");
     assert_eq!(call["query"]["path"], "notes.txt");
 
-    // A Range continuation in the same session returns bytes without counting.
+    // A continuation at the expected offset returns bytes without counting and
+    // advances the expected offset to the end of the file.
     let cont = share_get(
         &state,
         &format!("/s/{token}/download"),
@@ -812,22 +837,29 @@ async fn download_counts_on_first_byte_and_range_continuations_do_not_recount() 
     )
     .await;
     assert_eq!(cont.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(&body_bytes(cont).await[..], b"hel");
+    assert_eq!(&body_bytes(cont).await[..], b"llo");
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 1);
 
-    // A fresh download (no Range) counts again, hitting the limit of 2 and
-    // starting a new counted session (the old session cookie is retired).
-    let second = share_get(&state, &format!("/s/{token}/download"), &[]).await;
-    assert_eq!(second.status(), StatusCode::OK);
-    let session_cookie = cookie_pair(&second);
-    let _ = body_bytes(second).await;
+    // A new partial download (not the expected offset) is counted and opens a
+    // fresh session expecting offset 2.
+    let replay = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("cookie", &session_cookie), ("range", "bytes=0-1")],
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::PARTIAL_CONTENT);
+    let session_cookie = cookie_pair(&replay);
+    let _ = body_bytes(replay).await;
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 2);
 
-    // Limit reached: a new download is the generic 404, but the already-counted
-    // session's range continuation still works.
+    // Limit reached: a new download is the generic 404.
     let over = share_get(&state, &format!("/s/{token}/download"), &[]).await;
     assert_eq!(over.status(), StatusCode::NOT_FOUND);
     let _ = body_bytes(over).await;
+
+    // The second counted download opened a fresh session; its expected offset
+    // continuation still works while at the limit.
     let cont_after = share_get(
         &state,
         &format!("/s/{token}/download"),
@@ -838,8 +870,8 @@ async fn download_counts_on_first_byte_and_range_continuations_do_not_recount() 
     let _ = body_bytes(cont_after).await;
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 2);
 
-    // Repeating Range: bytes=0- with the session cookie is a fresh download
-    // (not a continuation) and is refused once the limit is reached.
+    // Repeating Range: bytes=0- with the session cookie is not the expected
+    // continuation and is refused once the limit is reached.
     let restart = share_get(
         &state,
         &format!("/s/{token}/download"),
@@ -849,6 +881,51 @@ async fn download_counts_on_first_byte_and_range_continuations_do_not_recount() 
     assert_eq!(restart.status(), StatusCode::NOT_FOUND);
     let _ = body_bytes(restart).await;
     assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 2);
+}
+
+#[tokio::test]
+async fn arbitrary_non_zero_range_cannot_bypass_the_download_limit() {
+    let agent = mock_agent(AgentState::default()).await;
+    let broker = mock_broker(BrokerState::default()).await;
+    let state = state_with(&agent, &broker, None, true).await;
+    let (status, body, token) = create_link(&state, "notes.txt", json!({"maxDownloads": 1})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["link"]["id"].as_str().unwrap().to_string();
+
+    let first = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("range", "bytes=0-0")],
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
+    let cookie = cookie_pair(&first);
+    assert_eq!(&body_bytes(first).await[..], b"h");
+    assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 1);
+
+    // Continuing at the expected offset (1) is allowed without recounting.
+    let cont = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("cookie", &cookie), ("range", "bytes=1-")],
+    )
+    .await;
+    assert_eq!(cont.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&body_bytes(cont).await[..], b"ello");
+    assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 1);
+
+    // Replaying Range: bytes=1- afterwards is not the expected offset (the
+    // response reaches EOF), so the limit is enforced instead of serving the
+    // file indefinitely.
+    let replay = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("cookie", &cookie), ("range", "bytes=1-")],
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::NOT_FOUND);
+    let _ = body_bytes(replay).await;
+    assert_eq!(state.share_links.find_by_id(&id).unwrap().downloads, 1);
 }
 
 #[tokio::test]

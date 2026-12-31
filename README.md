@@ -228,7 +228,10 @@ extensions). Nothing is forked.
   expiry/download limits, LAN/NetBird route with LAN+NetBird `ipAllowList`,
   admin-opted-in public `share.<domain>` reach, My links plus admin/public
   reach controls) are implemented (B1, FR-LINK); per-dataset search remains
-  `[OPEN]` until C.
+  `[OPEN]` until C. Model connections (OpenAI, Mistral, Gemini, OpenRouter,
+  Ollama or a custom OpenAI-compatible endpoint) are implemented with
+  write-only keys and a chart-enforced egress policy; see
+  [docs/search.md](docs/search.md).
 - **A light and dark UI.** Svelte 5 + Tailwind design tokens, self-hosted Fira
   Sans/Fira Code, a persisted theme with a no-FOUC bootstrap, a grouped
   sidebar with a responsive off-canvas drawer, shared
@@ -322,6 +325,15 @@ extensions). Nothing is forked.
   API, off by default, with scoped bearer tokens (read / write / full), a
   `confirm` guard on destructive tools, audited calls, and a Settings page (see
   [docs/mcp.md](docs/mcp.md)).
+- **AI model connections for search.** One OpenAI-compatible client for
+  embeddings and chat completions with verified presets (OpenAI, Mistral,
+  Gemini, OpenRouter, Ollama, custom), write-only API keys in `naslos-keys`
+  Secrets, a connect-time pinned egress policy (public HTTPS 443, or an
+  explicit private opt-in limited to `nodeCIDR`/Naslos app Services), and an
+  always-rendered `naslos-api-ai-egress` NetworkPolicy. Settings → Model
+  connections includes a "Test connection" that checks the embedding dimension
+  and a short answer (see [docs/search.md](docs/search.md); per-dataset
+  indexing/search are C2/C3 `[OPEN]`).
 - **Web upgrades.** Installer-provisioned nodes update Naslos, then Talos, then
   Kubernetes from Settings → System: verified release packs, one operation at a
   time, etcd snapshots, Helm rollback, A/B rollback detection, and a progress

@@ -112,6 +112,40 @@ for policy_name, want_ports in {
     assert policy["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "naslos-api", policy["spec"]["podSelector"]
     ports = {p.get("port") for rule in policy["spec"]["egress"] for p in rule.get("ports", [])}
     assert want_ports <= ports, (policy_name, ports)
+# FR-RAG-03: the AI egress policy is always rendered (no AI Helm toggle), allows
+# public TCP 443, the chart nodeCIDR and Naslos app namespaces. The API env
+# mirrors those allowlists for the connect-time resolver.
+ai_policy = find("NetworkPolicy", "naslos-api-ai-egress")
+assert ai_policy, "naslos-api-ai-egress NetworkPolicy missing"
+assert ai_policy["metadata"]["namespace"] == "naslos", ai_policy["metadata"]
+assert ai_policy["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "naslos-api", ai_policy["spec"]["podSelector"]
+ai_ports = {p.get("port") for rule in ai_policy["spec"]["egress"] for p in rule.get("ports", [])}
+assert 443 in ai_ports, ai_ports
+ai_cidrs = {
+    t["ipBlock"]["cidr"]
+    for rule in ai_policy["spec"]["egress"]
+    for t in rule.get("to", [])
+    if "ipBlock" in t
+}
+assert "0.0.0.0/0" in ai_cidrs, ai_cidrs
+ai_private_cidrs = {
+    c.strip()
+    for c in env.get("AI_PRIVATE_CIDRS", {}).get("value", "").split(",")
+    if c.strip()
+}
+assert ai_private_cidrs, env.get("AI_PRIVATE_CIDRS")
+assert ai_private_cidrs <= ai_cidrs, (ai_private_cidrs, ai_cidrs)
+ai_ns_peers = {
+    t["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+    for rule in ai_policy["spec"]["egress"]
+    for t in rule.get("to", [])
+    if "namespaceSelector" in t
+}
+assert {"naslos-apps", "naslos-apps-priv"} <= ai_ns_peers, ai_ns_peers
+assert "10.244.0.0/16" in env.get("AI_CLUSTER_CIDRS", {}).get("value", ""), env.get("AI_CLUSTER_CIDRS")
+assert "10.96.0.0/12" in env.get("AI_CLUSTER_CIDRS", {}).get("value", ""), env.get("AI_CLUSTER_CIDRS")
+assert "naslos-apps" in env.get("AI_APP_NAMESPACES", {}).get("value", ""), env.get("AI_APP_NAMESPACES")
+assert env.get("AI_CLUSTER_DOMAIN", {}).get("value") == "cluster.local", env.get("AI_CLUSTER_DOMAIN")
 ns = find("Namespace", "naslos-app-1")
 assert ns, "per-app namespace missing"
 assert ns["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "baseline"

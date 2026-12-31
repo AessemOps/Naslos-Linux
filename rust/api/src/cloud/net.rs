@@ -92,7 +92,7 @@ impl NetConfig {
 }
 
 /// IPv4-mapped IPv6 addresses are judged as IPv4.
-fn canonical(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -241,6 +241,31 @@ pub fn parse_endpoint(raw: &str, allow_insecure_http: bool) -> Result<Endpoint, 
     })
 }
 
+/// Shared connect-time pinned resolver: resolve once through the system
+/// resolver, keep only addresses the policy allows, and let reqwest dial only
+/// those addresses (closing DNS rebinding between check and connect). Both
+/// cloud endpoints and the AI model client use this helper.
+pub async fn resolve_pinned(
+    host: &str,
+    port: u16,
+    allow: impl Fn(&str, &IpAddr) -> bool,
+    rejection: &'static str,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+    let mut allowed: Vec<SocketAddr> = Vec::new();
+    for addr in addrs {
+        if allow(host, &addr.ip()) {
+            allowed.push(SocketAddr::new(addr.ip(), port));
+        }
+    }
+    if allowed.is_empty() {
+        return Err(rejection.into());
+    }
+    Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
+}
+
 /// A connect-time resolver that only returns addresses the policy allows.
 #[derive(Debug, Clone)]
 pub struct CloudDns {
@@ -254,25 +279,16 @@ impl reqwest::dns::Resolve for CloudDns {
         let host = name.as_str().to_string();
         let this = self.clone();
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((host.as_str(), this.port))
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-            let mut allowed: Vec<SocketAddr> = Vec::new();
-            for addr in addrs {
-                if this
-                    .config
-                    .address_allowed(&addr.ip(), this.port, this.require_private)
-                {
-                    allowed.push(addr);
-                }
-            }
-            if allowed.is_empty() {
-                return Err(
-                    "the endpoint resolves to a blocked address or port (private endpoints must be listed in cloudPrivateEndpoints)"
-                        .into(),
-                );
-            }
-            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
+            let config = this.config.clone();
+            let port = this.port;
+            let require_private = this.require_private;
+            resolve_pinned(
+                &host,
+                port,
+                move |_host, ip| config.address_allowed(ip, port, require_private),
+                "the endpoint resolves to a blocked address or port (private endpoints must be listed in cloudPrivateEndpoints)",
+            )
+            .await
         })
     }
 }

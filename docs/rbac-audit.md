@@ -136,7 +136,7 @@ tests it against the route inventory. A prose table would drift.
 | Buddy peer API | `/api/buddy/v1/*` | peer Ed25519 key, not the role model |
 | MCP endpoint | `/mcp`, `/mcp/` | MCP bearer token scope, not the role model |
 | `user_routes` | `/api/auth/me`, `/api/dashboard`, `/api/metrics`, `/api/account/*`, `/api/setup/state`, `/api/files/*` | authenticated baseline (file routes refuse MCP tokens) |
-| `owner_routes` | every other `/api/*` route, including `/api/audit*` and the `/api/{*rest}` 404 catch-all | **admin (Phase 2)**; Phase 4 lowers individual entries in the `ROUTES` table |
+| `owner_routes` | every other `/api/*` route, including `/api/audit*`, `/api/ai/*` and the `/api/{*rest}` 404 catch-all | **admin (Phase 2)**; Phase 4 lowers individual entries in the `ROUTES` table (AI routes stay admin) |
 | `internal_router` | the same handlers without HTTP auth, used only by MCP dispatch | MCP scope re-check plus the dispatcher's own durable audit; never mounted on the listener |
 
 Classification is by **(HTTP method, path pattern)**, not path alone:
@@ -166,6 +166,19 @@ parameterized session route and its own `/commit` and `/chunk` routes (the
 chunk route is the only file-browser binary-body exemption and is skipped by
 the audit middleware; begin/commit/cancel are audited). The handlers refuse
 MCP `mcp:*` identities with `403` because MCP tokens have no POSIX uid/gid.
+
+### 4.1.2 Implemented AI model-connection routes (`FR-RAG-01..04`)
+
+Every `/api/ai/*` route is `Admin` in `rust/api/src/rbac.rs` and audited by the
+generic middleware: `GET/POST /api/ai/connections`,
+`PUT/DELETE /api/ai/connections/{id}`, `POST /api/ai/connections/test` and
+`POST /api/ai/connections/{id}/test`. The handlers also refuse MCP `mcp:*`
+tokens with `403` (they are not MCP tools and can mint/read no key material).
+Action names are `ai.connections.create`, `ai.connections.update`,
+`ai.connections.delete` and `ai.connections.test`; id-bearing routes record the
+connection id as `action.target`. Request bodies (including `apiKey`), prompts,
+answers and provider response bodies are never recorded; the test handler maps
+provider failures to a sanitized status/code only.
 
 ### 4.2 Future P0 routes
 
@@ -457,7 +470,7 @@ both, so a crash between them still leaves evidence of the attempt.
 
 | Class | Examples | Record |
 | --- | --- | --- |
-| Every unsafe `/api` request that reaches a handler | POST/PUT/PATCH/DELETE on shares, users, pools, datasets, apps, VMs, domains, DDNS, network, system, MCP settings | begin + end, including 4xx/5xx outcomes |
+| Every unsafe `/api` request that reaches a handler | POST/PUT/PATCH/DELETE on shares, users, pools, datasets, apps, VMs, domains, DDNS, network, system, MCP settings, AI model connections (save/delete/test; never keys or prompts) | begin + end, including 4xx/5xx outcomes |
 | Authorization denials with a known actor | operator calls an admin route; read-only calls a mutation | begin + `denied` end |
 | File browser mutations | mkdir, rename, move, copy, delete, trash restore/empty, upload begin/commit/cancel, job cancel | begin + end; upload chunks (PUT `/api/files/upload/{sessionId}/chunk`) are deliberately not audited individually |
 | Share-link management | `POST /api/share-links` (create), `DELETE /api/share-links/{id}` (revoke) | begin + end (`share-links.create`, `share-links.delete`); target is the link id, never the URL/token; audit unavailable refuses creation fail-closed; the unauthenticated `/s/*` listener is not an `/api` mutation and never records tokens |
@@ -624,7 +637,7 @@ Unit/contract (Rust, shipped):
 | `chain_detects_edited_and_deleted_records`, `truncating_the_active_tail_fails_verification`, `a_missing_checkpoint_fails_verification` | edited/deleted/truncated records and a missing checkpoint fail verification (FR-AUD-06) |
 | `degraded_log_refuses_begin`, `audit_begin_failure_refuses_the_mutation_without_a_record`, `audit_end_failure_degrades_and_reports_may_have_applied`, `audit_records_a_mutation_and_refuses_after_degrade`, `mcp_mutations_fail_closed_when_audit_is_degraded` | degraded/failed audit → 503, handler not called or "may have applied"; follow-ups refused (FR-AUD-08) |
 | `denied_mutations_are_audited_with_the_actor` | role denial is recorded with the actor and `outcome: denied` (FR-AUD-03) |
-| `redacts_canary_secrets_in_params`, `request_ids_are_echoed_and_audit_redacts_the_request_surface`, `mcp_read_calls_are_audited_without_arguments`, `refused_mcp_calls_are_audited_without_arguments` | redaction/allow-list, no bodies/query/headers/arguments; refused MCP calls are recorded (FR-AUD-05/10) |
+| `redacts_canary_secrets_in_params`, `request_ids_are_echoed_and_audit_redacts_the_request_surface`, `mcp_read_calls_are_audited_without_arguments`, `refused_mcp_calls_are_audited_without_arguments`, `save_delete_and_test_actions_are_audited_without_keys`, `mcp_tokens_are_refused_on_ai_routes` | redaction/allow-list, no bodies/query/headers/arguments; refused MCP calls are recorded; AI save/delete/test actions are audited without keys (FR-AUD-05/10, FR-RAG-02/20) |
 | `retention_prunes_only_sealed_segments_and_records_it`, `the_export_limit_honours_the_documented_maximum`, `export_returns_more_than_the_query_limit` | retention/size bound and the documented 50 000-record export cap (FR-AUD-07/09) |
 | `request_ids_are_validated`, `request_id_is_echoed_on_public_and_unauthenticated_responses` | request correlation validation and echo on every response (FR-AUD-04) |
 | `survives_restart_and_appends` | no truncation on restart (FR-AUD-01) |

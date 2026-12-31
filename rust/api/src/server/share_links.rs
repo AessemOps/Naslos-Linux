@@ -879,7 +879,11 @@ fn session_cookie_value(state: &AppState, link: &LinkRecord, nonce: &str) -> Str
 
 /// Start a new counted download session for `link`, replacing any previous
 /// session so an old session cookie cannot be reused after a new count.
-fn new_download_session(state: &AppState, link: &LinkRecord) -> Option<String> {
+fn new_download_session(
+    state: &AppState,
+    link: &LinkRecord,
+    next_start: Option<u64>,
+) -> Option<String> {
     let nonce = crate::share_links::generate_token().ok()?;
     let cookie = session_cookie_value(state, link, &nonce);
     let max_age = cookie_max_age(link);
@@ -893,6 +897,7 @@ fn new_download_session(state: &AppState, link: &LinkRecord) -> Option<String> {
         crate::share_links::DownloadSession {
             cookie: cookie.clone(),
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(max_age),
+            next_start,
         },
     );
     Some(cookie)
@@ -908,15 +913,57 @@ fn unlock_valid(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> boo
     constant_time_eq(provided, &unlock_cookie_value(state, link))
 }
 
-fn session_valid(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> bool {
-    let Some(provided) = cookie_from_headers(headers, SESSION_COOKIE) else {
-        return false;
-    };
+fn session_next_start(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> Option<u64> {
+    let provided = cookie_from_headers(headers, SESSION_COOKIE)?;
     let sessions = state.share_runtime.download_sessions.lock().unwrap();
-    let Some(session) = sessions.get(&link.id) else {
+    let session = sessions.get(&link.id)?;
+    if session.expires_at > std::time::Instant::now() && constant_time_eq(provided, &session.cookie)
+    {
+        session.next_start
+    } else {
+        None
+    }
+}
+
+fn session_is_continuation(state: &AppState, headers: &HeaderMap, link: &LinkRecord) -> bool {
+    let Some(expected) = session_next_start(state, headers, link) else {
         return false;
     };
-    session.expires_at > std::time::Instant::now() && constant_time_eq(provided, &session.cookie)
+    range_start(headers) == Some(expected)
+}
+
+fn advance_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    link: &LinkRecord,
+    next_start: Option<u64>,
+) {
+    let Some(provided) = cookie_from_headers(headers, SESSION_COOKIE) else {
+        return;
+    };
+    let mut sessions = state.share_runtime.download_sessions.lock().unwrap();
+    if let Some(session) = sessions.get_mut(&link.id) {
+        if constant_time_eq(provided, &session.cookie) {
+            session.next_start = next_start;
+        }
+    }
+}
+
+/// Next expected continuation offset from a partial broker response.
+fn next_offset_from_response(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
+    if status != StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let raw = headers.get(header::CONTENT_RANGE)?.to_str().ok()?.trim();
+    let rest = raw.strip_prefix("bytes ")?.trim();
+    let (range, total) = rest.split_once('/')?;
+    let (_start, end) = range.split_once('-')?;
+    let end: u64 = end.trim().parse().ok()?;
+    let next = end.checked_add(1)?;
+    match total.trim().parse::<u64>() {
+        Ok(total) if next >= total => None,
+        _ => Some(next),
+    }
 }
 
 fn cookie_max_age(link: &LinkRecord) -> u64 {
@@ -1000,7 +1047,7 @@ fn range_start(headers: &HeaderMap) -> Option<u64> {
     if start.is_empty() {
         return None;
     }
-    start.parse::<u64>().ok().filter(|start| *start > 0)
+    start.parse::<u64>().ok()
 }
 
 /// Every access re-resolves the dataset GUID, re-resolves the creator through
@@ -1168,8 +1215,7 @@ pub async fn share_download(
     if !unlock_valid(&state, &headers, &access.link) {
         return generic_not_found();
     }
-    let continuation =
-        session_valid(&state, &headers, &access.link) && range_start(&headers).is_some();
+    let continuation = session_is_continuation(&state, &headers, &access.link);
     if access.link.download_limit_reached() && !continuation {
         return generic_not_found();
     }
@@ -1251,9 +1297,11 @@ pub async fn share_download(
         drop(permit);
         return out;
     }
-    let session_ok = session_valid(&state, &headers, &access.link);
+    let next_start = next_offset_from_response(status, upstream.headers());
     let mut counted = false;
-    if !continuation {
+    if continuation {
+        advance_session(&state, &headers, &access.link, next_start);
+    } else {
         match state.share_links.count_download(&access.link.id) {
             Ok(DownloadStart::Counted(_)) => counted = true,
             Ok(DownloadStart::LimitReached) | Ok(DownloadStart::NotFound) => {
@@ -1262,8 +1310,8 @@ pub async fn share_download(
             Err(_) => return generic_not_found(),
         }
     }
-    if counted || !session_ok {
-        if let Some(value) = new_download_session(&state, &access.link) {
+    if counted {
+        if let Some(value) = new_download_session(&state, &access.link, next_start) {
             if let Some(cookie) =
                 set_cookie_header(SESSION_COOKIE, &value, &token, cookie_max_age(&access.link))
             {
@@ -1405,5 +1453,30 @@ mod tests {
         unsupported.base_domain = "other.test".into();
         unsupported.dns_provider = "rfc2136".into();
         assert!(select_public_share_domain(&[unsupported]).is_none());
+    }
+    #[tokio::test]
+    async fn share_public_dns_cleanup_is_scoped_to_the_changed_domain() {
+        let state = AppState::for_test("test-secret");
+        let dns = crate::apps::DnsState {
+            base_domain: "example.test".into(),
+            fqdn: "share.example.test".into(),
+            status: "ok".into(),
+            ..Default::default()
+        };
+        state.share_links.set_public_dns(Some(dns)).unwrap();
+        {
+            let _guard = state.remote_access.lock_reconcile().await;
+            remove_share_public_dns_for_domain_locked(&state, "other.test")
+                .await
+                .unwrap();
+        }
+        assert!(state.share_links.public_dns().is_some());
+        {
+            let _guard = state.remote_access.lock_reconcile().await;
+            remove_share_public_dns_for_domain_locked(&state, "example.test")
+                .await
+                .unwrap();
+        }
+        assert!(state.share_links.public_dns().is_none());
     }
 }

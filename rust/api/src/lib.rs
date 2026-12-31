@@ -7,6 +7,7 @@
 
 pub mod account_preferences;
 pub mod agent;
+pub mod ai;
 pub mod alert_policy;
 mod alert_transport;
 pub mod app_env;
