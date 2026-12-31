@@ -310,7 +310,9 @@ use `.callout-warn` with `role="status"`; errors use `role="alert"` and the
 shared retry state.
 
 The **Ask** panel is a real form with a labelled textarea; it is disabled with
-an explicit reason when no single dataset/answer model is available. Answers
+an explicit reason when no single dataset/answer model is available; it maps
+`askUnavailableReason`/`askConsentRequired` to a consent, disabled-indexing,
+disabled-provider or missing-answer-model explanation. Answers
 stream through the `meta`/`delta`/`done`/`error` SSE events into browser-only
 conversation turns with citation lists. Prior history is clamped client-side
 to the server limits (4000 characters per message, 20 000 total, 10 turns), and
@@ -323,6 +325,9 @@ stay literal text. The only anchors are Naslos-built `/files?dataset=â€¦&path=â€
 links from real hits/citations. The suite checks keyboard submission, a 390 px
 mobile viewport (no horizontal overflow), and axe-clean dark and light themes
 in `ui/tests/search.spec.ts`. Files and Datasets headers link to `/search`.
+In the admin AI settings dialog, enabling a cloud embedding or cloud answer
+provider shows a dedicated cloud-consent note/checkbox; local embeddings with a
+cloud answer provider require the answer-provider consent wording.
 
 ## State patterns
 

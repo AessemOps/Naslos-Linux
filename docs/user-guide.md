@@ -338,7 +338,10 @@ live POSIX/ACL permission check as opening the file in the file browser.
   **Clear conversation** removes them. **Ask** is disabled with an explanation
   when no answer model is configured for the selected dataset, or when cloud
   consent does not cover the configured answer provider (local providers do
-  not need cloud consent). Search and Ask have per-user rate limits; an
+  not need cloud consent). An admin can save the dataset indexing settings
+  with the answer-provider cloud consent checkbox (recorded separately from
+  the embedding provider consent when they differ) to enable Ask. Search and
+  Ask have per-user rate limits; an
   over-limit request shows a retry-later error. Search notices also explain a
   missing cloud consent, a disabled/missing/rebuilding index or a provider
   outage while keyword results continue. Long conversations keep only recent

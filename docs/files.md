@@ -73,7 +73,7 @@ request and runs the operation in that user's worker.
 
 | Route | Methods | Behavior |
 | --- | --- | --- |
-| `/api/files/roots` | GET | Visible readable roots as a JSON array: `{dataset: guid, name, datasetName, locked, writable, indexingEnabled, askAvailable}`; when indexing is configured the entry also carries `scope: "cloud"\|"local"` (FR-RAG-05 badge data) and `askAvailable` (indexing enabled + enabled answer connection/model, FR-RAG-18) |
+| `/api/files/roots` | GET | Visible readable roots as a JSON array: `{dataset: guid, name, datasetName, locked, writable, indexingEnabled, askAvailable, askConsentRequired, askUnavailableReason}`; when indexing is configured the entry also carries `scope: "cloud"\|"local"` (FR-RAG-05 badge data). `askAvailable` requires indexing enabled + enabled answer connection/model + matching cloud answer consent (FR-RAG-18); otherwise `askUnavailableReason` explains why (`consent_required`, `indexing_disabled`, `no_answer_model`, `answer_provider_unavailable`) and `askConsentRequired` flags the consent case |
 | `/api/files/list` | GET | `?dataset=<guid>&path=&offset=&limit=` → `{entries, total, offset, limit}`; paged listing (limit clamped 1..=1000) |
 | `/api/files/stat` | GET | `?dataset=<guid>&path=` → one entry `{name, path, kind, size, mtime, mime?, previewable?, target?, etag?}` |
 | `/api/files/download` | GET | Streams a file with single-range `Range`, `206`/`416`, `ETag`/`If-None-Match`/`If-Range`, or a folder as a streamed ZIP64 (no disk staging) |
@@ -281,7 +281,7 @@ request and runs the operation in that user's worker.
   (`meta`, `delta`, `done`, `error`) with no tools and untrusted-data prompt
   instructions. Prior turns are browser-only and clamped client-side. No answer
   model -> `409`; cloud answer providers require matching FR-RAG-06 consent
-  (`409 consent_required` otherwise; `askAvailable` reflects it); hidden files
+  (`409 consent_required` otherwise; `answerCloudConsent` / migrated `consentRequired` + `askUnavailableReason` reflect it); hidden files
   never reach the model or citations. Provider/key errors are generic and never
   include secrets or provider bodies. The retrieval query is clamped to the
   broker's 1024-char limit; all-readable search caches one query embedding per

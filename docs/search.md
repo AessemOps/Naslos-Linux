@@ -45,6 +45,17 @@ indexing** (the admin sidebar is unchanged):
   `monthlyTokenCap`. `PUT /api/ai/datasets/{id}` saves them; read-only
   datasets are refused. Users see the selected dataset's `Cloud`/`Local`
   badge from `/api/files/roots` (`scope`, `indexingEnabled`).
+- **Cloud consent (embedding and answers).** `acceptCloudConsent: true` on a
+  dataset save records FR-RAG-06 consent for **every** cloud connection that
+  receives text from that dataset: `cloudConsent` for the embedding provider
+  and `answerCloudConsent` for a cloud answer provider (required when
+  embeddings are local or use a different cloud provider). Changing a provider
+  clears its consent so the admin is asked again; each newly recorded consent
+  writes an `ai.index.consent` audit record with `purpose: "embedding"` or
+  `"answer"`. The admin UI shows consent wording for each needed cloud
+  connection (extracted text for indexing, questions/passages for answers) and
+  sends `acceptCloudConsent: true` once both are accepted.
+
 - **Dry scan and consent.** `POST /api/ai/datasets/{id}/dry-scan` returns the
   file count, total size, extractable/name-only/too-large/excluded counts and
   estimated tokens — never a price. A cloud provider requires an explicit
@@ -166,7 +177,11 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   (`cloud_consent` must cover that provider and dataset) before the provider
   call. In all-readable scope the query vector is cached per
   `(connectionId, model, dimension)` within the request, so datasets sharing a
-  model make one embedding call. If the broker reports a vector error,
+  model make one embedding call. `answer_cloud_consent`
+  (`answerCloudConsent`) is the dedicated consent record for a cloud answer
+  provider; an existing `cloudConsent` naming the same answer provider +
+  dataset is still accepted for backward compatibility. If the broker reports
+  a vector error,
   semantic search is marked unavailable with a `semantic_unavailable` notice.
 - **Response.**
   ```json
@@ -214,11 +229,16 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   invalid/unavailable provider or missing key returns `503`
   (`provider_unavailable`, generic message, never the key). Cloud answer
   providers also require FR-RAG-06 consent covering the provider + dataset:
-  missing or mismatched consent returns `409` (`consent_required`) before
-  retrieval, audit or provider calls (local connections need no cloud consent).
-  The explicit dataset must be in the user's readable worker-probed roots
-  (`404` otherwise). `/api/files/roots` reports `askAvailable: false` while
-  answer consent is missing.
+  `answerCloudConsent` (or an embedding `cloudConsent` naming the same
+  provider + dataset) must match, otherwise `409` (`consent_required`) is
+  returned before retrieval, audit or provider calls (local connections need
+  no cloud consent). The explicit dataset must be in the user's readable
+  worker-probed roots (`404` otherwise). `/api/files/roots` reports
+  `askAvailable: false` with `askConsentRequired: true` and
+  `askUnavailableReason: "consent_required"` while answer consent is missing,
+  so the UI explains consent instead of claiming no answer model is configured
+  (other reasons: `indexing_disabled`, `no_answer_model`,
+  `answer_provider_unavailable`).
 - **Retrieval.** The API runs the same permission-checked search for the
   question (with the configured embedding connection when available, keyword
   fallback otherwise) with a limit of 5; the retrieval query is clamped to the
@@ -234,9 +254,11 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   `stream: true`, a bounded conversation and **no** `tools` field. OpenAI SSE
   `choices[].delta.content` chunks are forwarded as `delta` events; providers
   that ignore `stream: true` and answer JSON are delivered in one delta. The
-  streaming client has **no total request deadline** (so answers longer than
-  30 seconds are not aborted); each SSE read has a 120-second idle timeout,
-  and the JSON fallback is bounded at 30 seconds. The `meta` event's `scope`
+  streaming client has **no total response-body deadline** (so answers longer
+  than 30 seconds are not aborted), but every request still has a 30-second
+  bound while waiting for response headers (including redirect hops); each
+  SSE read has a 120-second idle timeout, and the JSON fallback is bounded at
+  30 seconds. The `meta` event's `scope`
   is the answer provider's scope (not the embedding connection's). The answer
   provider key is loaded per request and never sent to the broker or included
   in an error. If the browser disconnects, the channel closure cancels the
@@ -315,7 +337,9 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   active.
 - The **Ask** panel is enabled only when one dataset is selected and
   `/api/files/roots` reports `askAvailable: true` (indexing enabled + enabled
-  answer connection/model). Otherwise it explains why Ask is disabled. Answers
+  answer connection/model + matching cloud consent). Otherwise it explains the
+  specific reason (`askUnavailableReason` / `askConsentRequired`: consent
+  required, indexing disabled, provider disabled or no answer model). Answers
   stream into browser-only conversation turns with sources, provider/model,
   notices and safe error callouts; **Clear conversation** drops them. Files and
   Datasets headers link to `/search`.
@@ -340,13 +364,16 @@ filter), `rust/api/src/search.rs`, `rust/api/src/server/search.rs`,
   `rust/api/src/ai/client.rs::tests::chat_stream_delivers_sse_deltas_and_accepts_json_fallback`,
   `rust/api/src/ai/client.rs::tests::chat_stream_stops_when_the_receiver_cancels`,
   `rust/api/src/ai/egress.rs::tests::streaming_client_builds_without_a_total_timeout`,
+  `rust/api/src/ai/client.rs::tests::chat_stream_times_out_waiting_for_headers`,
   `rust/api/src/server/search.rs::tests::*` (embedding + provider fallback,
-  cloud embed/answer consent missing/mismatched/matching + askAvailable,
+  cloud embed/answer consent missing/mismatched/matching + independent
+  answer-provider consent + askAvailable/askConsentRequired/askUnavailableReason,
   explicit hidden dataset 404, all-readable interleave/locked skip and query
   embedding reuse, 1500-char Ask question retrieval clamp, disabled/missing/
   corrupt/rebuild/cap/model mismatch notices, validation/rate limit/MCP,
   streamed cited answer + metadata-only audit correlation, no answer model, no
-  passages, safe provider error, Ask rate limit).
+  passages, safe provider error, Ask rate limit),
+  `rust/api/src/server/rag::tests::answer_provider_consent_is_recorded_independently_of_embedding_consent`.
 - UI: `ui/tests/search.spec.ts` (non-admin search, scope/badges/links/load
   more/notices/empty/error, streaming Ask + browser-only history + disabled
   answer model + error recovery, stale-request cancellation on dataset change,

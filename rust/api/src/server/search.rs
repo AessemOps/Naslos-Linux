@@ -938,7 +938,7 @@ pub async fn ask_post(
             "Ask is unavailable: no answer model is configured for this dataset",
         );
     };
-    if !rag::connection_consent_ok(
+    if !rag::answer_connection_consent_ok(
         &target.settings,
         &answer_connection,
         &target.key,
@@ -2143,6 +2143,21 @@ mod tests {
         state.node_settings.update_ai_dataset(settings).unwrap();
     }
 
+    async fn set_answer_cloud_consent(
+        state: &Arc<AppState>,
+        provider: crate::node_settings::AiProvider,
+    ) {
+        let mut settings = state
+            .node_settings
+            .ai()
+            .datasets
+            .into_iter()
+            .find(|settings| settings.dataset == "g-docs")
+            .expect("dataset settings");
+        settings.answer_cloud_consent = Some(cloud_consent(provider, "g-docs", "tank/docs"));
+        state.node_settings.update_ai_dataset(settings).unwrap();
+    }
+
     #[tokio::test]
     async fn explicit_dataset_requires_a_readable_root_for_search_and_ask() {
         let mock = base_mock();
@@ -2282,8 +2297,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let roots = body_json(resp).await;
         assert_eq!(roots[0]["askAvailable"], false);
+        assert_eq!(roots[0]["askConsentRequired"], true);
+        assert_eq!(roots[0]["askUnavailableReason"], "consent_required");
 
-        set_cloud_consent(&state, crate::node_settings::AiProvider::Mistral).await;
+        set_answer_cloud_consent(&state, crate::node_settings::AiProvider::Mistral).await;
         let resp = app
             .clone()
             .oneshot(signed("POST", "/api/search/ask", Some(ask_body)))
@@ -2292,7 +2309,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(body_json(resp).await["code"], "consent_required");
 
-        set_cloud_consent(&state, crate::node_settings::AiProvider::Custom).await;
+        set_answer_cloud_consent(&state, crate::node_settings::AiProvider::Custom).await;
         let resp = app
             .clone()
             .oneshot(signed("GET", "/api/files/roots", None))
@@ -2301,6 +2318,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let roots = body_json(resp).await;
         assert_eq!(roots[0]["askAvailable"], true);
+        assert_eq!(roots[0]["askConsentRequired"], false);
+        assert_eq!(roots[0]["askUnavailableReason"], Value::Null);
 
         let resp = app
             .oneshot(signed("POST", "/api/search/ask", Some(ask_body)))
@@ -2321,6 +2340,77 @@ mod tests {
         assert_eq!(events[0].1["provider"], "custom");
         assert_eq!(events[0].1["connectionId"], "aic-cloud");
         assert_eq!(events[0].1["model"], "answer");
+    }
+
+    #[tokio::test]
+    async fn cloud_embedding_consent_does_not_cover_a_different_cloud_answer_provider() {
+        let mock = base_mock();
+        let state = test_state_opts(mock.clone(), true, true, true, true).await;
+        let ai = state.node_settings.ai();
+        let mut connections = ai.connections;
+        for connection in &mut connections {
+            if connection.id == "aic-cloud" {
+                connection.provider = crate::node_settings::AiProvider::Openai;
+            }
+        }
+        state
+            .node_settings
+            .update_ai(AiSettings {
+                connections,
+                datasets: Vec::new(),
+            })
+            .unwrap();
+        for (dataset, enabled) in [("g-docs", true), ("g-media", true)] {
+            let answer_conn = if dataset == "g-docs" { "aic-cloud" } else { "" };
+            state
+                .node_settings
+                .update_ai_dataset(DatasetIndexSettings {
+                    dataset: dataset.into(),
+                    enabled,
+                    embedding_connection_id: "aic-1".into(),
+                    embedding_model: "embed".into(),
+                    answer_connection_id: answer_conn.into(),
+                    answer_model: if dataset == "g-docs" {
+                        "answer".into()
+                    } else {
+                        String::new()
+                    },
+                    cloud_consent: Some(cloud_consent(
+                        crate::node_settings::AiProvider::Custom,
+                        "g-docs",
+                        "tank/docs",
+                    )),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let app = build_router(state.clone());
+        let ask_body = r#"{"dataset":"g-docs","question":"why?"}"#;
+        let resp = app
+            .clone()
+            .oneshot(signed("POST", "/api/search/ask", Some(ask_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(resp).await["code"], "consent_required");
+
+        set_answer_cloud_consent(&state, crate::node_settings::AiProvider::Openai).await;
+        let resp = app
+            .oneshot(signed("POST", "/api/search/ask", Some(ask_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            axum::body::to_bytes(resp.into_body(), 1 << 20),
+        )
+        .await
+        .expect("stream ends after connection refusal")
+        .unwrap();
+        let events = parse_sse(&String::from_utf8_lossy(&bytes));
+        assert_eq!(events[0].0, "meta");
+        assert_eq!(events[0].1["provider"], "openai");
+        assert_eq!(events[0].1["scope"], "cloud");
     }
 
     #[tokio::test]

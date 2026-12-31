@@ -297,6 +297,10 @@ pub struct DatasetIndexSettings {
     pub monthly_token_cap: Option<u64>,
     #[serde(default)]
     pub cloud_consent: Option<CloudConsent>,
+    /// FR-RAG-06 consent for a cloud answer provider that differs from the
+    /// embedding provider (or when embeddings stay local). Additive in v9.
+    #[serde(default)]
+    pub answer_cloud_consent: Option<CloudConsent>,
 }
 
 impl Default for DatasetIndexSettings {
@@ -313,6 +317,7 @@ impl Default for DatasetIndexSettings {
             max_file_bytes: DEFAULT_INDEX_MAX_FILE_BYTES,
             monthly_token_cap: None,
             cloud_consent: None,
+            answer_cloud_consent: None,
         }
     }
 }
@@ -414,7 +419,13 @@ pub fn normalize_dataset_index_settings(
             return Err("monthlyTokenCap must be positive when set".to_string());
         }
     }
-    if let Some(consent) = &mut settings.cloud_consent {
+    for consent in [
+        settings.cloud_consent.as_mut(),
+        settings.answer_cloud_consent.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         consent.dataset = settings.dataset.clone();
         consent.dataset_name = consent.dataset_name.trim().to_string();
         consent.connection_id = consent.connection_id.trim().to_string();

@@ -79,7 +79,14 @@
       : !askDataset
         ? 'Ask is not available for this dataset.'
         : !askAvailable
-          ? 'Ask is unavailable: no answer model is configured for this dataset.'
+          ? askDataset.askConsentRequired ||
+            askDataset.askUnavailableReason === 'consent_required'
+            ? "Ask is unavailable: cloud consent is required for this dataset's answer provider. Ask an admin to save indexing settings with cloud consent."
+            : askDataset.askUnavailableReason === 'indexing_disabled'
+              ? 'Ask is unavailable: indexing is disabled for this dataset.'
+              : askDataset.askUnavailableReason === 'answer_provider_unavailable'
+                ? 'Ask is unavailable: the configured answer provider is disabled.'
+                : 'Ask is unavailable: no answer model is configured for this dataset.'
           : '';
   $: scopeLabel = (scope?: string | null) =>
     scope === 'cloud' ? 'Cloud' : scope === 'local' ? 'Local' : '';

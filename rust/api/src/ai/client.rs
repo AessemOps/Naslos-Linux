@@ -12,6 +12,8 @@ use crate::ai::egress::{
 
 const MAX_RESPONSE_BYTES: usize = 16 << 20;
 const MAX_REDIRECTS: usize = 3;
+/// Bounded wait for response headers (covers streaming requests too).
+const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Per-chunk idle limit while reading an SSE answer (no total deadline).
 const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -284,6 +286,8 @@ pub struct ModelClient<'a> {
     endpoint: ValidatedEndpoint,
     config: &'a AiNetConfig,
     api_key: Option<&'a str>,
+    header_timeout: std::time::Duration,
+    stream_idle_timeout: std::time::Duration,
 }
 
 impl<'a> ModelClient<'a> {
@@ -296,7 +300,20 @@ impl<'a> ModelClient<'a> {
             endpoint,
             config,
             api_key,
+            header_timeout: HEADER_TIMEOUT,
+            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(
+        mut self,
+        header_timeout: std::time::Duration,
+        stream_idle_timeout: std::time::Duration,
+    ) -> Self {
+        self.header_timeout = header_timeout;
+        self.stream_idle_timeout = stream_idle_timeout;
+        self
     }
 
     /// POST a JSON body to `base_url + path`, following at most three
@@ -330,7 +347,14 @@ impl<'a> ModelClient<'a> {
             if let Some(key) = self.api_key.filter(|key| !key.is_empty()) {
                 request = request.bearer_auth(key);
             }
-            let response = request.send().await.map_err(classify_transport)?;
+            let response = tokio::time::timeout(self.header_timeout, request.send())
+                .await
+                .map_err(|_| {
+                    ClientError::Unreachable(
+                        "provider request timed out while waiting for headers".to_string(),
+                    )
+                })?
+                .map_err(classify_transport)?;
             let status = response.status();
             if status.is_success() {
                 if response
@@ -489,7 +513,8 @@ impl<'a> ModelClient<'a> {
         let mut total = 0usize;
         let mut done = false;
         'stream: loop {
-            let chunk = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, response.chunk()).await {
+            let chunk = match tokio::time::timeout(self.stream_idle_timeout, response.chunk()).await
+            {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => return Err(ClientError::Unreachable(e.to_string())),
@@ -785,6 +810,36 @@ mod tests {
             .await;
         assert!(matches!(result, Err(ClientError::Cancelled)));
         assert_eq!(deltas, vec!["first"]);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_times_out_waiting_for_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = std::sync::Arc::new(tokio::sync::Notify::new());
+        let held_task = held.clone();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            held_task.notified().await;
+        });
+        let config = cfg_with_loopback();
+        let endpoint = validate_url(&format!("http://{addr}"), true, &config).unwrap();
+        let client = ModelClient::new(endpoint, &config, Some("sk-test")).with_timeouts(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(5),
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.chat_stream("gpt-test", &[ChatTurn::new("user", "hi")], |_| true),
+        )
+        .await
+        .expect("header wait is bounded");
+        assert!(matches!(
+            result,
+            Err(ClientError::Unreachable(message)) if message.contains("waiting for headers")
+        ));
+        held.notify_waiters();
+        let _ = server.await;
     }
 
     #[tokio::test]

@@ -84,6 +84,7 @@ interface DatasetFixture {
     maxFileBytes: number;
     monthlyTokenCap: number | null;
     cloudConsent?: Record<string, unknown> | null;
+    answerCloudConsent?: Record<string, unknown> | null;
     scope?: string | null;
   };
 }
@@ -113,6 +114,7 @@ function baseDataset(overrides: Partial<DatasetFixture> = {}): DatasetFixture {
       maxFileBytes: 52428800,
       monthlyTokenCap: null,
       cloudConsent: null,
+      answerCloudConsent: null,
       scope: null
     },
     ...overrides
@@ -229,6 +231,31 @@ function createIndexMock(initial: DatasetFixture[]) {
           409
         );
       }
+      const answerConnection = CONNECTIONS.find((c) => c.id === body.answerConnectionId);
+      const answerConsentMatches = Boolean(
+        dataset.settings.answerCloudConsent?.provider === answerConnection?.provider ||
+          dataset.settings.cloudConsent?.provider === answerConnection?.provider
+      );
+      if (
+        body.enabled &&
+        answerConnection?.scope === 'cloud' &&
+        !answerConsentMatches &&
+        !body.acceptCloudConsent
+      ) {
+        return json(
+          {
+            error: `cloud consent is required to send questions and passages from ${dataset.name} to ${answerConnection.provider} for answers`,
+            consentRequired: true,
+            answerConsentRequired: true,
+            answerProvider: answerConnection.provider,
+            provider: answerConnection.provider,
+            providerLabel: 'OpenAI',
+            dataset: dataset.name,
+            datasetGuid: id
+          },
+          409
+        );
+      }
       dataset.settings = {
         ...dataset.settings,
         enabled: body.enabled,
@@ -245,6 +272,16 @@ function createIndexMock(initial: DatasetFixture[]) {
             ? {
                 provider: connection.provider,
                 connectionId: connection.id,
+                dataset: id,
+                datasetName: dataset.name,
+                acceptedAt: '2026-12-31T00:00:00Z'
+              }
+            : null,
+        answerCloudConsent:
+          body.enabled && answerConnection?.scope === 'cloud'
+            ? {
+                provider: answerConnection.provider,
+                connectionId: answerConnection.id,
                 dataset: id,
                 datasetName: dataset.name,
                 acceptedAt: '2026-12-31T00:00:00Z'
@@ -390,6 +427,58 @@ test.describe('dataset indexing ui (mocked)', () => {
     await expect(dialog).toBeHidden();
     expect(mock.state.puts).toHaveLength(1);
     expect(mock.state.puts[0].body).toMatchObject({ enabled: true, deleteIndex: false });
+  });
+
+  test('local embedding with a cloud answer provider asks for answer consent', async ({ page }) => {
+    const mock = createIndexMock([
+      baseDataset({
+        enabled: true,
+        scope: 'local',
+        runtime: { phase: 'idle' },
+        settings: {
+          dataset: 'g-docs',
+          enabled: true,
+          embeddingConnectionId: 'aic-local',
+          embeddingModel: 'embeddinggemma',
+          answerConnectionId: '',
+          answerModel: '',
+          ocrLanguages: ['eng'],
+          excludedFolders: [],
+          maxFileBytes: 52428800,
+          monthlyTokenCap: null,
+          cloudConsent: null,
+          answerCloudConsent: null,
+          scope: 'local'
+        }
+      })
+    ]);
+    await mock.install(page);
+    await openPage(page);
+    const card = page.getByTestId('ai-dataset').filter({ hasText: 'Documents' });
+    await card.getByRole('button', { name: 'Configure' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Answer connection').selectOption('aic-openai');
+    await expect(dialog).toContainText(/allow questions and the passages used for answers/i);
+    await expect(dialog).toContainText(/for answers/i);
+    await dialog.getByRole('button', { name: 'Save indexing' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('Cloud consent is required');
+    expect(mock.state.puts).toHaveLength(0);
+
+    await dialog
+      .getByRole('checkbox', { name: /I consent to sending questions and answer passages/ })
+      .check();
+    await dialog.getByRole('button', { name: 'Save indexing' }).click();
+    await expect(dialog).toBeHidden();
+    expect(mock.state.puts).toHaveLength(1);
+    expect(mock.state.puts[0].body).toMatchObject({
+      enabled: true,
+      embeddingConnectionId: 'aic-local',
+      answerConnectionId: 'aic-openai',
+      acceptCloudConsent: true
+    });
+    const saved = mock.state.datasets[0].settings;
+    expect(saved.cloudConsent).toBeNull();
+    expect((saved.answerCloudConsent as Record<string, unknown>).provider).toBe('openai');
   });
 
   test('local provider needs no cloud consent, disabling offers to delete the index', async ({ page }) => {

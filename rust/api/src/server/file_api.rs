@@ -330,27 +330,43 @@ pub async fn roots_get(
                 })
                 .map(crate::rag::connection_scope);
             let indexing_enabled = index_settings.is_some_and(|settings| settings.enabled);
-            let ask_available = indexing_enabled
-                && index_settings.is_some_and(|settings| {
-                    if settings.answer_connection_id.trim().is_empty() {
-                        return false;
+            let (ask_available, ask_consent_required, ask_unavailable_reason) = if !indexing_enabled
+            {
+                (false, false, Some("indexing_disabled"))
+            } else {
+                match index_settings {
+                    None => (false, false, Some("no_answer_model")),
+                    Some(settings) if settings.answer_connection_id.trim().is_empty() => {
+                        (false, false, Some("no_answer_model"))
                     }
-                    let Some(connection) = index
+                    Some(settings) => match index
                         .connections
                         .iter()
                         .find(|connection| connection.id == settings.answer_connection_id)
-                        .filter(|connection| connection.enabled)
-                    else {
-                        return false;
-                    };
-                    let model = if settings.answer_model.trim().is_empty() {
-                        connection.answer_model.trim()
-                    } else {
-                        settings.answer_model.trim()
-                    };
-                    !model.is_empty()
-                        && crate::rag::connection_consent_ok(settings, connection, &guid, &name)
-                });
+                    {
+                        None => (false, false, Some("no_answer_model")),
+                        Some(connection) if !connection.enabled => {
+                            (false, false, Some("answer_provider_unavailable"))
+                        }
+                        Some(connection) => {
+                            let model = if settings.answer_model.trim().is_empty() {
+                                connection.answer_model.trim()
+                            } else {
+                                settings.answer_model.trim()
+                            };
+                            if model.is_empty() {
+                                (false, false, Some("no_answer_model"))
+                            } else if !crate::rag::answer_connection_consent_ok(
+                                settings, connection, &guid, &name,
+                            ) {
+                                (false, true, Some("consent_required"))
+                            } else {
+                                (true, false, None)
+                            }
+                        }
+                    },
+                }
+            };
             let mut root = j!({
                 "dataset": guid,
                 "name": display,
@@ -359,6 +375,8 @@ pub async fn roots_get(
                 "writable": accessible,
                 "indexingEnabled": indexing_enabled,
                 "askAvailable": ask_available,
+                "askConsentRequired": ask_consent_required,
+                "askUnavailableReason": ask_unavailable_reason,
             });
             if let Some(scope) = scope {
                 root["scope"] = Value::String(scope);

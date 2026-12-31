@@ -83,6 +83,8 @@
     maxFileBytes: number;
     monthlyTokenCap: number | null;
     cloudConsent?: CloudConsentView | null;
+    answerCloudConsent?: CloudConsentView | null;
+    answerConsentRequired?: boolean;
     scope?: 'cloud' | 'local' | null;
     provider?: string | null;
     providerLabel?: string | null;
@@ -375,6 +377,7 @@
     idxAnswerId = (event.currentTarget as HTMLSelectElement).value;
     const connection = connections.find((c) => c.id === idxAnswerId);
     idxAnswerModel = connection?.answerModel ?? '';
+    idxConsent = false;
   }
 
   function toggleOcrLanguage(code: string, checked: boolean) {
@@ -410,11 +413,25 @@
 
   $: idxSelectedConnection = connections.find((c) => c.id === idxEmbeddingId);
   $: idxSelectedScope = idxSelectedConnection?.scope;
+  $: idxAnswerConnection = connections.find((c) => c.id === idxAnswerId);
+  $: idxAnswerScope = idxAnswerConnection?.scope;
   $: idxConsentMatches =
     indexEditing?.settings.cloudConsent?.provider === idxSelectedConnection?.provider &&
     indexEditing?.settings.cloudConsent?.datasetName === indexEditing?.name &&
     Boolean(indexEditing?.settings.cloudConsent?.acceptedAt);
-  $: idxNeedsConsent = idxEnabled && idxSelectedScope === 'cloud' && !idxConsentMatches;
+  $: idxAnswerConsentMatches = Boolean(
+    (indexEditing?.settings.answerCloudConsent?.provider === idxAnswerConnection?.provider &&
+      indexEditing?.settings.answerCloudConsent?.datasetName === indexEditing?.name &&
+      Boolean(indexEditing?.settings.answerCloudConsent?.acceptedAt)) ||
+      (indexEditing?.settings.cloudConsent?.provider === idxAnswerConnection?.provider &&
+        indexEditing?.settings.cloudConsent?.datasetName === indexEditing?.name &&
+        Boolean(indexEditing?.settings.cloudConsent?.acceptedAt))
+  );
+  $: idxEmbeddingNeedsConsent =
+    idxEnabled && idxSelectedScope === 'cloud' && !idxConsentMatches;
+  $: idxAnswerNeedsConsent =
+    idxEnabled && Boolean(idxAnswerId) && idxAnswerScope === 'cloud' && !idxAnswerConsentMatches;
+  $: idxNeedsConsent = idxEmbeddingNeedsConsent || idxAnswerNeedsConsent;
   $: idxWasEnabled = Boolean(indexEditing?.enabled);
 
   async function runDryScan() {
@@ -1477,17 +1494,35 @@
 
       {#if idxNeedsConsent}
         <div class="callout callout-warn space-y-2 text-xs" role="note">
-          <p>
-            <strong>Cloud consent:</strong> allow extracted text from
-            <span class="font-mono">{indexEditing.name}</span> to be sent to
-            <strong>{idxSelectedConnection?.name} ({providerLabel(idxSelectedConnection?.provider ?? '')})</strong>.
-            Leaving the NAS means the data leaves this dataset's encrypted boundary.
-          </p>
+          {#if idxEmbeddingNeedsConsent}
+            <p>
+              <strong>Cloud consent:</strong> allow extracted text from
+              <span class="font-mono">{indexEditing.name}</span> to be sent to
+              <strong>{idxSelectedConnection?.name} ({providerLabel(idxSelectedConnection?.provider ?? '')})</strong>.
+              Leaving the NAS means the data leaves this dataset's encrypted boundary.
+            </p>
+          {/if}
+          {#if idxAnswerNeedsConsent}
+            <p>
+              <strong>Cloud consent:</strong> allow questions and the passages used for answers from
+              <span class="font-mono">{indexEditing.name}</span> to be sent to
+              <strong>{idxAnswerConnection?.name} ({providerLabel(idxAnswerConnection?.provider ?? '')})</strong>
+              for answers. Leaving the NAS means the data leaves this dataset's encrypted boundary.
+            </p>
+          {/if}
           <label class="flex items-start gap-2 text-sm">
             <input type="checkbox" class="mt-1" bind:checked={idxConsent} />
             <span>
-              I consent to sending extracted text from {indexEditing.name} to
-              {providerLabel(idxSelectedConnection?.provider ?? '')} for indexing.
+              I consent to sending
+              {#if idxEmbeddingNeedsConsent}
+                extracted text from {indexEditing.name} to
+                {providerLabel(idxSelectedConnection?.provider ?? '')} for indexing
+              {/if}
+              {#if idxEmbeddingNeedsConsent && idxAnswerNeedsConsent} and {/if}
+              {#if idxAnswerNeedsConsent}
+                questions and answer passages from {indexEditing.name} to
+                {providerLabel(idxAnswerConnection?.provider ?? '')} for answers
+              {/if}.
             </span>
           </label>
         </div>

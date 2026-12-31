@@ -28,7 +28,9 @@ const ROOTS = [
     locked: false,
     scope: 'cloud',
     indexingEnabled: true,
-    askAvailable: true
+    askAvailable: true,
+    askConsentRequired: false,
+    askUnavailableReason: null
   },
   {
     dataset: 'ds-media',
@@ -38,7 +40,9 @@ const ROOTS = [
     locked: false,
     scope: 'local',
     indexingEnabled: true,
-    askAvailable: false
+    askAvailable: false,
+    askConsentRequired: false,
+    askUnavailableReason: 'no_answer_model'
   },
   {
     dataset: 'ds-disabled',
@@ -47,7 +51,21 @@ const ROOTS = [
     writable: true,
     locked: false,
     indexingEnabled: false,
-    askAvailable: false
+    askAvailable: false,
+    askConsentRequired: false,
+    askUnavailableReason: 'indexing_disabled'
+  },
+  {
+    dataset: 'ds-consent',
+    name: 'Cloud Answers',
+    datasetName: 'tank/cloud',
+    writable: true,
+    locked: false,
+    scope: 'local',
+    indexingEnabled: true,
+    askAvailable: false,
+    askConsentRequired: true,
+    askUnavailableReason: 'consent_required'
   }
 ];
 
@@ -531,6 +549,12 @@ test('Ask unavailable states and disabled indexing stay clear', async ({ page })
   await expect(page.getByTestId('search-indexing-off')).toContainText(
     'Indexing is disabled for this dataset.'
   );
+  await expect(page.getByTestId('ask-unavailable')).toContainText(
+    'indexing is disabled for this dataset'
+  );
+
+  await page.getByLabel('Dataset').selectOption('ds-consent');
+  await expect(page.getByTestId('ask-unavailable')).toContainText('cloud consent is required');
 
   await page.getByLabel('Dataset').selectOption('ds-docs');
   await page.getByLabel('Question').fill('question');
