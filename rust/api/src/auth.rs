@@ -263,6 +263,20 @@ fn same_origin_request(req: &Request) -> bool {
 /// A body-bearing unsafe request must declare `application/json`. This forces a
 /// CORS preflight for any cross-origin JSON request and keeps the API's
 /// existing contract (every UI write already sends this header).
+/// FR-FILE-11: the upload chunk route is the only file-browser route allowed
+/// to carry a raw (non-JSON) body. Keep this exact: segments
+/// `api/files/upload/<session>/chunk`, nothing else.
+pub(crate) fn is_files_upload_chunk_path(path: &str) -> bool {
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let mut segments = trimmed.split('/');
+    matches!(segments.next(), Some("api"))
+        && matches!(segments.next(), Some("files"))
+        && matches!(segments.next(), Some("upload"))
+        && segments.next().is_some_and(|session| !session.is_empty())
+        && matches!(segments.next(), Some("chunk"))
+        && segments.next().is_none()
+}
+
 fn request_body_is_json(req: &Request) -> bool {
     if is_safe_method(req.method()) {
         return true;
@@ -273,6 +287,9 @@ fn request_body_is_json(req: &Request) -> bool {
     // CORS-safelisted content type either, so a cross-origin POST still
     // forces a preflight.
     if req.uri().path().starts_with("/api/virt/images/upload") {
+        return true;
+    }
+    if req.method() == Method::PUT && is_files_upload_chunk_path(req.uri().path()) {
         return true;
     }
     let declared = req
@@ -420,5 +437,108 @@ mod tests {
             denials(&state).is_empty(),
             "an unauthenticated peer must not invent an actor"
         );
+    }
+    fn request_for(
+        method: &str,
+        uri: &str,
+        content_type: Option<&str>,
+        body: &'static str,
+    ) -> Request {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555u16))))
+            .header(PROXY_SECRET_HEADER, "test-secret")
+            .header("Remote-User", "alice")
+            .header("Remote-Groups", "naslos_users");
+        if let Some(ct) = content_type {
+            builder = builder.header(CONTENT_TYPE, ct);
+        }
+        builder.body(Body::from(body)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn files_upload_chunk_is_the_only_extra_binary_body_exemption() {
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let app = Router::new()
+            .route(
+                "/api/files/upload/{session}/chunk",
+                axum::routing::put(|| async { "chunk-ok" }),
+            )
+            .route(
+                "/api/files/upload/{session}/commit",
+                post(|| async { "commit-ok" }),
+            )
+            .route("/api/files/rename", post(|| async { "rename-ok" }))
+            .route(
+                "/api/files/list",
+                axum::routing::get(|| async { "list-ok" }),
+            )
+            .route("/api/virt/images/upload", post(|| async { "image-ok" }))
+            .layer(axum::middleware::from_fn_with_state(state, require_auth));
+
+        // Exact chunk route: PUT + octet-stream is accepted.
+        let response = app
+            .clone()
+            .oneshot(request_for(
+                "PUT",
+                "/api/files/upload/s1/chunk?offset=0",
+                Some("application/octet-stream"),
+                "abc",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Same path with POST (wrong method) is still refused.
+        let response = app
+            .clone()
+            .oneshot(request_for(
+                "POST",
+                "/api/files/upload/s1/chunk",
+                Some("application/octet-stream"),
+                "abc",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Commit, rename, extra path segments and empty session are not exempt.
+        for (method, uri) in [
+            ("POST", "/api/files/upload/s1/commit"),
+            ("POST", "/api/files/rename"),
+            ("PUT", "/api/files/upload/s1/chunk/extra"),
+            ("PUT", "/api/files/upload//chunk"),
+            ("PUT", "/api/files/upload/s1/other"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request_for(
+                    method,
+                    uri,
+                    Some("application/octet-stream"),
+                    "abc",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{method} {uri} must not be exempt"
+            );
+        }
+
+        // The pre-existing FR-VMT image upload exemption is retained.
+        let response = app
+            .clone()
+            .oneshot(request_for(
+                "POST",
+                "/api/virt/images/upload?pool=tank&name=img",
+                Some("application/octet-stream"),
+                "abc",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

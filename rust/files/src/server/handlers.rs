@@ -165,7 +165,8 @@ pub async fn quiesce(State(state): State<Arc<AppState>>, body: Body) -> Response
         .lock()
         .await
         .insert(req.dataset.clone(), operation.clone());
-    let jobs_stopped = state.jobs.stop_dataset(&req.dataset).await;
+    let jobs_stopped = state.jobs.stop_dataset(&req.dataset).await
+        + super::file_handlers::quiesce_dataset_files(&state, &req.dataset).await;
     let workers_ended = match &state.workers {
         Some(workers) => workers.quiesce_dataset(&req.dataset).await,
         None => 0,
@@ -203,6 +204,7 @@ pub async fn resume(State(state): State<Arc<AppState>>, body: Body) -> Response 
     if let Some(workers) = &state.workers {
         workers.resume_dataset(&req.dataset).await;
     }
+    let deferred_cleanup = super::file_handlers::resume_dataset_files(&state, &req.dataset).await;
     let operation = if req.operation.trim().is_empty() {
         "unlock".to_string()
     } else {
@@ -214,7 +216,7 @@ pub async fn resume(State(state): State<Arc<AppState>>, body: Body) -> Response 
             "status": "resumed",
             "dataset": req.dataset,
             "operation": operation,
-            "deferredCleanup": 0,
+            "deferredCleanup": deferred_cleanup,
             "rebuildQueued": false,
         }),
     )

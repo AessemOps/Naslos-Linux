@@ -159,7 +159,7 @@ uninstall).
 | `secret/naslos-openldap` (`admin-password`, `service-password`, `authelia-password`) | `naslos` | chart-generated LDAP credentials; `service-password` is the API write bind, `authelia-password` the read-only Authelia bind (FR-IDN-17) |
 | `secret/naslos-openldap-tls` (`ca.crt`, `ldap.crt`, `ldap.key`) | `naslos` | chart-generated LDAP TLS |
 | `deploy/naslos-api`, `secret/naslos-talosconfig` | `naslos` | health + node management |
-| `deploy/naslos-files` (pod-network Service :9092), `secret/naslos-files` (`token`), `secret/naslos-files-tls-ca` (`ca.crt`), `secret/naslos-files-ldap` (`service-password`/`ca.crt` workload copy) | `naslos-privileged` / `naslos` | file broker (FR-FILE, A1 skeleton); secret/tls Secrets exist in both namespaces. The `ghcr.io/aessemops/naslos-files` GHCR package MUST be made **public** before a release (operator step, like the other chart images) |
+| `deploy/naslos-files` (pod-network Service :9092), `secret/naslos-files` (`token`), `secret/naslos-files-tls-ca` (`ca.crt`), `secret/naslos-files-ldap` (`service-password`/`ca.crt` workload copy) | `naslos-privileged` / `naslos` | file broker (FR-FILE, A1/A2); secret/tls Secrets exist in both namespaces. The `ghcr.io/aessemops/naslos-files` GHCR package MUST be made **public** before a release (operator step, like the other chart images) |
 
 ### 2.1 cert-manager and the OVH webhook
 

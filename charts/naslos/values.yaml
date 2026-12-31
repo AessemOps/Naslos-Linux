@@ -1295,10 +1295,10 @@ virt:
     # the node for the sum of declared VM memory plus QEMU overhead instead.
 
 
-# File browser broker (spec FR-FILE, docs/files.md). A1 ships the broker
-# skeleton: bearer token, pinned TLS/CA, LDAP identity resolution, worker
-# process isolation, dataset visibility, `.naslos/` state creation and the
-# quiesce hook. File-browser routes/UI (A2+) remain [OPEN].
+# File browser broker (spec FR-FILE, docs/files.md). A1 shipped the broker
+# skeleton (bearer token, pinned TLS/CA, LDAP identity resolution, worker
+# process isolation, dataset visibility, `.naslos/` state and quiesce hook);
+# A2 adds the file operations and `/api/files/*` routes, and A3 the UI.
 files:
   enabled: true
   image:

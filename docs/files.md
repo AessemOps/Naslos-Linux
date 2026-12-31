@@ -1,12 +1,14 @@
 # File browser, share links and per-dataset search (`FR-FILE`)
 
-Status: **A1 skeleton implemented; A2/B1/C user features remain `[OPEN]`.**
+Status: **A1 broker skeleton + A2 file API implemented; share links and
+per-dataset RAG (B1/C) remain `[OPEN]`.**
 
 A0 proved the security primitives and SQLite/RAG costs on a scratch VM
 ([file-browser-rag-spike.md](file-browser-rag-spike.md)); the requirements are
-`FR-FILE` in [spec.md](spec.md) §3.21–§3.23. This document describes the A1
-broker and its deployment. The web file browser, share links, trash UI,
-upload/download routes, and per-dataset RAG are not implemented yet.
+`FR-FILE` in [spec.md](spec.md) §3.21–§3.23. This document describes the
+broker, its API routes and deployment. The browser UI (A3) is implemented
+against the `/api/files/*` contract; share links and per-dataset RAG are not
+implemented yet.
 
 ## Architecture
 
@@ -31,7 +33,7 @@ browser ─▶ naslos-api (naslos)
 - The broker never exposes `hostNetwork`; the API reaches it through the
   `naslos-files` ClusterIP Service in the workload namespace.
 
-### A1 endpoints
+### Broker endpoints
 
 All `/api/...` routes require `Authorization: Bearer <FILES_TOKEN>`; `/health`
 and `/ready` are public probes.
@@ -45,9 +47,128 @@ and `/ready` are public probes.
 | `POST /api/v1/quiesce` | stop dataset jobs, end workers and close their files before maintenance |
 | `POST /api/v1/resume` | clear quiesce state and run deferred cleanup after unlock |
 | `POST /api/v1/naslos/ensure` | lazily create/verify `.naslos/` (`index` or `trash/<uid>`) |
+| `POST /api/v1/files/list` `/stat` `/mkdir` `/rename` `/move` `/copy` `/delete` | descriptor-relative file operations for one user |
+| `GET /api/v1/files/download` `/preview` | streamed file/folder ZIP64 download and safe preview (`Range`, `ETag`, CSP) |
+| `POST /api/v1/files/trash/list` `/restore` `/empty` `/purge` | per-user trash and the daily >30-day purge |
+| `POST /api/v1/files/upload/begin`, `PUT .../{id}/chunk`, `POST .../{id}/commit`, `DELETE .../{id}` | resumable upload sessions and stale-part sweep |
+| `GET /api/v1/files/jobs`, `GET/DELETE /api/v1/files/jobs/{id}` | cross-dataset move/copy job status and cancellation |
 
-A2 will add the `/api/files/*` API routes, streaming downloads/uploads, trash,
-share links and the browser UI (`FR-FILE-08` onward stay `[OPEN]`).
+The public `/api/files/*` routes (FR-FILE-08) are in `naslos-api`, declared at
+the signed-in baseline tier in `rust/api/src/rbac.rs`, and refuse MCP tokens
+because those have no POSIX identity. The API resolves the public dataset GUID
+from the agent's authoritative dataset list and passes the dataset name plus
+the caller's uid to the broker; the broker resolves identity from LDAP on every
+request and runs the operation in that user's worker.
+
+### Public file API (A2, FR-FILE-08)
+
+| Route | Methods | Behavior |
+| --- | --- | --- |
+| `/api/files/roots` | GET | Visible readable roots as a JSON array: `{dataset: guid, name, datasetName, locked, writable}` |
+| `/api/files/list` | GET | `?dataset=<guid>&path=&offset=&limit=` → `{entries, total, offset, limit}`; paged listing (limit clamped 1..=1000) |
+| `/api/files/stat` | GET | `?dataset=<guid>&path=` → one entry `{name, path, kind, size, mtime, mime?, previewable?, target?, etag?}` |
+| `/api/files/download` | GET | Streams a file with single-range `Range`, `206`/`416`, `ETag`/`If-None-Match`/`If-Range`, or a folder as a streamed ZIP64 (no disk staging) |
+| `/api/files/preview` | GET | Inline only raster images, audio, video, PDF, and text as `text/plain; charset=utf-8`; HTML/SVG/unknown download as `application/octet-stream` with `Content-Disposition: attachment` |
+| `/api/files/mkdir` `/rename` | POST | `{dataset, path, name}`; no-replace rename, `.naslos`/`.zfs`/`/` refused |
+| `/api/files/move` `/copy` | POST | `{dataset, path, to: {dataset, path}}`; same-dataset move is one `renameat2(RENAME_NOREPLACE)`, same-dataset copy is synchronous, cross-dataset operations return `202 {jobId}` |
+| `/api/files/delete` | POST | `{dataset, path}` moves into `.naslos/trash/<uid>/<id>.entry` with `<id>.json` recording the original path; rename refusal is an error, never permanent delete |
+| `/api/files/trash` | GET | Merged array of the caller's trash entries across visible unlocked datasets (`dataset` is the public GUID) |
+| `/api/files/trash/restore` | POST | `{dataset, id}` renames the entry back without replacing; `409` if the original folder or name is gone/exists |
+| `/api/files/trash/empty` | POST | `{}` (all visible datasets) or `{dataset}` empties the caller's trash |
+| `/api/files/upload/begin` | POST | `{dataset, path, name, size, overwrite?, sessionId?}` → `{sessionId, offset, chunkSize, size}` |
+| `/api/files/upload/{sessionId}/chunk` | PUT | `?offset=` + `application/octet-stream` (≤ 8 MiB); explicit offset must equal the server offset |
+| `/api/files/upload/{sessionId}/commit` | POST | `{overwrite?}` fsyncs and renames; `409` when the destination exists without `overwrite: true` |
+| `/api/files/upload/{sessionId}` | DELETE | Cancels the session and removes its `.part` (or defers cleanup if the dataset is quiesced) |
+| `/api/files/jobs` | GET | Caller's move/copy jobs |
+| `/api/files/jobs/{id}` | GET, DELETE | Job `{id, kind, state, progress?, error?}` / cancel a running job |
+
+#### Downloads and preview safety (FR-FILE-09/14)
+
+- File downloads stream through the worker with 64 KiB frames (backpressure
+  comes from the pipe); single `bytes=` ranges, suffix ranges, `ETag` from
+  device/inode/size/mtime, `If-None-Match` (`304`) and `If-Range` are handled.
+  A folder is streamed as a ZIP64 archive (stored entries, data descriptors and
+  ZIP64 central directory/end records) with no temporary archive on disk.
+  Unreadable files, symlinks, nested datasets and non-UTF-8 names are skipped
+  and listed in `NASLOS-MANIFEST.txt` inside the archive.
+- Preview classifies by extension on the server: raster images, audio, video,
+  PDF and text (`text/plain`) are inline; HTML/XHTML/SVG/XML/scripts and
+  unknown/binary types always download. Every file response carries
+  `X-Content-Type-Options: nosniff` and
+  `Content-Security-Policy: default-src 'none'; sandbox`; the API re-applies
+  both headers when it proxies the stream.
+
+#### Uploads (FR-FILE-10/11)
+
+- A session is identified by a random id; `begin` with that `sessionId`
+  resumes at the actual size of the hidden `.naslos-upload-<id>.part` file in
+  the destination folder, so sessions survive a page reload (and broker
+  restarts while the part exists).
+- The part is created as the user with mode `0660` and worker umask `0007`, so
+  setgid, default POSIX ACLs and ZFS quotas apply exactly as over SMB.
+- Chunks are ≤ 8 MiB; `offset` must equal the current part size (`409`
+  otherwise). Write failures (`ENOSPC`/`EDQUOT` and other I/O errors) remove the
+  partial file and leave any destination untouched; the API returns `507` for
+  space/quota failures.
+- `commit` fsyncs the part, renames without replacing (`RENAME_NOREPLACE`)
+  unless `overwrite` is explicitly confirmed, fsyncs the directory, and removes
+  the session. A successful commit replaces atomically; a failure leaves the
+  original and removes the partial except for the `409` exists case (the part
+  stays so the user can retry with overwrite confirmation).
+- Stale sessions/parts older than 24 h are swept on upload activity and by the
+  API's daily purge call. The API audit middleware records `begin`, `commit`
+  and cancel (DELETE `files.upload`) and deliberately skips the chunk route —
+  the only file route with a binary body exemption (the FR-VMT image upload
+  exemption is unchanged).
+
+#### Trash, moves/copies and jobs (FR-FILE-12/13)
+
+- Delete requires the broker root to ensure `.naslos/trash/<uid>/` (owned by
+  the user, `0700`), then the worker renames the entry into it and writes a
+  metadata JSON file. If the rename fails (permissions, EXDEV, immutable,
+  etc.) the error is returned and the source remains; there is no permanent
+  delete fallback.
+- Restore renames back with no-replace; emptying removes the user's trash
+  entries. A daily task (API `run_trash_purge_loop`, broker
+  `POST /api/v1/files/trash/purge`, and the broker resume hook) removes items
+  older than 30 days by metadata mtime.
+- Cross-dataset moves/copies run as cancellable jobs: a hidden
+  `.naslos-copy-<jobId>` staging entry is created in the destination folder,
+  every regular file is copied and verified by re-reading and comparing
+  SHA-256, then the staging entry is renamed to the destination name without
+  replace. A move removes the source tree only after that verification; a copy
+  never modifies the source. Cancellation kills the worker, cleans the staging
+  entry (or defers it across a quiesce), and marks the job `cancelled`.
+  Same-dataset moves are a single rename and never create a job.
+
+#### Failure semantics (FR-FILE-17)
+
+- Broker down/misconfigured/unreachable: file routes return
+  `503 {"error":"files service is unavailable: …"}`; SMB/NFS, ZFS and the rest
+  of the API are unaffected. `files_client` is the only consumer of the broker.
+- LDAP down or identity refusal: the broker fails closed (`503`/`403`) and the
+  API propagates the clear error; no stale broker-side identity is used.
+- Audit unavailable: the generic middleware refuses every file mutation
+  (`503 {"error":"audit unavailable: …"}`) before the handler runs; the chunk
+  route is not audited, so begin is the fail-closed gate for an upload.
+- Dataset locked/quiesced mid-transfer: quiesce cancels jobs, ends workers,
+  interrupts upload sessions with a `409` explaining the dataset is quiesced,
+  and defers `.part`/staging cleanup to `resume` after unlock. The API also
+  rejects operations on locked/unknown datasets with a clear `409` before
+  forwarding.
+- Full pool/quota: upload chunks fail with `507`, the partial `.part` is
+  removed, and an existing destination file is untouched.
+
+#### Visibility and authentication
+
+- The API resolves the public dataset GUID (`agent::Dataset.guid`) to the
+  dataset name and applies the static hidden/locked rules (Buddy receive,
+  `<pool>/vms`, `<pool>/apps`, pool roots not targeted by a share, `.zfs`,
+  locked/unknown keystatus) before calling the broker; the broker enforces the
+  same rules in `/api/v1/datasets/visible` and in the worker open.
+- All file routes are `Baseline` in `rust/api/src/rbac.rs` (signed-in users,
+  including read-only/operator groups). MCP tokens (`mcp:*`) are refused with
+  `403` by the handlers because they have no POSIX identity.
 
 ## Security
 
@@ -171,11 +292,12 @@ leaves old and new readers on different data; a quiesce hook is mandatory.
   with 503 rather than racing open handles; only fully unconfigured
   (`FILES_TOKEN`/`FILES_BASE_URL`/`FILES_CA_FILE` all unset) treats the hook
   as absent.
-- After a successful unlock, the API calls `POST /api/v1/resume`; A1 records
-  the resume hook, and A2 will run `.part` cleanup and any deferred rebuild
-  there.
-- In A1 there are no UI upload/move jobs yet; the job registry and quiesce
-  endpoint are in place for A2.
+- After a successful unlock, the API calls `POST /api/v1/resume`; the broker
+  clears the quiesce marker, runs deferred `.part`/staging cleanup and
+  reports `deferredCleanup`. Any interrupted upload session answer a late
+  chunk/commit with `409` until resume cleans its part.
+- Quiesce also cancels active file move/copy jobs touching the dataset and
+  defers their staging cleanup (their job state becomes `cancelled`).
 
 ## Deployment and operations (A1)
 
@@ -200,13 +322,22 @@ leaves old and new readers on different data; a quiesce hook is mandatory.
 - Health: `curl -sk https://naslos-files.<workload-ns>.svc.cluster.local:9092/ready`
   from a trusted pod; do not expose port 9092 outside the cluster.
 
-## A1 limitations / follow-ups
+## Remaining limitations / follow-ups
 
-- No `/api/files/*` routes or UI; browser, share links, trash UI and RAG remain
-  `[OPEN]` (A2/A3/B1/C).
-- Quiesce ends all workers and stops tracked jobs; per-dataset worker pinning
-  and `.part` cleanup/rebuild arrive with the A2 job store.
+- Share links (`FR-LINK`, B1) and per-dataset RAG/search (`FR-RAG`, C) remain
+  `[OPEN]`; the browser UI (A3) is present against this API contract.
+- Quiesce still ends every worker process (not only workers for the dataset);
+  it cancels jobs/upload sessions for the dataset and defers their cleanup.
 - `.naslos/` creation is exposed as a broker endpoint and unit-tested; the
-  trash/index callers arrive with A2/A3/B1. `.naslos/` is visible over NFS.
+  index caller arrives with RAG. `.naslos/` is visible over NFS.
 - The immutable flag needs a filesystem that supports `FS_IOC_SETFLAGS` and
   `CAP_LINUX_IMMUTABLE`; if unavailable the ownership-check fallback applies.
+- Listing skips non-UTF-8 and control-character names (they cannot be addressed
+  through the JSON API); copying such a directory fails cleanly and leaves the
+  source untouched.
+- Tests for the A2 behavior: `fsops::tests::*` (path attacks, uploads, trash,
+  ZIP manifest, cross-dataset copy), `server::file_handlers::tests::*`,
+  `jobs::tests::*`, `tests/permissions.rs` (ACL/mode/owner fixtures),
+  `api::server::file_api::tests::*`, `auth::tests::files_upload_chunk_*`,
+  `rbac::tests::file_routes_*` and the route/audit contract tests in
+  `rust/api/src/server/mod.rs`.

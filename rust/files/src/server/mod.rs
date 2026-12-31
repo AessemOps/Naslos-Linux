@@ -3,9 +3,11 @@
 
 pub mod auth;
 pub mod error;
+pub mod file_handlers;
 mod handlers;
 
 use crate::identity::IdentityResolver;
+use crate::jobs::FileJobManager;
 use crate::worker::{JobTracker, RootProbe, WorkerManager};
 use axum::middleware;
 use axum::routing::{get, post};
@@ -47,6 +49,19 @@ pub struct AppState {
     /// Serializes quiesce/resume with probes and `.naslos` creation so the
     /// maintenance window cannot be raced by new opens/workers.
     pub maintenance: Mutex<()>,
+    /// Cancellable cross-dataset move/copy jobs (FR-FILE-12).
+    pub file_jobs: Arc<FileJobManager>,
+    /// Active resumable upload sessions (survive page reload; keyed by id).
+    pub uploads: Mutex<HashMap<String, file_handlers::UploadSession>>,
+    /// `.part`/staging cleanups deferred until after unlock (FR-FILE-07/17).
+    pub deferred_cleanup: Mutex<HashMap<String, Vec<file_handlers::DeferredCleanup>>>,
+    /// Upload session ids interrupted by a quiesce, mapped to their dataset so
+    /// a late chunk/commit gets a clear 409 instead of a bare 404.
+    pub interrupted_uploads: Mutex<HashMap<String, String>>,
+    /// Test-only executor that runs operations in-process when no worker
+    /// process can be spawned (unprivileged CI). Production always uses
+    /// `workers: Some(..)`.
+    pub in_process_ops: bool,
 }
 
 /// Whether `dataset` (or an ancestor/descendant of it) is quiesced.
@@ -70,6 +85,8 @@ pub struct Options {
     pub workers: Option<Arc<WorkerManager>>,
     /// Test override for the per-root worker probe.
     pub root_probe: Option<Arc<dyn RootProbe>>,
+    /// Test-only in-process file execution (never set in production).
+    pub in_process_ops: bool,
 }
 
 impl Default for Options {
@@ -82,6 +99,7 @@ impl Default for Options {
             identity: Arc::new(test_resolver()),
             workers: None,
             root_probe: None,
+            in_process_ops: false,
         }
     }
 }
@@ -114,6 +132,7 @@ impl Server {
         } else {
             opts.datasets_root
         };
+        let opts_in_process = opts.in_process_ops;
         let root_probe: Arc<dyn RootProbe> = match opts.root_probe {
             Some(probe) => probe,
             None => match &opts.workers {
@@ -132,6 +151,11 @@ impl Server {
                 jobs: Arc::new(JobTracker::new()),
                 quiesced: Mutex::new(HashMap::new()),
                 maintenance: Mutex::new(()),
+                file_jobs: Arc::new(FileJobManager::new()),
+                uploads: Mutex::new(HashMap::new()),
+                deferred_cleanup: Mutex::new(HashMap::new()),
+                interrupted_uploads: Mutex::new(HashMap::new()),
+                in_process_ops: opts_in_process,
             }),
             tls_cert_file: opts.tls_cert_file,
             tls_key_file: opts.tls_key_file,
@@ -146,6 +170,52 @@ impl Server {
             .route("/api/v1/quiesce", post(handlers::quiesce))
             .route("/api/v1/resume", post(handlers::resume))
             .route("/api/v1/naslos/ensure", post(handlers::naslos_ensure))
+            // File browser operations (FR-FILE-08 onward). The public
+            // `/api/files/*` routes live in naslos-api; these are the
+            // API-to-broker internal routes behind FILES_TOKEN.
+            .route("/api/v1/files/list", post(file_handlers::list))
+            .route("/api/v1/files/stat", post(file_handlers::stat))
+            .route("/api/v1/files/download", get(file_handlers::download))
+            .route("/api/v1/files/preview", get(file_handlers::preview))
+            .route("/api/v1/files/mkdir", post(file_handlers::mkdir))
+            .route("/api/v1/files/rename", post(file_handlers::rename))
+            .route("/api/v1/files/move", post(file_handlers::move_entry))
+            .route("/api/v1/files/copy", post(file_handlers::copy_entry))
+            .route("/api/v1/files/delete", post(file_handlers::delete_entry))
+            .route("/api/v1/files/trash/list", post(file_handlers::trash_list))
+            .route(
+                "/api/v1/files/trash/restore",
+                post(file_handlers::trash_restore),
+            )
+            .route(
+                "/api/v1/files/trash/empty",
+                post(file_handlers::trash_empty),
+            )
+            .route(
+                "/api/v1/files/trash/purge",
+                post(file_handlers::trash_purge),
+            )
+            .route(
+                "/api/v1/files/upload/begin",
+                post(file_handlers::upload_begin),
+            )
+            .route(
+                "/api/v1/files/upload/{session_id}/chunk",
+                axum::routing::put(file_handlers::upload_chunk),
+            )
+            .route(
+                "/api/v1/files/upload/{session_id}/commit",
+                post(file_handlers::upload_commit),
+            )
+            .route(
+                "/api/v1/files/upload/{session_id}",
+                axum::routing::delete(file_handlers::upload_cancel),
+            )
+            .route("/api/v1/files/jobs", get(file_handlers::jobs_list))
+            .route(
+                "/api/v1/files/jobs/{id}",
+                get(file_handlers::job_get).delete(file_handlers::job_cancel),
+            )
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 auth::require_auth,

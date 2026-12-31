@@ -134,7 +134,7 @@ tests it against the route inventory. A prose table would drift.
 | `public` | `/api/health`, `/api/ready` | none |
 | Buddy peer API | `/api/buddy/v1/*` | peer Ed25519 key, not the role model |
 | MCP endpoint | `/mcp`, `/mcp/` | MCP bearer token scope, not the role model |
-| `user_routes` | `/api/auth/me`, `/api/dashboard`, `/api/metrics` | authenticated baseline |
+| `user_routes` | `/api/auth/me`, `/api/dashboard`, `/api/metrics`, `/api/account/*`, `/api/setup/state`, `/api/files/*` | authenticated baseline (file routes refuse MCP tokens) |
 | `owner_routes` | every other `/api/*` route, including `/api/audit*` and the `/api/{*rest}` 404 catch-all | **admin (Phase 2)**; Phase 4 lowers individual entries in the `ROUTES` table |
 | `internal_router` | the same handlers without HTTP auth, used only by MCP dispatch | MCP scope re-check plus the dispatcher's own durable audit; never mounted on the listener |
 
@@ -151,6 +151,20 @@ Classification is by **(HTTP method, path pattern)**, not path alone:
   behind `require_auth` and answers 404, so route existence is not leaked.
 - `OPTIONS` is not a CORS preflight surface (there is no CORS); it follows the
   same role check as the path.
+
+### 4.1.1 Implemented baseline file routes (`FR-FILE-08`)
+
+Every `/api/files/*` route is explicitly `Baseline` in `rust/api/src/rbac.rs`:
+`GET /api/files/roots`, `/list`, `/stat`, `/download`, `/preview`, `/trash`;
+`POST /api/files/mkdir`, `/rename`, `/move`, `/copy`, `/delete`,
+`/trash/restore`, `/trash/empty`, `/upload/begin`,
+`/upload/{sessionId}/commit`; `PUT /api/files/upload/{sessionId}/chunk`;
+`DELETE /api/files/upload/{sessionId}`; `GET /api/files/jobs`,
+`GET/DELETE /api/files/jobs/{id}`. Literal `begin` is registered before the
+parameterized session route and its own `/commit` and `/chunk` routes (the
+chunk route is the only file-browser binary-body exemption and is skipped by
+the audit middleware; begin/commit/cancel are audited). The handlers refuse
+MCP `mcp:*` identities with `403` because MCP tokens have no POSIX uid/gid.
 
 ### 4.2 Future P0 routes
 
@@ -444,7 +458,7 @@ both, so a crash between them still leaves evidence of the attempt.
 | --- | --- | --- |
 | Every unsafe `/api` request that reaches a handler | POST/PUT/PATCH/DELETE on shares, users, pools, datasets, apps, VMs, domains, DDNS, network, system, MCP settings | begin + end, including 4xx/5xx outcomes |
 | Authorization denials with a known actor | operator calls an admin route; read-only calls a mutation | begin + `denied` end |
-| MCP calls | every `tools/call`, all scopes | one durable record plus the existing in-memory ring; no arguments |
+| File browser mutations | mkdir, rename, move, copy, delete, trash restore/empty, upload begin/commit/cancel, job cancel | begin + end; upload chunks (PUT `/api/files/upload/{sessionId}/chunk`) are deliberately not audited individually |
 | Terminal and console sessions | `/api/ws/exec`, `/api/ws/vm/{name}/vnc` | open and close; target namespace/pod/VM; no keystrokes or frames |
 | Buddy peer mutations | enroll, chunk/manifest PUT, prune | actor `peer` with the peer key fingerprint |
 | Background mutations | scheduled snapshot/scrub/SMART, replication/cloud sync, DDNS reconcile changes, certificate issue/renew, Buddy scheduled sends, network watchdog revert, system upgrade/reboot steps | actor `system:<component>`, `jobId`/`operationId` correlation |
@@ -599,6 +613,7 @@ Unit/contract (Rust, shipped):
 | --- | --- |
 | `role_precedence_is_admin_operator_readonly`, `role_mapping_ignores_untrusted_identity_sources`, `naslos_users_stays_baseline` | mapping, case-insensitivity, admin superset, unknown group → baseline (FR-RBAC-01/02) |
 | `every_route_declares_a_minimum_role`, `user_routes_are_baseline_and_owner_routes_are_admin`, `literal_routes_win_over_parameterized_patterns` | route inventory has no unclassified `(method, path)`; safe-method floors; Phase 2 admin bucket (FR-RBAC-04) |
+| `file_routes_are_baseline_and_actions_are_stable`, `files_upload_chunk_is_the_only_extra_binary_body_exemption`, `file_api` tests (`mcp_tokens_are_refused_on_file_routes`, `degraded_audit_refuses_file_mutations_fail_closed`, ...) | `/api/files/*` baseline classification, stable action names, MCP refusal, binary body exemption scope, audit fail-closed (FR-FILE-08/11/17) |
 | `unclassified_route_falls_into_the_admin_bucket`, `role_hierarchy_is_monotonic` | deny-by-default and monotonic hierarchy (FR-RBAC-03/04/10) |
 | `operator_and_readonly_groups_are_denied_on_owner_routes`, `every_owner_route_is_403_for_non_admins` | owner-only surfaces and the Phase 2 method floor (FR-RBAC-05/06) |
 | `admin_requests_are_not_blocked_by_the_auth_layers` | existing admins keep full access (FR-RBAC-08) |
