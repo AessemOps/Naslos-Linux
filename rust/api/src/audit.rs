@@ -554,6 +554,10 @@ struct Inner {
     /// Test-only free-space override so the floor behaviour is deterministic.
     #[cfg(test)]
     free_bytes_override: Mutex<Option<u64>>,
+    /// Test-only dynamic free-space model: decreases on writes and increases
+    /// when segments are deleted, mirroring a real filesystem.
+    #[cfg(test)]
+    dynamic_free_bytes: Mutex<Option<u64>>,
     _temp: Option<tempfile::TempDir>,
 }
 
@@ -697,6 +701,8 @@ impl AuditLog {
                 state: Mutex::new(state),
                 #[cfg(test)]
                 free_bytes_override: Mutex::new(None),
+                #[cfg(test)]
+                dynamic_free_bytes: Mutex::new(None),
                 _temp: None,
             }),
         })
@@ -755,6 +761,35 @@ impl AuditLog {
     }
 
     #[cfg(test)]
+    fn set_dynamic_free_bytes(&self, value: Option<u64>) {
+        *self.inner.dynamic_free_bytes.lock().unwrap() = value;
+    }
+
+    #[cfg(test)]
+    fn consume_free_bytes(&self, bytes: u64) {
+        let mut free = self.inner.dynamic_free_bytes.lock().unwrap();
+        if let Some(available) = free.as_mut() {
+            *available = available.saturating_sub(bytes);
+        }
+    }
+
+    #[cfg(test)]
+    fn release_free_bytes(&self, bytes: u64) {
+        let mut free = self.inner.dynamic_free_bytes.lock().unwrap();
+        if let Some(available) = free.as_mut() {
+            *available = available.saturating_add(bytes);
+        }
+    }
+
+    #[cfg(test)]
+    fn consume_checkpoint_bytes(&self) {
+        let size = std::fs::metadata(&self.inner.checkpoint_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        self.consume_free_bytes(size);
+    }
+
+    #[cfg(test)]
     fn fail_next_prune_checkpoint(&self) {
         self.inner.state.lock().unwrap().fail_next_prune_checkpoint = true;
     }
@@ -762,6 +797,10 @@ impl AuditLog {
     fn available_bytes(&self) -> Option<u64> {
         #[cfg(test)]
         if let Some(value) = *self.inner.free_bytes_override.lock().unwrap() {
+            return Some(value);
+        }
+        #[cfg(test)]
+        if let Some(value) = *self.inner.dynamic_free_bytes.lock().unwrap() {
             return Some(value);
         }
         available_bytes(&self.inner.dir)
@@ -992,6 +1031,9 @@ impl AuditLog {
         let _ = sync_dir(&self.inner.segments_dir);
         if let Err(e) = write_checkpoint_locked(&self.inner.checkpoint_path, state) {
             tracing::warn!("could not update the audit checkpoint after rotation: {e}");
+        } else {
+            #[cfg(test)]
+            self.consume_checkpoint_bytes();
         }
         Ok(())
     }
@@ -1001,16 +1043,22 @@ impl AuditLog {
     /// either). The prune is itself recorded in the active segment with the
     /// removed segments' head hashes; the checkpoint keeps the anchors so the
     /// retained chain verifies.
-    fn prune(&self, state: &mut AuditState, incoming: u64) -> Result<(), String> {
+    fn prune(&self, state: &mut AuditState, incoming: u64) -> Result<bool, String> {
         let now = Utc::now();
         let days = self.inner.config.retention_days.min(36_500) as i64;
         let cutoff = now - Duration::days(days);
         let available = self.available_bytes();
         let min_free = self.inner.config.min_free_bytes;
-        // Reclaim enough space for the incoming record too: `ensure_capacity`
-        // refuses when free space is below `min_free_bytes + incoming`, so
-        // stopping at `min_free_bytes` alone can leave an append wedged.
-        let target_free = min_free.saturating_add(incoming);
+        // Reclaim enough space for the incoming record plus the prune record,
+        // checkpoint write and sequence-digit growth it will incur before the
+        // space is reclaimed. Without this headroom, stopping at
+        // `min_free_bytes + incoming` would leave the post-prune region below
+        // the capacity threshold again (and re-rendering after next_seq grows
+        // can add a byte). The append loop also re-checks actual free space.
+        const PRUNE_HEADROOM_BYTES: u64 = 8192;
+        let target_free = min_free
+            .saturating_add(incoming)
+            .saturating_add(PRUNE_HEADROOM_BYTES);
         // Compute candidates without mutating `state.sealed`: the prune record
         // and checkpoint writes below are fallible, and dropping segments from
         // memory before they commit would hide them from a later retry (B-14).
@@ -1039,7 +1087,7 @@ impl AuditLog {
             candidate_count += 1;
         }
         if candidate_count == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let pruned: Vec<SegmentMeta> = state.sealed[..candidate_count].to_vec();
 
@@ -1114,6 +1162,8 @@ impl AuditLog {
             &head_hash,
             &pruned_heads,
         )?;
+        #[cfg(test)]
+        self.consume_checkpoint_bytes();
 
         // The prune record and checkpoint are committed; now update memory and
         // reclaim the segment files.
@@ -1124,7 +1174,11 @@ impl AuditLog {
         let mut removed = 0u64;
         for segment in &pruned {
             match std::fs::remove_file(&segment.path) {
-                Ok(()) => removed += segment.bytes,
+                Ok(()) => {
+                    removed += segment.bytes;
+                    #[cfg(test)]
+                    self.release_free_bytes(segment.bytes);
+                }
                 Err(e) => tracing::warn!(
                     "could not remove the pruned audit segment {}: {e}",
                     segment.path.display()
@@ -1134,7 +1188,7 @@ impl AuditLog {
         if removed > 0 {
             let _ = sync_dir(&self.inner.segments_dir);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn append_inner(
@@ -1155,8 +1209,12 @@ impl AuditLog {
         if let Some(delay) = state.append_delay {
             std::thread::sleep(delay);
         }
-        let now = Utc::now();
-        let render = |state: &AuditState| -> Result<(String, Vec<u8>), String> {
+        // Render with a timestamp taken inside the render: when retention runs
+        // first, the pending record is re-rendered afterwards so its timestamp
+        // never precedes the prune record (and active_last_ts never moves
+        // backwards).
+        let render = |state: &AuditState| -> Result<(String, Vec<u8>, DateTime<Utc>), String> {
+            let now = Utc::now();
             let seq = state.next_seq;
             let value = record_value(pending, seq, &state.prev_hash, phase, outcome, now);
             let hash = canonical_hash(&value);
@@ -1167,25 +1225,37 @@ impl AuditLog {
             let mut line = serde_json::to_vec(&record)
                 .map_err(|e| format!("serializing an audit record: {e}"))?;
             line.push(b'\n');
-            Ok((hash, line))
+            Ok((hash, line, now))
         };
-        let (mut hash, mut line) = render(state)?;
+        let (mut hash, mut line, mut now) = render(state)?;
         // When free space is below what this record needs, run retention before
         // the capacity check. Use the same `min_free + incoming` threshold as
         // `ensure_capacity`, otherwise free space in `[min_free, min_free +
-        // incoming)` is refused without ever pruning (B-14).
+        // incoming)` is refused without ever pruning (B-14). Re-check actual
+        // free space after each prune because the prune record, checkpoint and
+        // re-rendered sequence digits consume some of the reclaimed space.
         if allow_prune {
-            let incoming = line.len() as u64;
-            if self.available_bytes().is_some_and(|available| {
-                available < self.inner.config.min_free_bytes.saturating_add(incoming)
-            }) {
-                if let Err(e) = self.prune(state, incoming) {
-                    tracing::warn!("audit retention failed before the capacity check: {e}");
+            loop {
+                let incoming = line.len() as u64;
+                let Some(available) = self.available_bytes() else {
+                    break;
+                };
+                if available >= self.inner.config.min_free_bytes.saturating_add(incoming) {
+                    break;
                 }
-                // Prune records a history record and may rotate, changing the
-                // next sequence and previous hash; render the pending record
-                // again from the updated state.
-                (hash, line) = render(state)?;
+                match self.prune(state, incoming) {
+                    Ok(true) => {
+                        // Prune records a history record and may rotate,
+                        // changing next_seq/prev_hash; render again.
+                        (hash, line, now) = render(state)?;
+                    }
+                    Ok(false) => break,
+                    Err(e) => {
+                        tracing::warn!("audit retention failed before the capacity check: {e}");
+                        (hash, line, now) = render(state)?;
+                        break;
+                    }
+                }
             }
         }
         self.ensure_capacity(state, line.len() as u64, !bypass_free_floor)?;
@@ -1209,12 +1279,16 @@ impl AuditLog {
             &hash,
             &state.pruned_heads,
         )?;
+        #[cfg(test)]
+        self.consume_checkpoint_bytes();
         let Some(file) = state.active.as_mut() else {
             return Err("no active audit segment".to_string());
         };
         file.write_all(&line)
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("writing an audit record: {e}"))?;
+        #[cfg(test)]
+        self.consume_free_bytes(line.len() as u64);
         state.next_seq = seq + 1;
         state.prev_hash = hash;
         state.records += 1;
@@ -2832,6 +2906,91 @@ mod tests {
                 .iter()
                 .any(|record| record["action"]["name"] == "audit.retention.prune"),
             "the prune record must be written for the incoming record threshold"
+        );
+        assert!(log.verify().ok, "{:?}", log.verify().errors);
+    }
+
+    fn rendered_line_len(log: &AuditLog, pending: &Pending, outcome: &Outcome) -> usize {
+        let state = log.inner.state.lock().unwrap();
+        let now = Utc::now();
+        let value = record_value(
+            pending,
+            state.next_seq,
+            &state.prev_hash,
+            "end",
+            outcome,
+            now,
+        );
+        let hash = canonical_hash(&value);
+        let mut record = value;
+        record
+            .as_object_mut()
+            .unwrap()
+            .insert("hash".to_string(), Value::String(hash));
+        let mut line = serde_json::to_vec(&record).unwrap();
+        line.push(b'\n');
+        line.len()
+    }
+
+    #[test]
+    fn pre_capacity_prune_reserves_prune_and_record_overhead() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AuditConfig {
+            retention_days: 36500,
+            max_bytes: 1 << 30,
+            segment_bytes: 4096,
+            min_free_bytes: 0,
+        };
+        let mut log = AuditLog::open(dir.path().to_path_buf(), config).unwrap();
+        log.set_free_bytes_override(Some(1_000_000_000));
+        build_sealed_segments(&log);
+        let sealed_before = log.inner.state.lock().unwrap().sealed.len();
+        assert!(
+            sealed_before > 3,
+            "fixture must have several sealed segments"
+        );
+
+        let pending = Pending::system("audit", "audit.test", None, json!({}));
+        let outcome = Outcome {
+            state: "succeeded".to_string(),
+            http_status: Some(200),
+            error_code: None,
+            error: None,
+            duration_ms: Some(0),
+        };
+        let incoming = rendered_line_len(&log, &pending, &outcome) as u64;
+        let min_free = 1_000_000u64;
+        Arc::get_mut(&mut log.inner).unwrap().config.min_free_bytes = min_free;
+        log.set_free_bytes_override(None);
+        // Without the prune-record/checkpoint headroom this leaves exactly one
+        // 4096-byte segment of margin (100 bytes): the prune record and
+        // checkpoint writes then push the volume back below the threshold and
+        // the pending append is refused.
+        let initial = min_free + incoming - 4096 + 100;
+        log.set_dynamic_free_bytes(Some(initial));
+
+        log.append(&pending, "end", &outcome)
+            .expect("the pending append must fit after accounting for prune overhead");
+
+        assert!(
+            log.inner.state.lock().unwrap().sealed.len() < sealed_before,
+            "retention must have pruned old sealed segments"
+        );
+        let records = log.read_records().unwrap();
+        let prune_index = records
+            .iter()
+            .rposition(|record| record["action"]["name"] == "audit.retention.prune")
+            .expect("a prune record must be present");
+        let pending_index = records
+            .iter()
+            .rposition(|record| record["action"]["name"] == "audit.test")
+            .expect("the pending record must be present");
+        assert!(pending_index > prune_index);
+        let prune_ts = records[prune_index]["ts"].as_str().unwrap();
+        let pending_ts = records[pending_index]["ts"].as_str().unwrap();
+        assert!(
+            pending_ts >= prune_ts,
+            "the pending record timestamp {pending_ts} must not precede the prune record {prune_ts}"
         );
         assert!(log.verify().ok, "{:?}", log.verify().errors);
     }

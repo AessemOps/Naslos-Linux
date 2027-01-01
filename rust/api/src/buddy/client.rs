@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::io::AsyncRead;
 
 use super::auth::{body_digest, sign_request_for};
-use super::envelope::{new_stream_prefix, Manifest};
+use super::envelope::{new_stream_prefix, Manifest, ENVELOPE_VERSION};
 use super::keys::Identity;
 use super::peers::validate_source;
 use super::transfer::{
@@ -334,7 +334,7 @@ fn validate_restore_sequence_with_policy(
     sequence: &[ChainSummary],
     last_published: u64,
     automatic: bool,
-    receiver_chains: Option<&[ChainSummary]>,
+    receiver_honest: bool,
 ) -> Result<(), String> {
     if last_published == 0 {
         return validate_restore_sequence(source, sequence, 0);
@@ -346,13 +346,7 @@ fn validate_restore_sequence_with_policy(
     if automatic {
         return validate_restore_sequence(source, sequence, last_published);
     }
-    let receiver_latest = receiver_chains
-        .unwrap_or(&[])
-        .iter()
-        .map(|c| c.sequence)
-        .max()
-        .unwrap_or(0);
-    if receiver_latest < last_published {
+    if !receiver_honest {
         return validate_restore_sequence(source, sequence, last_published);
     }
     validate_restore_sequence(source, sequence, 0)
@@ -808,23 +802,27 @@ impl Client {
                 ));
             }
             // An explicitly selected older chain is allowed only when the
-            // receiver is honest: it must still advertise a chain at or above
-            // the local publish sequence. A receiver that hides newer chains
-            // is rejected even when the caller passes an explicit chain (B-13).
-            let receiver_chains = if last > 0
+            // receiver is honest: the unsigned /chains listing must advertise a
+            // chain at or above the local publish sequence AND that entry must
+            // be backed by a validly signed manifest. A hostile receiver can
+            // fabricate a synthetic /chains entry, so the listing alone is not
+            // trusted (B-13).
+            let receiver_honest = if last > 0
                 && !chain.is_empty()
                 && seq.last().map(|c| c.sequence).unwrap_or(0) < last
             {
-                Some(self.chains(source).await?)
+                let receiver_chains = self.chains(source).await?;
+                self.receiver_has_signed_chain_at_or_above(source, &receiver_chains, last)
+                    .await
             } else {
-                None
+                false
             };
             validate_restore_sequence_with_policy(
                 source,
                 &seq,
                 last,
                 chain.is_empty(),
-                receiver_chains.as_deref(),
+                receiver_honest,
             )?;
             return Ok(seq);
         }
@@ -844,14 +842,57 @@ impl Client {
                 None => e,
             }
         })?;
+        let receiver_honest = if last > 0
+            && !chain.is_empty()
+            && sequence.last().map(|c| c.sequence).unwrap_or(0) < last
+        {
+            self.receiver_has_signed_chain_at_or_above(source, &chains, last)
+                .await
+        } else {
+            false
+        };
         validate_restore_sequence_with_policy(
             source,
             &sequence,
             last,
             chain.is_empty(),
-            Some(&chains),
+            receiver_honest,
         )?;
         Ok(sequence)
+    }
+
+    /// Prove the receiver still holds a newer chain than an explicitly
+    /// requested older one without trusting the unsigned `/chains` listing:
+    /// for each advertised chain at/above `last_published`, fetch its manifest
+    /// and require a valid Ed25519 signature over the sender's key with matching
+    /// source, chain and sequence.
+    async fn receiver_has_signed_chain_at_or_above(
+        &self,
+        source: &str,
+        chains: &[ChainSummary],
+        last_published: u64,
+    ) -> bool {
+        let mut candidates: Vec<&ChainSummary> = chains
+            .iter()
+            .filter(|chain| chain.sequence >= last_published)
+            .collect();
+        candidates.sort_by_key(|chain| std::cmp::Reverse(chain.sequence));
+        for candidate in candidates {
+            let Ok(manifest) = self.manifest(source, &candidate.chain).await else {
+                continue;
+            };
+            if manifest.version != ENVELOPE_VERSION
+                || manifest.source != source
+                || manifest.chain != candidate.chain
+                || manifest.sequence < last_published
+            {
+                continue;
+            }
+            if manifest.verify_signature(&self.identity.public_key).is_ok() {
+                return true;
+            }
+        }
+        false
     }
 
     pub async fn prune(&self, source: &str, keep: usize) -> Result<usize, String> {
@@ -1269,6 +1310,19 @@ mod tests {
         (manifest, body)
     }
 
+    fn signed_chain_manifest_body(
+        identity: &super::Identity,
+        source: &str,
+        chain: &str,
+        sequence: u64,
+    ) -> Vec<u8> {
+        let (mut manifest, _) = signed_manifest(identity, sequence);
+        manifest.source = source.to_string();
+        manifest.chain = chain.to_string();
+        manifest.sign(identity).expect("sign the test manifest");
+        serde_json::to_vec(&manifest).expect("serialize the test manifest")
+    }
+
     /// A manifest that disagrees with the unsigned chain summary must be
     /// refused before any chunk is fetched (and so before any plaintext is
     /// produced).
@@ -1334,18 +1388,22 @@ mod tests {
     /// chain and an automatic restore from a withholding receiver is rejected.
     #[tokio::test]
     async fn explicit_chain_restore_allows_an_older_chain_only_from_an_honest_receiver() {
+        let identity = test_identity();
         let chain_body = HONEST_CHAINS.to_vec();
+        let new_manifest = signed_chain_manifest_body(&identity, "naslos-test/data", "new", 2);
         let (base, server) = http_stub(move |_method, path| {
             if path.starts_with("/api/buddy/v1/sequence/") {
                 (200, "OK", OLD_SEQUENCE.to_vec())
             } else if path.starts_with("/api/buddy/v1/chains/") {
                 (200, "OK", chain_body.clone())
+            } else if path.starts_with("/api/buddy/v1/manifest/") {
+                (200, "OK", new_manifest.clone())
             } else {
                 (404, "Not Found", b"{}".to_vec())
             }
         })
         .await;
-        let mut client = super::Client::new(&base, test_identity());
+        let mut client = super::Client::new(&base, identity);
         let anchor_dir = tempfile::tempdir().expect("tempdir");
         client.sequence_dir = anchor_dir.path().display().to_string();
         client
@@ -1394,6 +1452,7 @@ mod tests {
             .await
             .expect_err("a hostile/withholding receiver must be rejected");
         assert!(error.contains("refusing to restore"), "{error}");
+        assert!(error.contains("published 2"), "{error}");
         assert!(error.contains("withholding"), "{error}");
         server.abort();
     }
@@ -1428,16 +1487,20 @@ mod tests {
     /// The receiver-listing fallback path applies the same explicit-chain rule.
     #[tokio::test]
     async fn explicit_chain_fallback_bypasses_the_publish_anchor() {
+        let identity = test_identity();
         let chain_body = HONEST_CHAINS.to_vec();
+        let new_manifest = signed_chain_manifest_body(&identity, "naslos-test/data", "new", 2);
         let (base, server) = http_stub(move |_method, path| {
             if path.starts_with("/api/buddy/v1/chains/") {
                 (200, "OK", chain_body.clone())
+            } else if path.starts_with("/api/buddy/v1/manifest/") {
+                (200, "OK", new_manifest.clone())
             } else {
                 (404, "Not Found", b"{}".to_vec())
             }
         })
         .await;
-        let mut client = super::Client::new(&base, test_identity());
+        let mut client = super::Client::new(&base, identity);
         let anchor_dir = tempfile::tempdir().expect("tempdir");
         client.sequence_dir = anchor_dir.path().display().to_string();
         client
@@ -1480,7 +1543,59 @@ mod tests {
             .await
             .expect_err("the fallback list must also reveal a withholding receiver");
         assert!(error.contains("refusing to restore"), "{error}");
+        assert!(error.contains("published 2"), "{error}");
+        assert!(error.contains("withholding"), "{error}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_forged_unsigned_chain_listing_is_rejected_as_withholding() {
+        let identity = test_identity();
+        let attacker = Arc::new(
+            super::super::keys::new_identity("attacker").expect("generate the attacker identity"),
+        );
+        let (mut forged, _) = signed_manifest(&attacker, 2);
+        forged.source = "naslos-test/data".to_string();
+        forged.chain = "new".to_string();
+        forged.sign(&attacker).expect("sign the forged manifest");
+        let forged_body = serde_json::to_vec(&forged).expect("serialize the forged manifest");
+        let (mut unsigned, _) = signed_manifest(&identity, 2);
+        unsigned.source = "naslos-test/data".to_string();
+        unsigned.chain = "new".to_string();
+        unsigned.signature.clear();
+        let unsigned_body = serde_json::to_vec(&unsigned).expect("serialize the unsigned manifest");
+
+        for manifest_body in [forged_body, unsigned_body] {
+            let chain_body = HONEST_CHAINS.to_vec();
+            let (base, server) = http_stub(move |_method, path| {
+                if path.starts_with("/api/buddy/v1/sequence/") {
+                    (200, "OK", OLD_SEQUENCE.to_vec())
+                } else if path.starts_with("/api/buddy/v1/chains/") {
+                    (200, "OK", chain_body.clone())
+                } else if path.starts_with("/api/buddy/v1/manifest/") {
+                    (200, "OK", manifest_body.clone())
+                } else {
+                    (404, "Not Found", b"{}".to_vec())
+                }
+            })
+            .await;
+            let mut client = super::Client::new(&base, identity.clone());
+            let anchor_dir = tempfile::tempdir().expect("tempdir");
+            client.sequence_dir = anchor_dir.path().display().to_string();
+            client
+                .record_published_sequence("naslos-test/data", 2)
+                .expect("record the local publish anchor");
+
+            let error = client
+                .restore_sequence("naslos-test/data", "old")
+                .await
+                .expect_err(
+                    "a synthetic /chains entry without a validly signed manifest must be rejected",
+                );
+            assert!(error.contains("refusing to restore"), "{error}");
+            assert!(error.contains("withholding"), "{error}");
+            server.abort();
+        }
     }
 
     /// The default restore path (no `--chain`) must keep the restore chain
