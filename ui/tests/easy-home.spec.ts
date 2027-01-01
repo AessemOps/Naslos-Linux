@@ -509,6 +509,11 @@ test('a non-admin Easy Home degrades admin-only cards without requesting admin e
   await expect(card(page, 'alerts').getByText('No active alerts')).toBeVisible();
   await expect(card(page, 'alerts').getByText(/Nothing needs attention right now/)).toBeVisible();
   await expect(card(page, 'alerts').getByText(/Alert settings are admin only/)).toBeVisible();
+  // Admin-only destinations (pools, backups, remote access, system,
+  // notifications) must not be offered as links to a non-admin.
+  for (const id of ['storage', 'backup', 'updates', 'remote-access', 'alerts']) {
+    await expect(card(page, id).getByRole('link')).toHaveCount(0);
+  }
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(mock.requests.filter((path) => adminPaths.includes(path))).toEqual([]);
 });

@@ -260,6 +260,11 @@
 
   {#if loading}
     <p class="text-sm text-gray-500">Loading UPS settings…</p>
+  {:else if !loaded}
+    {#if error}
+      <p class="mb-3 text-sm text-red-400" role="alert">{error}</p>
+    {/if}
+    <button class="btn" on:click={load}>Retry</button>
   {:else}
     {#if error}
       <p class="mb-3 text-sm text-red-400" role="alert">{error}</p>
@@ -375,7 +380,7 @@
       <button class="btn" on:click={save} disabled={saving || !loaded}>
         {saving ? 'Saving…' : 'Save'}
       </button>
-      <button class="btn" on:click={test} disabled={testing || !host || !upsName}>
+      <button class="btn" on:click={test} disabled={!loaded || testing || !host || !upsName}>
         {testing ? 'Testing…' : 'Test connection'}
       </button>
       {#if testResult}

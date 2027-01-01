@@ -6,6 +6,8 @@
   import type { BackupJob, DatasetSummary } from './types';
 
   export let datasets: DatasetSummary[] = [];
+  export let datasetsLoading = false;
+  export let datasetsError = '';
   export let activeJob: BackupJob | null = null;
   export let jobError = '';
   export let starting = false;
@@ -13,6 +15,7 @@
   const dispatch = createEventDispatcher<{
     send: { dataset: string; receiver: string; source: string };
     cancel: void;
+    retryDatasets: void;
   }>();
 
   let adhoc = { dataset: '', receiver: '', source: '' };
@@ -28,6 +31,14 @@
 
 <div class="card mb-6">
   <h2 class="mb-2 text-lg font-bold">Back up now</h2>
+  {#if datasetsError}
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm text-red-300" role="alert">
+      <span>Datasets are unavailable: {datasetsError}</span>
+      <Button size="sm" variant="secondary" on:click={() => dispatch('retryDatasets')}>Retry</Button>
+    </div>
+  {:else if datasetsLoading}
+    <p class="mb-3 text-sm text-gray-400" role="status">Loading datasets…</p>
+  {/if}
   <form
     class="space-y-3"
     on:submit|preventDefault={() => dispatch('send', { ...adhoc })}

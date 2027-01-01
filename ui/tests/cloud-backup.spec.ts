@@ -1,4 +1,21 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+
+const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
+
+async function expectAxeClean(page: Page, label: string) {
+  const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+  const summary = results.violations
+    .map(
+      (v) =>
+        `${v.id} (${v.nodes.length}): ${v.nodes
+          .slice(0, 3)
+          .map((n) => n.target.join(' '))
+          .join(' | ')}`
+    )
+    .join('\n');
+  expect(summary, `axe violations in ${label}`).toBe('');
+}
 
 // Fully mocked cloud-backup page. Every /api/ path is answered here (with a
 // state machine for destinations, jobs and chains), so this spec runs against
@@ -783,4 +800,27 @@ test.describe('cloud backup (mocked)', () => {
     await page.getByRole('button', { name: 'Retry' }).click();
     await expect(page.getByText('No cloud destinations yet')).toBeVisible();
   });
+
+  for (const theme of ['dark', 'light'] as const) {
+    test(`the cloud backup page and destination modal are axe-clean in the ${theme} theme`, async ({
+      page
+    }) => {
+      await page.addInitScript((value) => {
+        try {
+          localStorage.setItem('naslos:theme', value);
+        } catch {
+          // Storage unavailable: the pre-paint default applies.
+        }
+      }, theme);
+      const mock = createCloudMock();
+      await mock.install(page);
+      await openPage(page);
+      await expectAxeClean(page, `cloud backup page (${theme} theme)`);
+
+      await page.getByRole('button', { name: 'Add destination' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Add cloud destination' });
+      await expect(dialog).toBeVisible();
+      await expectAxeClean(page, `cloud destination modal (${theme} theme)`);
+    });
+  }
 });

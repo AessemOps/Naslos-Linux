@@ -21,6 +21,10 @@ const GUARD_MARKER = Symbol.for('naslos.sessionExpiryGuard');
 // redirect be suppressed without blocking the next real expiry minutes later.
 const REDIRECT_AT_KEY = 'naslos:portal-redirect-at';
 const REDIRECT_COOLDOWN_MS = 5000;
+// In-memory redirect guard. It must not wedge forever if a navigation is
+// cancelled or the page is restored from the back/forward cache: a timestamp
+// bounds it and `pageshow` clears it.
+const REDIRECT_LOCK_MS = 15_000;
 const PORTAL_PATH = '/authelia/';
 
 type GuardGlobal = typeof globalThis & { [key: symbol]: unknown };
@@ -78,7 +82,11 @@ export function isAutheliaChallenge(
   return false;
 }
 
-let redirecting = false;
+let redirectingAt = 0;
+
+function redirectInFlight(): boolean {
+  return redirectingAt > 0 && Date.now() - redirectingAt < REDIRECT_LOCK_MS;
+}
 
 function alreadyOnPortal(): boolean {
   return isPortalPath(window.location.pathname);
@@ -110,10 +118,10 @@ function noteRedirect(): void {
  * the portal or a redirect happened within the cooldown window.
  */
 function redirectToPortal(): boolean {
-  if (redirecting) return true;
+  if (redirectInFlight()) return true;
   if (alreadyOnPortal() || inCooldown()) return false;
 
-  redirecting = true;
+  redirectingAt = Date.now();
   noteRedirect();
   // `replace`, not `assign`: the expired page must not stay in history, or a
   // Back-button press would immediately replay the challenge.
@@ -139,6 +147,12 @@ export function installSessionExpiryGuard(): void {
   // make each request pay for the chain.
   if (scope[GUARD_MARKER]) return;
   scope[GUARD_MARKER] = true;
+
+  // A bfcache restore keeps module state alive; clear the in-memory redirect
+  // lock so a later expiry in the restored tab can redirect again.
+  window.addEventListener('pageshow', () => {
+    redirectingAt = 0;
+  });
 
   const original = globalThis.fetch.bind(globalThis);
 

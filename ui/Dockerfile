@@ -1,7 +1,7 @@
 # Naslos UI container image
 # Builds the SvelteKit static site and serves it with nginx.
 
-# Node 22 LTS on glibc: the committed lockfile was generated on glibc, so the
+# Node 24 LTS on glibc: the committed lockfile was generated on glibc, so the
 # build uses `npm ci` against exactly the audited dependency set (SEC-2026-G4)
 # instead of resolving caret ranges inside the image. The output is static, so
 # the glibc/musl distinction of the final nginx stage does not matter.
@@ -27,7 +27,7 @@ FROM nginxinc/nginx-unprivileged:1.31.7-alpine-slim@sha256:a8cb0f33d51fa107c96fd
 
 # The pinned base digest predates security rebuilds of its Alpine packages
 # (busybox, openssl, musl); upgrade them in the image so the Trivy gate on the
-# published image does not fail on fixes already available in the 3.24 repo.
+# published image does not fail on fixes already available in the 3.25 repo.
 USER root
 RUN apk upgrade --no-cache
 USER 101

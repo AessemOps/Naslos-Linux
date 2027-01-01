@@ -5,18 +5,27 @@
   import type { Identity } from './types';
 
   export let identity: Identity | null = null;
+  export let loading = false;
+  export let loadError = '';
   export let creating = false;
   export let copied = false;
   export let error = '';
 
-  const dispatch = createEventDispatcher<{ create: { name: string }; copy: void }>();
+  const dispatch = createEventDispatcher<{ create: { name: string }; copy: void; retry: void }>();
 
   let identityName = '';
 </script>
 
 <div class="card mb-6">
   <h2 class="mb-2 text-lg font-bold">This instance</h2>
-  {#if identity?.exists}
+  {#if loading}
+    <p class="text-sm text-gray-400" role="status">Loading backup identity…</p>
+  {:else if loadError}
+    <p class="text-sm text-red-300" role="alert">{loadError}</p>
+    <div class="mt-2">
+      <Button size="sm" variant="secondary" on:click={() => dispatch('retry')}>Retry</Button>
+    </div>
+  {:else if identity?.exists}
     <p class="text-sm text-gray-400">Name: <span class="text-gray-200">{identity.name}</span></p>
     <p class="text-sm text-gray-400">
       Fingerprint: <code class="select-all break-all text-naslos-link">{identity.fingerprint}</code>

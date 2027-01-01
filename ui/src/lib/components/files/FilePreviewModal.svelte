@@ -35,6 +35,7 @@
     controller?.abort();
     error = '';
     text = '';
+    loading = false;
     if (objectUrl) URL.revokeObjectURL(objectUrl);
     objectUrl = '';
     notice = '';
@@ -52,10 +53,15 @@
       return;
     }
 
+    // Keep the controller per request: a retry aborts the previous fetch, and
+    // only the request still owning `controller` may update state or clear
+    // `loading`.
+    const request = new AbortController();
+    controller = request;
     loading = true;
-    controller = new AbortController();
-    fetchPreview(dataset, entry.path, controller.signal)
+    fetchPreview(dataset, entry.path, request.signal)
       .then(async ({ blob, contentType }) => {
+        if (request.signal.aborted || controller !== request) return;
         const actual = previewKind(entry.name, contentType || entry.mime);
         if (actual === 'download') {
           kind = 'download';
@@ -66,20 +72,27 @@
         }
         kind = actual;
         if (actual === 'text') {
-          text = await blob.text();
+          const value = await blob.text();
+          if (request.signal.aborted || controller !== request) return;
+          text = value;
         } else {
-          objectUrl = URL.createObjectURL(blob);
+          const url = URL.createObjectURL(blob);
+          if (request.signal.aborted || controller !== request) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          objectUrl = url;
         }
       })
       .catch((e) => {
-        if (controller?.signal.aborted) return;
+        if (request.signal.aborted || controller !== request) return;
         error =
           e instanceof ApiError
             ? e.message
             : 'Preview could not be loaded. Download the file instead.';
       })
       .finally(() => {
-        loading = false;
+        if (controller === request) loading = false;
       });
   }
 
@@ -119,10 +132,19 @@
     </audio>
   {:else if kind === 'video' && objectUrl}
     <video controls src={objectUrl} class="max-h-[60vh] w-full rounded-lg bg-black">
+      <track kind="captions" />
       Your browser cannot play {entry.name}. Download it instead.
     </video>
   {:else if kind === 'pdf' && objectUrl}
-    <iframe title={`Preview of ${entry.name}`} src={objectUrl} class="h-[60vh] w-full rounded-lg border border-naslos-border"></iframe>
+    <!-- sandbox is omitted because Chromium refuses to render a PDF in a
+         sandboxed frame; the source is a same-origin blob: URL and
+         referrerpolicy keeps the document from leaking the page referrer. -->
+    <iframe
+      title={`Preview of ${entry.name}`}
+      src={objectUrl}
+      referrerpolicy="no-referrer"
+      class="h-[60vh] w-full rounded-lg border border-naslos-border"
+    ></iframe>
   {/if}
 
   <svelte:fragment slot="footer">

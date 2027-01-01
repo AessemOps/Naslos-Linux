@@ -281,6 +281,7 @@ async function mockEasyApps(page: Page, options: AppMockOptions = {}) {
   const failures = options.failures ?? {};
   const installPosts: any[] = [];
   const jobPolls: string[] = [];
+  const requests: string[] = [];
 
   function detailsFor(name: string) {
     if (options.details && Object.prototype.hasOwnProperty.call(options.details, name)) {
@@ -293,6 +294,7 @@ async function mockEasyApps(page: Page, options: AppMockOptions = {}) {
   await page.route('**/api/**', async (route: Route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
+    requests.push(path);
     if (options.hold?.paths.includes(path)) await options.hold.promise;
     if (failures[path]) {
       return route.fulfill({
@@ -376,7 +378,7 @@ async function mockEasyApps(page: Page, options: AppMockOptions = {}) {
     return json({});
   });
 
-  return { failures, installPosts, jobPolls };
+  return { failures, installPosts, jobPolls, requests };
 }
 
 function dialog(page: Page) {
@@ -855,6 +857,39 @@ test('the dialog shows a domains error with Retry and gates install until it rec
   await dialog(page).getByRole('button', { name: 'Retry domains' }).click();
   await expect(dialog(page).getByText('Domains are unavailable. Try again.')).toHaveCount(0);
   await expect(dialog(page).getByRole('button', { name: 'Install Jellyfin' })).toBeEnabled();
+});
+
+test('Advanced install blocks advancing past exposure while domains fail and recovers', async ({
+  page
+}) => {
+  const mock = await mockEasyApps(page, { mode: 'advanced', failures: { '/api/domains': 500 } });
+  await page.goto('/apps');
+  await page.getByRole('button', { name: 'Catalog', exact: true }).click();
+  await page.getByRole('button', { name: 'Install Jellyfin' }).click();
+  const scoped = dialog(page);
+  await expect(scoped.getByRole('heading', { name: 'Jellyfin', exact: true })).toBeVisible();
+  await expect(scoped.getByRole('button', { name: 'Review', exact: true })).toBeDisabled();
+  await expect(scoped.getByRole('button', { name: 'Confirm', exact: true })).toBeDisabled();
+
+  await scoped.getByRole('button', { name: 'Exposure →', exact: true }).click();
+  await expect(scoped.getByText(/Domains are unavailable/)).toBeVisible();
+  const review = scoped.getByRole('button', { name: 'Review →', exact: true });
+  await expect(review).toBeDisabled();
+
+  delete mock.failures['/api/domains'];
+  await scoped.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(scoped.getByText(/Domains are unavailable/)).toHaveCount(0);
+  await expect(review).toBeEnabled();
+  await review.click();
+  await expect(scoped.getByRole('button', { name: 'Confirm →', exact: true })).toBeEnabled();
+});
+
+test('a non-admin Advanced apps page does not poll admin update endpoints', async ({ page }) => {
+  const mock = await mockEasyApps(page, { mode: 'advanced', groups: 'naslos_users' });
+  await page.goto('/apps');
+  await expect(page.getByRole('button', { name: 'Installed', exact: true })).toBeVisible();
+  await page.waitForTimeout(200);
+  expect(mock.requests).not.toContain('/api/apps/updates');
 });
 
 test('the dialog shows domain loading and no-base-domain states', async ({ page }) => {
