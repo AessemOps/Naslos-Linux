@@ -68,6 +68,12 @@ pub struct TestLogBaseline {
     /// keeps repeated identical entries distinguishable by multiplicity/order.
     #[serde(default)]
     pub fingerprints: Vec<String>,
+    /// Set once polling observes this kind's test reported as in progress. When
+    /// the log later leaves the in-progress state with the newest matching
+    /// entry completed, this proves the new run finished even if all 21 log
+    /// fingerprints are identical to the start snapshot.
+    #[serde(default)]
+    pub saw_in_progress: bool,
 }
 
 impl TestLogBaseline {
@@ -86,7 +92,10 @@ impl TestLogBaseline {
                 )
             })
             .collect();
-        Some(Self { fingerprints })
+        Some(Self {
+            fingerprints,
+            saw_in_progress: false,
+        })
     }
 
     fn changed(&self, log: &crate::agent::SelfTestLog, kind: &str) -> bool {
@@ -94,6 +103,14 @@ impl TestLogBaseline {
             Some(current) => current.fingerprints != self.fingerprints,
             None => false,
         }
+    }
+}
+
+/// Whether `log` currently shows a self-test of `kind` in progress.
+fn selftest_observed_in_progress(log: &crate::agent::SelfTestLog, kind: &str) -> bool {
+    match running_kind(log) {
+        Some(running) => running == kind,
+        None => log.in_progress,
     }
 }
 
@@ -525,12 +542,27 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
         };
         match agent.self_test_log(&disk.device).await {
             Ok(log) => {
-                if let Some(outcome) = evaluate_pending_with_baseline(
-                    &pending,
-                    existing.pending_baseline.as_ref(),
-                    &log,
-                    now,
-                ) {
+                let mut baseline = existing.pending_baseline.clone();
+                if let Some(progress) = baseline.as_mut() {
+                    if !progress.saw_in_progress
+                        && selftest_observed_in_progress(&log, &pending.kind)
+                    {
+                        progress.saw_in_progress = true;
+                        if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
+                            if let Some(saved) = entry.pending_baseline.as_mut() {
+                                saved.saw_in_progress = true;
+                            }
+                        }) {
+                            tracing::warn!(
+                                "could not record the in-progress SMART self-test state for {}: {e}",
+                                disk.device
+                            );
+                        }
+                    }
+                }
+                if let Some(outcome) =
+                    evaluate_pending_with_baseline(&pending, baseline.as_ref(), &log, now)
+                {
                     if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                         let is_long = outcome.kind == "long";
                         if is_long {
@@ -695,9 +727,13 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                 let (running, running_baseline) = match agent.self_test_log(&disk.device).await {
                     Ok(log) => {
                         let running = running_kind(&log);
-                        let baseline = running
-                            .as_ref()
-                            .and_then(|kind| capture_selftest_baseline(&log, kind));
+                        let baseline = running.as_ref().and_then(|kind| {
+                            capture_selftest_baseline(&log, kind).map(|mut baseline| {
+                                baseline.saw_in_progress =
+                                    selftest_observed_in_progress(&log, kind);
+                                baseline
+                            })
+                        });
                         (running, baseline)
                     }
                     Err(_) => (None, None),
@@ -832,11 +868,15 @@ pub fn evaluate_pending_with_baseline(
     // failure first seen after the MAX window (a long test, or a poll gap) must
     // still finalize and alert, not be discarded as `unknown`.
     // A log entry from before this test started is a previous run, not this
-    // one's result. When a start-time baseline was captured, require the newest
-    // matching-kind entry (or the kind's entry count) to have changed; this
-    // works even when power-on hours are unavailable or unchanged. Legacy
-    // pending records without a baseline only match by lifetime hours and
-    // never blindly pick an old entry whose hours are unknown.
+    // one's result. With a start-time baseline, require either the ordered
+    // fingerprint sequence of matching-kind entries to differ from the start
+    // snapshot, or — when a full capped log holds only identical fingerprints —
+    // that polling observed this kind's test in progress (`saw_in_progress`)
+    // and the log is now out of progress with the newest matching entry
+    // completed. If neither holds, stay pending so the run ages out as unknown
+    // rather than guessing. Legacy pending records without a baseline only
+    // match by known lifetime hours and never blindly pick an unknown-hour
+    // entry.
     let matching: Vec<&crate::agent::SelfTestEntry> = log
         .entries
         .iter()
@@ -849,7 +889,13 @@ pub fn evaluate_pending_with_baseline(
     };
     let entry = match baseline {
         Some(baseline) => {
-            if baseline.changed(log, &pending.kind) {
+            let changed = baseline.changed(log, &pending.kind);
+            let completed_after_progress = baseline.saw_in_progress
+                && !selftest_observed_in_progress(log, &pending.kind)
+                && matching
+                    .first()
+                    .is_some_and(|entry| entry.status == "completed");
+            if changed || completed_after_progress {
                 matching
                     .first()
                     .copied()
@@ -1496,6 +1542,76 @@ mod tests {
         assert!(
             evaluate_pending(&pending, &log, utc(2026, 1, 5, 2, 10)).is_none(),
             "an old entry with unknown hours must not be accepted by the legacy check"
+        );
+    }
+
+    #[test]
+    fn identical_full_log_still_completes_after_an_observed_in_progress_phase() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let identical = SelfTestEntry {
+            kind: "short".to_string(),
+            status: "completed".to_string(),
+            passed: true,
+            hours: None,
+            result: "same".to_string(),
+        };
+        let start_log = SelfTestLog {
+            available: true,
+            entries: vec![identical.clone(); 21],
+            ..Default::default()
+        };
+        let mut baseline = capture_selftest_baseline(&start_log, "short").expect("available");
+        let pending = PendingTest {
+            kind: "short".to_string(),
+            started_at: utc(2026, 1, 5, 2, 0),
+            start_hours: None,
+        };
+        let mut in_progress = identical.clone();
+        in_progress.status = "in progress".to_string();
+        let mut running_entries = vec![in_progress; 1];
+        running_entries.extend(vec![identical.clone(); 20]);
+        let running_log = SelfTestLog {
+            available: true,
+            in_progress: true,
+            entries: running_entries,
+            ..Default::default()
+        };
+        assert!(selftest_observed_in_progress(&running_log, "short"));
+        baseline.saw_in_progress = true;
+        assert!(
+            evaluate_pending_with_baseline(
+                &pending,
+                Some(&baseline),
+                &running_log,
+                utc(2026, 1, 5, 2, 10)
+            )
+            .is_none(),
+            "an in-progress run stays pending"
+        );
+        // The capped completed log is byte-for-byte identical to the start
+        // baseline; the observed in-progress transition is the proof.
+        assert!(!baseline.changed(&start_log, "short"));
+        assert!(!selftest_observed_in_progress(&start_log, "short"));
+        let outcome = evaluate_pending_with_baseline(
+            &pending,
+            Some(&baseline),
+            &start_log,
+            utc(2026, 1, 5, 2, 10),
+        )
+        .expect("the newly completed run is attributed via saw_in_progress");
+        assert!(outcome.passed);
+        // Without the observed transition the identical log stays undecided.
+        let mut unobserved = baseline.clone();
+        unobserved.saw_in_progress = false;
+        assert!(
+            evaluate_pending_with_baseline(
+                &pending,
+                Some(&unobserved),
+                &start_log,
+                utc(2026, 1, 5, 2, 10)
+            )
+            .is_none(),
+            "neither changed nor observed in progress must fall back to unknown"
         );
     }
 

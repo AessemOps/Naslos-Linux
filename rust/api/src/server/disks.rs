@@ -230,13 +230,20 @@ pub(crate) async fn start_selftest_now(
                     Err(_) => (None, None),
                 };
                 let _ = state.smart_selftests.update(device, |entry| {
-                    if running.is_some() {
-                        if kind == crate::agent::SelfTestKind::Long {
+                    if let Some(running) = running {
+                        // A different kind may already be running: record that
+                        // kind on the pending marker so it matches its baseline.
+                        entry.pending = Some(crate::smart_selftest_schedule::PendingTest {
+                            kind: running.clone(),
+                            started_at: now,
+                            start_hours,
+                        });
+                        entry.pending_baseline = running_baseline;
+                        if running == "long" {
                             entry.last_long_started = Some(now);
                         } else {
                             entry.last_short_started = Some(now);
                         }
-                        entry.pending_baseline = running_baseline;
                     } else {
                         entry.pending = None;
                         entry.pending_baseline = None;
@@ -626,6 +633,81 @@ mod tests {
         let baseline = entry.pending_baseline.expect("baseline recorded");
         assert_eq!(baseline.fingerprints.len(), 1);
         assert!(baseline.fingerprints[0].contains("|completed|"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_records_the_actually_running_kind_with_its_baseline() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        let app = Router::new()
+            .route(
+                "/api/v1/disks/health",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "smartctlAvailable": true,
+                        "disks": [{
+                            "device": "/dev/sdb",
+                            "smart": { "available": true, "powerOnHours": 100 }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/disks/selftest",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "available": true,
+                        "inProgress": true,
+                        "entries": [{
+                            "kind": "long",
+                            "status": "in progress",
+                            "passed": false,
+                            "hours": 100,
+                            "result": "50% remaining"
+                        }]
+                    }))
+                })
+                .post(|| async {
+                    Json(serde_json::json!({
+                        "started": false,
+                        "message": "a long self-test is already running"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.agent = Some(std::sync::Arc::new(
+            crate::agent::Client::new(&format!("http://{addr}"), "token", "").unwrap(),
+        ));
+        // A stale pending marker bypasses the earlier "already running" refusal
+        // and reaches the refused-start reconciliation branch.
+        let stale = chrono::Utc::now() - chrono::Duration::hours(48);
+        let _ = state.smart_selftests.update("/dev/sdb", |entry| {
+            entry.pending = Some(crate::smart_selftest_schedule::PendingTest {
+                kind: "short".to_string(),
+                started_at: stale,
+                start_hours: Some(1),
+            });
+        });
+        let result =
+            start_selftest_now(&state, "/dev/sdb", crate::agent::SelfTestKind::Short, None)
+                .await
+                .expect("the refused start is acknowledged");
+        assert!(!result.started);
+        let entry = state.smart_selftests.get("/dev/sdb").expect("state");
+        let pending = entry.pending.expect("pending marker kept");
+        assert_eq!(pending.kind, "long", "pending must record the running kind");
+        let baseline = entry.pending_baseline.expect("baseline recorded");
+        assert_eq!(baseline.fingerprints.len(), 1);
+        assert!(
+            baseline.fingerprints[0].starts_with("long|in progress|"),
+            "{:?}",
+            baseline.fingerprints
+        );
     }
 
     #[test]
