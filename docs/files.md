@@ -521,7 +521,7 @@ chart assertions in `scripts/audit.sh`, and mocked UI coverage in
 - The chart generates `naslos-files` (token) and `naslos-files-tls` /
   `naslos-files-tls-ca`. Because Secrets cannot cross namespaces,
   `openldap-secrets.yaml` also renders `naslos-files-ldap` in the workload
-  namespace with only the LDAP service-account password and the pinned CA
+  namespace with only the read-only LDAP bind password and the pinned CA
   (`api.ldapCA`). The broker dials the cross-namespace FQDN
   `naslos-openldap.<release-ns>.svc.cluster.local`; the OpenLDAP certificate's
   SANs include that FQDN. Existing installations whose `naslos-openldap-tls`

@@ -76,6 +76,19 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.9.2` (2027-01-01) — **Full-audit remediation (#441–#447).** Fixes the
+    findings of the 2027-01-01 audit of 0.9.1: file-broker worker
+    cancellation desync and index identity checks, files quiesce/resume pairing
+    on every maintenance path, share-link Argon2 concurrency and backoff, AI
+    key/consent binding to the connection endpoint, hot-spare path
+    normalization, UPS credentials moved to `naslos-keys`, LDAP/SMB password
+    rollback, Buddy manifest locking, audit retention at the free-space floor,
+    `naslos-files`/`naslos-vmd` in the web-upgrade gates, fail-closed Share
+    links settings, `blob:` previews in the CSP, a read-only LDAP bind for the
+    broker, and narrower Talos API egress. The chart now **refuses to render**
+    when an existing `naslos-openldap-tls` certificate lacks the OpenLDAP
+    service FQDN SAN and `files.enabled` is true: rotate that Secret before
+    upgrading such a node. Talos and Kubernetes pins are unchanged.
   - `0.9.1` (2026-12-31) — **Talos v1.15.0 upgrade, Kubernetes stays v1.37.0.**
     Moves every Talos pin to v1.15.0 (Dockerfile `talosctl` v1.15.0 with the
     new sha256, pack `talosVersion`, `values-vm.yaml` release facts) with the
