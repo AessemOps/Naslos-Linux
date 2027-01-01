@@ -79,6 +79,29 @@ pub struct Store {
     /// One lock per chunk path, so a stat + quota reserve + rename of the same
     /// index cannot interleave with a concurrent replacement (R-058).
     chunk_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    /// One lock per key/source, so the manifest read-check-write sequence
+    /// (current.json, links.json, manifest.json) cannot interleave (B-12).
+    manifest_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    /// Test-only delay injected after links.json is read, to make the manifest
+    /// write race deterministic in the regression test.
+    #[cfg(test)]
+    manifest_write_delay: Mutex<Option<(u64, std::time::Duration)>>,
+    /// Test-only failure injected just before the final current.json write.
+    #[cfg(test)]
+    fail_current_write: std::sync::atomic::AtomicBool,
+}
+
+fn keyed_lock(locks: &Mutex<HashMap<String, Weak<Mutex<()>>>>, key: &str) -> Arc<Mutex<()>> {
+    let mut locks = locks.lock().unwrap();
+    if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if locks.len() > 1024 {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key.to_string(), Arc::downgrade(&lock));
+    lock
 }
 
 impl Store {
@@ -87,20 +110,20 @@ impl Store {
             root: dir.to_string(),
             usage: Mutex::new(UsageCache::default()),
             chunk_locks: Mutex::new(HashMap::new()),
+            manifest_locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            manifest_write_delay: Mutex::new(None),
+            #[cfg(test)]
+            fail_current_write: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     fn chunk_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.chunk_locks.lock().unwrap();
-        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
-            return existing;
-        }
-        if locks.len() > 1024 {
-            locks.retain(|_, weak| weak.strong_count() > 0);
-        }
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(key.to_string(), Arc::downgrade(&lock));
-        lock
+        keyed_lock(&self.chunk_locks, key)
+    }
+
+    fn manifest_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        keyed_lock(&self.manifest_locks, key)
     }
 
     pub fn root(&self) -> &str {
@@ -370,8 +393,14 @@ impl Store {
     ) -> SResult<()> {
         let dir = self.chain_dir(key_id, source, &m.chain)?;
         let data = serde_json::to_vec_pretty(m).map_err(|e| other(e.to_string()))?;
+        // Serialize the whole read-check-write sequence per source. Two
+        // concurrent publishes of the same source could otherwise both read
+        // the old current.json/links.json and the slower one would overwrite
+        // the newer sequence or drop the other's GUID link.
+        let lock = self.manifest_lock(&format!("{key_id}\0{source}"));
+        let _guard = lock.lock().unwrap();
 
-        let current = self.manifest(key_id, source).ok();
+        let current = self.read_current_manifest(key_id, source)?;
         let previous = current
             .as_ref()
             .map(|c| c.chain.clone())
@@ -474,10 +503,28 @@ impl Store {
             std::fs::create_dir_all(&source_dir)?;
             if !m.to_guid.is_empty() {
                 let mut links = self.read_links(key_id, source).unwrap_or_default();
+                #[cfg(test)]
+                {
+                    let mut delay = self.manifest_write_delay.lock().unwrap();
+                    if let Some((sequence, wait)) = *delay {
+                        if sequence == m.sequence {
+                            *delay = None;
+                            drop(delay);
+                            std::thread::sleep(wait);
+                        }
+                    }
+                }
                 if links.get(&m.to_guid) != Some(&m.chain) {
                     links.insert(m.to_guid.clone(), m.chain.clone());
                     self.write_links(key_id, source, &links);
                 }
+            }
+            #[cfg(test)]
+            if self
+                .fail_current_write
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(other("injected current.json write failure"));
             }
             write_file_atomic(&source_dir.join("current.json"), &data)
         })();
@@ -532,6 +579,21 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The current manifest, with a missing `current.json` distinguished from
+    /// an unreadable or corrupt one (B-12): only `NotFound` means "no backup
+    /// stored yet"; an I/O or parse error must fail closed rather than let the
+    /// next publish overwrite the unknown state.
+    fn read_current_manifest(&self, key_id: &str, source: &str) -> SResult<Option<Manifest>> {
+        let dir = self.source_dir(key_id, source)?;
+        match std::fs::read(dir.join("current.json")) {
+            Ok(data) => serde_json::from_slice(&data)
+                .map(Some)
+                .map_err(|e| other(format!("parsing manifest for {source}: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(other(format!("reading manifest for {source}: {e}"))),
+        }
     }
 
     /// The current manifest of a source.
@@ -1693,12 +1755,7 @@ mod tests {
         let sealed = sealed_for(64, 7);
         store.put_chunk(&kid, "src", "chain", 0, &sealed).unwrap();
 
-        // manifest.json lands first; the final current.json write then fails
-        // because its target path is a directory.
-        let source_dir = store.source_dir(&kid, "src").unwrap();
-        std::fs::create_dir_all(&source_dir).unwrap();
-        std::fs::create_dir(source_dir.join("current.json")).unwrap();
-
+        // manifest.json lands first; the final current.json write then fails.
         let mut manifest = manifest_titled("chain", 1);
         manifest.chunks = vec![super::super::envelope::ManifestChunk {
             index: 0,
@@ -1707,7 +1764,13 @@ mod tests {
             generation: 0,
             sha256_plain: "a".repeat(64),
         }];
+        store
+            .fail_current_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         store.put_manifest(&kid, "src", &manifest).unwrap_err();
+        store
+            .fail_current_write
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(store
             .chain_dir(&kid, "src", "chain")
             .unwrap()
@@ -1720,6 +1783,74 @@ mod tests {
         let fresh = Store::new(&root).usage(&kid).unwrap();
         assert_eq!(cached, fresh);
         assert!(cached >= billed_len(sealed.len()));
+    }
+
+    #[test]
+    fn a_corrupt_current_manifest_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(&dir.path().display().to_string());
+        let kid = key_id();
+        let source_dir = store.source_dir(&kid, "src").unwrap();
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let corrupt = b"{not json";
+        std::fs::write(source_dir.join("current.json"), corrupt).unwrap();
+
+        let err = store
+            .put_manifest(&kid, "src", &manifest_titled("chain", 1))
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("parsing manifest"),
+            "a corrupt current manifest must fail closed: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(source_dir.join("current.json")).unwrap(),
+            corrupt,
+            "the corrupt manifest must not be overwritten by the next publish"
+        );
+        assert!(
+            !store.manifest(&kid, "src").is_ok(),
+            "the corrupt manifest must stay unreadable"
+        );
+    }
+
+    #[test]
+    fn concurrent_manifest_puts_do_not_regress_current_or_drop_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(&dir.path().display().to_string()));
+        let kid = key_id();
+        // The older writer (sequence 2) stalls after reading links.json; a
+        // second writer (sequence 3, another chain and GUID) races it.
+        *store.manifest_write_delay.lock().unwrap() =
+            Some((2, std::time::Duration::from_millis(250)));
+
+        let mut older = manifest_titled("aaa", 2);
+        older.to_guid = "guid-a".into();
+        let mut newer = manifest_titled("bbb", 3);
+        newer.to_guid = "guid-b".into();
+
+        // Start the older writer first so it is inside the delayed
+        // read-links/write window when the newer writer arrives.
+        let older_store = store.clone();
+        let older_kid = kid.clone();
+        let older_handle =
+            std::thread::spawn(move || older_store.put_manifest(&older_kid, "src", &older));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let newer_store = store.clone();
+        let newer_kid = kid.clone();
+        let newer_handle =
+            std::thread::spawn(move || newer_store.put_manifest(&newer_kid, "src", &newer));
+        older_handle.join().unwrap().unwrap();
+        newer_handle.join().unwrap().unwrap();
+
+        let current = store.manifest(&kid, "src").unwrap();
+        assert_eq!(current.chain, "bbb");
+        assert_eq!(
+            current.sequence, 3,
+            "the older writer must not regress current.json"
+        );
+        let links = store.read_links(&kid, "src").unwrap();
+        assert_eq!(links.get("guid-a").map(String::as_str), Some("aaa"));
+        assert_eq!(links.get("guid-b").map(String::as_str), Some("bbb"));
     }
 
     #[test]

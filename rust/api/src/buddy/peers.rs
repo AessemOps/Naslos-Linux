@@ -3,6 +3,9 @@
 
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::envelope::MAX_SEALED_CHUNK_SIZE;
@@ -136,34 +139,66 @@ pub enum PeerRemoveError {
 pub struct PeerStore {
     path: String,
     peers: Mutex<HashMap<String, Peer>>,
+    /// Set when the persisted registry could not be read or parsed. Mutations
+    /// are refused and the file is preserved (plus a 0600 `.corrupt-*` copy),
+    /// so a corrupt registry can never be replaced by an empty peer list on the
+    /// next add/remove (B-16).
+    load_error: Mutex<Option<String>>,
 }
 
 impl PeerStore {
     pub fn new(path: &str) -> Self {
-        Self {
+        let store = Self {
             path: path.to_string(),
             peers: Mutex::new(HashMap::new()),
-        }
+            load_error: Mutex::new(None),
+        };
+        store.reload();
+        store
     }
 
     pub fn store_path(&self) -> &str {
         &self.path
     }
 
-    /// Read the registry; a missing file is an empty registry.
-    pub fn load(&self) -> Result<(), String> {
+    /// Reload the registry from disk. A missing file is an empty registry; an
+    /// unreadable or corrupt file sets `load_error` and fails closed.
+    fn reload(&self) {
         let mut guard = self.peers.lock().unwrap();
         guard.clear();
+        *self.load_error.lock().unwrap() = None;
         if self.path.is_empty() {
-            return Ok(());
+            return;
         }
         let data = match std::fs::read(&self.path) {
             Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                let message = format!(
+                    "the peer registry {} could not be read: {e}; refusing to change Buddy peers",
+                    self.path
+                );
+                tracing::error!("{message}");
+                *self.load_error.lock().unwrap() = Some(message);
+                return;
+            }
         };
-        let list: Vec<Peer> = serde_json::from_slice(&data)
-            .map_err(|e| format!("parsing peer registry {}: {e}", self.path))?;
+        let list: Vec<Peer> = match serde_json::from_slice(&data) {
+            Ok(list) => list,
+            Err(e) => {
+                let backup = match backup_corrupt_peers(&self.path, &data) {
+                    Ok(path) => format!(" (backup saved to {})", path.display()),
+                    Err(backup_err) => format!(" ({backup_err})"),
+                };
+                let message = format!(
+                    "the peer registry {} is corrupt: {e}{backup}; repair it or replace it with a valid store before changing Buddy peers",
+                    self.path
+                );
+                tracing::error!("{message}");
+                *self.load_error.lock().unwrap() = Some(message);
+                return;
+            }
+        };
         for mut p in list {
             if p.name.is_empty() || p.public_key.is_empty() {
                 continue;
@@ -176,7 +211,32 @@ impl PeerStore {
             }
             guard.insert(p.name.clone(), p);
         }
-        Ok(())
+    }
+
+    /// Read the registry; a missing file is an empty registry. `new()` already
+    /// loaded once, so an existing load error is returned without re-reading
+    /// (and without writing a second corrupt-file backup).
+    pub fn load(&self) -> Result<(), String> {
+        if let Some(error) = self.load_error() {
+            return Err(error);
+        }
+        self.reload();
+        match self.load_error() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    pub fn load_error(&self) -> Option<String> {
+        self.load_error.lock().unwrap().clone()
+    }
+
+    /// Fail closed unless the persisted registry was read successfully.
+    pub fn require_loaded(&self) -> Result<(), String> {
+        match self.load_error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn save(&self, guard: &HashMap<String, Peer>) -> Result<(), String> {
@@ -193,6 +253,7 @@ impl PeerStore {
 
     /// Authorize a peer (enrollment).
     pub fn add(&self, mut p: Peer) -> Result<(), String> {
+        self.require_loaded()?;
         if p.name.trim().is_empty() {
             return Err("peer name is required".to_string());
         }
@@ -230,6 +291,7 @@ impl PeerStore {
     /// the failure and leaves the peer authorized instead of revoking it until
     /// the next restart.
     pub fn remove(&self, name: &str) -> Result<(), PeerRemoveError> {
+        self.require_loaded().map_err(PeerRemoveError::Save)?;
         let mut guard = self.peers.lock().unwrap();
         if !guard.contains_key(name) {
             return Err(PeerRemoveError::NotFound(name.to_string()));
@@ -273,6 +335,40 @@ impl PeerStore {
             let _ = self.save(&guard);
         }
     }
+}
+
+/// Save a 0600 copy of a corrupt registry beside it so the operator can
+/// recover it and no later write destroys the only copy.
+fn backup_corrupt_peers(path: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for attempt in 0..100u32 {
+        let suffix = if attempt == 0 {
+            format!(".corrupt-{stamp}")
+        } else {
+            format!(".corrupt-{stamp}-{attempt}")
+        };
+        let backup = PathBuf::from(format!("{path}{suffix}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = match options.open(&backup) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "saving corrupt-peer backup {}: {e}",
+                    backup.display()
+                ))
+            }
+        };
+        file.write_all(data)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("writing corrupt-peer backup {}: {e}", backup.display()))?;
+        return Ok(backup);
+    }
+    Err("could not find a free filename for the corrupt-peer backup".to_string())
 }
 
 #[cfg(test)]
@@ -333,6 +429,60 @@ mod tests {
         assert!(validate_quota(MIN_PEER_QUOTA).is_ok());
         assert!(validate_quota(MIN_PEER_QUOTA - 1).is_err());
         assert!(validate_quota(MAX_PEER_QUOTA + 1).is_err());
+    }
+
+    #[test]
+    fn a_corrupt_registry_fails_closed_and_is_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buddy-peers.json");
+        let corrupt = b"{this is not json";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let store = PeerStore::new(path.to_str().unwrap());
+        assert!(store.require_loaded().is_err());
+        let id = new_identity("p").unwrap();
+        let err = store
+            .add(Peer {
+                name: "p".into(),
+                public_key: id.public_key.clone(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(matches!(
+            store.remove("p").unwrap_err(),
+            PeerRemoveError::Save(_)
+        ));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            corrupt,
+            "the corrupt registry must not be overwritten"
+        );
+
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "the corrupt registry is backed up once");
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), corrupt);
+        assert_eq!(
+            std::fs::metadata(backups[0].path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the corrupt backup must be mode 0600"
+        );
+
+        // An operator repair loads cleanly on restart.
+        std::fs::write(&path, b"[]").unwrap();
+        let repaired = PeerStore::new(path.to_str().unwrap());
+        assert!(repaired.require_loaded().is_ok());
+        assert!(repaired.list().is_empty());
     }
 
     #[test]

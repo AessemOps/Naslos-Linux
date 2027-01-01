@@ -119,7 +119,7 @@ pub fn receiver_from_env(root: Option<&str>) -> Arc<Receiver> {
     let peers_path = std::env::var("BUDDY_PEERS")
         .unwrap_or_else(|_| "/var/lib/naslos/buddy-peers.json".to_string());
     let peers = Arc::new(PeerStore::new(&peers_path));
-    if let Err(e) = peers.load() {
+    if let Some(e) = peers.load_error() {
         tracing::warn!("could not load buddy peers: {e}");
     }
     let store = Arc::new(Store::new(root.unwrap_or(DISABLED_STORE_ROOT)));

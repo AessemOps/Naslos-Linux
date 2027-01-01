@@ -766,8 +766,18 @@ impl Client {
         source: &str,
         chain: &str,
     ) -> Result<Vec<ChainSummary>, String> {
+        // An explicitly chosen older chain is legitimate: the caller asked
+        // for it even though the receiver also holds newer chains (B-13), so
+        // the local publish anchor applies only to the automatic/latest path.
+        let anchor = || -> Result<u64, String> {
+            if chain.is_empty() {
+                self.last_published_sequence(source)
+            } else {
+                Ok(0)
+            }
+        };
         if let Ok(seq) = self.sequence(source, chain).await {
-            let last = self.last_published_sequence(source)?;
+            let last = anchor()?;
             validate_restore_sequence(source, &seq, last)?;
             return Ok(seq);
         }
@@ -787,7 +797,7 @@ impl Client {
                 None => e,
             }
         })?;
-        let last = self.last_published_sequence(source)?;
+        let last = anchor()?;
         validate_restore_sequence(source, &sequence, last)?;
         Ok(sequence)
     }
@@ -1262,6 +1272,77 @@ mod tests {
             0,
             "no chunk may be fetched for a manifest that disagrees with the summary"
         );
+    }
+
+    /// An explicit `--chain` restores that older chain even when the local
+    /// publish anchor is newer; an automatic restore still rejects a stale
+    /// receiver (B-13).
+    #[tokio::test]
+    async fn explicit_chain_restore_bypasses_the_publish_anchor_while_automatic_stays_strict() {
+        let list = br#"{"chains":[{"chain":"old","kind":"tar","fromGUID":"","toGUID":"g1","fromSnapshot":"","toSnapshot":"s1","sequence":1}]}"#.to_vec();
+        let body = list.clone();
+        let (base, server) = http_stub(move |_method, path| {
+            if path.starts_with("/api/buddy/v1/sequence/") {
+                (200, "OK", body.clone())
+            } else {
+                (404, "Not Found", b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut client = super::Client::new(&base, test_identity());
+        let anchor_dir = tempfile::tempdir().expect("tempdir");
+        client.sequence_dir = anchor_dir.path().display().to_string();
+        client
+            .record_published_sequence("naslos-test/data", 2)
+            .expect("record the local publish anchor");
+
+        let explicit = client
+            .restore_sequence("naslos-test/data", "old")
+            .await
+            .expect("an explicitly selected older chain must restore");
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].chain, "old");
+        assert_eq!(explicit[0].sequence, 1);
+
+        let error = client
+            .restore_sequence("naslos-test/data", "")
+            .await
+            .expect_err("an automatic restore must still reject a stale receiver");
+        assert!(error.contains("refusing to restore"), "{error}");
+        assert!(error.contains("published 2"), "{error}");
+        server.abort();
+    }
+
+    /// The receiver-listing fallback path applies the same explicit-chain rule.
+    #[tokio::test]
+    async fn explicit_chain_fallback_bypasses_the_publish_anchor() {
+        let list = br#"{"chains":[{"chain":"old","kind":"tar","fromGUID":"","toGUID":"g1","fromSnapshot":"","toSnapshot":"s1","sequence":1}]}"#.to_vec();
+        let body = list.clone();
+        let (base, server) = http_stub(move |_method, path| {
+            if path.starts_with("/api/buddy/v1/chains/") {
+                (200, "OK", body.clone())
+            } else {
+                (404, "Not Found", b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut client = super::Client::new(&base, test_identity());
+        let anchor_dir = tempfile::tempdir().expect("tempdir");
+        client.sequence_dir = anchor_dir.path().display().to_string();
+        client
+            .record_published_sequence("naslos-test/data", 2)
+            .expect("record the local publish anchor");
+
+        let explicit = client
+            .restore_sequence("naslos-test/data", "old")
+            .await
+            .expect("the fallback path must restore an explicitly selected older chain");
+        assert_eq!(explicit[0].chain, "old");
+        assert!(client
+            .restore_sequence("naslos-test/data", "")
+            .await
+            .is_err());
+        server.abort();
     }
 
     /// The default restore path (no `--chain`) must keep the restore chain

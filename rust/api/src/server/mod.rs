@@ -1157,6 +1157,36 @@ mod tests {
                 axum::http::Method::PUT,
                 "/api/volumes/zfs/tank/spare-autoreplace".to_string(),
             ),
+            (
+                axum::http::Method::POST,
+                "/api/volumes/zfs/tank/log".to_string(),
+            ),
+            (
+                axum::http::Method::DELETE,
+                "/api/volumes/zfs/tank/log".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/virt/vms/mcp-probe/disk/import".to_string(),
+            ),
+            (
+                axum::http::Method::GET,
+                "/api/virt/vms/mcp-probe/disk/export?pool=tank&format=qcow2".to_string(),
+            ),
+            (axum::http::Method::GET, "/api/share-links".to_string()),
+            (axum::http::Method::POST, "/api/share-links".to_string()),
+            (
+                axum::http::Method::DELETE,
+                "/api/share-links/mcp-probe".to_string(),
+            ),
+            (axum::http::Method::POST, "/api/search".to_string()),
+            (axum::http::Method::POST, "/api/search/ask".to_string()),
+            (axum::http::Method::GET, "/api/system/settings".to_string()),
+            (axum::http::Method::PUT, "/api/system/settings".to_string()),
+            (
+                axum::http::Method::GET,
+                "/api/system/ups/status".to_string(),
+            ),
         ] {
             out.push((method, path));
         }
@@ -1170,6 +1200,10 @@ mod tests {
             || uri.starts_with("/api/metrics")
             || uri.starts_with("/api/account/")
             || uri.starts_with("/api/files/")
+            || uri.starts_with("/api/share-links")
+            || uri == "/api/search"
+            || uri.starts_with("/api/search/")
+            || uri == "/api/system/ups/status"
             || uri == "/api/setup/state"
     }
 
