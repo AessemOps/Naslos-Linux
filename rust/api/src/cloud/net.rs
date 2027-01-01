@@ -65,6 +65,9 @@ impl NetConfig {
 
     /// Whether the endpoint's port may be reached at this address.
     pub fn address_allowed(&self, ip: &IpAddr, port: u16, require_private: bool) -> bool {
+        if is_ipv4_compatible(ip) {
+            return false;
+        }
         let ip = canonical(*ip);
         if self.blocked.iter().any(|net| net.contains(&ip)) {
             return false;
@@ -100,6 +103,18 @@ pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
         },
         other => other,
     }
+}
+
+/// IPv4-compatible IPv6 addresses (`::/96` except `::` and `::1`) are
+/// deprecated and would bypass IPv4 policy checks, so they are refused.
+pub(crate) fn is_ipv4_compatible(ip: &IpAddr) -> bool {
+    let IpAddr::V6(v6) = ip else {
+        return false;
+    };
+    if v6.is_unspecified() || v6.is_loopback() {
+        return false;
+    }
+    v6.segments()[..6] == [0; 6]
 }
 
 fn is_rfc1918(ip: &IpAddr) -> bool {
@@ -211,6 +226,12 @@ pub fn parse_endpoint(raw: &str, allow_insecure_http: bool) -> Result<Endpoint, 
         let port = url
             .port_or_known_default()
             .ok_or_else(|| "endpoint has no port".to_string())?;
+        if is_ipv4_compatible(&ip) {
+            return Err(
+                "endpoint address is blocked (metadata, loopback or a non-routable range)"
+                    .to_string(),
+            );
+        }
         let ip = canonical(ip);
         if !is_rfc1918(&ip) {
             if crate::ddns::drivers::blocked_ip(&ip) {

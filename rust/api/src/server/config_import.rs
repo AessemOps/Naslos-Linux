@@ -115,7 +115,14 @@ pub struct BuddyScheduleRecord {
     pub cadence: Cadence,
     pub run_at: String,
     pub prune_keep: usize,
+    /// Force a full send every Nth run; omitted in older exports defaults to 30.
+    #[serde(default = "default_full_every")]
+    pub full_every: usize,
     pub enabled: bool,
+}
+
+fn default_full_every() -> usize {
+    30
 }
 
 #[derive(Debug, Deserialize)]
@@ -1104,6 +1111,7 @@ async fn plan_buddy(
             cadence: record.cadence,
             run_at: record.run_at.trim().to_string(),
             prune_keep: record.prune_keep,
+            full_every: record.full_every,
             enabled: record.enabled,
             ..Default::default()
         };
@@ -2319,6 +2327,9 @@ fn buddy_changes(existing: &ScheduleEntry, value: &ScheduleEntry) -> Vec<String>
     if existing.prune_keep != value.prune_keep {
         changes.push("pruneKeep".to_string());
     }
+    if existing.full_every != value.full_every {
+        changes.push("fullEvery".to_string());
+    }
     if existing.enabled != value.enabled {
         changes.push("enabled".to_string());
     }
@@ -2510,6 +2521,7 @@ fn apply_buddy(state: &AppState, plans: &mut [BuddyPlan]) {
                 value.cadence = plan.value.cadence;
                 value.run_at = plan.value.run_at.clone();
                 value.prune_keep = plan.value.prune_keep;
+                value.full_every = plan.value.full_every;
                 value.enabled = plan.value.enabled;
                 value.next_run = Some(crate::server::buddy_schedules::compute_next_run(
                     &value,

@@ -22,7 +22,7 @@ use crate::node_settings::{
     DEFAULT_INDEX_MAX_FILE_BYTES, OCR_LANGUAGES,
 };
 use crate::rag::{
-    broker_delete_index, broker_status, connection_scope, consent_valid, dataset_encrypted,
+    broker_delete_index, broker_status, consent_valid, dataset_encrypted,
     effective_embedding_model, BrokerStatus, ENCRYPTED_WARNING,
 };
 use crate::state::AppState;
@@ -131,8 +131,11 @@ pub(crate) fn display_name(state: &AppState, dataset: &crate::agent::Dataset) ->
         .unwrap_or_else(|| dataset.name.clone())
 }
 
-fn connection_view_json(connection: &crate::node_settings::AiConnection) -> Value {
-    serde_json::to_value(ai::connection_view(connection)).unwrap_or(Value::Null)
+fn connection_view_json(
+    connection: &crate::node_settings::AiConnection,
+    config: &crate::ai::AiNetConfig,
+) -> Value {
+    serde_json::to_value(ai::connection_view_with_config(connection, config)).unwrap_or(Value::Null)
 }
 
 fn settings_json(
@@ -141,8 +144,10 @@ fn settings_json(
     answer_connection: Option<&crate::node_settings::AiConnection>,
     dataset_name: &str,
     key: &str,
+    config: &crate::ai::AiNetConfig,
 ) -> Value {
-    let scope = connection.map(connection_scope);
+    let scope =
+        connection.map(|connection| crate::rag::connection_scope_with_config(connection, config));
     let consent_required = settings.enabled
         && scope.as_deref() == Some("cloud")
         && !connection.is_some_and(|connection| {
@@ -157,7 +162,13 @@ fn settings_json(
     let provider_label = connection.map(|c| ai::preset_for(c.provider).label);
     let answer_consent_required = settings.enabled
         && answer_connection.is_some_and(|answer| {
-            !crate::rag::answer_connection_consent_ok(settings, answer, key, dataset_name)
+            !crate::rag::answer_connection_consent_ok_with_config(
+                settings,
+                answer,
+                key,
+                dataset_name,
+                config,
+            )
         });
     json!({
         "dataset": settings.dataset,
@@ -214,9 +225,18 @@ async fn dataset_view(
         "encrypted": encrypted,
         "encryptedWarning": if encrypted { Some(ENCRYPTED_WARNING) } else { None },
         "readOnly": read_only,
-        "settings": settings_json(&settings, connection, answer_connection, &dataset.name, &key),
+        "settings": settings_json(
+            &settings,
+            connection,
+            answer_connection,
+            &dataset.name,
+            &key,
+            &state.ai_net,
+        ),
         "enabled": settings.enabled,
-        "scope": connection.map(connection_scope),
+        "scope": connection.map(|connection| {
+            crate::rag::connection_scope_with_config(connection, &state.ai_net)
+        }),
         "runtime": runtime,
         "index": index,
         "statusError": status_error,
@@ -257,7 +277,7 @@ pub async fn datasets_get(
     let connections: Vec<Value> = ai_settings
         .connections
         .iter()
-        .map(connection_view_json)
+        .map(|connection| connection_view_json(connection, &state.ai_net))
         .collect();
     let languages: Vec<Value> = OCR_LANGUAGES
         .iter()
@@ -499,8 +519,12 @@ pub async fn dataset_put(
         None
     };
 
-    let scope = embedding_connection.as_ref().map(connection_scope);
-    let answer_scope = answer_connection.as_ref().map(connection_scope);
+    let scope = embedding_connection
+        .as_ref()
+        .map(|connection| crate::rag::connection_scope_with_config(connection, &state.ai_net));
+    let answer_scope = answer_connection
+        .as_ref()
+        .map(|connection| crate::rag::connection_scope_with_config(connection, &state.ai_net));
     let mut consent_changed = false;
     let mut answer_consent_changed = false;
 
@@ -563,7 +587,8 @@ pub async fn dataset_put(
         .or_else(|| {
             existing.cloud_consent.clone().filter(|consent| {
                 answer_connection.as_ref().is_some_and(|connection| {
-                    consent_valid(Some(consent), connection, &key, &dataset.name)
+                    connection.id == candidate.embedding_connection_id
+                        && consent_valid(Some(consent), connection, &key, &dataset.name)
                 })
             })
         });
@@ -864,7 +889,7 @@ pub fn connections_json(ai_settings: &crate::node_settings::AiSettings) -> Vec<V
     ai_settings
         .connections
         .iter()
-        .map(connection_view_json)
+        .map(|connection| connection_view_json(connection, &ai::fallback_net_config()))
         .collect()
 }
 
@@ -1071,11 +1096,16 @@ mod tests {
             .route(
                 "/api/v1/index/pending",
                 post(
-                    |AxumState(broker): AxumState<MockBroker>, Json(_req): Json<Value>| async move {
-                        let chunks = broker.pending.lock().unwrap().clone();
+                    |AxumState(broker): AxumState<MockBroker>, Json(req): Json<Value>| async move {
+                        let all = broker.pending.lock().unwrap().clone();
+                        let limit = req["limit"]
+                            .as_u64()
+                            .map(|limit| limit as usize)
+                            .unwrap_or(usize::MAX);
+                        let chunks: Vec<Value> = all.iter().take(limit).cloned().collect();
                         ok_json(json!({
                             "chunks": chunks,
-                            "totalPending": chunks.len(),
+                            "totalPending": all.len(),
                             "capReached": *broker.cap_reached.lock().unwrap()
                         }))
                     },
@@ -1185,6 +1215,7 @@ mod tests {
         fail: Arc<Mutex<bool>>,
         auth_headers: Arc<Mutex<Vec<Option<String>>>>,
         dimension: usize,
+        on_first_call: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     }
 
     async fn mock_provider(provider: MockProvider) -> String {
@@ -1196,6 +1227,9 @@ mod tests {
                      headers: axum::http::HeaderMap,
                      Json(req): Json<Value>| async move {
                         *provider.calls.lock().unwrap() += 1;
+                        if let Some(signal) = provider.on_first_call.lock().unwrap().take() {
+                            let _ = signal.send(());
+                        }
                         provider.auth_headers.lock().unwrap().push(
                             headers
                                 .get(axum::http::header::AUTHORIZATION)
@@ -1733,6 +1767,63 @@ esac
             );
         }
         assert!(captured.iter().any(|(path, _)| path == "/index/vectors"));
+    }
+
+    #[tokio::test]
+    async fn in_flight_indexing_aborts_before_the_next_batch_when_the_connection_changes() {
+        let broker = default_broker();
+        for id in 1..=17 {
+            broker.pending.lock().unwrap().push(json!({
+                "id": id,
+                "fileId": 1,
+                "path": format!("file-{id}.txt"),
+                "text": format!("chunk {id}"),
+                "tokens": 1
+            }));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let provider = MockProvider {
+            dimension: 3,
+            on_first_call: Arc::new(Mutex::new(Some(tx))),
+            ..Default::default()
+        };
+        let connection = local_connection("aic-1", "http://127.0.0.1:9/v1");
+        let settings = DatasetIndexSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let (state, _dir) =
+            pipeline_state(broker.clone(), provider.clone(), connection, settings).await;
+        let runner = {
+            let state = state.clone();
+            tokio::spawn(async move { crate::rag::run_dataset(&state, "g-docs").await })
+        };
+        rx.await.unwrap();
+        // Change the embedding endpoint while the first batch is in flight.
+        let mut ai = state.node_settings.ai();
+        ai.connections[0].base_url = "http://127.0.0.1:9/v2".into();
+        state.node_settings.update_ai(ai).unwrap();
+        let outcome = runner.await.unwrap();
+        assert_eq!(*provider.calls.lock().unwrap(), 1, "{outcome:?}");
+        assert_eq!(outcome.phase, "paused", "{outcome:?}");
+        assert!(
+            outcome
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("endpoint changed"),
+            "{outcome:?}"
+        );
+        // No vector request for the remaining chunk reached the broker.
+        let vectors_posts = broker
+            .captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/index/vectors")
+            .count();
+        assert_eq!(vectors_posts, 1);
+        assert_eq!(broker.pending.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

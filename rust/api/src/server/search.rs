@@ -368,7 +368,10 @@ async fn search_dataset(
 ) -> Result<DatasetOutcome, Response> {
     let dataset_name = target.dataset.name.as_str();
     let key = target.key.as_str();
-    let scope = target.connection.as_ref().map(rag::connection_scope);
+    let scope = target
+        .connection
+        .as_ref()
+        .map(|connection| rag::connection_scope_with_config(connection, &state.ai_net));
     let mut notices = Vec::new();
 
     if !target.settings.enabled {
@@ -501,7 +504,13 @@ async fn search_dataset(
 
     if semantic_available {
         if let Some(connection) = target.connection.as_ref() {
-            if !rag::connection_consent_ok(&target.settings, connection, key, dataset_name) {
+            if !rag::connection_consent_ok_with_config(
+                &target.settings,
+                connection,
+                key,
+                dataset_name,
+                &state.ai_net,
+            ) {
                 semantic_available = false;
                 add_notice(
                     &mut notices,
@@ -867,7 +876,7 @@ async fn record_question_audit(
             "provider": connection.provider,
             "connectionId": connection.id,
             "model": model,
-            "scope": rag::connection_scope(connection),
+            "scope": rag::connection_scope_with_config(connection, &state.ai_net),
         }),
     );
     state
@@ -938,11 +947,12 @@ pub async fn ask_post(
             "Ask is unavailable: no answer model is configured for this dataset",
         );
     };
-    if !rag::answer_connection_consent_ok(
+    if !rag::answer_connection_consent_ok_with_config(
         &target.settings,
         &answer_connection,
         &target.key,
         &target.dataset.name,
+        &state.ai_net,
     ) {
         return err_code(
             StatusCode::CONFLICT,
@@ -1036,7 +1046,10 @@ pub async fn ask_post(
         .collect();
     let messages = search::build_answer_messages(&question, &passages, &history);
     let no_passages = hits.is_empty();
-    let scope = Some(rag::connection_scope(&answer_connection));
+    let scope = Some(rag::connection_scope_with_config(
+        &answer_connection,
+        &state.ai_net,
+    ));
     let meta = json!({
         "dataset": target.key,
         "datasetName": target.dataset.name,
@@ -2139,7 +2152,9 @@ mod tests {
             .into_iter()
             .find(|settings| settings.dataset == "g-docs")
             .expect("dataset settings");
-        settings.cloud_consent = Some(cloud_consent(provider, "g-docs", "tank/docs"));
+        let mut consent = cloud_consent(provider, "g-docs", "tank/docs");
+        consent.connection_id = settings.embedding_connection_id.clone();
+        settings.cloud_consent = Some(consent);
         state.node_settings.update_ai_dataset(settings).unwrap();
     }
 
@@ -2154,7 +2169,9 @@ mod tests {
             .into_iter()
             .find(|settings| settings.dataset == "g-docs")
             .expect("dataset settings");
-        settings.answer_cloud_consent = Some(cloud_consent(provider, "g-docs", "tank/docs"));
+        let mut consent = cloud_consent(provider, "g-docs", "tank/docs");
+        consent.connection_id = settings.answer_connection_id.clone();
+        settings.answer_cloud_consent = Some(consent);
         state.node_settings.update_ai_dataset(settings).unwrap();
     }
 

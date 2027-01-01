@@ -11,6 +11,7 @@ pub mod smbusers;
 
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -218,11 +219,29 @@ pub(crate) fn backup_corrupt_store(path: &str, data: &[u8]) -> Result<PathBuf, S
             format!(".corrupt-{stamp}-{attempt}")
         };
         let backup = PathBuf::from(format!("{path}{suffix}"));
-        if backup.exists() {
-            continue;
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&backup)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "saving corrupt-store backup {}: {e}",
+                    backup.display()
+                ))
+            }
+        };
+        use std::io::Write;
+        if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
+            let _ = std::fs::remove_file(&backup);
+            return Err(format!(
+                "saving corrupt-store backup {}: {e}",
+                backup.display()
+            ));
         }
-        std::fs::write(&backup, data)
-            .map_err(|e| format!("saving corrupt-store backup {}: {e}", backup.display()))?;
         return Ok(backup);
     }
     Err("could not find a free filename for the corrupt-store backup".to_string())

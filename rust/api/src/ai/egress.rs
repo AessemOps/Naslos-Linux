@@ -16,7 +16,7 @@ use std::net::IpAddr;
 
 use ipnet::IpNet;
 
-use crate::cloud::net::{canonical, parse_cidr_list, resolve_pinned};
+use crate::cloud::net::{canonical, is_ipv4_compatible, parse_cidr_list, resolve_pinned};
 
 pub const PLAINTEXT_WARNING: &str = "Plaintext HTTP is allowed only for a private own server; the API key and prompts cross the network unencrypted.";
 
@@ -147,14 +147,19 @@ impl AiNetConfig {
         let service = self.service_host(host).is_some();
 
         // Private opt-in path: a Service in a Naslos app namespace, or an
-        // address inside the node CIDR. Plaintext is allowed only here.
+        // address inside the node CIDR. Plaintext is allowed only here. A
+        // private-network opt-in never falls through to a public address.
         if private_network {
+            if self.node_ip.is_none() && !self.allow_loopback_for_tests {
+                return false;
+            }
             if service && self.in_cluster_cidr(&ip) {
                 return true;
             }
             if !self.in_cluster_cidr(&ip) && self.in_private_cidr(&ip) {
                 return true;
             }
+            return false;
         }
 
         // Everything else in the cluster stays blocked.
@@ -198,6 +203,9 @@ fn always_blocked(ip: &IpAddr) -> bool {
             crate::ddns::drivers::blocked_ip(ip) || v4.is_loopback()
         }
         IpAddr::V6(v6) => {
+            if is_ipv4_compatible(&IpAddr::V6(*v6)) {
+                return true;
+            }
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return always_blocked(&IpAddr::V4(v4));
             }
@@ -353,6 +361,12 @@ pub fn validate_redirect_from_url(
     let target = current_url
         .join(location.trim())
         .map_err(|e| format!("invalid redirect location: {e}"))?;
+    if current_url.origin() != target.origin() {
+        return Err(
+            "refusing a cross-origin redirect: the model endpoint must not redirect to another scheme, host or port"
+                .to_string(),
+        );
+    }
     let target_str = target.to_string();
     let next = validate_url(&target_str, current.private_network, config)?;
     if !current.plaintext && next.plaintext {
@@ -501,7 +515,17 @@ mod tests {
 
         assert!(validate_url("http://api.openai.com/v1", false, &cfg).is_err());
         assert!(validate_url("https://api.openai.com:8443/v1", false, &cfg).is_err());
+        // Public hostnames parse but the connect-time resolver refuses them in
+        // private-network mode.
         assert!(validate_url("https://api.openai.com:8443/v1", true, &cfg).is_ok());
+        assert!(!allowed(
+            &cfg,
+            "api.openai.com",
+            "8.8.8.8",
+            8443,
+            false,
+            true
+        ));
         assert!(validate_url("https://user:pw@api.openai.com/v1", false, &cfg).is_err());
         assert!(validate_url("https://api.openai.com/v1?x=1", false, &cfg).is_err());
         assert!(validate_url("https://api.openai.com/v1#frag", false, &cfg).is_err());
@@ -612,8 +636,8 @@ mod tests {
             true,
             true
         ));
-        // Public HTTPS remains 443-only; public HTTP is never allowed.
-        assert!(allowed(
+        // A private-network opt-in never falls through to a public address.
+        assert!(!allowed(
             &cfg,
             "api.example.com",
             "8.8.8.8",
@@ -630,6 +654,104 @@ mod tests {
             true
         ));
         assert!(!allowed(&cfg, "api.example.com", "8.8.8.8", 80, true, true));
+        // The public path (private opt-in off) is HTTPS 443 only.
+        assert!(allowed(
+            &cfg,
+            "api.example.com",
+            "8.8.8.8",
+            443,
+            false,
+            false
+        ));
+        assert!(!allowed(
+            &cfg,
+            "api.example.com",
+            "8.8.8.8",
+            8443,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn private_network_with_a_public_url_is_refused() {
+        let cfg = cfg();
+        // Literal public IPs are rejected at validation time.
+        assert!(validate_url("https://8.8.8.8/v1", true, &cfg).is_err());
+        assert!(validate_url("https://api.openai.com/v1", false, &cfg).is_ok());
+        // A public hostname still cannot be dialed with the private opt-in.
+        assert!(!allowed(
+            &cfg,
+            "api.openai.com",
+            "8.8.8.8",
+            443,
+            false,
+            true
+        ));
+        assert!(validate_url("https://api.openai.com/v1", true, &cfg)
+            .map(|endpoint| {
+                endpoint.private_network
+                    && !cfg.address_allowed(
+                        &endpoint.host,
+                        &"8.8.8.8".parse().unwrap(),
+                        endpoint.port,
+                        endpoint.plaintext,
+                        endpoint.private_network,
+                    )
+            })
+            .unwrap_or(true));
+    }
+
+    #[test]
+    fn private_network_egress_requires_a_configured_node_ip() {
+        let mut unset = cfg();
+        unset.node_ip = None;
+        assert!(!allowed(
+            &unset,
+            "ollama.lan",
+            "10.20.30.50",
+            11434,
+            true,
+            true
+        ));
+        assert!(!allowed(
+            &unset,
+            "ollama.naslos-apps.svc.cluster.local",
+            "10.96.0.42",
+            11434,
+            true,
+            true
+        ));
+        assert!(validate_url("http://10.20.30.50:11434/v1", true, &unset).is_err());
+        // Test-only loopback configuration keeps its escape hatch.
+        unset.allow_loopback_for_tests = true;
+        assert!(allowed(
+            &unset,
+            "ollama.lan",
+            "10.20.30.50",
+            11434,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn ipv4_compatible_ipv6_is_blocked_everywhere() {
+        let cfg = cfg();
+        for ip in ["::8.8.8.8", "::127.0.0.1", "::169.254.169.254"] {
+            assert!(
+                !allowed(&cfg, "api.example.com", ip, 443, false, false),
+                "{ip} must be blocked"
+            );
+            assert!(
+                !allowed(&cfg, "ollama.lan", ip, 11434, true, true),
+                "{ip} must be blocked"
+            );
+            assert!(
+                validate_url(&format!("https://[{ip}]/v1"), false, &cfg).is_err(),
+                "{ip} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -682,6 +804,15 @@ mod tests {
         assert!(validate_redirect(&private, "http://10.20.30.50:11434/v1", &cfg).is_err());
         let same = validate_redirect(&private, "https://10.20.30.50:11434/v2", &cfg).unwrap();
         assert_eq!(same.port, 11434);
+
+        // Cross-origin redirects are refused even when both hosts are allowed
+        // by the address policy (Authorization and body would be re-sent).
+        let err = validate_redirect(&original, "https://api.mistral.ai/v1", &cfg).unwrap_err();
+        assert!(err.contains("cross-origin"), "{err}");
+        let err = validate_redirect(&original, "https://api.openai.com:8443/v1", &cfg).unwrap_err();
+        assert!(err.contains("cross-origin"), "{err}");
+        let err = validate_redirect(&original, "http://api.openai.com/v1", &cfg).unwrap_err();
+        assert!(err.contains("cross-origin"), "{err}");
     }
 
     #[test]

@@ -40,6 +40,17 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     json(status, j!({ "error": msg.into() }))
 }
 
+fn too_many_requests_json(retry_after: u64, message: impl Into<String>) -> Response {
+    let mut resp = json(
+        StatusCode::TOO_MANY_REQUESTS,
+        j!({ "error": message.into() }),
+    );
+    if let Ok(value) = HeaderValue::from_str(&retry_after.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    resp
+}
+
 async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Response> {
     let bytes = axum::body::to_bytes(body, SHARE_READ_JSON_MAX)
         .await
@@ -203,7 +214,7 @@ pub async fn share_links_post(
             return err(StatusCode::BAD_REQUEST, "maxDownloads must be at least 1");
         }
     }
-    let password_hash = match req.password.as_deref() {
+    let password = match req.password.as_deref() {
         None => None,
         Some("") => None,
         Some(raw) => {
@@ -231,22 +242,7 @@ pub async fn share_links_post(
                     "password must not contain control characters",
                 );
             }
-            let password = raw.to_string();
-            match tokio::task::spawn_blocking(move || hash_password(&password)).await {
-                Ok(Ok(hash)) => Some(hash),
-                Ok(Err(e)) => {
-                    return err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("hashing the link password failed: {e}"),
-                    )
-                }
-                Err(_) => {
-                    return err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "hashing the link password failed",
-                    )
-                }
-            }
+            Some(raw.to_string())
         }
     };
     if let Err(e) = state.share_links.require_loaded() {
@@ -286,6 +282,50 @@ pub async fn share_links_post(
                 StatusCode::BAD_REQUEST,
                 "only files and folders can be shared",
             )
+        }
+    };
+    let password_hash = match password {
+        None => None,
+        Some(password) => {
+            if !state
+                .share_runtime
+                .create_password_limiter
+                .allow(&user.username)
+            {
+                return too_many_requests_json(
+                    60,
+                    "Too many password-protected share links; try again later.",
+                );
+            }
+            let permit = match state.share_runtime.argon2.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return too_many_requests_json(
+                        1,
+                        "Password hashing is busy. Try again shortly.",
+                    )
+                }
+            };
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                hash_password(&password)
+            })
+            .await
+            {
+                Ok(Ok(hash)) => Some(hash),
+                Ok(Err(e)) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("hashing the link password failed: {e}"),
+                    )
+                }
+                Err(_) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "hashing the link password failed",
+                    )
+                }
+            }
         }
     };
     let name = display_name(&path, &broker_name, &dataset.name);
@@ -1168,6 +1208,15 @@ pub async fn share_password_post(
         return generic_not_found();
     }
     let password = parse_form_password(&body).or_else(|| parse_json_password(&body));
+    // Serialize attempts per (token_hash, ip) so concurrent guesses cannot all
+    // pass the backoff check before any failure is recorded.
+    let _attempt_guard = state
+        .share_runtime
+        .lock_password_attempt(&backoff_key)
+        .await;
+    if let Some(wait) = backoff_wait(&state, &backoff_key) {
+        return too_many_requests(wait, "Too many incorrect attempts. Try again later.");
+    }
     let Some(password) = password else {
         record_backoff_failure(&state, &backoff_key);
         return html_response(
@@ -1178,10 +1227,17 @@ pub async fn share_password_post(
     let Some(encoded) = access.link.password_hash.clone() else {
         return generic_not_found();
     };
+    let permit = match state.share_runtime.argon2.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return too_many_requests(1, "Password verification is busy. Try again shortly."),
+    };
     let candidate = password.clone();
-    let valid = tokio::task::spawn_blocking(move || verify_password(&candidate, &encoded))
-        .await
-        .unwrap_or_default();
+    let valid = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_password(&candidate, &encoded)
+    })
+    .await
+    .unwrap_or_default();
     if !valid {
         let delay = record_backoff_failure(&state, &backoff_key);
         if delay > 0 {
@@ -1305,6 +1361,10 @@ pub async fn share_download(
     }
     let mut out = Response::new(Body::empty());
     *out.status_mut() = status;
+    let empty_body_status = matches!(
+        status,
+        StatusCode::NOT_MODIFIED | StatusCode::RANGE_NOT_SATISFIABLE
+    );
     for name in [
         header::CONTENT_TYPE,
         header::CONTENT_LENGTH,
@@ -1313,6 +1373,11 @@ pub async fn share_download(
         header::ACCEPT_RANGES,
         header::ETAG,
     ] {
+        // 304/416 carry no body here, so an upstream Content-Length would
+        // describe bytes this response never sends.
+        if empty_body_status && name == header::CONTENT_LENGTH {
+            continue;
+        }
         if let Some(value) = upstream.headers().get(&name) {
             out.headers_mut().insert(name, value.clone());
         }

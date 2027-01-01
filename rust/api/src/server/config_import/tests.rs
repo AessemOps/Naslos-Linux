@@ -1021,6 +1021,7 @@ async fn an_exported_document_round_trips_through_import() {
             cadence: Cadence::Weekly,
             run_at: "Sun 03:00".into(),
             prune_keep: 5,
+            full_every: 7,
             enabled: true,
             ..Default::default()
         })
@@ -1109,6 +1110,12 @@ async fn an_exported_document_round_trips_through_import() {
         target_buddy["receivers"],
         json!(["https://buddy.example.test"])
     );
+    assert_eq!(target_buddy["fullEvery"], 7);
+    assert_eq!(
+        target.buddy_schedules.list()[0].full_every,
+        7,
+        "fullEvery must survive import instead of resetting to 0"
+    );
 
     let target_ddns = &reexported["ddnsEntries"][0];
     assert_eq!(target_ddns["provider"], "cloudflare");
@@ -1145,6 +1152,54 @@ async fn an_exported_document_round_trips_through_import() {
         .datasets
         .iter()
         .all(|entry| matches!(entry.outcome, Outcome::Unchanged)));
+}
+
+#[tokio::test]
+async fn buddy_full_every_defaults_for_old_exports_and_diffs_as_a_change() {
+    let state = std::sync::Arc::new(AppState::for_test("test-secret"));
+    let mut value = base_doc();
+    value["buddySchedules"] = json!([{
+        "id": "b1",
+        "dataset": "tank/media",
+        "source": "tank/media",
+        "receivers": ["https://buddy.example.test"],
+        "cadence": "weekly",
+        "runAt": "Sun 03:00",
+        "pruneKeep": 5,
+        "enabled": true
+    }]);
+    let mut plan = build_plan(&state, &parse(value)).await.unwrap();
+    assert_eq!(plan.buddy.len(), 1);
+    assert_eq!(plan.buddy[0].value.full_every, 30);
+    apply_plan(&state, &mut plan).await;
+    let stored = state.buddy_schedules.list();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].full_every, 30);
+
+    // An explicit different value is reported as a fullEvery change and applied.
+    let mut value = base_doc();
+    value["buddySchedules"] = json!([{
+        "id": "b1",
+        "dataset": "tank/media",
+        "source": "tank/media",
+        "receivers": ["https://buddy.example.test"],
+        "cadence": "weekly",
+        "runAt": "Sun 03:00",
+        "pruneKeep": 5,
+        "fullEvery": 7,
+        "enabled": true
+    }]);
+    let mut plan = build_plan(&state, &parse(value)).await.unwrap();
+    assert_eq!(plan.buddy.len(), 1);
+    match &plan.buddy[0].outcome {
+        Outcome::Updated(_, changes) => assert!(
+            changes.iter().any(|change| change == "fullEvery"),
+            "{changes:?}"
+        ),
+        other => panic!("expected an update, got {other:?}"),
+    }
+    apply_plan(&state, &mut plan).await;
+    assert_eq!(state.buddy_schedules.list()[0].full_every, 7);
 }
 
 #[tokio::test]

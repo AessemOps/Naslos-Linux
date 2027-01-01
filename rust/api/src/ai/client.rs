@@ -852,4 +852,16 @@ mod tests {
         let err = client.embed("m", &["x".into()]).await.unwrap_err();
         assert_eq!(err.code(), "blocked_address");
     }
+
+    #[tokio::test]
+    async fn client_rejects_a_cross_origin_redirect_even_to_an_allowed_host() {
+        let response = "HTTP/1.1 308 Permanent Redirect\r\nLocation: https://api.mistral.ai/v1/embeddings\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let (base, _tx) = spawn_mock(vec![response]).await;
+        let config = cfg_with_loopback();
+        let endpoint = validate_url(&base, true, &config).unwrap();
+        let client = ModelClient::new(endpoint, &config, Some("sk-test"));
+        let err = client.embed("m", &["x".into()]).await.unwrap_err();
+        assert_eq!(err.code(), "blocked_address");
+        assert!(err.message().contains("cross-origin"), "{}", err.message());
+    }
 }

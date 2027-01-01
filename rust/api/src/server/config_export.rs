@@ -163,6 +163,8 @@ pub struct BuddyScheduleExport {
     pub cadence: crate::schedule::Cadence,
     pub run_at: String,
     pub prune_keep: usize,
+    #[serde(rename = "fullEvery")]
+    pub full_every: usize,
     pub enabled: bool,
 }
 
@@ -176,6 +178,7 @@ impl BuddyScheduleExport {
             cadence: schedule.cadence,
             run_at: schedule.run_at.clone(),
             prune_keep: schedule.prune_keep,
+            full_every: schedule.full_every,
             enabled: schedule.enabled,
         }
     }
@@ -679,7 +682,8 @@ fn redact_values(
     let mut redacted = BTreeSet::new();
     let mut out = BTreeMap::new();
     for (key, value) in values {
-        if secret_keys.contains(key) || is_sensitive_key(key) {
+        if secret_keys.contains(key) || is_sensitive_key(key) || value_looks_sensitive_value(value)
+        {
             if !value.is_null() {
                 redacted.insert(key.clone());
             }
@@ -688,6 +692,14 @@ fn redact_values(
         out.insert(key.clone(), redact_value(value, secret_keys, &mut redacted));
     }
     (out, redacted.into_iter().collect())
+}
+
+fn value_looks_sensitive_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => value_looks_sensitive(text),
+        serde_json::Value::Array(items) => items.iter().any(value_looks_sensitive_value),
+        _ => false,
+    }
 }
 
 fn redact_value(
@@ -699,7 +711,10 @@ fn redact_value(
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (key, value) in map {
-                if secret_keys.contains(key) || is_sensitive_key(key) {
+                if secret_keys.contains(key)
+                    || is_sensitive_key(key)
+                    || value_looks_sensitive_value(value)
+                {
                     if !value.is_null() {
                         redacted.insert(key.clone());
                     }
@@ -712,6 +727,7 @@ fn redact_value(
         serde_json::Value::Array(items) => serde_json::Value::Array(
             items
                 .iter()
+                .filter(|item| !value_looks_sensitive_value(item))
                 .map(|item| redact_value(item, secret_keys, redacted))
                 .collect(),
         ),
@@ -817,6 +833,7 @@ mod tests {
         "cadence",
         "runAt",
         "pruneKeep",
+        "fullEvery",
         "enabled",
     ];
     const CLOUD_DESTINATION_KEYS: &[&str] = &[
@@ -951,6 +968,7 @@ mod tests {
                 cadence: crate::schedule::Cadence::Weekly,
                 run_at: "Sun 03:00".into(),
                 prune_keep: 5,
+                full_every: 7,
                 enabled: true,
                 ..Default::default()
             })
@@ -1103,6 +1121,7 @@ mod tests {
         assert_eq!(value["storageSchedules"][0]["kind"], "snapshot");
         assert_eq!(value["storageSchedules"][0]["cadence"], "daily");
         assert_eq!(value["buddySchedules"][0]["receivers"], json!(["peer-a"]));
+        assert_eq!(value["buddySchedules"][0]["fullEvery"], 7);
         assert_eq!(value["cloudDestinations"][0]["name"], "offsite");
         assert_eq!(value["cloudDestinations"][0]["allowInsecureHttp"], false);
         assert_eq!(
@@ -1449,5 +1468,79 @@ mod tests {
             "credential-looking key in export: {forbidden:?}"
         );
         assert_eq!(value["app"]["values"]["replicas"], 2);
+    }
+
+    #[test]
+    fn app_values_with_credential_shaped_strings_are_redacted() {
+        let app = App {
+            name: "demo".into(),
+            schema: json!({"type": "object", "properties": {}}),
+            ..Default::default()
+        };
+        let mut record = Record {
+            name: "demo".into(),
+            ..Default::default()
+        };
+        record.values = json!({
+            "note": "password=hunter2",
+            "callback": "https://user:pass@example.test/update",
+            "nested": {"url": "token=abc", "plain": "hello"},
+            "replicas": 2
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let exported = AppExport::project(&record, Some(&app));
+        let value = serde_json::to_value(&exported).unwrap();
+        assert!(value["values"].get("note").is_none());
+        assert!(value["values"].get("callback").is_none());
+        assert!(value["values"]["nested"].get("url").is_none());
+        assert_eq!(value["values"]["nested"]["plain"], "hello");
+        assert_eq!(value["values"]["replicas"], 2);
+        let redacted = value["redactedKeys"].as_array().unwrap();
+        for key in ["note", "callback", "url"] {
+            assert!(
+                redacted.contains(&json!(key)),
+                "{key} missing from redactedKeys: {redacted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_values_with_credential_shaped_strings_inside_arrays_are_redacted() {
+        let app = App {
+            name: "demo".into(),
+            schema: json!({"type": "object", "properties": {}}),
+            ..Default::default()
+        };
+        let mut record = Record {
+            name: "demo".into(),
+            ..Default::default()
+        };
+        record.values = json!({
+            "args": ["--port", "8080", "password=hunter2"],
+            "urls": ["https://example.test/ok", "https://user:pass@example.test/update"],
+            "nested": {"tokens": [["token=abc"], "safe"], "plain": "hello"},
+            "safe": ["hello", "world"],
+            "replicas": 2
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let exported = AppExport::project(&record, Some(&app));
+        let value = serde_json::to_value(&exported).unwrap();
+        assert!(value["values"].get("args").is_none());
+        assert!(value["values"].get("urls").is_none());
+        assert!(value["values"]["nested"].get("tokens").is_none());
+        assert_eq!(value["values"]["nested"]["plain"], "hello");
+        assert_eq!(value["values"]["safe"], json!(["hello", "world"]));
+        assert_eq!(value["values"]["replicas"], 2);
+        let redacted = value["redactedKeys"].as_array().unwrap();
+        for key in ["args", "urls", "tokens"] {
+            assert!(
+                redacted.contains(&json!(key)),
+                "{key} missing from redactedKeys: {redacted:?}"
+            );
+        }
     }
 }

@@ -328,7 +328,9 @@ pub async fn roots_get(
                         .iter()
                         .find(|connection| connection.id == settings.embedding_connection_id)
                 })
-                .map(crate::rag::connection_scope);
+                .map(|connection| {
+                    crate::rag::connection_scope_with_config(connection, &state.ai_net)
+                });
             let indexing_enabled = index_settings.is_some_and(|settings| settings.enabled);
             let (ask_available, ask_consent_required, ask_unavailable_reason) = if !indexing_enabled
             {
@@ -356,8 +358,12 @@ pub async fn roots_get(
                             };
                             if model.is_empty() {
                                 (false, false, Some("no_answer_model"))
-                            } else if !crate::rag::answer_connection_consent_ok(
-                                settings, connection, &guid, &name,
+                            } else if !crate::rag::answer_connection_consent_ok_with_config(
+                                settings,
+                                connection,
+                                &guid,
+                                &name,
+                                &state.ai_net,
                             ) {
                                 (false, true, Some("consent_required"))
                             } else {
@@ -1782,6 +1788,83 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("audit unavailable"));
+    }
+
+    #[tokio::test]
+    async fn roots_scope_and_answer_consent_follow_the_configured_ai_net_policy() {
+        let log = BrokerLog::default();
+        let agent = mock_agent().await;
+        let broker = mock_broker(log).await;
+        let mut state = AppState::for_test("test-secret");
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&agent, "token", "").unwrap(),
+        ));
+        state.files = Some(Arc::new(
+            crate::files::Client::new(&broker, "token", "").unwrap(),
+        ));
+        state.ai_net = crate::ai::AiNetConfig {
+            app_namespaces: vec!["custom-apps".into()],
+            cluster_domain: "custom.local".into(),
+            ..crate::ai::AiNetConfig::default()
+        };
+        let connection = crate::node_settings::AiConnection {
+            id: "aic-custom".into(),
+            name: "custom".into(),
+            provider: crate::node_settings::AiProvider::Custom,
+            base_url: "http://ollama.custom-apps:11434/v1".into(),
+            embedding_model: "embed".into(),
+            embedding_dimension: Some(3),
+            answer_model: "answer".into(),
+            private_network: true,
+            enabled: true,
+            has_api_key: false,
+        };
+        state
+            .node_settings
+            .update_ai(crate::node_settings::AiSettings {
+                connections: vec![connection],
+                datasets: Vec::new(),
+            })
+            .unwrap();
+        state
+            .node_settings
+            .update_ai_dataset(crate::node_settings::DatasetIndexSettings {
+                dataset: "g-1".into(),
+                enabled: true,
+                embedding_connection_id: "aic-custom".into(),
+                answer_connection_id: "aic-custom".into(),
+                answer_model: "answer".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let state = Arc::new(state);
+        let app = build_router(state.clone());
+
+        // The two-label Service is local only under the configured namespace.
+        let resp = app
+            .clone()
+            .oneshot(signed("GET", "/api/files/roots", None, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let roots = body_json(resp).await;
+        assert_eq!(roots[0]["scope"], "local");
+        assert_eq!(roots[0]["askAvailable"], true);
+        assert_eq!(roots[0]["askConsentRequired"], false);
+
+        // A public hostname is cloud and gates Ask behind consent.
+        let mut ai = state.node_settings.ai();
+        ai.connections[0].base_url = "https://svc.example.com/v1".into();
+        state.node_settings.update_ai(ai).unwrap();
+        let resp = app
+            .oneshot(signed("GET", "/api/files/roots", None, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let roots = body_json(resp).await;
+        assert_eq!(roots[0]["scope"], "cloud");
+        assert_eq!(roots[0]["askAvailable"], false);
+        assert_eq!(roots[0]["askConsentRequired"], true);
     }
 
     #[tokio::test]
