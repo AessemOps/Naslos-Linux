@@ -2360,7 +2360,13 @@ async fn run_drive_checks(state: &AppState, devices: &[String]) -> Result<String
             .and_then(|entry| entry.pending)
             .ok_or_else(|| format!("the SMART short test on {device} lost its pending marker"))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-        let mut saw_in_progress = false;
+        // The start path's post-start probe may already have observed the test
+        // in progress; carry that into the immediate outcome check.
+        let mut saw_in_progress = state
+            .smart_selftests
+            .get(device)
+            .and_then(|entry| entry.pending_baseline)
+            .is_some_and(|baseline| baseline.saw_in_progress);
         loop {
             let log = agent
                 .self_test_log(device)

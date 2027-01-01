@@ -193,7 +193,7 @@ pub(crate) async fn start_selftest_now(
             .find(|d| d.device == device)
             .and_then(|d| d.smart.power_on_hours)
     });
-    let baseline = agent.self_test_log(device).await.ok().and_then(|log| {
+    let mut baseline = agent.self_test_log(device).await.ok().and_then(|log| {
         crate::smart_selftest_schedule::capture_selftest_baseline(&log, kind.as_str())
     });
     let _ = state.smart_selftests.update(device, |entry| {
@@ -202,17 +202,39 @@ pub(crate) async fn start_selftest_now(
             started_at: now,
             start_hours,
         });
-        entry.pending_baseline = baseline;
+        entry.pending_baseline = baseline.clone();
     });
 
     match agent.start_self_test(device, kind, skip_standby).await {
         Ok(result) => {
             if result.started {
+                // Lightweight post-start probe: a short test can complete
+                // before the next poll, so mark `saw_in_progress` now when the
+                // log already shows it running (probe errors are ignored).
+                let mut saw_in_progress = baseline.as_ref().is_some_and(|b| b.saw_in_progress);
+                if !saw_in_progress {
+                    if let Ok(post_log) = agent.self_test_log(device).await {
+                        if crate::smart_selftest_schedule::selftest_observed_in_progress(
+                            &post_log,
+                            kind.as_str(),
+                        ) {
+                            saw_in_progress = true;
+                            if let Some(saved_baseline) = baseline.as_mut() {
+                                saved_baseline.saw_in_progress = true;
+                            }
+                        }
+                    }
+                }
                 let _ = state.smart_selftests.update(device, |entry| {
                     if kind == crate::agent::SelfTestKind::Long {
                         entry.last_long_started = Some(now);
                     } else {
                         entry.last_short_started = Some(now);
+                    }
+                    if saw_in_progress {
+                        if let Some(saved) = entry.pending_baseline.as_mut() {
+                            saved.saw_in_progress = true;
+                        }
                     }
                 });
             } else {
@@ -224,6 +246,12 @@ pub(crate) async fn start_selftest_now(
                         let running = crate::smart_selftest_schedule::running_kind(&log);
                         let baseline = running.as_ref().and_then(|kind| {
                             crate::smart_selftest_schedule::capture_selftest_baseline(&log, kind)
+                                .map(|mut baseline| {
+                                    // Attaching to an already-running test
+                                    // proves this run was observed in progress.
+                                    baseline.saw_in_progress = true;
+                                    baseline
+                                })
                         });
                         (running, baseline)
                     }
@@ -702,6 +730,10 @@ mod tests {
         let pending = entry.pending.expect("pending marker kept");
         assert_eq!(pending.kind, "long", "pending must record the running kind");
         let baseline = entry.pending_baseline.expect("baseline recorded");
+        assert!(
+            baseline.saw_in_progress,
+            "attaching to a running test marks it observed"
+        );
         assert_eq!(baseline.fingerprints.len(), 1);
         assert!(
             baseline.fingerprints[0].starts_with("long|in progress|"),

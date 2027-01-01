@@ -107,7 +107,7 @@ impl TestLogBaseline {
 }
 
 /// Whether `log` currently shows a self-test of `kind` in progress.
-fn selftest_observed_in_progress(log: &crate::agent::SelfTestLog, kind: &str) -> bool {
+pub(crate) fn selftest_observed_in_progress(log: &crate::agent::SelfTestLog, kind: &str) -> bool {
     match running_kind(log) {
         Some(running) => running == kind,
         None => log.in_progress,
@@ -501,16 +501,26 @@ fn interval_seconds() -> u64 {
 }
 
 /// Run the scheduler forever: one catch-up tick at startup, then on an
-/// interval. The catch-up tick starts at most one test per disk (never a burst
-/// of every missed period), because a due check compares only the most recent
+/// interval. While any test is pending, poll at most once a minute so a short
+/// test is caught in progress and reported promptly instead of slipping
+/// between 15-minute ticks; when nothing is pending, sleep the full interval.
+/// The catch-up tick starts at most one test per disk (never a burst of every
+/// missed period), because a due check compares only the most recent
 /// occurrence with the last start.
 pub async fn run(state: Arc<AppState>) {
     let interval = std::time::Duration::from_secs(interval_seconds());
-    crate::schedule::run_catch_up_then_tick(interval, move |now| {
-        let state = state.clone();
-        async move { tick_once(&state, now).await }
-    })
-    .await
+    let pending_poll = interval.min(std::time::Duration::from_secs(60));
+    tick_once(&state, Utc::now()).await;
+    loop {
+        let has_pending = state
+            .smart_selftests
+            .list()
+            .iter()
+            .any(|entry| entry.pending.is_some());
+        let delay = if has_pending { pending_poll } else { interval };
+        tokio::time::sleep(delay).await;
+        tick_once(&state, Utc::now()).await;
+    }
 }
 
 /// One scheduler tick. Public for the tests and the startup catch-up.
@@ -654,7 +664,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
         // Record the previous newest self-test log entry before starting so a
         // later poll can prove the terminal entry belongs to this run even when
         // power-on hours are missing.
-        let baseline = match agent.self_test_log(&disk.device).await {
+        let mut baseline = match agent.self_test_log(&disk.device).await {
             Ok(log) => match capture_selftest_baseline(&log, kind) {
                 Some(baseline) => baseline,
                 None => {
@@ -686,7 +696,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                 started_at: now,
                 start_hours: disk.smart.power_on_hours,
             });
-            entry.pending_baseline = Some(baseline);
+            entry.pending_baseline = Some(baseline.clone());
         }) {
             tracing::warn!(
                 "not starting the {} self-test on {}: could not persist the pending marker: {e}",
@@ -702,11 +712,30 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
             .await
         {
             Ok(result) if result.started => {
+                // Lightweight post-start probe: catch the test in progress at
+                // start time so a short test that finishes before the next
+                // scheduler tick still has `saw_in_progress` set. Probe errors
+                // are ignored (the next tick or the fingerprint sequence still
+                // applies).
+                let mut saw_in_progress = baseline.saw_in_progress;
+                if !saw_in_progress {
+                    if let Ok(post_log) = agent.self_test_log(&disk.device).await {
+                        if selftest_observed_in_progress(&post_log, kind) {
+                            saw_in_progress = true;
+                            baseline.saw_in_progress = true;
+                        }
+                    }
+                }
                 if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                     if kind == "long" {
                         entry.last_long_started = Some(now);
                     } else {
                         entry.last_short_started = Some(now);
+                    }
+                    if saw_in_progress {
+                        if let Some(saved) = entry.pending_baseline.as_mut() {
+                            saved.saw_in_progress = true;
+                        }
                     }
                 }) {
                     tracing::warn!(
@@ -729,8 +758,9 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                         let running = running_kind(&log);
                         let baseline = running.as_ref().and_then(|kind| {
                             capture_selftest_baseline(&log, kind).map(|mut baseline| {
-                                baseline.saw_in_progress =
-                                    selftest_observed_in_progress(&log, kind);
+                                // Attaching to an already-running test proves
+                                // this run was observed in progress.
+                                baseline.saw_in_progress = true;
                                 baseline
                             })
                         });
@@ -1612,6 +1642,196 @@ mod tests {
             )
             .is_none(),
             "neither changed nor observed in progress must fall back to unknown"
+        );
+    }
+
+    fn identical_log(entries: Vec<crate::agent::SelfTestEntry>) -> serde_json::Value {
+        serde_json::json!({
+            "available": true,
+            "inProgress": false,
+            "entries": entries,
+        })
+    }
+
+    async fn smart_agent_with_logs(
+        post_started: bool,
+        logs: Vec<serde_json::Value>,
+        log_calls: Arc<std::sync::atomic::AtomicUsize>,
+        post_calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> crate::agent::Client {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        let logs = Arc::new(logs);
+        let app = Router::new()
+            .route(
+                "/api/v1/disks/health",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "smartctlAvailable": true,
+                        "disks": [{
+                            "device": "/dev/sdb",
+                            "smart": { "available": true, "powerOnHours": 100 }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/pools",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v1/disks/selftest",
+                get({
+                    let logs = logs.clone();
+                    let log_calls = log_calls.clone();
+                    move || {
+                        let logs = logs.clone();
+                        let log_calls = log_calls.clone();
+                        async move {
+                            let index = log_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let entry = logs
+                                .get(index)
+                                .or_else(|| logs.last())
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({ "available": false }));
+                            Json(entry)
+                        }
+                    }
+                })
+                .post({
+                    let post_calls = post_calls.clone();
+                    move || {
+                        let post_calls = post_calls.clone();
+                        async move {
+                            post_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Json(serde_json::json!({
+                                "started": post_started,
+                                "message": if post_started { "" } else { "already running" }
+                            }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        crate::agent::Client::new(&format!("http://{addr}"), "", "").unwrap()
+    }
+
+    #[tokio::test]
+    async fn post_start_probe_marks_in_progress_so_one_late_tick_finalizes_a_capped_log() {
+        use crate::agent::SelfTestEntry;
+        let identical = SelfTestEntry {
+            kind: "short".to_string(),
+            status: "completed".to_string(),
+            passed: true,
+            hours: Some(100),
+            result: "same".to_string(),
+        };
+        let completed = identical_log(vec![identical.clone(); 21]);
+        let mut running = identical.clone();
+        running.status = "in progress".to_string();
+        running.result = "50% remaining".to_string();
+        let mut running_entries = vec![running];
+        running_entries.extend(vec![identical.clone(); 20]);
+        let running = serde_json::json!({
+            "available": true,
+            "inProgress": true,
+            "entries": running_entries,
+        });
+        let log_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let agent = smart_agent_with_logs(
+            true,
+            vec![completed.clone(), running, completed.clone()],
+            log_calls.clone(),
+            post_calls.clone(),
+        )
+        .await;
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.agent = Some(Arc::new(agent));
+        let now = utc(2026, 1, 4, 2, 5); // Sunday just after the default short slot
+        let _ = state.smart_selftests.update("/dev/sdb", |entry| {
+            entry.last_long_started = Some(now);
+        });
+
+        tick_once(&state, now).await;
+        let entry = state.smart_selftests.get("/dev/sdb").expect("state");
+        let baseline = entry.pending_baseline.expect("baseline");
+        assert!(
+            baseline.saw_in_progress,
+            "the post-start probe must mark saw_in_progress at start time"
+        );
+        assert!(entry.pending.is_some());
+        assert_eq!(
+            log_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "baseline read plus post-start in-progress probe"
+        );
+        assert_eq!(post_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // One late tick (15 minutes later) sees only the identical completed
+        // log, yet `saw_in_progress` proves the new run finished.
+        tick_once(&state, now + chrono::Duration::minutes(15)).await;
+        let entry = state.smart_selftests.get("/dev/sdb").expect("state");
+        assert!(entry.pending.is_none(), "the completed run must finalize");
+        let outcome = entry.last_short.expect("short-test result recorded");
+        assert!(outcome.passed);
+        assert_eq!(outcome.result, "same");
+    }
+
+    #[tokio::test]
+    async fn attaching_to_an_already_running_test_marks_saw_in_progress() {
+        use crate::agent::SelfTestEntry;
+        let old = SelfTestEntry {
+            kind: "short".to_string(),
+            status: "completed".to_string(),
+            passed: true,
+            hours: Some(90),
+            result: "old".to_string(),
+        };
+        let running = serde_json::json!({
+            "available": true,
+            "inProgress": true,
+            "entries": [{
+                "kind": "short",
+                "status": "in progress",
+                "passed": false,
+                "hours": 100,
+                "result": "50% remaining"
+            }]
+        });
+        let log_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let agent = smart_agent_with_logs(
+            false,
+            vec![identical_log(vec![old]), running],
+            log_calls.clone(),
+            post_calls.clone(),
+        )
+        .await;
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.agent = Some(Arc::new(agent));
+        let now = utc(2026, 1, 4, 2, 5);
+        let _ = state.smart_selftests.update("/dev/sdb", |entry| {
+            entry.last_long_started = Some(now);
+        });
+
+        tick_once(&state, now).await;
+        let entry = state.smart_selftests.get("/dev/sdb").expect("state");
+        let pending = entry.pending.expect("running test is attached to");
+        assert_eq!(pending.kind, "short");
+        let baseline = entry.pending_baseline.expect("baseline");
+        assert!(
+            baseline.saw_in_progress,
+            "attaching to an already-running test must set saw_in_progress"
+        );
+        assert!(
+            baseline.fingerprints[0].starts_with("short|in progress|"),
+            "{:?}",
+            baseline.fingerprints
         );
     }
 
