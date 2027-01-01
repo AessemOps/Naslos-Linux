@@ -2,7 +2,7 @@
 //! of `server/buddy_send.go`).
 
 use crate::buddy::keys::{load_identity, new_identity};
-use crate::buddy::peers::PeerRemoveError;
+use crate::buddy::peers::{PeerAddError, PeerRemoveError};
 use crate::buddy::Peer;
 use crate::json;
 use crate::state::AppState;
@@ -22,6 +22,18 @@ fn unavailable() -> Response {
 
 fn bad_request(msg: &str) -> Response {
     json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": msg }))
+}
+
+fn peer_add_error(e: &PeerAddError) -> Response {
+    match e {
+        PeerAddError::Invalid(msg) => bad_request(msg),
+        PeerAddError::Load(_) | PeerAddError::Save(_) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "error": format!("the peer registry could not be loaded or written ({e}); fix the state volume and retry"),
+            }),
+        ),
+    }
 }
 
 /// `GET /api/buddy/status`
@@ -147,7 +159,7 @@ pub async fn peers_post(State(state): State<Arc<AppState>>, body: Body) -> Respo
             StatusCode::OK,
             serde_json::json!({ "peer": receiver.peers.get(&req.name).unwrap_or(peer) }),
         ),
-        Err(e) => bad_request(&e),
+        Err(e) => peer_add_error(&e),
     }
 }
 
@@ -317,5 +329,24 @@ mod tests {
         assert_eq!(merged.allowed_sources, vec!["tank/data".to_string()]);
         assert!(apply_peer_request(Some(&prev), &request(Some(true))).enabled);
         assert!(apply_peer_request(None, &request(None)).enabled);
+    }
+
+    #[test]
+    fn peer_add_errors_map_registry_failures_to_server_errors() {
+        use super::peer_add_error;
+        use crate::buddy::peers::PeerAddError;
+        use axum::http::StatusCode;
+        assert_eq!(
+            peer_add_error(&PeerAddError::Invalid("bad request".into())).status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            peer_add_error(&PeerAddError::Load("corrupt registry".into())).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            peer_add_error(&PeerAddError::Save("disk full".into())).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

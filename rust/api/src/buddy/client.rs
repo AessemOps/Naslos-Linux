@@ -325,6 +325,39 @@ pub fn validate_restore_sequence(
     Ok(())
 }
 
+/// Apply the publish-sequence withholding check without breaking an explicit
+/// restore of an older chain: a receiver that still advertises a chain at or
+/// above `last_published` is honest and may restore the older chain, while a
+/// receiver hiding every newer chain is still rejected as stale/withholding.
+fn validate_restore_sequence_with_policy(
+    source: &str,
+    sequence: &[ChainSummary],
+    last_published: u64,
+    automatic: bool,
+    receiver_chains: Option<&[ChainSummary]>,
+) -> Result<(), String> {
+    if last_published == 0 {
+        return validate_restore_sequence(source, sequence, 0);
+    }
+    let latest = sequence.last().map(|c| c.sequence).unwrap_or(0);
+    if latest >= last_published {
+        return validate_restore_sequence(source, sequence, last_published);
+    }
+    if automatic {
+        return validate_restore_sequence(source, sequence, last_published);
+    }
+    let receiver_latest = receiver_chains
+        .unwrap_or(&[])
+        .iter()
+        .map(|c| c.sequence)
+        .max()
+        .unwrap_or(0);
+    if receiver_latest < last_published {
+        return validate_restore_sequence(source, sequence, last_published);
+    }
+    validate_restore_sequence(source, sequence, 0)
+}
+
 /// A buddy sender.
 pub struct Client {
     pub identity: Arc<Identity>,
@@ -766,19 +799,33 @@ impl Client {
         source: &str,
         chain: &str,
     ) -> Result<Vec<ChainSummary>, String> {
-        // An explicitly chosen older chain is legitimate: the caller asked
-        // for it even though the receiver also holds newer chains (B-13), so
-        // the local publish anchor applies only to the automatic/latest path.
-        let anchor = || -> Result<u64, String> {
-            if chain.is_empty() {
-                self.last_published_sequence(source)
-            } else {
-                Ok(0)
-            }
-        };
+        let last = self.last_published_sequence(source)?;
         if let Ok(seq) = self.sequence(source, chain).await {
-            let last = anchor()?;
-            validate_restore_sequence(source, &seq, last)?;
+            if !chain.is_empty() && seq.last().map(|c| c.chain.as_str()) != Some(chain) {
+                return Err(format!(
+                    "refusing to restore: the receiver returned chain {:?} instead of the requested chain {chain} for {source}",
+                    seq.last().map(|c| c.chain.as_str()).unwrap_or("")
+                ));
+            }
+            // An explicitly selected older chain is allowed only when the
+            // receiver is honest: it must still advertise a chain at or above
+            // the local publish sequence. A receiver that hides newer chains
+            // is rejected even when the caller passes an explicit chain (B-13).
+            let receiver_chains = if last > 0
+                && !chain.is_empty()
+                && seq.last().map(|c| c.sequence).unwrap_or(0) < last
+            {
+                Some(self.chains(source).await?)
+            } else {
+                None
+            };
+            validate_restore_sequence_with_policy(
+                source,
+                &seq,
+                last,
+                chain.is_empty(),
+                receiver_chains.as_deref(),
+            )?;
             return Ok(seq);
         }
         let chains = self.chains(source).await?;
@@ -797,8 +844,13 @@ impl Client {
                 None => e,
             }
         })?;
-        let last = anchor()?;
-        validate_restore_sequence(source, &sequence, last)?;
+        validate_restore_sequence_with_policy(
+            source,
+            &sequence,
+            last,
+            chain.is_empty(),
+            Some(&chains),
+        )?;
         Ok(sequence)
     }
 
@@ -1274,16 +1326,20 @@ mod tests {
         );
     }
 
-    /// An explicit `--chain` restores that older chain even when the local
-    /// publish anchor is newer; an automatic restore still rejects a stale
-    /// receiver (B-13).
+    const HONEST_CHAINS: &[u8] = br#"{"chains":[{"chain":"new","kind":"tar","fromGUID":"g1","toGUID":"g2","fromSnapshot":"","toSnapshot":"s2","sequence":2},{"chain":"old","kind":"tar","fromGUID":"","toGUID":"g1","fromSnapshot":"","toSnapshot":"s1","sequence":1}]}"#;
+    const OLD_SEQUENCE: &[u8] = br#"{"chains":[{"chain":"old","kind":"tar","fromGUID":"","toGUID":"g1","fromSnapshot":"","toSnapshot":"s1","sequence":1}]}"#;
+
+    /// An honest receiver holding [seq 1, seq 2] lets the caller restore the
+    /// explicitly selected older chain; an automatic restore takes the newest
+    /// chain and an automatic restore from a withholding receiver is rejected.
     #[tokio::test]
-    async fn explicit_chain_restore_bypasses_the_publish_anchor_while_automatic_stays_strict() {
-        let list = br#"{"chains":[{"chain":"old","kind":"tar","fromGUID":"","toGUID":"g1","fromSnapshot":"","toSnapshot":"s1","sequence":1}]}"#.to_vec();
-        let body = list.clone();
+    async fn explicit_chain_restore_allows_an_older_chain_only_from_an_honest_receiver() {
+        let chain_body = HONEST_CHAINS.to_vec();
         let (base, server) = http_stub(move |_method, path| {
             if path.starts_with("/api/buddy/v1/sequence/") {
-                (200, "OK", body.clone())
+                (200, "OK", OLD_SEQUENCE.to_vec())
+            } else if path.starts_with("/api/buddy/v1/chains/") {
+                (200, "OK", chain_body.clone())
             } else {
                 (404, "Not Found", b"{}".to_vec())
             }
@@ -1299,7 +1355,7 @@ mod tests {
         let explicit = client
             .restore_sequence("naslos-test/data", "old")
             .await
-            .expect("an explicitly selected older chain must restore");
+            .expect("an honest receiver allows an explicitly selected older chain");
         assert_eq!(explicit.len(), 1);
         assert_eq!(explicit[0].chain, "old");
         assert_eq!(explicit[0].sequence, 1);
@@ -1307,20 +1363,75 @@ mod tests {
         let error = client
             .restore_sequence("naslos-test/data", "")
             .await
-            .expect_err("an automatic restore must still reject a stale receiver");
+            .expect_err("an automatic restore must still reject the stale /sequence reply");
         assert!(error.contains("refusing to restore"), "{error}");
         assert!(error.contains("published 2"), "{error}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_withholding_receiver_is_rejected_even_for_an_explicit_chain() {
+        let (base, server) = http_stub(move |_method, path| {
+            if path.starts_with("/api/buddy/v1/sequence/") {
+                (200, "OK", OLD_SEQUENCE.to_vec())
+            } else if path.starts_with("/api/buddy/v1/chains/") {
+                // The receiver hides the newer chain it should still hold.
+                (200, "OK", OLD_SEQUENCE.to_vec())
+            } else {
+                (404, "Not Found", b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut client = super::Client::new(&base, test_identity());
+        let anchor_dir = tempfile::tempdir().expect("tempdir");
+        client.sequence_dir = anchor_dir.path().display().to_string();
+        client
+            .record_published_sequence("naslos-test/data", 2)
+            .expect("record the local publish anchor");
+
+        let error = client
+            .restore_sequence("naslos-test/data", "old")
+            .await
+            .expect_err("a hostile/withholding receiver must be rejected");
+        assert!(error.contains("refusing to restore"), "{error}");
+        assert!(error.contains("withholding"), "{error}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_sequence_ending_in_a_different_chain_is_rejected() {
+        let wrong_chain = br#"{"chains":[{"chain":"other","kind":"tar","fromGUID":"","toGUID":"g1","fromSnapshot":"","toSnapshot":"s1","sequence":1}]}"#.to_vec();
+        let (base, server) = http_stub(move |_method, path| {
+            if path.starts_with("/api/buddy/v1/sequence/") {
+                (200, "OK", wrong_chain.clone())
+            } else {
+                (404, "Not Found", b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut client = super::Client::new(&base, test_identity());
+        let anchor_dir = tempfile::tempdir().expect("tempdir");
+        client.sequence_dir = anchor_dir.path().display().to_string();
+        client
+            .record_published_sequence("naslos-test/data", 2)
+            .expect("record the local publish anchor");
+
+        let error = client
+            .restore_sequence("naslos-test/data", "old")
+            .await
+            .expect_err("a receiver that ignores the requested chain must be rejected");
+        assert!(error.contains("requested chain old"), "{error}");
+        assert!(error.contains("other"), "{error}");
         server.abort();
     }
 
     /// The receiver-listing fallback path applies the same explicit-chain rule.
     #[tokio::test]
     async fn explicit_chain_fallback_bypasses_the_publish_anchor() {
-        let list = br#"{"chains":[{"chain":"old","kind":"tar","fromGUID":"","toGUID":"g1","fromSnapshot":"","toSnapshot":"s1","sequence":1}]}"#.to_vec();
-        let body = list.clone();
+        let chain_body = HONEST_CHAINS.to_vec();
         let (base, server) = http_stub(move |_method, path| {
             if path.starts_with("/api/buddy/v1/chains/") {
-                (200, "OK", body.clone())
+                (200, "OK", chain_body.clone())
             } else {
                 (404, "Not Found", b"{}".to_vec())
             }
@@ -1338,10 +1449,37 @@ mod tests {
             .await
             .expect("the fallback path must restore an explicitly selected older chain");
         assert_eq!(explicit[0].chain, "old");
-        assert!(client
+        let automatic = client
             .restore_sequence("naslos-test/data", "")
             .await
-            .is_err());
+            .expect("an automatic restore from an honest receiver takes the newest chain");
+        assert_eq!(automatic.last().map(|c| c.chain.as_str()), Some("new"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_chain_fallback_rejects_a_withholding_receiver() {
+        let chain_body = OLD_SEQUENCE.to_vec();
+        let (base, server) = http_stub(move |_method, path| {
+            if path.starts_with("/api/buddy/v1/chains/") {
+                (200, "OK", chain_body.clone())
+            } else {
+                (404, "Not Found", b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut client = super::Client::new(&base, test_identity());
+        let anchor_dir = tempfile::tempdir().expect("tempdir");
+        client.sequence_dir = anchor_dir.path().display().to_string();
+        client
+            .record_published_sequence("naslos-test/data", 2)
+            .expect("record the local publish anchor");
+
+        let error = client
+            .restore_sequence("naslos-test/data", "old")
+            .await
+            .expect_err("the fallback list must also reveal a withholding receiver");
+        assert!(error.contains("refusing to restore"), "{error}");
         server.abort();
     }
 

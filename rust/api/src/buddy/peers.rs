@@ -133,6 +133,18 @@ pub enum PeerRemoveError {
     Save(String),
 }
 
+/// Why adding/updating a peer failed. A corrupt or unreadable registry is a
+/// server-side failure (500), not a bad request from the caller.
+#[derive(Debug, thiserror::Error)]
+pub enum PeerAddError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Load(String),
+    #[error("{0}")]
+    Save(String),
+}
+
 /// The peer registry, persisted as JSON. Mutations are persist-then-swap: a
 /// failed save leaves the in-memory registry identical to the file, so a
 /// revoke cannot look applied only until the next restart (B-3).
@@ -252,13 +264,13 @@ impl PeerStore {
     }
 
     /// Authorize a peer (enrollment).
-    pub fn add(&self, mut p: Peer) -> Result<(), String> {
-        self.require_loaded()?;
+    pub fn add(&self, mut p: Peer) -> Result<(), PeerAddError> {
+        self.require_loaded().map_err(PeerAddError::Load)?;
         if p.name.trim().is_empty() {
-            return Err("peer name is required".to_string());
+            return Err(PeerAddError::Invalid("peer name is required".to_string()));
         }
-        let (_, fingerprint) = public_key_of(&p.public_key)?;
-        validate_quota(p.quota_bytes)?;
+        let (_, fingerprint) = public_key_of(&p.public_key).map_err(PeerAddError::Invalid)?;
+        validate_quota(p.quota_bytes).map_err(PeerAddError::Invalid)?;
         p.fingerprint = fingerprint;
         if p.created_at.is_none() {
             p.created_at = Some(Utc::now());
@@ -267,21 +279,21 @@ impl PeerStore {
         let mut guard = self.peers.lock().unwrap();
         for existing in guard.values() {
             if existing.fingerprint == p.fingerprint && existing.name != p.name {
-                return Err(format!(
+                return Err(PeerAddError::Invalid(format!(
                     "this key is already authorized as {:?}",
                     existing.name
-                ));
+                )));
             }
             if existing.name == p.name && existing.fingerprint != p.fingerprint {
-                return Err(format!(
+                return Err(PeerAddError::Invalid(format!(
                     "peer {:?} already exists with a different key; revoke it before authorizing a new key under that name",
                     p.name
-                ));
+                )));
             }
         }
         let mut candidate = guard.clone();
         candidate.insert(p.name.clone(), p);
-        self.save(&candidate)?;
+        self.save(&candidate).map_err(PeerAddError::Save)?;
         *guard = candidate;
         Ok(())
     }
@@ -363,9 +375,14 @@ fn backup_corrupt_peers(path: &str, data: &[u8]) -> Result<PathBuf, String> {
                 ))
             }
         };
-        file.write_all(data)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("writing corrupt-peer backup {}: {e}", backup.display()))?;
+        if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&backup);
+            return Err(format!(
+                "writing corrupt-peer backup {}: {e}",
+                backup.display()
+            ));
+        }
         return Ok(backup);
     }
     Err("could not find a free filename for the corrupt-peer backup".to_string())
@@ -450,7 +467,8 @@ mod tests {
                 ..Default::default()
             })
             .unwrap_err();
-        assert!(err.contains("corrupt"), "{err}");
+        assert!(matches!(err, PeerAddError::Load(_)), "{err:?}");
+        assert!(err.to_string().contains("corrupt"), "{err}");
         assert!(matches!(
             store.remove("p").unwrap_err(),
             PeerRemoveError::Save(_)

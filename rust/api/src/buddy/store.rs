@@ -72,6 +72,13 @@ struct UsageCache {
     loaded: HashSet<String>,
 }
 
+#[cfg(test)]
+struct ManifestWriteGate {
+    sequence: u64,
+    reached: std::sync::mpsc::Sender<()>,
+    proceed: std::sync::mpsc::Receiver<()>,
+}
+
 /// The storage root plus the per-key usage cache.
 pub struct Store {
     root: String,
@@ -82,10 +89,10 @@ pub struct Store {
     /// One lock per key/source, so the manifest read-check-write sequence
     /// (current.json, links.json, manifest.json) cannot interleave (B-12).
     manifest_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
-    /// Test-only delay injected after links.json is read, to make the manifest
-    /// write race deterministic in the regression test.
+    /// Test-only rendezvous that pauses a manifest write after links.json is
+    /// read, making the race deterministic without sleeping.
     #[cfg(test)]
-    manifest_write_delay: Mutex<Option<(u64, std::time::Duration)>>,
+    manifest_write_gate: Mutex<Option<ManifestWriteGate>>,
     /// Test-only failure injected just before the final current.json write.
     #[cfg(test)]
     fail_current_write: std::sync::atomic::AtomicBool,
@@ -112,7 +119,7 @@ impl Store {
             chunk_locks: Mutex::new(HashMap::new()),
             manifest_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
-            manifest_write_delay: Mutex::new(None),
+            manifest_write_gate: Mutex::new(None),
             #[cfg(test)]
             fail_current_write: std::sync::atomic::AtomicBool::new(false),
         }
@@ -505,13 +512,22 @@ impl Store {
                 let mut links = self.read_links(key_id, source).unwrap_or_default();
                 #[cfg(test)]
                 {
-                    let mut delay = self.manifest_write_delay.lock().unwrap();
-                    if let Some((sequence, wait)) = *delay {
-                        if sequence == m.sequence {
-                            *delay = None;
-                            drop(delay);
-                            std::thread::sleep(wait);
+                    let gate = {
+                        let mut slot = self.manifest_write_gate.lock().unwrap();
+                        if slot
+                            .as_ref()
+                            .is_some_and(|gate| gate.sequence == m.sequence)
+                        {
+                            slot.take()
+                        } else {
+                            None
                         }
+                    };
+                    if let Some(gate) = gate {
+                        let _ = gate.reached.send(());
+                        let _ = gate
+                            .proceed
+                            .recv_timeout(std::time::Duration::from_secs(10));
                     }
                 }
                 if links.get(&m.to_guid) != Some(&m.chain) {
@@ -651,6 +667,10 @@ impl Store {
 
     /// The chains needed to rebuild a source, oldest first.
     pub fn sequence(&self, key_id: &str, source: &str, chain: &str) -> SResult<Vec<Manifest>> {
+        // `sequence()` may rebuild and rewrite links.json; serialize it with
+        // `put_manifest_within` (and `prune`) for the same key/source (B-12).
+        let lock = self.manifest_lock(&format!("{key_id}\0{source}"));
+        let _guard = lock.lock().unwrap();
         let mut current = self
             .manifest_for(key_id, source, chain)?
             .ok_or_else(|| other(format!("no backup of {source} is stored here")))?;
@@ -876,6 +896,10 @@ impl Store {
         if keep < 1 {
             return Err(other("keep must be at least 1"));
         }
+        // Prune rewrites links.json alongside chain deletion; serialize it
+        // with manifest publishes/sequence reads for the same key/source.
+        let lock = self.manifest_lock(&format!("{key_id}\0{source}"));
+        let _guard = lock.lock().unwrap();
         let dir = self.source_dir(key_id, source)?;
         let chains_dir = dir.join("chains");
         let entries = match std::fs::read_dir(&chains_dir) {
@@ -1818,27 +1842,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(&dir.path().display().to_string()));
         let kid = key_id();
-        // The older writer (sequence 2) stalls after reading links.json; a
-        // second writer (sequence 3, another chain and GUID) races it.
-        *store.manifest_write_delay.lock().unwrap() =
-            Some((2, std::time::Duration::from_millis(250)));
+        // The older writer (sequence 2) pauses after reading links.json; a
+        // second writer (sequence 3, another chain and GUID) races it. The
+        // channel rendezvous makes the ordering deterministic.
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        *store.manifest_write_gate.lock().unwrap() = Some(ManifestWriteGate {
+            sequence: 2,
+            reached: reached_tx,
+            proceed: proceed_rx,
+        });
 
         let mut older = manifest_titled("aaa", 2);
         older.to_guid = "guid-a".into();
         let mut newer = manifest_titled("bbb", 3);
         newer.to_guid = "guid-b".into();
 
-        // Start the older writer first so it is inside the delayed
-        // read-links/write window when the newer writer arrives.
         let older_store = store.clone();
         let older_kid = kid.clone();
         let older_handle =
             std::thread::spawn(move || older_store.put_manifest(&older_kid, "src", &older));
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the older writer must reach the stalled write window");
         let newer_store = store.clone();
         let newer_kid = kid.clone();
         let newer_handle =
             std::thread::spawn(move || newer_store.put_manifest(&newer_kid, "src", &newer));
+        proceed_tx.send(()).unwrap();
         older_handle.join().unwrap().unwrap();
         newer_handle.join().unwrap().unwrap();
 
@@ -1851,6 +1882,61 @@ mod tests {
         let links = store.read_links(&kid, "src").unwrap();
         assert_eq!(links.get("guid-a").map(String::as_str), Some("aaa"));
         assert_eq!(links.get("guid-b").map(String::as_str), Some("bbb"));
+    }
+
+    #[test]
+    fn sequence_and_prune_wait_for_the_per_source_manifest_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(&dir.path().display().to_string()));
+        let kid = key_id();
+        let manifest = manifest_titled("chain", 1);
+        store.put_manifest(&kid, "src", &manifest).unwrap();
+
+        let lock = store.manifest_lock(&format!("{kid}\0src"));
+        let guard = lock.lock().unwrap();
+        let (sequence_tx, sequence_rx) = std::sync::mpsc::channel();
+        let (prune_tx, prune_rx) = std::sync::mpsc::channel();
+        let started = Arc::new(std::sync::Barrier::new(3));
+        {
+            let store = store.clone();
+            let kid = kid.clone();
+            let started = started.clone();
+            std::thread::spawn(move || {
+                started.wait();
+                let result = store.sequence(&kid, "src", "chain");
+                sequence_tx.send(result.is_ok()).unwrap();
+            });
+        }
+        {
+            let store = store.clone();
+            let kid = kid.clone();
+            let started = started.clone();
+            std::thread::spawn(move || {
+                started.wait();
+                let result = store.prune(&kid, "src", 1);
+                prune_tx.send(result.is_ok()).unwrap();
+            });
+        }
+        started.wait();
+        assert!(
+            sequence_rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .is_err(),
+            "sequence() must wait for the per-source manifest lock"
+        );
+        assert!(
+            prune_rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .is_err(),
+            "prune() must wait for the per-source manifest lock"
+        );
+        drop(guard);
+        assert!(sequence_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap());
+        assert!(prune_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap());
     }
 
     #[test]

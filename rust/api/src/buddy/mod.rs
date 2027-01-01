@@ -14,5 +14,5 @@ pub mod transfer;
 pub use auth::{Authenticator, RequestAuth};
 pub use envelope::{Manifest, ManifestChunk};
 pub use keys::{new_identity, Identity};
-pub use peers::{Peer, PeerStore};
+pub use peers::{Peer, PeerAddError, PeerRemoveError, PeerStore};
 pub use store::{Backups, Store, StoreError};
