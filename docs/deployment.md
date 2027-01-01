@@ -95,8 +95,11 @@ For the end-user install, first-setup and recovery walkthrough, see the
   branches (e.g. `{Prod: main}` for a repository with only `main`).
 - **Cilium node access (R5).** The `naslos-allow-host` policies grant
   node-local services only on 6443 (API server), 10250 (kubelet) and 50000
-  (the upgrader's `talosctl`); the agent `:9090`, vmd `:9091` and files `:9092` listeners are
-  granted to the API pod alone by `naslos-api-host-egress`. The optional host
+  (the upgrader's `talosctl`); the hostNetwork agent `:9090` and vmd `:9091`
+  listeners are granted to the API pod alone by `naslos-api-host-egress`.
+  `naslos-files` (`:9092`) is pod-network (never `hostNetwork`); its ingress
+  policy `naslos-files-ingress` allows only the API pod (and kubelet probes
+  when `probeCIDR` is set). The optional host
   firewall (`networkPolicy.cilium.hostFirewall`) follows the same split and
   additionally admits public 80/443 from `networkPolicy.publicIngressCIDR`
   and NetBird peers from `networkPolicy.netbirdCIDR` (default
@@ -196,12 +199,13 @@ Every Naslos image lives in GHCR. A **release** publishes the same images
 publicly (with immutable digests) so the desktop installer's node and the VM pull
 them anonymously; a dry run publishes `:sha-<commit>` only:
 
-- `.github/workflows/ci.yml` runs on every PR/push to `master`: the full
-  `scripts/audit.sh` sweep (with `gitleaks` installed so the secret scan does not
-  skip), a `supply-chain` job (`cargo audit`, `cargo deny`, `trivy fs`), a
-  gitleaks scan, a no-push Docker build of all 10 images with a Trivy
-  HIGH/CRITICAL gate and a CycloneDX SBOM per image, and a local install-pack
-  build.
+- `.github/workflows/ci.yml` runs on every PR/push to `master`: an `audit` job
+  running the full `scripts/audit.sh` sweep (with `helm`, PyYAML and the UI
+  deps; `gitleaks` is not installed in this job), a separate `gitleaks` job
+  (the MIT CLI: working-tree `gitleaks dir` plus the `gitleaks git` history
+  scan), a `supply-chain` job (`cargo audit`, `cargo deny`, `trivy fs`), a
+  no-push Docker build of all 10 images with a Trivy HIGH/CRITICAL gate and a
+  CycloneDX SBOM per image, and a local install-pack build.
 - `.github/workflows/release.yml` runs on a strict-semver **`vX.Y.Z`** tag:
   `guard` (the tag must equal `charts/naslos/Chart.yaml` `version`/`appVersion`
   and `ui/package.json` `version`; `scripts/check-release-version.sh` also
@@ -268,7 +272,8 @@ after those gates, not with these docs.
 5. Before deploying to a node, take a backup/snapshot and get explicit
    operator/user approval. For the 0.9.0 wave also rotate `naslos-openldap-tls`
    before upgrading an older node so its SAN includes the cross-namespace
-   `naslos-files` FQDN. After an approved deploy, verify
+   OpenLDAP service FQDN `naslos-openldap.<release-ns>.svc.cluster.local`.
+   After an approved deploy, verify
    `kubectl -n naslos rollout status deploy/naslos-api`, `deploy/naslos-files`
    readiness, `/api/health`, and the relevant Playwright/live drills. Share
    links and per-dataset indexing stay off until an admin enables them; model

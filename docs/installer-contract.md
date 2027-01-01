@@ -366,21 +366,27 @@ The API creates `Job naslos-system-op-<id>` in the release namespace:
 | Field | Value |
 | --- | --- |
 | ServiceAccount | `naslos-upgrader` (ClusterRoleBinding `cluster-admin`) |
-| image | `naslos`: the target pack's `images.api` digest. `talos`/`kubernetes`: the running API image |
+| containers | exactly one container; no init or ephemeral containers, no lifecycle hooks, probes or `envFrom` |
+| image | `naslos`: the target pack's `images.api` digest. `talos`/`kubernetes`: the running API image (`ghcr.io/aessemops/naslos-api@sha256:…`) |
 | command | `["naslos-upgrade"]` (the binary is on `PATH` in the API image) |
-| args | `--op <naslos\|talos\|kubernetes> --operation-id <id> --from <running> --version <target> --pack-url <url> --sha256 <approved> --namespace <ns>` |
-| env | `TALOS_NODES` (comma-separated node addresses). The mounted talosconfig has endpoints but no node list, and `etcd snapshot`/`upgrade` require `--nodes`. The API refuses the operation with `412` when no Talos client or node list is configured. |
-| volumes | `naslos-talosconfig` at `/var/run/secrets/talos.dev`, the state PVC (`naslos-shares-config`) at `/var/lib/naslos`, an emptyDir at `/tmp` |
+| args | `--op <naslos\|talos\|kubernetes> --operation-id <id> --from <running> --version <target> --pack-url <url> --sha256 <approved> --pack-sig-url <url> --pack-pubkey <key> --namespace <ns> --release <release>`; in cached-pack signature mode (`system.updates.packPubkey` set and `api.sharesConfig.enabled`) the 24-argument layout appends `--pack-file /var/lib/naslos/updates/pack-<version>.tar.gz --pack-sig-file <that path>.sig`. Without a pubkey the 20-argument layout has empty `--pack-sig-url`/`--pack-pubkey` and no `--pack-*file` |
+| env | allowlisted literal names only, no `valueFrom`: `NASLOS_NAMESPACE`, `NASLOS_RELEASE`, `NASLOS_WORKLOAD_NAMESPACE`, `NASLOS_STATE_DIR`, `SYSTEM_UPDATES_SOURCE`, `TALOSCONFIG`, `TALOS_NODES`, `HOME`, `HELM_CACHE_HOME`, `HELM_CONFIG_HOME`, `HELM_DATA_HOME`. `TALOS_NODES` is the comma-separated node list (the mounted talosconfig has endpoints but no node list, and `etcd snapshot`/`upgrade` require `--nodes`); the API refuses the operation with `412` when no Talos client or node list is configured. |
+| volumes | `tmp` emptyDir at `/tmp`, `talosconfig` Secret at `/var/run/secrets/talos.dev` (read-only), the state PVC (`naslos-shares-config`) at `/var/lib/naslos` (or an emptyDir when the chart has no state claim), plus the API-server-injected `kube-api-access-*` ServiceAccount projection at `/var/run/secrets/kubernetes.io/serviceaccount` (read-only) |
+| security | non-root 65532, read-only root filesystem, `allowPrivilegeEscalation: false`, drop `ALL` capabilities, no added capabilities, `RuntimeDefault` seccomp, no host namespaces, `restartPolicy: Never` |
 | retry | `backoffLimit` 3, `ttlSecondsAfterFinished` 3600; a Talos reboot kills the pod and the retry re-enters idempotently |
 
 A `ValidatingAdmissionPolicy` + binding rejects any pod using the
-`naslos-upgrader` ServiceAccount unless every container (and init container)
-runs a `ghcr.io/aessemops/naslos-api@sha256:` image with
-`command[0] == "naslos-upgrade"`. This is defence in depth: the account is
-cluster-admin because the Job drives Talos, Helm and cert-manager.
+`naslos-upgrader` ServiceAccount unless it runs exactly one container (and no
+init or ephemeral containers) with a `ghcr.io/aessemops/naslos-api@sha256:`
+image and `command == ["naslos-upgrade"]`, without lifecycle hooks, probes or
+`envFrom`; it also pins the full flag allowlist and argument positions/values
+(including the release-channel URL prefix, signature values, namespace and
+release), the literal env allowlist, the volumes/mounts above, and the
+non-root/read-only/drop-ALL security posture. This is defence in depth: the
+account is cluster-admin because the Job drives Talos, Helm and cert-manager.
 
 The API's Role in the release namespace grants only: Jobs
-get/list/create/delete, pods get/list, pods/log get, and `get` on the
+get/list/create/delete/patch, pods get/list, pods/log get, and `get` on the
 `naslos-system-operation` ConfigMap.
 
 ### 7.4 Status and lock
