@@ -23,10 +23,20 @@ pub enum WorkerOp {
         path: String,
     },
     /// Re-open one indexed path under the user's worker before a search hit is
-    /// returned (FR-RAG C3 live permission check).
+    /// returned (FR-RAG C3 live permission check). Optional expected metadata
+    /// binds the check to the indexed file identity so a replaced file cannot
+    /// surface the previously indexed snippet.
     CheckRead {
         dataset: String,
         path: String,
+        #[serde(default)]
+        expected_inode: Option<i64>,
+        #[serde(default)]
+        expected_size: Option<i64>,
+        #[serde(default)]
+        expected_mtime: Option<i64>,
+        #[serde(default)]
+        expected_ctime: Option<i64>,
     },
     Mkdir {
         dataset: String,
@@ -186,8 +196,23 @@ pub fn execute_json(datasets_root: &Path, op: &WorkerOp, body: &[u8]) -> OpResul
         WorkerOp::Stat { dataset, path } => {
             to_value(&fsops::stat_entry(datasets_root, dataset, path)?)
         }
-        WorkerOp::CheckRead { dataset, path } => {
-            let readable = fsops::check_readable(datasets_root, dataset, path)?;
+        WorkerOp::CheckRead {
+            dataset,
+            path,
+            expected_inode,
+            expected_size,
+            expected_mtime,
+            expected_ctime,
+        } => {
+            let readable = fsops::check_readable(
+                datasets_root,
+                dataset,
+                path,
+                *expected_inode,
+                *expected_size,
+                *expected_mtime,
+                *expected_ctime,
+            )?;
             Ok(json!({ "readable": readable }))
         }
         WorkerOp::Mkdir {

@@ -7,6 +7,7 @@
 //! inode), and marks the dataset blocked until resume.
 
 use std::collections::{HashMap, HashSet};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use super::store::{status_from_store, SqliteVectorStore, VectorStore};
 use super::{max_chunks_for_dimension, BuildingStatus, DatasetIndexStatus, IndexSettings};
 use crate::naslos::{ensure_naslos_fd, Purpose};
-use crate::path::{open_dataset_root, validate_dataset_name};
+use crate::path::{open_dataset_root, open_internal_beneath, validate_dataset_name};
 
 const CURRENT_DB: &str = "index.sqlite";
 
@@ -35,18 +36,22 @@ struct BuildEntry {
     entry: Entry,
 }
 
+#[derive(Clone)]
 pub struct IndexManager {
     datasets_root: PathBuf,
     owner_uid: u32,
     owner_gid: u32,
     /// Serializes slot opening against quiesce so a handle cannot be opened
     /// between the quiesce check and the store open.
-    open_gate: Mutex<()>,
-    entries: Mutex<HashMap<String, Entry>>,
-    builds: Mutex<HashMap<(String, String), BuildEntry>>,
-    quiesced: Mutex<HashSet<String>>,
-    active: Mutex<HashSet<String>>,
-    deferred_rebuild: Mutex<HashSet<String>>,
+    open_gate: Arc<Mutex<()>>,
+    entries: Arc<Mutex<HashMap<String, Entry>>>,
+    builds: Arc<Mutex<HashMap<(String, String), BuildEntry>>>,
+    quiesced: Arc<Mutex<HashSet<String>>>,
+    active: Arc<Mutex<HashSet<String>>>,
+    deferred_rebuild: Arc<Mutex<HashSet<String>>>,
+    /// Per-dataset read/write gates so quiesce can await active index walks
+    /// and file reads before returning.
+    activity: Arc<Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,12 +66,13 @@ impl IndexManager {
             datasets_root,
             owner_uid,
             owner_gid,
-            open_gate: Mutex::new(()),
-            entries: Mutex::new(HashMap::new()),
-            builds: Mutex::new(HashMap::new()),
-            quiesced: Mutex::new(HashSet::new()),
-            active: Mutex::new(HashSet::new()),
-            deferred_rebuild: Mutex::new(HashSet::new()),
+            open_gate: Arc::new(Mutex::new(())),
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            builds: Arc::new(Mutex::new(HashMap::new())),
+            quiesced: Arc::new(Mutex::new(HashSet::new())),
+            active: Arc::new(Mutex::new(HashSet::new())),
+            deferred_rebuild: Arc::new(Mutex::new(HashSet::new())),
+            activity: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -81,37 +87,109 @@ impl IndexManager {
         let root_fd = open_dataset_root(&self.datasets_root, dataset).map_err(|e| e.to_string())?;
         let dataset_root = self.datasets_root.join(dataset);
         ensure_naslos_fd(
-            std::os::fd::AsRawFd::as_raw_fd(&root_fd),
+            root_fd.as_raw_fd(),
             &dataset_root,
             self.owner_uid,
             self.owner_gid,
             Purpose::Index,
         )?;
-        let index_dir = dataset_root.join(".naslos").join("index");
-        if !index_dir.is_dir() {
-            return Err(format!(
+        let index_dir = self.index_dir_if_exists(dataset)?.ok_or_else(|| {
+            format!(
                 "index directory {} is not available",
-                index_dir.display()
-            ));
-        }
+                dataset_root.join(".naslos").join("index").display()
+            )
+        })?;
         Ok(IndexPaths {
             dataset_root,
             index_dir,
         })
     }
 
+    fn fd_stat(fd: RawFd, what: &str) -> Result<libc::stat, String> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(format!("stat {what}: {}", std::io::Error::last_os_error()));
+        }
+        Ok(st)
+    }
+
+    fn verify_internal_dir(
+        fd: RawFd,
+        what: &str,
+        root_dev: u64,
+        owner_uid: u32,
+        owner_gid: u32,
+    ) -> Result<(), String> {
+        let st = Self::fd_stat(fd, what)?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(format!("{what} is not a directory"));
+        }
+        if st.st_dev != root_dev {
+            return Err(format!("{what} is a nested dataset/mountpoint"));
+        }
+        if st.st_uid != owner_uid || st.st_gid != owner_gid {
+            return Err(format!(
+                "{what} ownership is {}:{}, want {owner_uid}:{owner_gid}",
+                st.st_uid, st.st_gid
+            ));
+        }
+        Ok(())
+    }
+
+    /// Descriptor-verify `.naslos/` and `.naslos/index/` (no symlinks, same
+    /// device as the dataset root, expected ownership) without creating them.
     pub fn index_dir_if_exists(&self, dataset: &str) -> Result<Option<PathBuf>, String> {
         validate_dataset_name(dataset).map_err(|e| e.to_string())?;
-        let dir = self
-            .datasets_root
-            .join(dataset)
-            .join(".naslos")
-            .join("index");
-        if dir.is_dir() {
-            Ok(Some(dir))
-        } else {
-            Ok(None)
+        let root_fd = open_dataset_root(&self.datasets_root, dataset).map_err(|e| e.to_string())?;
+        let root_st = Self::fd_stat(root_fd.as_raw_fd(), "dataset root")?;
+        if root_st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err("dataset root is not a directory".to_string());
         }
+        let root_dev = root_st.st_dev;
+        let naslos = match open_internal_beneath(
+            root_fd.as_raw_fd(),
+            ".naslos",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        ) {
+            Ok(fd) => fd,
+            Err(crate::path::PathError::Io {
+                errno: libc::ENOENT,
+                ..
+            }) => return Ok(None),
+            Err(e) => return Err(format!("refusing .naslos: {e}")),
+        };
+        Self::verify_internal_dir(
+            naslos.as_raw_fd(),
+            ".naslos",
+            root_dev,
+            self.owner_uid,
+            self.owner_gid,
+        )?;
+        let index = match open_internal_beneath(
+            naslos.as_raw_fd(),
+            "index",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        ) {
+            Ok(fd) => fd,
+            Err(crate::path::PathError::Io {
+                errno: libc::ENOENT,
+                ..
+            }) => return Ok(None),
+            Err(e) => return Err(format!("refusing .naslos/index: {e}")),
+        };
+        Self::verify_internal_dir(
+            index.as_raw_fd(),
+            ".naslos/index",
+            root_dev,
+            self.owner_uid,
+            self.owner_gid,
+        )?;
+        Ok(Some(
+            self.datasets_root
+                .join(dataset)
+                .join(".naslos")
+                .join("index"),
+        ))
     }
 
     pub fn current_db(&self, index_dir: &Path) -> PathBuf {
@@ -156,6 +234,45 @@ impl IndexManager {
         dataset_related(&active, dataset)
     }
 
+    /// Held across index walks/file reads so quiesce can wait for them.
+    pub async fn begin_activity(
+        &self,
+        dataset: &str,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, String> {
+        validate_dataset_name(dataset).map_err(|e| e.to_string())?;
+        self.ensure_not_quiesced(dataset)?;
+        let lock = {
+            let mut map = self.activity.lock().unwrap();
+            map.entry(dataset.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
+                .clone()
+        };
+        let guard = lock.read_owned().await;
+        if self.is_quiesced(dataset) {
+            return Err(format!(
+                "dataset {dataset} is quiesced for maintenance; indexing is paused"
+            ));
+        }
+        Ok(guard)
+    }
+
+    /// Wait for every active index walk/file read touching `dataset` (or a
+    /// related dataset) to finish. The quiesced marker must already be set.
+    pub async fn drain_activity(&self, dataset: &str) {
+        let locks: Vec<Arc<tokio::sync::RwLock<()>>> = {
+            let map = self.activity.lock().unwrap();
+            map.iter()
+                .filter(|(name, _)| related(name, dataset))
+                .map(|(_, lock)| lock.clone())
+                .collect()
+        };
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in locks {
+            guards.push(lock.write_owned().await);
+        }
+        drop(guards);
+    }
+
     /// Return the slot for the current index or a named build, creating the
     /// entry and opening the SQLite handle if needed. The caller holds
     /// `open_gate` while this runs so quiesce cannot interleave.
@@ -188,7 +305,7 @@ impl IndexManager {
                         .get(dataset)
                         .map(|entry| entry.path.clone())
                         .ok_or_else(|| "index entry unavailable".to_string())?;
-                    let exists = path.exists();
+                    let exists = check_db_file(&path)?;
                     let mut recovered_corrupt = false;
                     let mut moved_aside: Option<String> = None;
                     if exists && !SqliteVectorStore::integrity_ok(&path)? {
@@ -423,10 +540,10 @@ impl IndexManager {
         validate_dataset_name(dataset).map_err(|e| e.to_string())?;
         let read_only = super::scan::dataset_read_only(&self.datasets_root, dataset)?;
         if self.is_quiesced(dataset) {
-            let exists = self
-                .index_dir_if_exists(dataset)?
-                .map(|dir| dir.join(CURRENT_DB).exists())
-                .unwrap_or(false);
+            let exists = match self.index_dir_if_exists(dataset)? {
+                Some(dir) => check_db_file(&dir.join(CURRENT_DB)).unwrap_or(false),
+                None => false,
+            };
             return Ok(DatasetIndexStatus {
                 dataset: dataset.to_string(),
                 exists,
@@ -445,7 +562,7 @@ impl IndexManager {
             });
         };
         let db_path = index_dir.join(CURRENT_DB);
-        if !db_path.exists() {
+        if !check_db_file(&db_path)? {
             return Ok(DatasetIndexStatus {
                 dataset: dataset.to_string(),
                 read_only,
@@ -541,10 +658,18 @@ impl IndexManager {
     }
 
     /// Clear the quiesce marker. Returns true when an interrupted build or a
-    /// corrupt-index rebuild must be requeued after unlock.
+    /// corrupt-index rebuild must be requeued after unlock. When a broader
+    /// related quiesce marker remains, do not open or inspect the database.
     pub fn resume(&self, dataset: &str) -> bool {
         let mut quiesced = self.quiesced.lock().unwrap();
-        quiesced.retain(|entry| !related(entry, dataset));
+        quiesced.remove(dataset);
+        let still_quiesced = dataset_related(&quiesced, dataset);
+        drop(quiesced);
+        if still_quiesced {
+            // Preserve any pending deferred rebuild for the final resume of the
+            // remaining quiesced ancestor/descendant.
+            return false;
+        }
         let deferred = {
             let mut set = self.deferred_rebuild.lock().unwrap();
             let had = set.iter().any(|entry| related(entry, dataset));
@@ -564,7 +689,7 @@ impl IndexManager {
                     .or_else(|| Some(dir.join(CURRENT_DB)))
             })
             .and_then(|path| {
-                if path.exists() {
+                if check_db_file(&path).ok()? {
                     SqliteVectorStore::open(&path, 0)
                         .ok()
                         .and_then(|mut store| store.get_meta("needs_rebuild").ok().flatten())
@@ -624,6 +749,18 @@ fn dataset_related(set: &HashSet<String>, dataset: &str) -> bool {
     set.iter().any(|entry| related(entry, dataset))
 }
 
+fn check_db_file(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(format!(
+            "refusing index database {}: not a regular file",
+            path.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("stat index database {}: {e}", path.display())),
+    }
+}
+
 fn move_corrupt_aside(path: &Path) -> Result<PathBuf, String> {
     let stamp = chrono::Utc::now().timestamp();
     let parent = path.parent().unwrap_or(Path::new("."));
@@ -662,4 +799,127 @@ fn rename_db_files(from: &Path, to: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    fn test_manager(root: &Path) -> IndexManager {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        IndexManager::new(root.to_path_buf(), uid, gid)
+    }
+
+    #[test]
+    fn index_dir_operations_refuse_a_symlinked_naslos_or_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tank/docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join(CURRENT_DB), b"outside-db").unwrap();
+        std::fs::create_dir(root.join(".naslos")).unwrap();
+        symlink(&outside, root.join(".naslos/index")).unwrap();
+        let manager = test_manager(dir.path());
+
+        assert!(
+            manager.index_dir_if_exists("tank/docs").is_err(),
+            "a symlinked .naslos/index must be refused"
+        );
+        assert!(manager.status("tank/docs").is_err());
+        assert!(manager.delete_index("tank/docs").is_err());
+        assert!(!manager.resume("tank/docs"));
+        assert!(manager.ensure_index_dir("tank/docs").is_err());
+        assert_eq!(
+            std::fs::read(outside.join(CURRENT_DB)).unwrap(),
+            b"outside-db",
+            "refused operations must not touch the symlink target"
+        );
+
+        // A symlinked .naslos itself is refused as well.
+        let root2 = dir.path().join("tank/other");
+        std::fs::create_dir_all(&root2).unwrap();
+        symlink(&outside, root2.join(".naslos")).unwrap();
+        assert!(manager.index_dir_if_exists("tank/other").is_err());
+        assert!(manager.status("tank/other").is_err());
+        let _ = manager.resume("tank/other");
+        assert_eq!(
+            std::fs::read(outside.join(CURRENT_DB)).unwrap(),
+            b"outside-db"
+        );
+    }
+
+    #[tokio::test]
+    async fn quiesce_drain_waits_for_active_walk_and_read_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tank/docs")).unwrap();
+        let manager = test_manager(dir.path());
+        let guard = manager.begin_activity("tank/docs").await.unwrap();
+        manager.quiesce("tank/docs");
+        assert!(manager.begin_activity("tank/docs").await.is_err());
+
+        let drain_manager = manager.clone();
+        let mut drain = tokio::spawn(async move {
+            drain_manager.drain_activity("tank/docs").await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !drain.is_finished(),
+            "drain must wait for the active index guard"
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), &mut drain)
+            .await
+            .expect("drain finishes once the guard is dropped")
+            .unwrap();
+    }
+
+    #[test]
+    fn resume_does_not_clear_an_ancestor_quiesce_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tank/docs")).unwrap();
+        let manager = test_manager(dir.path());
+        manager.quiesce("tank");
+        assert!(!manager.resume("tank/docs"));
+        assert!(
+            manager.is_quiesced("tank/docs"),
+            "resuming a child must not clear the parent quiesce"
+        );
+        assert!(manager.is_quiesced("tank"));
+    }
+
+    #[test]
+    fn resume_preserves_a_deferred_rebuild_until_the_final_related_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tank/docs")).unwrap();
+        let manager = test_manager(dir.path());
+        manager.quiesce("tank");
+        manager.quiesce("tank/docs");
+        manager
+            .deferred_rebuild
+            .lock()
+            .unwrap()
+            .insert("tank/docs".to_string());
+
+        assert!(
+            !manager.resume("tank/docs"),
+            "a remaining parent quiesce must not report a deferred rebuild"
+        );
+        assert!(manager
+            .deferred_rebuild
+            .lock()
+            .unwrap()
+            .contains("tank/docs"));
+        assert!(manager.is_quiesced("tank/docs"));
+
+        assert!(
+            manager.resume("tank"),
+            "the final resume must consume and report the deferred rebuild"
+        );
+        assert!(manager.deferred_rebuild.lock().unwrap().is_empty());
+        assert!(!manager.is_quiesced("tank"));
+    }
 }

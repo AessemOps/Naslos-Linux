@@ -389,16 +389,21 @@ impl From<Errno> for String {
 /// rebuild a failed/ownership-invalid `.naslos/` when it is not immutable.
 fn remove_tree_at(parent_fd: RawFd, name: &str) -> Result<(), String> {
     let c = CString::new(name).map_err(|_| "NUL in name".to_string())?;
+    remove_tree_cstr(parent_fd, &c)
+}
+
+fn remove_tree_cstr(parent_fd: RawFd, name: &CStr) -> Result<(), String> {
+    let display = name.to_string_lossy();
     let child = unsafe {
         libc::openat(
             parent_fd,
-            c.as_ptr(),
+            name.as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     if child < 0 {
         return Err(format!(
-            "opening {name} for removal: {}",
+            "opening {display} for removal: {}",
             io::Error::last_os_error()
         ));
     }
@@ -406,7 +411,7 @@ fn remove_tree_at(parent_fd: RawFd, name: &str) -> Result<(), String> {
     if dir.is_null() {
         let err = io::Error::last_os_error();
         unsafe { libc::close(child) };
-        return Err(format!("reading {name} for removal: {err}"));
+        return Err(format!("reading {display} for removal: {err}"));
     }
     let dir_fd = unsafe { libc::dirfd(dir) };
     let mut result = Ok(());
@@ -434,19 +439,21 @@ fn remove_tree_at(parent_fd: RawFd, name: &str) -> Result<(), String> {
             )
         };
         if rc != 0 {
-            result = Err(format!("stat entry {name}: {}", io::Error::last_os_error()));
+            result = Err(format!(
+                "stat entry {display}: {}",
+                io::Error::last_os_error()
+            ));
             break;
         }
         let step = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            let entry_text = String::from_utf8_lossy(bytes).into_owned();
-            remove_tree_at(dir_fd, &entry_text)
+            remove_tree_cstr(dir_fd, &entry_name)
         } else {
             let rc = unsafe { libc::unlinkat(dir_fd, entry_name.as_ptr(), 0) };
             if rc == 0 {
                 Ok(())
             } else {
                 Err(format!(
-                    "unlink entry in {name}: {}",
+                    "unlink entry in {display}: {}",
                     io::Error::last_os_error()
                 ))
             }
@@ -458,11 +465,11 @@ fn remove_tree_at(parent_fd: RawFd, name: &str) -> Result<(), String> {
     }
     unsafe { libc::closedir(dir) };
     result?;
-    let rc = unsafe { libc::unlinkat(parent_fd, c.as_ptr(), libc::AT_REMOVEDIR) };
+    let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
     if rc == 0 {
         Ok(())
     } else {
-        Err(format!("rmdir {name}: {}", io::Error::last_os_error()))
+        Err(format!("rmdir {display}: {}", io::Error::last_os_error()))
     }
 }
 
@@ -544,6 +551,7 @@ pub fn naslos_path(root: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
     fn current_ids() -> (u32, u32) {
@@ -632,6 +640,24 @@ mod tests {
         let err = path::open_dataset_root(base.path(), "tank/data").unwrap_err();
         let _ = err;
         assert!(!outside.path().join(".naslos").exists());
+    }
+
+    #[test]
+    fn remove_tree_at_cleans_non_utf8_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let naslos = dir.path().join(".naslos");
+        fs::create_dir(&naslos).unwrap();
+        let bad_dir = std::ffi::OsString::from_vec(b"bad\xffdir".to_vec());
+        let bad_file = std::ffi::OsString::from_vec(b"bad\xfefile".to_vec());
+        fs::create_dir(naslos.join(&bad_dir)).unwrap();
+        fs::write(naslos.join(&bad_dir).join(&bad_file), b"data").unwrap();
+        fs::write(naslos.join(&bad_file), b"top").unwrap();
+        let root_fd = open_dir_nofollow(dir.path()).unwrap();
+        remove_tree_at(root_fd.as_raw_fd(), ".naslos").unwrap();
+        assert!(
+            !naslos.exists(),
+            "fallback cleanup must remove non-UTF-8 entries"
+        );
     }
 
     #[test]

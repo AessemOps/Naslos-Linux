@@ -113,6 +113,9 @@ impl ZipStream {
         let mut offset: u64 = 0;
         let mut central: Vec<CentralRecord> = Vec::with_capacity(entries.len());
         for entry in entries {
+            validate_entry_name(&entry.name)?;
+        }
+        for entry in entries {
             let name_bytes = entry.name.as_bytes().to_vec();
             let record = self.write_entry(entry, &name_bytes, root_fd, out, &mut offset)?;
             central.push(record);
@@ -153,7 +156,10 @@ impl ZipStream {
         write_u32(out, 0)?;
         write_u32(out, 0)?;
         write_u32(out, 0)?;
-        write_u16(out, name.len() as u16)?;
+        let name_len = u16::try_from(name.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "archive entry name too long")
+        })?;
+        write_u16(out, name_len)?;
         write_u16(out, 0)?; // no local extra; sizes come from the descriptor
         out.write_all(name)?;
         *offset += 30 + name.len() as u64;
@@ -268,6 +274,29 @@ impl Default for ZipStream {
     }
 }
 
+fn validate_entry_name(name: &str) -> io::Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty archive entry name",
+        ));
+    }
+    if bytes.len() > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive entry name too long",
+        ));
+    }
+    if name.contains('\\') || name.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive entry name contains an invalid character",
+        ));
+    }
+    Ok(())
+}
+
 fn write_central(rec: &CentralRecord, out: &mut dyn Write) -> io::Result<usize> {
     let (dos_time, dos_date) = dos_datetime(rec.mtime_secs);
     let size_large = rec.size >= ZIP64_LIMIT;
@@ -301,7 +330,9 @@ fn write_central(rec: &CentralRecord, out: &mut dyn Write) -> io::Result<usize> 
         write_u32(out, rec.size as u32)?;
         write_u32(out, rec.size as u32)?;
     }
-    write_u16(out, rec.name.len() as u16)?;
+    let name_len = u16::try_from(rec.name.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "archive entry name too long"))?;
+    write_u16(out, name_len)?;
     write_u16(out, extra.len() as u16)?;
     write_u16(out, 0)?;
     write_u16(out, 0)?;
@@ -439,6 +470,34 @@ pub fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_or_oversized_entry_names_without_writing() {
+        for name in [
+            "bad\\name.txt".to_string(),
+            "bad\nname.txt".to_string(),
+            "bad\u{7f}name.txt".to_string(),
+            "a".repeat(u16::MAX as usize + 1),
+        ] {
+            let entries = vec![ZipEntry::memory(name, b"data".to_vec(), 0)];
+            let mut out = Vec::new();
+            let err = ZipStream::new()
+                .write_entries(&entries, -1, &mut out)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                out.is_empty(),
+                "invalid name must be rejected before writing"
+            );
+        }
+        let max = "a".repeat(u16::MAX as usize);
+        let entries = vec![ZipEntry::memory(max, Vec::new(), 0)];
+        let mut out = Vec::new();
+        ZipStream::new()
+            .write_entries(&entries, -1, &mut out)
+            .unwrap();
+        assert!(!out.is_empty());
+    }
 
     #[test]
     fn dos_datetime_clamps_without_invalid_dates() {

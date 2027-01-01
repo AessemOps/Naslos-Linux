@@ -45,6 +45,18 @@ impl std::fmt::Display for PathError {
 
 impl std::error::Error for PathError {}
 
+/// Hidden internal temporary entry prefixes (in-progress uploads, copy/move
+/// staging and trash temporaries). They are never addressable user names.
+pub const INTERNAL_TEMP_PREFIXES: [&str; 3] =
+    [".naslos-upload-", ".naslos-copy-", ".naslos-trash-"];
+
+/// Whether `name` is one of the reserved internal temporary entries.
+pub fn is_internal_temp_name(name: &str) -> bool {
+    INTERNAL_TEMP_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// Normalize a request path relative to a dataset root.
 ///
 /// Returns an empty string for the root itself. Rejects absolute paths, NUL,
@@ -78,6 +90,11 @@ pub fn normalize_relative_path(raw: &str) -> Result<String, PathError> {
             ".naslos" => {
                 return Err(PathError::Invalid(
                     ".naslos components are not accepted".into(),
+                ))
+            }
+            other if is_internal_temp_name(other) => {
+                return Err(PathError::Invalid(
+                    "internal temporary names are reserved".into(),
                 ))
             }
             other => {
@@ -125,17 +142,6 @@ pub fn open_beneath(root_fd: RawFd, raw: &str, flags: i32) -> Result<OwnedFd, Pa
     openat2_at(root_fd, &normalized, flags, 0, RESOLVE_MASK)
 }
 
-/// Like [`open_beneath`] but allows `O_CREAT` with an explicit `mode`.
-pub(crate) fn open_beneath_mode(
-    root_fd: RawFd,
-    raw: &str,
-    flags: i32,
-    mode: u32,
-) -> Result<OwnedFd, PathError> {
-    let normalized = normalize_relative_path(raw)?;
-    openat2_at(root_fd, &normalized, flags, mode, RESOLVE_MASK)
-}
-
 /// Broker-internal child open (`.naslos/`, `index/`, `trash/`): still confined
 /// with the full mask, but the reserved `.naslos` name is allowed for the
 /// broker's own fd-relative state directory.
@@ -146,6 +152,18 @@ pub(crate) fn open_internal_beneath(
 ) -> Result<OwnedFd, PathError> {
     let normalized = normalize_internal_relative(raw)?;
     openat2_at(root_fd, &normalized, flags, 0, RESOLVE_MASK)
+}
+
+/// Internal child open that may create an entry (e.g. `.part` or staging), still
+/// confined with the full `RESOLVE_*` mask.
+pub(crate) fn open_internal_beneath_mode(
+    root_fd: RawFd,
+    raw: &str,
+    flags: i32,
+    mode: u32,
+) -> Result<OwnedFd, PathError> {
+    let normalized = normalize_internal_relative(raw)?;
+    openat2_at(root_fd, &normalized, flags, mode, RESOLVE_MASK)
 }
 
 pub(crate) fn normalize_internal_relative(raw: &str) -> Result<String, PathError> {

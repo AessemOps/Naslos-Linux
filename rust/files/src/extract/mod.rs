@@ -23,6 +23,26 @@ const MAX_JSON_FRAME: usize = 64 * 1024;
 const MAX_RESPONSE_FRAME: usize = 32 * 1024 * 1024;
 /// Hard cap on file bytes read by the extractor (1 GiB, also settings max).
 const MAX_INPUT_BYTES: usize = 1024 * 1024 * 1024;
+/// Timeout for each frame header/JSON/body read on the extractor socket.
+const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum concurrent connections reading frames or waiting for the extractor.
+const MAX_EXTRACTOR_CONNECTIONS: usize = 8;
+
+/// Clamp caller-requested limits against the hard server ceilings so a broker
+/// request can never raise page/pixel/ratio/time/size limits above the sidecar
+/// policy.
+pub fn clamp_limits(requested: &ExtractLimits, ceiling: &ExtractLimits) -> ExtractLimits {
+    ExtractLimits {
+        max_file_bytes: requested.max_file_bytes.min(ceiling.max_file_bytes),
+        max_pages: requested.max_pages.min(ceiling.max_pages),
+        max_pixels: requested.max_pixels.min(ceiling.max_pixels),
+        max_decompression_ratio: requested
+            .max_decompression_ratio
+            .min(ceiling.max_decompression_ratio),
+        timeout_ms: requested.timeout_ms.min(ceiling.timeout_ms),
+        max_output_bytes: requested.max_output_bytes.min(ceiling.max_output_bytes),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -193,14 +213,19 @@ pub async fn run_extractor_server(socket_path: &Path) -> anyhow::Result<()> {
     }
     tracing::info!("extractor sidecar listening on {}", socket_path.display());
     // Bound concurrency: one extraction at a time (CPU/memory limits are also
-    // enforced by the container).
+    // enforced by the container), while header framing is bounded separately so
+    // a stalled client never holds the sole extraction permit.
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_EXTRACTOR_CONNECTIONS));
     loop {
+        // Bound accepted connections and spawned tasks before accepting the
+        // next socket so the accept loop cannot queue unbounded work.
+        let connection = connections.clone().acquire_owned().await?;
         let (mut stream, _) = listener.accept().await?;
-        let permit = semaphore.clone().acquire_owned().await?;
+        let semaphore = semaphore.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            let result = read_frame_and_extract(&mut stream).await;
+            let _connection = connection;
+            let result = read_frame_and_extract(&mut stream, semaphore).await;
             let response = match result {
                 Ok(response) => response,
                 Err((kind, error)) => ExtractResponse::failure(&kind, "transport", error),
@@ -209,8 +234,9 @@ pub async fn run_extractor_server(socket_path: &Path) -> anyhow::Result<()> {
                 return;
             };
             let len = json.len() as u32;
-            let _ = stream.write_all(&len.to_be_bytes()).await;
-            let _ = stream.write_all(&json).await;
+            let _ =
+                tokio::time::timeout(FRAME_IO_TIMEOUT, stream.write_all(&len.to_be_bytes())).await;
+            let _ = tokio::time::timeout(FRAME_IO_TIMEOUT, stream.write_all(&json)).await;
             let _ = stream.shutdown().await;
         });
     }
@@ -218,12 +244,18 @@ pub async fn run_extractor_server(socket_path: &Path) -> anyhow::Result<()> {
 
 async fn read_frame_and_extract(
     stream: &mut tokio::net::UnixStream,
+    extract_permits: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<ExtractResponse, (String, String)> {
     use tokio::io::AsyncReadExt;
     let mut header = [0u8; 8];
-    stream
-        .read_exact(&mut header)
+    tokio::time::timeout(FRAME_IO_TIMEOUT, stream.read_exact(&mut header))
         .await
+        .map_err(|_| {
+            (
+                "unknown".to_string(),
+                "timed out reading the request header".to_string(),
+            )
+        })?
         .map_err(|e| ("unknown".into(), format!("reading request header: {e}")))?;
     let json_len = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
     let data_len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
@@ -234,21 +266,45 @@ async fn read_frame_and_extract(
         return Err(("unknown".into(), "request body too large".into()));
     }
     let mut json = vec![0u8; json_len];
-    stream
-        .read_exact(&mut json)
+    tokio::time::timeout(FRAME_IO_TIMEOUT, stream.read_exact(&mut json))
         .await
+        .map_err(|_| {
+            (
+                "unknown".to_string(),
+                "timed out reading the request JSON".to_string(),
+            )
+        })?
         .map_err(|e| ("unknown".into(), format!("reading request JSON: {e}")))?;
-    let request: ExtractRequest = serde_json::from_slice(&json)
+    let mut request: ExtractRequest = serde_json::from_slice(&json)
         .map_err(|e| ("unknown".into(), format!("invalid extraction request: {e}")))?;
+    request.limits = clamp_limits(&request.limits, &ExtractLimits::from_env());
+    // Refuse an oversized body before allocating the declared buffer.
+    if data_len as u64 > request.limits.max_file_bytes || data_len > MAX_INPUT_BYTES {
+        return Err(("unknown".into(), "request body too large".into()));
+    }
+    // Acquire the extraction permit only after the header/JSON framing has
+    // succeeded and the body size is validated.
+    let permit = extract_permits.acquire_owned().await.map_err(|_| {
+        (
+            "unknown".to_string(),
+            "extractor is shutting down".to_string(),
+        )
+    })?;
     let mut data = vec![0u8; data_len];
-    stream
-        .read_exact(&mut data)
+    tokio::time::timeout(FRAME_IO_TIMEOUT, stream.read_exact(&mut data))
         .await
+        .map_err(|_| {
+            (
+                "unknown".to_string(),
+                "timed out reading the request bytes".to_string(),
+            )
+        })?
         .map_err(|e| ("unknown".into(), format!("reading request bytes: {e}")))?;
     let timeout = Duration::from_millis(request.limits.timeout_ms.max(1));
     match tokio::time::timeout(
         timeout + Duration::from_millis(500),
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             extract_bytes(&request, &data, &ExtractorTools::default())
         }),
     )
@@ -361,6 +417,7 @@ impl Extracted {
     }
 }
 
+#[derive(Debug)]
 struct ExtractFailure {
     reason: &'static str,
     message: String,
@@ -594,7 +651,12 @@ fn run_tool(
 fn temp_dir() -> Result<PathBuf, ExtractFailure> {
     let base = std::env::temp_dir();
     let mut bytes = [0u8; 8];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).map_err(|e| {
+        ExtractFailure::new(
+            "parse_error",
+            format!("generating extract temp dir name: {e}"),
+        )
+    })?;
     let name = format!(
         "naslos-extract-{}-{}",
         std::process::id(),
@@ -724,7 +786,9 @@ fn extract_pdf(
             // No rendered page (encrypted/corrupt); treat as empty page.
             continue;
         }
-        let page_text = ocr_file(&image_path, tools, languages, request, started, deadline)?;
+        let page_text = ocr_file(&image_path, tools, languages, request, started, deadline);
+        let _ = std::fs::remove_file(&image_path);
+        let page_text = page_text?;
         ocr_text.push_str(&page_text);
         ocr_text.push('\n');
         if ocr_text.len() > request.limits.max_output_bytes {
@@ -753,6 +817,7 @@ fn extract_image(
     languages: &str,
     deadline: Duration,
 ) -> Result<Extracted, ExtractFailure> {
+    let started = Instant::now();
     let Some((width, height)) = image_dimensions(data) else {
         return Err(ExtractFailure::new(
             "parse_error",
@@ -779,7 +844,6 @@ fn extract_image(
     let path = dir.0.join(format!("input.{ext}"));
     std::fs::write(&path, data)
         .map_err(|e| ExtractFailure::new("parse_error", format!("writing image temp file: {e}")))?;
-    let started = Instant::now();
     let text = ocr_file(&path, tools, languages, request, started, deadline)?;
     Ok(Extracted::text(text))
 }
@@ -966,6 +1030,8 @@ pub fn image_dimensions(data: &[u8]) -> Option<(u64, u64)> {
 // ZIP container formats (OOXML, ODF, EPUB)
 // ---------------------------------------------------------------------------
 
+const MAX_ZIP_ENTRIES: usize = 4096;
+
 struct ZipBudget {
     remaining_bytes: u64,
     max_ratio: u32,
@@ -995,7 +1061,7 @@ impl ZipBudget {
         size: u64,
     ) -> Result<bool, ExtractFailure> {
         self.entries += 1;
-        if self.entries > 4096 {
+        if self.entries > MAX_ZIP_ENTRIES {
             return Err(ExtractFailure::new(
                 "too_many_entries",
                 "archive has too many entries",
@@ -1010,7 +1076,8 @@ impl ZipBudget {
         if name.starts_with('/') || name.split('/').any(|part| part == "..") {
             return Ok(false);
         }
-        if compressed > 0 && size / compressed > u64::from(self.max_ratio).max(1) {
+        let allowed = compressed.saturating_mul(u64::from(self.max_ratio).max(1));
+        if size > allowed {
             return Err(ExtractFailure::new(
                 "decompression_ratio",
                 format!(
@@ -1063,6 +1130,12 @@ fn open_zip(data: &[u8]) -> Result<zip::ZipArchive<std::io::Cursor<&[u8]>>, Extr
 fn zip_entries(
     archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
 ) -> Result<Vec<(usize, String)>, ExtractFailure> {
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(ExtractFailure::new(
+            "too_many_entries",
+            "archive has too many entries",
+        ));
+    }
     let mut entries = Vec::with_capacity(archive.len());
     for index in 0..archive.len() {
         let file = archive.by_index(index).map_err(|e| {
@@ -1785,5 +1858,99 @@ mod tests {
         assert!(response.truncated);
         assert!(response.text.unwrap().len() <= 4);
         server.abort();
+    }
+
+    #[test]
+    fn clamp_limits_never_exceeds_server_ceilings() {
+        let ceiling = ExtractLimits {
+            max_file_bytes: 1024,
+            max_pages: 5,
+            max_pixels: 2048,
+            max_decompression_ratio: 10,
+            timeout_ms: 500,
+            max_output_bytes: 4096,
+        };
+        let requested = ExtractLimits {
+            max_file_bytes: 4096,
+            max_pages: 2,
+            max_pixels: 8192,
+            max_decompression_ratio: 99,
+            timeout_ms: 900,
+            max_output_bytes: 1024,
+        };
+        let clamped = clamp_limits(&requested, &ceiling);
+        assert_eq!(clamped.max_file_bytes, 1024);
+        assert_eq!(clamped.max_pages, 2);
+        assert_eq!(clamped.max_pixels, 2048);
+        assert_eq!(clamped.max_decompression_ratio, 10);
+        assert_eq!(clamped.timeout_ms, 500);
+        assert_eq!(clamped.max_output_bytes, 1024);
+        // Smaller requests keep their own limits.
+        let low = ExtractLimits {
+            max_file_bytes: 10,
+            max_pages: 1,
+            max_pixels: 10,
+            max_decompression_ratio: 1,
+            timeout_ms: 10,
+            max_output_bytes: 10,
+        };
+        assert_eq!(clamp_limits(&low, &ceiling), low);
+    }
+
+    #[test]
+    fn zip_budget_rejects_zero_compressed_nonzero_size() {
+        let mut budget = ZipBudget::new(&request("a.docx"), Instant::now());
+        let err = budget.check_entry("entry", 0, 1).unwrap_err();
+        assert_eq!(err.reason, "decompression_ratio");
+        assert!(
+            budget.check_entry("empty", 0, 0).unwrap(),
+            "an empty zero-compressed entry is allowed"
+        );
+    }
+
+    #[test]
+    fn zip_entries_refuses_archives_above_the_entry_limit() {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for index in 0..=MAX_ZIP_ENTRIES {
+                writer.start_file(format!("f{index}"), options).unwrap();
+                writer.write_all(b"").unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let mut archive = open_zip(&bytes).unwrap();
+        let err = zip_entries(&mut archive).unwrap_err();
+        assert_eq!(err.reason, "too_many_entries");
+    }
+
+    #[tokio::test]
+    async fn frame_reader_refuses_oversize_body_before_allocating() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let mut req = request("a.txt");
+        // The caller tries to raise the limit above the sidecar ceiling.
+        req.limits.max_file_bytes = u64::MAX;
+        let json = serde_json::to_vec(&req).unwrap();
+        let declared: u32 = 60 * 1024 * 1024;
+        let server_task = tokio::spawn(async move {
+            let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            read_frame_and_extract(&mut server, permits).await
+        });
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&(json.len() as u32).to_be_bytes());
+        header[4..8].copy_from_slice(&declared.to_be_bytes());
+        client.write_all(&header).await.unwrap();
+        client.write_all(&json).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server must reject before waiting for the body")
+            .unwrap();
+        let (_, message) = result.unwrap_err();
+        assert!(message.contains("too large"), "{message}");
     }
 }

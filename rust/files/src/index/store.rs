@@ -357,7 +357,20 @@ impl VectorStore for SqliteVectorStore {
     }
 
     fn upsert_file(&mut self, record: &FileRecord) -> Result<i64, String> {
-        let existing = self.file_by_path(&record.path)?;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("starting file upsert transaction: {e}"))?;
+        let existing = tx
+            .query_row(
+                "SELECT id, path, inode, size, mtime, ctime, content_hash, kind, status,
+                        reason, chunks, tokens, updated_at
+                   FROM files WHERE path = ?1",
+                params![record.path],
+                Self::row_to_file,
+            )
+            .optional()
+            .map_err(|e| format!("reading index file: {e}"))?;
         let id = if let Some(existing) = existing {
             let status_changed_to_plain =
                 record.status != "indexed" && existing.status == "indexed";
@@ -369,82 +382,76 @@ impl VectorStore for SqliteVectorStore {
                 // The content changed (or the file became name-only/failed):
                 // old chunks/vectors are invalid. Clearing here keeps a crash
                 // from leaving stale text searchable for new bytes.
-                self.conn
-                    .execute(
-                        "DELETE FROM chunk_vectors WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?1)",
-                        params![existing.id],
-                    )
-                    .map_err(|e| format!("clearing stale vectors: {e}"))?;
-                self.conn
-                    .execute(
-                        "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?1)",
-                        params![existing.id],
-                    )
-                    .map_err(|e| format!("clearing stale fts: {e}"))?;
-                self.conn
-                    .execute(
-                        "DELETE FROM chunks WHERE file_id = ?1",
-                        params![existing.id],
-                    )
-                    .map_err(|e| format!("clearing stale chunks: {e}"))?;
-                self.conn
-                    .execute(
-                        "UPDATE files SET chunks = 0, tokens = 0 WHERE id = ?1",
-                        params![existing.id],
-                    )
-                    .map_err(|e| format!("resetting chunk counts: {e}"))?;
-            }
-            self.conn
-                .execute(
-                    "UPDATE files SET inode = ?2, size = ?3, mtime = ?4, ctime = ?5,
-                            content_hash = ?6, kind = ?7, status = ?8, reason = ?9,
-                            updated_at = ?10 WHERE id = ?1",
-                    params![
-                        existing.id,
-                        record.inode,
-                        record.size,
-                        record.mtime,
-                        record.ctime,
-                        record.content_hash,
-                        record.kind,
-                        record.status,
-                        record.reason,
-                        record.updated_at
-                    ],
+                tx.execute(
+                    "DELETE FROM chunk_vectors WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?1)",
+                    params![existing.id],
                 )
-                .map_err(|e| format!("updating index file: {e}"))?;
+                .map_err(|e| format!("clearing stale vectors: {e}"))?;
+                tx.execute(
+                    "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?1)",
+                    params![existing.id],
+                )
+                .map_err(|e| format!("clearing stale fts: {e}"))?;
+                tx.execute(
+                    "DELETE FROM chunks WHERE file_id = ?1",
+                    params![existing.id],
+                )
+                .map_err(|e| format!("clearing stale chunks: {e}"))?;
+                tx.execute(
+                    "UPDATE files SET chunks = 0, tokens = 0 WHERE id = ?1",
+                    params![existing.id],
+                )
+                .map_err(|e| format!("resetting chunk counts: {e}"))?;
+            }
+            tx.execute(
+                "UPDATE files SET inode = ?2, size = ?3, mtime = ?4, ctime = ?5,
+                        content_hash = ?6, kind = ?7, status = ?8, reason = ?9,
+                        updated_at = ?10 WHERE id = ?1",
+                params![
+                    existing.id,
+                    record.inode,
+                    record.size,
+                    record.mtime,
+                    record.ctime,
+                    record.content_hash,
+                    record.kind,
+                    record.status,
+                    record.reason,
+                    record.updated_at
+                ],
+            )
+            .map_err(|e| format!("updating index file: {e}"))?;
             existing.id
         } else {
-            self.conn
-                .execute(
-                    "INSERT INTO files(path, inode, size, mtime, ctime, content_hash, kind,
-                                      status, reason, updated_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![
-                        record.path,
-                        record.inode,
-                        record.size,
-                        record.mtime,
-                        record.ctime,
-                        record.content_hash,
-                        record.kind,
-                        record.status,
-                        record.reason,
-                        record.updated_at
-                    ],
-                )
-                .map_err(|e| format!("inserting index file: {e}"))?;
-            self.conn.last_insert_rowid()
-        };
-        self.conn
-            .execute("DELETE FROM files_fts WHERE rowid = ?1", params![id])
-            .map_err(|e| format!("refreshing file fts: {e}"))?;
-        self.conn
-            .execute(
-                "INSERT INTO files_fts(rowid, path) VALUES(?1, ?2)",
-                params![id, record.path],
+            tx.execute(
+                "INSERT INTO files(path, inode, size, mtime, ctime, content_hash, kind,
+                                  status, reason, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    record.path,
+                    record.inode,
+                    record.size,
+                    record.mtime,
+                    record.ctime,
+                    record.content_hash,
+                    record.kind,
+                    record.status,
+                    record.reason,
+                    record.updated_at
+                ],
             )
-            .map_err(|e| format!("indexing file name: {e}"))?;
+            .map_err(|e| format!("inserting index file: {e}"))?;
+            tx.last_insert_rowid()
+        };
+        tx.execute("DELETE FROM files_fts WHERE rowid = ?1", params![id])
+            .map_err(|e| format!("refreshing file fts: {e}"))?;
+        tx.execute(
+            "INSERT INTO files_fts(rowid, path) VALUES(?1, ?2)",
+            params![id, record.path],
+        )
+        .map_err(|e| format!("indexing file name: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("committing file upsert: {e}"))?;
         Ok(id)
     }
 
@@ -645,7 +652,8 @@ impl VectorStore for SqliteVectorStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT c.id, f.path, c.text, bm25(chunks_fts)
+                    "SELECT c.id, f.path, c.text, bm25(chunks_fts),
+                            f.inode, f.size, f.mtime, f.ctime
                        FROM chunks_fts
                        JOIN chunks c ON c.id = chunks_fts.rowid
                        JOIN files f ON f.id = c.file_id
@@ -662,12 +670,16 @@ impl VectorStore for SqliteVectorStore {
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
                             row.get::<_, f64>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
                         ))
                     })
                     .map_err(|e| format!("keyword search: {e}"))?;
                 let mut fetched = 0usize;
                 for row in rows {
-                    let (chunk_id, path, text, bm25) =
+                    let (chunk_id, path, text, bm25, inode, size, mtime, ctime) =
                         row.map_err(|e| format!("keyword hit: {e}"))?;
                     fetched += 1;
                     if seen.insert(path.clone()) {
@@ -677,6 +689,10 @@ impl VectorStore for SqliteVectorStore {
                             kind: "keyword".to_string(),
                             snippet: snippet(&text, 800),
                             score: bm25,
+                            inode,
+                            size,
+                            mtime,
+                            ctime,
                         });
                         if hits.len() >= limit {
                             break 'chunks;
@@ -696,7 +712,8 @@ impl VectorStore for SqliteVectorStore {
                 .conn
                 .prepare(
                     "SELECT f.path, COALESCE(
-                         (SELECT text FROM chunks WHERE file_id = f.id ORDER BY seq LIMIT 1), '')
+                         (SELECT text FROM chunks WHERE file_id = f.id ORDER BY seq LIMIT 1), ''),
+                            f.inode, f.size, f.mtime, f.ctime
                        FROM files_fts
                        JOIN files f ON f.id = files_fts.rowid
                       WHERE files_fts MATCH ?1
@@ -706,12 +723,20 @@ impl VectorStore for SqliteVectorStore {
             'names: loop {
                 let rows = stmt
                     .query_map(params![&fts, batch, offset], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                        ))
                     })
                     .map_err(|e| format!("name search: {e}"))?;
                 let mut fetched = 0usize;
                 for row in rows {
-                    let (path, text) = row.map_err(|e| format!("name hit: {e}"))?;
+                    let (path, text, inode, size, mtime, ctime) =
+                        row.map_err(|e| format!("name hit: {e}"))?;
                     fetched += 1;
                     if seen.insert(path.clone()) {
                         hits.push(SearchHit {
@@ -720,6 +745,10 @@ impl VectorStore for SqliteVectorStore {
                             kind: "name".to_string(),
                             snippet: snippet(&text, 800),
                             score: 0.0,
+                            inode,
+                            size,
+                            mtime,
+                            ctime,
                         });
                         if hits.len() >= limit {
                             break 'names;
@@ -766,17 +795,27 @@ impl VectorStore for SqliteVectorStore {
             for row in rows {
                 let (chunk_id, distance) = row.map_err(|e| format!("vector hit: {e}"))?;
                 fetched += 1;
-                let found: Option<(String, String)> = self
+                let found: Option<(String, String, i64, i64, i64, i64)> = self
                     .conn
                     .query_row(
-                        "SELECT f.path, c.text FROM chunks c JOIN files f ON f.id = c.file_id
+                        "SELECT f.path, c.text, f.inode, f.size, f.mtime, f.ctime
+                           FROM chunks c JOIN files f ON f.id = c.file_id
                           WHERE c.id = ?1",
                         params![chunk_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        },
                     )
                     .optional()
                     .map_err(|e| format!("reading vector hit: {e}"))?;
-                if let Some((path, text)) = found {
+                if let Some((path, text, inode, size, mtime, ctime)) = found {
                     if seen.insert(path.clone()) {
                         hits.push(SearchHit {
                             path,
@@ -784,6 +823,10 @@ impl VectorStore for SqliteVectorStore {
                             kind: "semantic".to_string(),
                             snippet: snippet(&text, 800),
                             score: distance,
+                            inode,
+                            size,
+                            mtime,
+                            ctime,
                         });
                         if hits.len() >= limit {
                             break;

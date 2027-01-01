@@ -98,6 +98,9 @@ fn validate_dataset(dataset: &str) -> Result<String, Response> {
     if let Err(e) = crate::path::validate_dataset_name(trimmed) {
         return Err(write_error(StatusCode::BAD_REQUEST, e.to_string()));
     }
+    if super::is_reserved_dataset(trimmed) {
+        return Err(write_error(StatusCode::NOT_FOUND, "dataset not found"));
+    }
     Ok(trimmed.to_string())
 }
 
@@ -120,9 +123,14 @@ pub async fn dry_scan(State(state): State<Arc<AppState>>, body: Body) -> Respons
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    if let Err(resp) = validate_dataset(&req.dataset) {
-        return resp;
-    }
+    let dataset = match validate_dataset(&req.dataset) {
+        Ok(dataset) => dataset,
+        Err(resp) => return resp,
+    };
+    let _activity = match state.index.begin_activity(&dataset).await {
+        Ok(guard) => guard,
+        Err(e) => return write_scan_error(e),
+    };
     let root = state.datasets_root.clone();
     match tokio::task::spawn_blocking(move || run_dry_scan(&root, &req)).await {
         Ok(Ok(report)) => json_response(StatusCode::OK, &report),
@@ -232,15 +240,21 @@ async fn hit_readable(
     state: &Arc<AppState>,
     identity: &crate::identity::WorkerIdentity,
     dataset: &str,
-    path: &str,
+    hit: &SearchHit,
 ) -> Result<bool, Response> {
     #[cfg(test)]
     if let Some(check) = &state.readable_override {
-        return Ok(check(identity, dataset, path));
+        return Ok(check(identity, dataset, &hit.path));
     }
     let op = WorkerOp::CheckRead {
         dataset: dataset.to_string(),
-        path: path.to_string(),
+        path: hit.path.clone(),
+        expected_inode: Some(hit.inode),
+        expected_size: Some(hit.size),
+        expected_mtime: Some(hit.mtime),
+        // ctime changes on a legitimate chmod/ACL update, which must take
+        // effect without reindexing; inode/size/mtime bind the file identity.
+        expected_ctime: None,
     };
     match exec_json(state, identity, op).await {
         Ok(value) => Ok(value
@@ -308,6 +322,7 @@ pub async fn search(State(state): State<Arc<AppState>>, body: Body) -> Response 
         .saturating_add(limit)
         .saturating_mul(4)
         .clamp(50, MAX_SEARCH_CANDIDATES);
+    let _activity = state.index.begin_activity(&dataset).await.ok();
     let mut decisions: HashMap<String, bool> = HashMap::new();
     loop {
         let raw_request = SearchRequest {
@@ -331,7 +346,7 @@ pub async fn search(State(state): State<Arc<AppState>>, body: Body) -> Response 
         for hit in &response.hits {
             let allowed = match decisions.get(&hit.path) {
                 Some(allowed) => *allowed,
-                None => match hit_readable(&state, &identity, &dataset, &hit.path).await {
+                None => match hit_readable(&state, &identity, &dataset, hit).await {
                     Ok(allowed) => {
                         decisions.insert(hit.path.clone(), allowed);
                         allowed
@@ -529,7 +544,7 @@ mod tests {
     use crate::identity::{IdentityBackend, IdentityResolver};
     use crate::index::{FileRecord, SqliteVectorStore, VectorStore};
     use crate::server::ReadableOverride;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
@@ -600,13 +615,16 @@ mod tests {
             {
                 std::fs::write(&path, text).unwrap();
             }
+            let md = std::fs::symlink_metadata(&path).unwrap();
+            let mtime = md.mtime().saturating_mul(1_000_000_000) + md.mtime_nsec();
+            let ctime = md.ctime().saturating_mul(1_000_000_000) + md.ctime_nsec();
             let id = store
                 .upsert_file(&FileRecord {
                     path: (*rel).to_string(),
-                    inode: 1,
-                    size: text.len() as i64,
-                    mtime: 1,
-                    ctime: 1,
+                    inode: md.ino() as i64,
+                    size: md.size() as i64,
+                    mtime,
+                    ctime,
                     content_hash: format!("hash-{rel}"),
                     kind: "text".into(),
                     status: "indexed".into(),
@@ -696,6 +714,59 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["hits"].as_array().unwrap().len(), 3);
         assert_eq!(body["hasMore"], false);
+    }
+
+    #[tokio::test]
+    async fn replaced_file_is_hidden_from_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path(), test_identity(true), Duration::from_secs(60));
+        let index = server.index_manager();
+        seed_index(
+            &index,
+            dir.path(),
+            "tank/docs",
+            &[("secret.txt", "needle indexed secret")],
+        );
+        let (status, body) = broker_search(&server, "alice", "needle", 10, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["hits"].as_array().unwrap().len(), 1);
+
+        // Replace the indexed file with a user-readable file whose inode,
+        // size and mtime differ: the old snippet must stay hidden.
+        let path = dir.path().join("tank/docs/secret.txt");
+        let replacement = dir.path().join("tank/docs/replacement.tmp");
+        std::fs::write(&replacement, b"needle replacement content with new size").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let (status, body) = broker_search(&server, "alice", "needle", 10, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["hits"].as_array().unwrap().len(), 0);
+        assert!(!body.to_string().contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn reserved_vm_and_app_datasets_are_refused_on_index_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path(), test_identity(true), Duration::from_secs(60));
+        for dataset in ["tank/vms", "tank/apps"] {
+            for route in [
+                "/api/v1/index/search",
+                "/api/v1/index/status",
+                "/api/v1/index/sync",
+            ] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(route)
+                    .header("authorization", "Bearer token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"dataset": dataset, "uid": "alice", "query": "x"})
+                            .to_string(),
+                    ))
+                    .unwrap();
+                let resp = server.router().oneshot(request).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route} {dataset}");
+            }
+        }
     }
 
     #[tokio::test]

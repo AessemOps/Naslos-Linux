@@ -172,8 +172,16 @@ pub async fn quiesce(State(state): State<Arc<AppState>>, body: Body) -> Response
         None => 0,
     };
     // Close every open SQLite index handle so an open handle cannot survive a
-    // snapshot/rollback and split-brain (FR-RAG-07/21, A0 spike).
-    let index_handles_closed = state.index.quiesce(&req.dataset);
+    // snapshot/rollback and split-brain (FR-RAG-07/21, A0 spike), then wait
+    // for any in-flight index walk/file read before returning.
+    let index_handles_closed = {
+        let index = state.index.clone();
+        let dataset = req.dataset.clone();
+        tokio::task::spawn_blocking(move || index.quiesce(&dataset))
+            .await
+            .unwrap_or(0)
+    };
+    state.index.drain_activity(&req.dataset).await;
     tracing::info!(
         "quiesced {} for {} (jobs={}, workers={}, indexHandles={})",
         req.dataset,
@@ -210,7 +218,13 @@ pub async fn resume(State(state): State<Arc<AppState>>, body: Body) -> Response 
         workers.resume_dataset(&req.dataset).await;
     }
     let deferred_cleanup = super::file_handlers::resume_dataset_files(&state, &req.dataset).await;
-    let rebuild_queued = state.index.resume(&req.dataset);
+    let rebuild_queued = {
+        let index = state.index.clone();
+        let dataset = req.dataset.clone();
+        tokio::task::spawn_blocking(move || index.resume(&dataset))
+            .await
+            .unwrap_or(false)
+    };
     let operation = if req.operation.trim().is_empty() {
         "unlock".to_string()
     } else {
@@ -247,6 +261,9 @@ pub async fn naslos_ensure(State(state): State<Arc<AppState>>, body: Body) -> Re
     };
     if let Err(e) = validate_dataset_name(&req.dataset) {
         return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if super::is_reserved_dataset(&req.dataset) {
+        return write_error(StatusCode::NOT_FOUND, "dataset not found");
     }
     let purpose = match parse_purpose(&req.purpose, req.uid, req.gid) {
         Ok(purpose) => purpose,
@@ -553,6 +570,25 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(!outside.path().join(".naslos").exists());
+    }
+
+    #[tokio::test]
+    async fn naslos_ensure_refuses_reserved_vm_and_app_datasets() {
+        let dir = tempfile::tempdir().unwrap();
+        for dataset in ["tank/vms", "tank/apps"] {
+            std::fs::create_dir_all(dir.path().join(dataset)).unwrap();
+        }
+        let server = test_server(dir.path().to_path_buf(), vec![]);
+        for dataset in ["tank/vms", "tank/apps"] {
+            let (status, _) = post_json(
+                &server,
+                "/api/v1/naslos/ensure",
+                serde_json::json!({"dataset":dataset,"purpose":"index"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{dataset}");
+            assert!(!dir.path().join(dataset).join(".naslos").exists());
+        }
     }
 
     #[tokio::test]

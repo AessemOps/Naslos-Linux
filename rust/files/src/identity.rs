@@ -22,6 +22,9 @@ pub const MAX_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Lowest allowed POSIX uid (system/service ids and root are refused).
 pub const MIN_UID: u32 = 10001;
+/// Lowest allowed POSIX gid (system/service groups are refused, matching the
+/// shared `naslos_users` primary gid floor).
+pub const MIN_GID: u32 = naslos_identity::MIN_GID;
 
 /// A resolved POSIX identity for one worker process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +196,11 @@ impl IdentityResolver {
                 "account {uid:?} resolves to gid 0"
             )));
         }
+        if primary_gid < MIN_GID {
+            return Err(IdentityError::Refused(format!(
+                "account {uid:?} resolves to refused POSIX gid {primary_gid} (must be >= {MIN_GID})"
+            )));
+        }
         let primary_group = primary_group_name(primary_gid as i32);
 
         let mut groups: Vec<String> = person
@@ -209,6 +217,9 @@ impl IdentityResolver {
             let gid = resolved_group_gid(group, primary_gid as i32);
             if gid > 0 {
                 let gid = gid as u32;
+                if gid < MIN_GID {
+                    continue;
+                }
                 if !supplementary_gids.contains(&gid) {
                     supplementary_gids.push(gid);
                 }
@@ -359,7 +370,13 @@ mod tests {
             Err(IdentityError::Refused(_))
         ));
 
-        for (uid_num, gid_num) in [(0, 10000), (10000, 10000), (10001, 0), (-1, 10000)] {
+        for (uid_num, gid_num) in [
+            (0, 10000),
+            (10000, 10000),
+            (10001, 0),
+            (10001, 9999),
+            (-1, 10000),
+        ] {
             let (r, _) = resolver(
                 Ok((uid_num, gid_num)),
                 Ok(person("alice", &[])),
@@ -370,6 +387,17 @@ mod tests {
                 "uid={uid_num} gid={gid_num} must be refused"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn supplementary_system_gids_below_the_floor_are_dropped() {
+        let (r, _) = resolver(
+            Ok((10042, 10000)),
+            Ok(person("alice", &["naslos_users", "group100"])),
+            Duration::from_secs(60),
+        );
+        let id = r.resolve("alice").await.unwrap();
+        assert_eq!(id.supplementary_gids, vec![10000]);
     }
 
     #[tokio::test]

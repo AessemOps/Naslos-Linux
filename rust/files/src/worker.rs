@@ -27,11 +27,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
 const PR_CAPBSET_DROP: libc::c_int = 24;
@@ -39,6 +39,10 @@ const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
 const CAP_VERSION_3: u32 = 0x2008_0522;
 const MAX_STREAM_FRAME: usize = 256 * 1024;
+/// Maximum bytes accepted for one worker JSON response line.
+const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
+/// Maximum time a freshly spawned worker may take to answer its init line.
+const WORKER_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[repr(C)]
 struct CapUserHeader {
@@ -559,31 +563,79 @@ struct WorkerProcess {
     stdout: BufReader<ChildStdout>,
 }
 
-type ManagedWorker = (u32, Arc<Mutex<WorkerProcess>>);
+/// Per-worker stop notification shared with streaming tasks and cancellation
+/// guards so a quiesce/kill never blocks on a slow consumer.
+struct StopSignal {
+    tx: watch::Sender<bool>,
+}
 
-async fn read_json_line(stdout: &mut BufReader<ChildStdout>) -> Result<WorkerResponse, String> {
-    let mut response = String::new();
-    let n = stdout
-        .read_line(&mut response)
-        .await
-        .map_err(|e| format!("reading worker response: {e}"))?;
-    if n == 0 {
-        return Err("worker exited before answering".into());
+impl StopSignal {
+    fn new() -> Arc<Self> {
+        let (tx, _rx) = watch::channel(false);
+        Arc::new(Self { tx })
     }
-    serde_json::from_str(&response).map_err(|e| format!("decoding worker response: {e}"))
+
+    fn signal(&self) {
+        self.tx.send_replace(true);
+    }
+
+    async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|stopped| *stopped).await;
+    }
+}
+
+#[derive(Clone)]
+struct ManagedWorker {
+    pid: u32,
+    process: Arc<Mutex<WorkerProcess>>,
+    stop: Arc<StopSignal>,
+}
+
+async fn read_json_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<WorkerResponse, String> {
+    let mut response = Vec::new();
+    loop {
+        let (take, found, chunk) = {
+            let buf = reader
+                .fill_buf()
+                .await
+                .map_err(|e| format!("reading worker response: {e}"))?;
+            if buf.is_empty() {
+                if response.is_empty() {
+                    return Err("worker exited before answering".into());
+                }
+                break;
+            }
+            let newline = buf.iter().position(|&b| b == b'\n');
+            let take = newline.map(|i| i + 1).unwrap_or(buf.len());
+            if response.len().saturating_add(take) > MAX_JSON_LINE {
+                return Err(format!(
+                    "worker response line exceeds the {MAX_JSON_LINE} byte limit"
+                ));
+            }
+            (take, newline.is_some(), buf[..take].to_vec())
+        };
+        reader.consume(take);
+        response.extend_from_slice(&chunk);
+        if found {
+            break;
+        }
+    }
+    serde_json::from_slice(&response).map_err(|e| format!("decoding worker response: {e}"))
 }
 
 /// Manages one long-lived worker process per identity.
 pub struct WorkerManager {
     exe: PathBuf,
     datasets_root: PathBuf,
-    workers: Mutex<HashMap<String, ManagedWorker>>,
+    workers: Arc<StdMutex<HashMap<String, ManagedWorker>>>,
     /// Serializes worker probing/spawning with `end_all` so a quiesce cannot
     /// race a new worker spawn.
     lifecycle: Mutex<()>,
     /// Datasets quiesced for maintenance; probes and worker lookups refuse
     /// them until `resume_dataset`.
     quiesced: Mutex<HashSet<String>>,
+    startup_timeout: Duration,
 }
 
 impl WorkerManager {
@@ -591,10 +643,24 @@ impl WorkerManager {
         Self {
             exe,
             datasets_root,
-            workers: Mutex::new(HashMap::new()),
+            workers: Arc::new(StdMutex::new(HashMap::new())),
             lifecycle: Mutex::new(()),
             quiesced: Mutex::new(HashSet::new()),
+            startup_timeout: WORKER_START_TIMEOUT,
         }
+    }
+
+    /// Test-only override for the worker startup handshake timeout.
+    #[cfg(test)]
+    fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
+        self
+    }
+
+    fn lock_workers(&self) -> std::sync::MutexGuard<'_, HashMap<String, ManagedWorker>> {
+        self.workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn key(identity: &WorkerIdentity) -> String {
@@ -656,7 +722,20 @@ impl WorkerManager {
             .flush()
             .await
             .map_err(|e| format!("flushing worker init: {e}"))?;
-        let response = read_json_line(&mut process.stdout).await?;
+        let response =
+            match tokio::time::timeout(self.startup_timeout, read_json_line(&mut process.stdout))
+                .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    let _ = process.child.kill().await;
+                    let _ = process.child.wait().await;
+                    return Err(format!(
+                        "worker did not answer its init line within {:?}",
+                        self.startup_timeout
+                    ));
+                }
+            };
         if !response.ok {
             let err = response
                 .error
@@ -671,21 +750,31 @@ impl WorkerManager {
     async fn worker_for(&self, identity: &WorkerIdentity) -> Result<ManagedWorker, String> {
         let key = Self::key(identity);
         {
-            let workers = self.workers.lock().await;
-            if let Some((pid, existing)) = workers.get(&key) {
-                return Ok((*pid, existing.clone()));
+            let workers = self.lock_workers();
+            if let Some(existing) = workers.get(&key) {
+                return Ok(existing.clone());
             }
         }
         let (pid, process) = self.spawn_worker(identity).await?;
-        let process = Arc::new(Mutex::new(process));
-        let mut workers = self.workers.lock().await;
-        if let Some((existing_pid, existing)) = workers.get(&key) {
-            let result = (*existing_pid, existing.clone());
-            let _ = process.lock().await.child.kill().await;
-            return Ok(result);
+        let handle = ManagedWorker {
+            pid,
+            process: Arc::new(Mutex::new(process)),
+            stop: StopSignal::new(),
+        };
+        let duplicate = {
+            let mut workers = self.lock_workers();
+            if let Some(existing) = workers.get(&key) {
+                Some(existing.clone())
+            } else {
+                workers.insert(key, handle.clone());
+                None
+            }
+        };
+        if let Some(existing) = duplicate {
+            let _ = handle.process.lock().await.child.kill().await;
+            return Ok(existing);
         }
-        workers.insert(key, (pid, process.clone()));
-        Ok((pid, process))
+        Ok(handle)
     }
 
     fn dataset_is_quiesced(set: &HashSet<String>, dataset: &str) -> bool {
@@ -710,14 +799,21 @@ impl WorkerManager {
         Ok(())
     }
 
-    async fn evict_key(&self, key: &str, pid: u32) {
-        let mut workers = self.workers.lock().await;
-        if workers
-            .get(key)
-            .map(|(current, _)| *current == pid)
-            .unwrap_or(false)
-        {
-            workers.remove(key);
+    fn evict_key(&self, key: &str, pid: u32) {
+        let removed = {
+            let mut workers = self.lock_workers();
+            if workers
+                .get(key)
+                .map(|current| current.pid == pid)
+                .unwrap_or(false)
+            {
+                workers.remove(key)
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = removed {
+            handle.stop.signal();
         }
     }
 
@@ -733,9 +829,10 @@ impl WorkerManager {
     /// and quiesce). Returns whether a worker was running.
     pub async fn kill_identity(&self, identity: &WorkerIdentity) -> bool {
         let key = Self::key(identity);
-        let removed = self.workers.lock().await.remove(&key);
-        if let Some((pid, _)) = removed {
-            Self::kill_pid(pid);
+        let removed = self.lock_workers().remove(&key);
+        if let Some(handle) = removed {
+            handle.stop.signal();
+            Self::kill_pid(handle.pid);
             true
         } else {
             false
@@ -749,15 +846,32 @@ impl WorkerManager {
         body: Option<Vec<u8>>,
     ) -> OpResult<Value> {
         let key = Self::key(identity);
-        let (pid, process) = {
+        let handle = {
             // Hold the lifecycle gate across the quiesce check and worker
             // acquisition so a quiesce cannot slip in and spawn a new worker.
             let _lifecycle = self.lifecycle.lock().await;
             self.check_quiesced_for(op).await?;
             self.worker_for(identity).await.map_err(OpError::internal)?
         };
-        let mut guard = process.lock().await;
-        let line = serde_json::to_string(op).map_err(|e| OpError::internal(e.to_string()))?;
+        let pid = handle.pid;
+        let mut guard = handle.process.lock().await;
+        // From the moment the request is written until the response line is
+        // fully read, dropping this future kills and evicts the worker so a
+        // late response can never desynchronize the next operation.
+        let mut cancel_guard = WorkerCancelGuard {
+            workers: self.workers.clone(),
+            stop: handle.stop.clone(),
+            key: key.clone(),
+            pid,
+            armed: true,
+        };
+        let line = match serde_json::to_string(op) {
+            Ok(line) => line,
+            Err(e) => {
+                cancel_guard.armed = false;
+                return Err(OpError::internal(e.to_string()));
+            }
+        };
         let write_result = async {
             guard
                 .stdin
@@ -779,8 +893,13 @@ impl WorkerManager {
         }
         .await;
         if let Err(e) = write_result {
+            cancel_guard.armed = false;
+            handle.stop.signal();
+            Self::kill_pid(pid);
+            self.evict_key(&key, pid);
+            let _ = guard.child.kill().await;
+            let _ = guard.child.wait().await;
             drop(guard);
-            self.evict_key(&key, pid).await;
             if self.check_quiesced_for(op).await.is_err() {
                 return Err(OpError::conflict(format!(
                     "dataset {} is quiesced for maintenance",
@@ -790,10 +909,18 @@ impl WorkerManager {
             return Err(OpError::internal(e));
         }
         let response = match read_json_line(&mut guard.stdout).await {
-            Ok(response) => response,
+            Ok(response) => {
+                cancel_guard.armed = false;
+                response
+            }
             Err(e) => {
+                cancel_guard.armed = false;
+                handle.stop.signal();
+                Self::kill_pid(pid);
+                self.evict_key(&key, pid);
+                let _ = guard.child.kill().await;
+                let _ = guard.child.wait().await;
                 drop(guard);
-                self.evict_key(&key, pid).await;
                 if self.check_quiesced_for(op).await.is_err() {
                     return Err(OpError::conflict(format!(
                         "dataset {} is quiesced for maintenance",
@@ -844,7 +971,7 @@ impl WorkerManager {
         op: &WorkerOp,
     ) -> OpResult<mpsc::Receiver<Result<Vec<u8>, String>>> {
         let key = Self::key(identity);
-        let (pid, process) = {
+        let handle = {
             // Hold the lifecycle gate across the quiesce check and worker
             // acquisition so a quiesce cannot drain workers and then observe a
             // new worker spawned for the quiesced dataset.
@@ -852,19 +979,25 @@ impl WorkerManager {
             self.check_quiesced_for(op).await?;
             self.worker_for(identity).await.map_err(OpError::internal)?
         };
-        let mut guard = process.clone().lock_owned().await;
-        let mut cancel_guard = StreamCancelGuard {
-            manager: self.clone(),
+        let pid = handle.pid;
+        let stop = handle.stop.clone();
+        let mut guard = handle.process.clone().lock_owned().await;
+        let mut cancel_guard = WorkerCancelGuard {
+            workers: self.workers.clone(),
+            stop: stop.clone(),
             key: key.clone(),
             pid,
             armed: true,
         };
         let line = serde_json::to_string(op).map_err(|e| OpError::internal(e.to_string()))?;
         if let Err(e) = guard.stdin.write_all(format!("{line}\n").as_bytes()).await {
-            let _ = guard.child.kill().await;
-            drop(guard);
             cancel_guard.armed = false;
-            self.evict_key(&key, pid).await;
+            stop.signal();
+            Self::kill_pid(pid);
+            self.evict_key(&key, pid);
+            let _ = guard.child.kill().await;
+            let _ = guard.child.wait().await;
+            drop(guard);
             if self.check_quiesced_for(op).await.is_err() {
                 return Err(OpError::conflict(format!(
                     "dataset {} is quiesced for maintenance",
@@ -874,10 +1007,13 @@ impl WorkerManager {
             return Err(OpError::internal(format!("writing to worker: {e}")));
         }
         if let Err(e) = guard.stdin.flush().await {
-            let _ = guard.child.kill().await;
-            drop(guard);
             cancel_guard.armed = false;
-            self.evict_key(&key, pid).await;
+            stop.signal();
+            Self::kill_pid(pid);
+            self.evict_key(&key, pid);
+            let _ = guard.child.kill().await;
+            let _ = guard.child.wait().await;
+            drop(guard);
             if self.check_quiesced_for(op).await.is_err() {
                 return Err(OpError::conflict(format!(
                     "dataset {} is quiesced for maintenance",
@@ -887,15 +1023,21 @@ impl WorkerManager {
             return Err(OpError::internal(format!("flushing worker request: {e}")));
         }
         // From here on, dropping this future while awaiting the header kills
-        // and evicts the worker via StreamCancelGuard so it cannot write a
+        // and evicts the worker via WorkerCancelGuard so it cannot write a
         // stale response into the next operation.
         let response = match read_json_line(&mut guard.stdout).await {
-            Ok(response) => response,
-            Err(e) => {
-                let _ = guard.child.kill().await;
-                drop(guard);
+            Ok(response) => {
                 cancel_guard.armed = false;
-                self.evict_key(&key, pid).await;
+                response
+            }
+            Err(e) => {
+                cancel_guard.armed = false;
+                stop.signal();
+                Self::kill_pid(pid);
+                self.evict_key(&key, pid);
+                let _ = guard.child.kill().await;
+                let _ = guard.child.wait().await;
+                drop(guard);
                 if self.check_quiesced_for(op).await.is_err() {
                     return Err(OpError::conflict(format!(
                         "dataset {} is quiesced for maintenance",
@@ -918,6 +1060,7 @@ impl WorkerManager {
         cancel_guard.armed = false;
         let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>(4);
         let manager = self.clone();
+        let key_for_task = key.clone();
         tokio::spawn(async move {
             let mut healthy = true;
             let mut failure: Option<String> = None;
@@ -948,25 +1091,36 @@ impl WorkerManager {
                     failure = Some(format!("worker stream frame was truncated: {e}"));
                     break;
                 }
-                if tx.send(Ok(buf)).await.is_err() {
-                    // Client went away; kill the worker so it is not wedged on
-                    // the pipe and cannot leak into the next request.
+                // A slow client filling the channel must not pin the process
+                // lock past a quiesce: wake on the worker stop signal too.
+                let delivered = tokio::select! {
+                    biased;
+                    _ = stop.wait() => false,
+                    res = tx.send(Ok(buf)) => res.is_ok(),
+                };
+                if !delivered {
                     healthy = false;
                     failure = None;
                     break;
                 }
             }
             if let Some(msg) = failure {
-                let _ = tx.send(Err(msg)).await;
+                tokio::select! {
+                    biased;
+                    _ = stop.wait() => {}
+                    _ = tx.send(Err(msg)) => {}
+                }
             }
             if healthy {
                 let _ = guard.stdin.flush().await;
                 drop(guard);
             } else {
+                stop.signal();
                 Self::kill_pid(pid);
                 let _ = guard.child.kill().await;
+                let _ = guard.child.wait().await;
                 drop(guard);
-                manager.evict_key(&key, pid).await;
+                manager.evict_key(&key_for_task, pid);
             }
         });
         Ok(rx)
@@ -1012,44 +1166,56 @@ impl WorkerManager {
 
     async fn end_all_locked(&self) -> usize {
         let processes: Vec<ManagedWorker> = {
-            let mut workers = self.workers.lock().await;
+            let mut workers = self.lock_workers();
             workers.drain().map(|(_, v)| v).collect()
         };
         let count = processes.len();
-        for (pid, process) in processes {
-            Self::kill_pid(pid);
-            if let Ok(mut guard) =
-                tokio::time::timeout(Duration::from_secs(5), process.lock_owned()).await
-            {
-                let _ = guard.child.kill().await;
-                let _ = tokio::time::timeout(Duration::from_secs(5), guard.child.wait()).await;
+        for handle in processes {
+            handle.stop.signal();
+            Self::kill_pid(handle.pid);
+            match tokio::time::timeout(Duration::from_secs(5), handle.process.lock_owned()).await {
+                Ok(mut guard) => {
+                    let _ = guard.child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), guard.child.wait()).await;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        pid = handle.pid,
+                        "timed out waiting for a worker to release its process lock"
+                    );
+                }
             }
         }
         count
     }
 }
 
-/// Drop guard for `open_stream`: if the request future is cancelled while the
-/// worker header is pending, kill the worker and evict it so its late response
-/// cannot desynchronize the next operation.
-struct StreamCancelGuard {
-    manager: Arc<WorkerManager>,
+/// Drop guard for worker JSON/stream requests: if the request future is
+/// cancelled before its response line is read, kill the worker and evict it
+/// synchronously so its late response cannot desynchronize the next operation.
+struct WorkerCancelGuard {
+    workers: Arc<StdMutex<HashMap<String, ManagedWorker>>>,
+    stop: Arc<StopSignal>,
     key: String,
     pid: u32,
     armed: bool,
 }
 
-impl Drop for StreamCancelGuard {
+impl Drop for WorkerCancelGuard {
     fn drop(&mut self) {
         if self.armed {
+            self.stop.signal();
             WorkerManager::kill_pid(self.pid);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let manager = self.manager.clone();
-                let key = self.key.clone();
-                let pid = self.pid;
-                handle.spawn(async move {
-                    manager.evict_key(&key, pid).await;
-                });
+            let mut workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if workers
+                .get(&self.key)
+                .map(|current| current.pid == self.pid)
+                .unwrap_or(false)
+            {
+                workers.remove(&self.key);
             }
         }
     }
@@ -1112,6 +1278,7 @@ impl JobTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const A0_STATUS: &str = "\
 Name:\tworker
@@ -1246,5 +1413,176 @@ NoNewPrivs:\t1
         tracker.finish(b).await;
         assert!(tracker.is_empty().await);
         let _ = a;
+    }
+
+    fn test_identity() -> WorkerIdentity {
+        WorkerIdentity {
+            uid: "alice".into(),
+            uid_number: 10001,
+            gid_number: 10000,
+            primary_group: "naslos_users".into(),
+            groups: vec!["naslos_users".into()],
+            supplementary_gids: vec![10000],
+            is_admin: false,
+        }
+    }
+
+    fn write_script(dir: &std::path::Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-worker.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn list_op() -> WorkerOp {
+        WorkerOp::List {
+            dataset: "tank/data".into(),
+            path: String::new(),
+            offset: 0,
+            limit: 1,
+        }
+    }
+
+    async fn wait_for_file(path: &std::path::Path) -> String {
+        for _ in 0..300 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if !text.trim().is_empty() {
+                    return text.trim().to_string();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{} was never written", path.display());
+    }
+
+    fn pid_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    async fn wait_until_dead(pid: i32) {
+        for _ in 0..300 {
+            if !pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("worker pid {pid} was not killed");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_in_flight_json_op_kills_and_evicts_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let pidlog = dir.path().join("pid");
+        let body = format!(
+            "echo $$ > '{pid}'\nread init\necho '{{\"ok\":true}}'\nread req\nif [ -e '{marker}' ]; then\n  echo '{{\"ok\":true,\"data\":{{\"fresh\":true}}}}'\nelse\n  : > '{marker}'\n  read blocker\n  echo '{{\"ok\":true,\"data\":{{\"stale\":true}}}}'\nfi\n",
+            marker = marker.display(),
+            pid = pidlog.display(),
+        );
+        let script = write_script(dir.path(), &body);
+        let mgr = Arc::new(WorkerManager::new(script, dir.path().to_path_buf()));
+        let identity = test_identity();
+        let task_mgr = mgr.clone();
+        let task_identity = identity.clone();
+        let task = tokio::spawn(async move { task_mgr.run_op(&task_identity, &list_op()).await });
+        let first_pid: i32 = wait_for_file(&pidlog).await.parse().unwrap();
+        // Dropping the future must kill and evict the worker before returning.
+        task.abort();
+        let _ = task.await;
+        wait_until_dead(first_pid).await;
+
+        let value = mgr.run_op(&identity, &list_op()).await.unwrap();
+        assert_eq!(value.get("fresh").and_then(Value::as_bool), Some(true));
+        assert!(
+            value.get("stale").is_none(),
+            "a cancelled request's response must never be read: {value}"
+        );
+        let second_pid: i32 = wait_for_file(&pidlog).await.parse().unwrap();
+        assert_ne!(
+            first_pid, second_pid,
+            "the next operation must spawn a fresh worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_worker_times_out_when_the_init_line_never_arrives() {
+        if !Path::new("/bin/sh").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pidlog = dir.path().join("pid");
+        let body = format!(
+            "echo $$ > '{pid}'\nwhile :; do :; done\n",
+            pid = pidlog.display()
+        );
+        let script = write_script(dir.path(), &body);
+        let mgr = Arc::new(
+            WorkerManager::new(script, dir.path().to_path_buf())
+                .with_startup_timeout(Duration::from_millis(200)),
+        );
+        let identity = test_identity();
+        let err = mgr.run_op(&identity, &list_op()).await.unwrap_err();
+        assert!(
+            err.error.contains("init line") || err.error.contains("within"),
+            "{err:?}"
+        );
+        let pid: i32 = wait_for_file(&pidlog).await.parse().unwrap();
+        wait_until_dead(pid).await;
+    }
+
+    #[tokio::test]
+    async fn stop_signal_signal_before_wait_is_not_lost() {
+        let stop = StopSignal::new();
+        stop.signal();
+        tokio::time::timeout(Duration::from_millis(100), stop.wait())
+            .await
+            .expect("a signal emitted before wait must be observable by late waiters");
+    }
+
+    #[tokio::test]
+    async fn read_json_line_refuses_an_oversized_response_line() {
+        let mut good = BufReader::new(&b"{\"ok\":true}\n"[..]);
+        let response = read_json_line(&mut good).await.unwrap();
+        assert!(response.ok);
+
+        let mut huge = vec![b'a'; MAX_JSON_LINE + 1];
+        huge.push(b'\n');
+        let mut reader = BufReader::new(&huge[..]);
+        let err = read_json_line(&mut reader).await.unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn end_all_unblocks_a_slow_stream_consumer() {
+        if !Path::new("/bin/bash").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stream-worker.sh");
+        let body = "#!/bin/bash\nread init\necho '{\"ok\":true}'\nread req\necho '{\"ok\":true,\"data\":{\"stream\":true}}'\nfor ((i=0;i<200;i++)); do printf '\\x00\\x00\\x00\\x05hello'; done\nread blocker\n";
+        std::fs::write(&script, body).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mgr = Arc::new(WorkerManager::new(script, dir.path().to_path_buf()));
+        let identity = test_identity();
+        let op = WorkerOp::Download {
+            dataset: "tank/data".into(),
+            path: "file.bin".into(),
+            offset: 0,
+            length: 1024,
+            expected_inode: None,
+            expected_device: None,
+        };
+        let rx = mgr.open_stream(&identity, &op).await.unwrap();
+        // Let the background task fill the small channel and block on send.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(2), mgr.end_all())
+            .await
+            .expect("end_all must not wait for a slow stream consumer");
+        assert_eq!(ended, 1);
+        drop(rx);
     }
 }
