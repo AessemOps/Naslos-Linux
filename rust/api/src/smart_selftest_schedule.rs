@@ -500,47 +500,95 @@ fn interval_seconds() -> u64 {
         .unwrap_or(900)
 }
 
-/// Run the scheduler forever: one catch-up tick at startup, then on an
-/// interval. While any test is pending, poll at most once a minute so a short
-/// test is caught in progress and reported promptly instead of slipping
-/// between 15-minute ticks; when nothing is pending, sleep the full interval.
-/// The catch-up tick starts at most one test per disk (never a burst of every
-/// missed period), because a due check compares only the most recent
-/// occurrence with the last start.
-pub async fn run(state: Arc<AppState>) {
-    let interval = std::time::Duration::from_secs(interval_seconds());
-    let pending_poll = interval.min(std::time::Duration::from_secs(60));
-    tick_once(&state, Utc::now()).await;
-    loop {
-        let has_pending = state
-            .smart_selftests
-            .list()
-            .iter()
-            .any(|entry| entry.pending.is_some());
-        let delay = if has_pending { pending_poll } else { interval };
-        tokio::time::sleep(delay).await;
-        tick_once(&state, Utc::now()).await;
+/// The poll delay: poll at most once a minute while a test is active on a
+/// reported disk, otherwise sleep the full scheduler interval.
+fn poll_delay(has_active_pending: bool, interval: std::time::Duration) -> std::time::Duration {
+    if has_active_pending {
+        interval.min(std::time::Duration::from_secs(60))
+    } else {
+        interval
     }
 }
 
-/// One scheduler tick. Public for the tests and the startup catch-up.
-pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
+/// Run the scheduler forever: one catch-up tick at startup, then on an
+/// interval. While a reported disk still has a pending test, poll at most once
+/// a minute so a short test is caught in progress and reported promptly
+/// instead of slipping between 15-minute ticks; when nothing active is pending
+/// (or the disk disappeared), sleep the full interval. The catch-up tick starts
+/// at most one test per disk (never a burst of every missed period), because a
+/// due check compares only the most recent occurrence with the last start.
+pub async fn run(state: Arc<AppState>) {
+    let interval = std::time::Duration::from_secs(interval_seconds());
+    let mut has_active_pending = tick_once(&state, Utc::now()).await;
+    loop {
+        tokio::time::sleep(poll_delay(has_active_pending, interval)).await;
+        has_active_pending = tick_once(&state, Utc::now()).await;
+    }
+}
+
+/// One scheduler tick. Public for the tests and the startup catch-up. Returns
+/// whether any disk present in the current health report still has a pending
+/// test, which drives the fast-poll cadence.
+pub async fn tick_once(state: &AppState, now: DateTime<Utc>) -> bool {
     let Some(agent) = state.agent.as_ref() else {
-        return;
+        return false;
     };
     // Fail closed: a corrupt or unwritable store cannot record a start or a
     // result. Starting tests anyway would re-issue every disk every tick, so
     // abort the tick and surface the reason once.
     if let Err(e) = state.smart_selftests.require_loaded() {
         tracing::warn!("SMART self-test scheduler paused: {e}");
-        return;
+        return false;
     }
     let settings = state.node_settings.smart_selftests();
 
     // Resolve the disks first; without them there is nothing to test.
     let Ok(report) = agent.disk_health().await else {
-        return;
+        return false;
     };
+    let present: std::collections::HashSet<&str> = report
+        .disks
+        .iter()
+        .map(|disk| disk.device.as_str())
+        .collect();
+
+    // Expire pending markers for disks the agent no longer reports, so an
+    // unplugged/removed disk cannot pin the scheduler in fast-poll mode or
+    // leave an orphaned pending entry forever.
+    for stored in state.smart_selftests.list() {
+        if present.contains(stored.device.as_str()) {
+            continue;
+        }
+        let Some(pending) = stored.pending else {
+            continue;
+        };
+        if now - pending.started_at < pending_timeout(&pending.kind) {
+            continue;
+        }
+        if let Err(e) = state.smart_selftests.update(&stored.device, |entry| {
+            if let Some(pending) = entry.pending.take() {
+                let outcome = Outcome {
+                    kind: pending.kind.clone(),
+                    status: "unknown".to_string(),
+                    passed: false,
+                    hours: None,
+                    result: "the device is no longer reported by the agent; the self-test result is unknown".to_string(),
+                    finished_at: now,
+                };
+                if pending.kind == "long" {
+                    entry.last_long = Some(outcome);
+                } else {
+                    entry.last_short = Some(outcome);
+                }
+            }
+            entry.pending_baseline = None;
+        }) {
+            tracing::warn!(
+                "could not expire the orphaned SMART self-test marker for {}: {e}",
+                stored.device
+            );
+        }
+    }
 
     // Finish or time out any pending test before deciding new starts.
     for disk in &report.disks {
@@ -626,7 +674,11 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
     }
 
     if !settings.enabled {
-        return;
+        return state
+            .smart_selftests
+            .list()
+            .iter()
+            .any(|entry| entry.pending.is_some() && present.contains(entry.device.as_str()));
     }
 
     // The scrub/resilver block is global: never start a test while any pool is
@@ -824,6 +876,12 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
             }
         }
     }
+
+    state
+        .smart_selftests
+        .list()
+        .iter()
+        .any(|entry| entry.pending.is_some() && present.contains(entry.device.as_str()))
 }
 
 /// Whether the scrub/resilver guard should block starting a test. Fails closed
@@ -864,14 +922,18 @@ async fn scrub_running_from_pools(agent: &crate::agent::Client, pools: &[Pool]) 
     false
 }
 
-/// Whether a pending test has outlived its expected window.
-pub fn is_stale(pending: &PendingTest, now: DateTime<Utc>) -> bool {
-    let limit = if pending.kind == "long" {
+/// The maximum expected duration for a pending test kind.
+pub fn pending_timeout(kind: &str) -> ChronoDuration {
+    if kind == "long" {
         LONG_MAX
     } else {
         SHORT_MAX
-    };
-    now - pending.started_at >= limit
+    }
+}
+
+/// Whether a pending test has outlived its expected window.
+pub fn is_stale(pending: &PendingTest, now: DateTime<Utc>) -> bool {
+    now - pending.started_at >= pending_timeout(&pending.kind)
 }
 
 /// Evaluate a pending test against its self-test log. Returns `Some(outcome)`
@@ -1833,6 +1895,65 @@ mod tests {
             "{:?}",
             baseline.fingerprints
         );
+    }
+
+    #[tokio::test]
+    async fn an_absent_disk_pending_marker_does_not_fast_poll_and_expires_cleanly() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        let app = Router::new().route(
+            "/api/v1/disks/health",
+            get(|| async {
+                Json(serde_json::json!({
+                    "smartctlAvailable": true,
+                    "disks": []
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&format!("http://{addr}"), "", "").unwrap(),
+        ));
+        let now = utc(2026, 1, 5, 2, 0);
+        let _ = state.smart_selftests.put(DiskState {
+            device: "/dev/gone".to_string(),
+            pending: Some(PendingTest {
+                kind: "short".to_string(),
+                started_at: now,
+                start_hours: Some(10),
+            }),
+            pending_baseline: Some(TestLogBaseline::default()),
+            ..Default::default()
+        });
+
+        // A fresh pending marker for a disk no longer reported must not pin
+        // the scheduler in 60-second polling, and is kept until its timeout.
+        assert!(!tick_once(&state, now + chrono::Duration::minutes(1)).await);
+        let entry = state.smart_selftests.get("/dev/gone").expect("state");
+        assert!(entry.pending.is_some());
+        assert_eq!(
+            poll_delay(false, std::time::Duration::from_secs(900)),
+            std::time::Duration::from_secs(900),
+            "no active present pending means the full 15-minute interval"
+        );
+        assert_eq!(
+            poll_delay(true, std::time::Duration::from_secs(900)),
+            std::time::Duration::from_secs(60)
+        );
+
+        // Once past its timeout the orphaned marker expires as unknown.
+        let after_timeout = now + SHORT_MAX + chrono::Duration::minutes(1);
+        assert!(!tick_once(&state, after_timeout).await);
+        let entry = state.smart_selftests.get("/dev/gone").expect("state");
+        assert!(entry.pending.is_none());
+        assert!(entry.pending_baseline.is_none());
+        let outcome = entry.last_short.expect("expired outcome recorded");
+        assert_eq!(outcome.status, "unknown");
     }
 
     async fn agent_with_statuses(list_status: u16, health_status: u16) -> crate::agent::Client {
