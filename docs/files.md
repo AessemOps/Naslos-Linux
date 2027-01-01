@@ -513,7 +513,8 @@ chart assertions in `scripts/audit.sh`, and mocked UI coverage in
   `ghcr.io/aessemops/naslos-files` package public like the other 8 chart
   packages (the provisioned node has no imagePullSecret). The 0.9.0/0.9.1 live
   drills remain pending; existing nodes whose `naslos-openldap-tls` predates
-  the `naslos-files` FQDN SAN still need the live rotation below. Model
+  the `naslos-openldap.<release-ns>.svc.cluster.local` FQDN SAN still need the
+  live rotation below. Model
   connections are operator-supplied (cloud keys or a local Ollama/compatible
   server); indexing is off until enabled after a dry scan, provider+dataset
   consent and optional token cap.

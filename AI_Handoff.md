@@ -329,7 +329,9 @@ packages (9 total) and the install pack is attached to the release.
 Still owed before 1.0: the 0.9.0/0.9.1 live feature drills, the scratch-VM
 installer-profile N-1→N web-upgrade/rollback/fresh-install drills, the live
 `naslos-openldap-tls` rotation so the production OpenLDAP certificate SAN
-includes the `naslos-files` FQDN, the 2027-01-01 full-audit remediation PRs,
+includes the OpenLDAP Service FQDN (`naslos-openldap.<release-ns>.svc.cluster.local`,
+`naslos-openldap.naslos.svc.cluster.local` on the production release), the
+2027-01-01 full-audit remediation PRs,
 and the final 1.0.0 candidate 7-day soak. Those gates and the operator
 checklist are in [docs/1.0.0-candidate.md](docs/1.0.0-candidate.md). See
 [docs/files.md](docs/files.md), [docs/search.md](docs/search.md) and
@@ -446,8 +448,9 @@ checklist are in [docs/1.0.0-candidate.md](docs/1.0.0-candidate.md). See
 - **Live OpenLDAP SAN rotation (owed):** the production node still carries the
   pre-`naslos-files` `naslos-openldap-tls` certificate. Rotate it before
   relying on the files broker's pinned TLS verification: delete
-  `naslos-openldap-tls` and rerun the bootstrap Job so the new SAN includes
-  `naslos-files.naslos-privileged.svc.cluster.local`.
+  `naslos-openldap-tls` and rerun the bootstrap Job so the new SAN includes the
+  OpenLDAP Service FQDN `naslos-openldap.naslos.svc.cluster.local` (the
+  cross-namespace FQDN the files broker dials).
 - **Scratch VM (2026-12-18):** a local QEMU/libvirt guest `naslos-scratch`
   (4 vCPU / 8 GiB, 40 GiB OS disk plus three empty 20 GiB data disks for ZFS
   drills), installed with the headless installer engine from the 0.7.89 pack

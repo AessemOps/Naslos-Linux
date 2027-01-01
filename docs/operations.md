@@ -355,8 +355,9 @@ checklist:
   the installer rebuild, but does not deploy;
 - take an etcd snapshot and back up `/var/lib/naslos` (and the Buddy KEK) first;
 - rotate `naslos-openldap-tls` on existing nodes so its SAN includes the
-  cross-namespace `naslos-files` FQDN ([files.md](files.md)); this rotation is
-  still owed on the production node;
+  cross-namespace OpenLDAP service FQDN
+  `naslos-openldap.<release-ns>.svc.cluster.local` ([files.md](files.md)); this
+  rotation is still owed on the production node;
 - plan the operator-supplied model connection: Naslos bundles no model runtime
   or GPU, so configure either cloud API keys (OpenAI, Mistral, Gemini,
   OpenRouter) or a local Ollama/OpenAI-compatible server reachable from the
@@ -1059,7 +1060,8 @@ search.
   from a trusted pod; health is `/health`.
 - Identity comes from OpenLDAP through the workload-namespace copy
   `naslos-files-ldap` (`service-password` + `ca.crt`, rendered from
-  `naslos-openldap`/`api.ldapCA`) over the cross-namespace FQDN; the OpenLDAP
+  `naslos-openldap`/`api.ldapCA`) over the cross-namespace FQDN
+  `naslos-openldap.<release-ns>.svc.cluster.local`; the OpenLDAP
   certificate SAN includes that FQDN (rotate `naslos-openldap-tls` before
   upgrading from a chart whose cert lacked it). If LDAP is down the
   broker fails identity requests closed (503) and does not serve stale cache.
