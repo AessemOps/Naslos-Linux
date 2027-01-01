@@ -498,6 +498,7 @@ test('Ask streams a cited answer, sends browser-only history, and is disabled wi
   await page.getByLabel('Question').fill('first question');
   await page.getByTestId('ask-submit').click();
   await expect(page.getByTestId('ask-answer').first()).toHaveText('The plan says [1].');
+  await expect(page.getByTestId('ask-answer').first()).toHaveAttribute('aria-live', 'polite');
   await expect(page.getByTestId('ask-citation-link')).toHaveAttribute(
     'href',
     '/files?dataset=ds-docs&path=Projects'

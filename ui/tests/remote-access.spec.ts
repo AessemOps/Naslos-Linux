@@ -304,8 +304,8 @@ test('a self-hosted management URL is https-only and sends the private-network o
     'Management URL must start with https://'
   );
   expect(mock.putBodies).toHaveLength(0);
-  await expect(keyInput).toHaveValue('');
-  await expect(page.locator('body')).not.toContainText('nb-first-key');
+  // A URL typo must not discard the one-time setup key.
+  await expect(keyInput).toHaveValue('nb-first-key');
 
   await keyInput.fill('nb-second-key');
   await urlInput.fill('https://netbird.example.com');

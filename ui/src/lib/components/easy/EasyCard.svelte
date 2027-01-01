@@ -2,6 +2,7 @@
   import Button from '../Button.svelte';
   import Icon from '../Icon.svelte';
   import StatusBadge from '../StatusBadge.svelte';
+  import { isAdmin } from '$lib/stores/shell';
   import type { Tone } from '$lib/status';
 
   export let id: string;
@@ -52,7 +53,7 @@
       {/if}
     </div>
   </div>
-  {#if linkHref && linkLabel}
+  {#if $isAdmin && linkHref && linkLabel}
     <a class="mt-4 inline-flex text-sm font-medium text-naslos-link hover:underline" href={linkHref}
       >{linkLabel}</a
     >

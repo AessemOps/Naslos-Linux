@@ -18,6 +18,7 @@
   import InstalledAppRow from './InstalledAppRow.svelte';
   import { appJobs } from '$lib/stores/appJobs';
   import { appUpdates, refreshAppUpdates, startAppUpdates } from '$lib/stores/appUpdates';
+  import { isAdmin } from '$lib/stores/shell';
   import { formatBytes, formatBytesPerSec, formatMillicores } from '$lib/format';
   import type { AppUsage, AppUsageHistory, UsageReport, AppNamespaces } from '$lib/appTypes';
 
@@ -286,7 +287,7 @@
 
   function onVisibility() {
     if (document.visibilityState === 'visible') {
-      void refreshAppUpdates();
+      if ($isAdmin) void refreshAppUpdates();
       void pollUsage();
     }
   }
@@ -332,14 +333,14 @@
   }
 
   onMount(() => {
-    const stopUpdates = startAppUpdates();
+    const stopUpdates = $isAdmin ? startAppUpdates() : null;
     document.addEventListener('visibilitychange', onVisibility);
     void Promise.all([loadApps(true), loadPools(), pollUsage()]);
     usageTimer = setInterval(() => void pollUsage(), 5000);
     return () => {
       unsubscribeJobs();
       unsubscribeUpdates();
-      stopUpdates();
+      stopUpdates?.();
       document.removeEventListener('visibilitychange', onVisibility);
       if (usageTimer !== null) clearInterval(usageTimer);
     };

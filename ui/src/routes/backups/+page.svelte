@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { api, ApiError } from '$lib/api';
-  import AsyncState from '$lib/components/AsyncState.svelte';
   import Button from '$lib/components/Button.svelte';
   import BackupIdentityCard from '$lib/components/backups/BackupIdentityCard.svelte';
   import BackupReceiverCard from '$lib/components/backups/BackupReceiverCard.svelte';
@@ -19,14 +18,18 @@
   } from '$lib/components/backups/types';
   import PageHeader from '$lib/components/PageHeader.svelte';
 
-  let loading = true;
-  let error = '';
+  let identityLoading = true;
+  let identityLoadError = '';
   let identity: Identity | null = null;
   let creatingIdentity = false;
   let identityError = '';
   let copied = '';
 
+  let schedulesLoading = true;
+  let schedulesLoadError = '';
   let schedules: Schedule[] = [];
+  let datasetsLoading = true;
+  let datasetsError = '';
   let datasets: DatasetSummary[] = [];
   // A send streams one dataset: the agent refuses the pool root itself
   // ("dataset must be <pool>/<name>"), so only child datasets are offered.
@@ -46,7 +49,7 @@
     return e instanceof Error ? e.message : String(e);
   }
 
-  async function loadIdentity(): Promise<Identity | null> {
+  async function fetchIdentity(): Promise<Identity | null> {
     try {
       return await api<Identity>('/api/buddy/identity');
     } catch (e) {
@@ -54,6 +57,18 @@
       // real page error, but a missing identity has its own exists=false shape.
       if (e instanceof ApiError && e.status === 401) return null;
       throw e;
+    }
+  }
+
+  async function loadIdentity() {
+    identityLoading = true;
+    identityLoadError = '';
+    try {
+      identity = await fetchIdentity();
+    } catch (e) {
+      identityLoadError = 'Failed to load the backup identity: ' + message(e);
+    } finally {
+      identityLoading = false;
     }
   }
 
@@ -82,45 +97,37 @@
     }
   }
 
-  async function loadAll() {
-    loading = true;
-    error = '';
-    // The receive-settings card loads its own settings and dataset list, so a
-    // failure here must not blank the whole page: that would hide the card and
-    // its fail-closed "could not be loaded" state. Datasets feed the send
-    // pickers only; a failure leaves them empty and every other card usable.
-    let datasetError = '';
-    try {
-      const [id, scheduleData] = await Promise.all([
-        loadIdentity(),
-        api<{ schedules?: Schedule[] }>('/api/buddy/schedules')
-      ]);
-      identity = id;
-      schedules = Array.isArray(scheduleData.schedules) ? scheduleData.schedules : [];
-    } catch (e) {
-      error = 'Failed to load backup state: ' + message(e);
-    }
+  async function loadDatasets() {
+    datasetsLoading = true;
+    datasetsError = '';
     try {
       const datasetData = await api<DatasetSummary[]>('/api/datasets');
       datasets = Array.isArray(datasetData) ? datasetData : [];
     } catch (e) {
       datasets = [];
-      datasetError = message(e);
+      datasetsError = message(e);
     } finally {
-      loading = false;
+      datasetsLoading = false;
     }
-    if (datasetError) {
-      console.error('dataset list failed', datasetError);
-    }
-    await loadReceiver();
+  }
+
+  async function loadAll() {
+    // Each source loads independently: an identity or schedule failure must not
+    // hide the Restore/DR/Receive cards, and a dataset failure must stay
+    // visible in the send/schedule pickers.
+    await Promise.allSettled([loadIdentity(), loadSchedules(), loadDatasets(), loadReceiver()]);
   }
 
   async function loadSchedules() {
+    schedulesLoading = true;
+    schedulesLoadError = '';
     try {
       const data = await api<{ schedules?: Schedule[] }>('/api/buddy/schedules');
       schedules = Array.isArray(data.schedules) ? data.schedules : [];
     } catch (e) {
-      console.error('schedules reload failed', e);
+      schedulesLoadError = 'Failed to load backup schedules: ' + message(e);
+    } finally {
+      schedulesLoading = false;
     }
   }
 
@@ -293,48 +300,52 @@
     <Button href="/backups/cloud" variant="secondary">Open cloud backup</Button>
   </div>
 
-  <AsyncState
-    {loading}
-    error={error}
-    loadingText="Loading backups..."
-    onRetry={loadAll}
-  >
-    <BackupIdentityCard
-      {identity}
-      creating={creatingIdentity}
-      copied={copied === 'key'}
-      error={identityError}
-      on:create={createIdentity}
-      on:copy={copyKey}
-    />
+  <BackupIdentityCard
+    {identity}
+    loading={identityLoading}
+    loadError={identityLoadError}
+    creating={creatingIdentity}
+    copied={copied === 'key'}
+    error={identityError}
+    on:retry={loadIdentity}
+    on:create={createIdentity}
+    on:copy={copyKey}
+  />
 
-    <BackupSchedulesCard
-      {schedules}
-      datasets={sendableDatasets}
-      on:refresh={loadSchedules}
-      on:backupNow={backupNow}
-    />
+  <BackupSchedulesCard
+    {schedules}
+    loading={schedulesLoading}
+    loadError={schedulesLoadError}
+    datasets={sendableDatasets}
+    datasetsError={datasetsError}
+    retryDatasets={loadDatasets}
+    on:refresh={loadSchedules}
+    on:retry={loadSchedules}
+    on:backupNow={backupNow}
+  />
 
-    <BackupSendCard
-      datasets={sendableDatasets}
-      {activeJob}
-      {jobError}
-      {starting}
-      on:send={startSend}
-      on:cancel={cancelJob}
-    />
+  <BackupSendCard
+    datasets={sendableDatasets}
+    datasetsLoading={datasetsLoading}
+    {datasetsError}
+    {activeJob}
+    {jobError}
+    {starting}
+    on:send={startSend}
+    on:cancel={cancelJob}
+    on:retryDatasets={loadDatasets}
+  />
 
-    <BackupRestoreCard />
+  <BackupRestoreCard />
 
-    <DisasterRecoveryCard on:changed={loadSchedules} />
+  <DisasterRecoveryCard on:changed={loadSchedules} />
 
-    <BuddyReceiveSettings on:changed={loadReceiver} />
+  <BuddyReceiveSettings on:changed={loadReceiver} />
 
-    <BackupReceiverCard
-      {receiver}
-      missing={receiverMissing}
-      error={receiverError}
-      on:retry={loadReceiver}
-    />
-  </AsyncState>
+  <BackupReceiverCard
+    {receiver}
+    missing={receiverMissing}
+    error={receiverError}
+    on:retry={loadReceiver}
+  />
 </div>

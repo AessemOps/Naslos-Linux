@@ -336,14 +336,14 @@
   }
 
   function onDragEnter(event: DragEvent) {
-    if (!hasFiles(event)) return;
+    if (!hasFiles(event) || currentRoot?.locked) return;
     event.preventDefault();
     dragDepth += 1;
     dragging = true;
   }
 
   function onDragOver(event: DragEvent) {
-    if (!hasFiles(event)) return;
+    if (!hasFiles(event) || currentRoot?.locked) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
     dragging = true;
@@ -360,6 +360,7 @@
     event.preventDefault();
     dragDepth = 0;
     dragging = false;
+    if (currentRoot?.locked) return;
     const files = Array.from(event.dataTransfer?.files ?? []);
     if (files.length === 0) return;
     if (!selectedDataset) {
@@ -980,7 +981,12 @@
             This dataset is locked. Unlock it from Pools before browsing its files.
           </div>
         {:else}
-          <div bind:this={listRegion} on:keydown={onListKeydown}>
+          <div
+            bind:this={listRegion}
+            role="region"
+            aria-label="File list"
+            on:keydown={onListKeydown}
+          >
             <AsyncState
               loading={listLoading}
               error={listError}

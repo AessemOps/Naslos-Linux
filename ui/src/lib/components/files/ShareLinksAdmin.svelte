@@ -5,6 +5,10 @@
   import Icon from '$lib/components/Icon.svelte';
 
   let loading = true;
+  // Fail closed: until a GET succeeds with a real `shareLinks` object, the
+  // editable form and Save stay hidden so defaults can never be PUT over the
+  // live settings (which would disable every share link).
+  let loaded = false;
   let saving = false;
   let error = '';
   let success = '';
@@ -15,8 +19,14 @@
   let publicDomain = '';
   let publicDnsError = '';
 
-  function applyShareLinks(value: any) {
-    const s = value?.shareLinks ?? value ?? {};
+  function extractShareLinks(value: any): Record<string, any> | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const s = value.shareLinks;
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
+    return s;
+  }
+
+  function applyShareLinks(s: Record<string, any>) {
     enabled = Boolean(s.enabled);
     publicReach = Boolean(s.publicReach);
     maxExpiryDays = Number.isFinite(Number(s.maxExpiryDays)) ? Number(s.maxExpiryDays) : 90;
@@ -27,10 +37,17 @@
 
   async function load() {
     loading = true;
+    loaded = false;
     error = '';
+    success = '';
     try {
       const doc = await api<any>('/api/system/settings');
-      applyShareLinks(doc);
+      const shareLinks = extractShareLinks(doc);
+      if (!shareLinks) {
+        throw new Error('The server returned an unexpected share link settings response.');
+      }
+      applyShareLinks(shareLinks);
+      loaded = true;
     } catch (e) {
       error = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e);
     } finally {
@@ -39,7 +56,7 @@
   }
 
   async function save() {
-    if (saving) return;
+    if (!loaded || saving) return;
     saving = true;
     error = '';
     success = '';
@@ -56,7 +73,8 @@
           }
         })
       });
-      applyShareLinks(doc);
+      const shareLinks = extractShareLinks(doc);
+      if (shareLinks) applyShareLinks(shareLinks);
       success = 'Share link settings saved.';
     } catch (e) {
       error = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e);
@@ -90,6 +108,13 @@
 
   {#if loading}
     <p class="mt-3 text-sm text-gray-400" role="status">Loading share link settings…</p>
+  {:else if !loaded}
+    {#if error}
+      <div role="alert" class="callout callout-bad mt-3">{error}</div>
+    {/if}
+    <div class="mt-3">
+      <Button size="sm" variant="secondary" on:click={load}>Retry</Button>
+    </div>
   {:else}
     {#if error}
       <div role="alert" class="callout callout-bad mt-3">{error}</div>

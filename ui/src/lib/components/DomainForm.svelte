@@ -26,6 +26,8 @@
   let saving = false;
   let error = '';
   let providers: DnsProviderView[] = [];
+  let providersLoading = true;
+  let providersError = '';
   // Credential-bearing and free-form providerConfig keys are redacted from the
   // response and must not be prefilled or blanked by an unrelated save.
   let redactedKeys: string[] = Array.isArray(domain?.redactedProviderConfigKeys)
@@ -61,6 +63,8 @@
   }
 
   async function loadProviders() {
+    providersLoading = true;
+    providersError = '';
     try {
       const data = await api<{ providers?: DnsProviderView[] }>('/api/providers');
       providers = (Array.isArray(data.providers) ? data.providers : []).filter(
@@ -72,8 +76,13 @@
       fieldValues = defaultsFor(dnsProvider, fieldValues);
       initialValues = { ...fieldValues };
       clearedFields = {};
-    } catch {
-      // The hardcoded fallbacks below keep the form usable if the API is down.
+    } catch (e) {
+      // The hardcoded fallbacks keep the form usable, but the failure must be
+      // visible with a retry instead of silently pretending providers are gone.
+      providers = [];
+      providersError = e instanceof ApiError || e instanceof Error ? e.message : String(e);
+    } finally {
+      providersLoading = false;
     }
   }
 
@@ -191,9 +200,10 @@
         }
         // Send only the fields the operator edited. Omitted (and blank)
         // write-only fields keep their stored value instead of clearing it.
-        // Send `fields` even when nothing changed: the server's resolver then
-        // preserves the stored safe config and credentials. Omitting the key
-        // entirely would replace providerConfig with an empty map.
+        // Send `fields` even when nothing changed: a provider change resolves
+        // the new provider's fields/defaults, while an unchanged provider lets
+        // the server preserve the stored safe config and credentials for the
+        // omitted keys.
         body.fields = changedProviderFields(
           certFields,
           fieldValues,
@@ -249,6 +259,16 @@
           {/each}
         {/if}
       </select>
+      {#if providersError}
+        <p class="mt-1 text-xs text-red-300" role="alert">
+          DNS providers could not be loaded ({providersError}); using the built-in list.
+          <button type="button" class="underline hover:text-red-200" on:click={loadProviders}>
+            Retry
+          </button>
+        </p>
+      {:else if providersLoading}
+        <p class="mt-1 text-xs text-gray-500" role="status">Loading DNS providers…</p>
+      {/if}
       {#if currentProvider?.description}
         <p class="mt-1 text-xs text-gray-500">{currentProvider?.description}</p>
       {/if}

@@ -10,8 +10,12 @@
 
   export let schedules: Schedule[] = [];
   export let datasets: DatasetSummary[] = [];
+  export let loading = false;
+  export let loadError = '';
+  export let datasetsError = '';
+  export let retryDatasets: () => void = () => {};
 
-  const dispatch = createEventDispatcher<{ refresh: void; backupNow: Schedule }>();
+  const dispatch = createEventDispatcher<{ refresh: void; retry: void; backupNow: Schedule }>();
 
   let newSchedule = {
     dataset: '',
@@ -45,23 +49,37 @@
   }
 
   async function createSchedule() {
-    savingSchedule = true;
     scheduleError = '';
+    const dataset = newSchedule.dataset.trim();
+    const source = newSchedule.source.trim();
     // One buddy per line (or comma separated): every one of them gets its own
     // backup run, so a dead buddy fails only itself.
     const receivers = newSchedule.receivers
       .split(/[\n,]+/)
       .map((r) => r.trim())
       .filter((r) => r.length > 0);
+    if (!dataset) {
+      scheduleError = 'Choose a dataset for the schedule.';
+      return;
+    }
+    if (receivers.length === 0) {
+      scheduleError = 'Enter at least one buddy URL.';
+      return;
+    }
+    if (!source) {
+      scheduleError = 'Enter a source name.';
+      return;
+    }
+    savingSchedule = true;
     try {
       await api('/api/buddy/schedules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          dataset: newSchedule.dataset,
-          receiver: receivers[0] ?? '',
+          dataset,
+          receiver: receivers[0],
           receivers,
-          source: newSchedule.source,
+          source,
           cadence: newSchedule.cadence,
           runAt: newSchedule.cadence === 'hourly' ? '' : newSchedule.runAt,
           pruneKeep: Number(newSchedule.pruneKeep) || 0
@@ -134,7 +152,14 @@
 
 <div class="card mb-6">
   <h2 class="mb-2 text-lg font-bold">Schedules</h2>
-  {#if schedules.length === 0}
+  {#if loading}
+    <p class="mb-3 text-sm text-gray-400" role="status">Loading schedules…</p>
+  {:else if loadError}
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm text-red-300" role="alert">
+      <span>{loadError}</span>
+      <Button size="sm" variant="secondary" on:click={() => dispatch('retry')}>Retry</Button>
+    </div>
+  {:else if schedules.length === 0}
     <p class="mb-3 text-sm text-gray-400">
       No schedules yet. Backups below run on their cadence and prune to the keep-count on success.
     </p>
@@ -204,10 +229,22 @@
     </div>
   {/if}
 
+  {#if datasetsError}
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm text-red-300" role="alert">
+      <span>Datasets are unavailable: {datasetsError}</span>
+      <Button size="sm" variant="secondary" on:click={retryDatasets}>Retry</Button>
+    </div>
+  {/if}
+
   <form class="space-y-3" on:submit|preventDefault={createSchedule}>
     <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
       <FormField label="Dataset" id="schedule-dataset" required>
-        <select id="schedule-dataset" bind:value={newSchedule.dataset} class="input w-full">
+        <select
+          id="schedule-dataset"
+          bind:value={newSchedule.dataset}
+          class="input w-full"
+          required
+        >
           <option value="">Dataset…</option>
           {#each datasets as d (d.name)}
             <option value={d.name}>{d.name}</option>
@@ -221,6 +258,7 @@
           placeholder="Buddy URLs, one per line (https://…)"
           rows="2"
           class="input w-full"
+          required
         ></textarea>
       </FormField>
       <FormField label="Source name" id="schedule-source" required>
@@ -230,6 +268,7 @@
           bind:value={newSchedule.source}
           placeholder="Source name naslos-a/data"
           class="input w-full"
+          required
         />
       </FormField>
       <FormField label="Cadence" id="schedule-cadence">

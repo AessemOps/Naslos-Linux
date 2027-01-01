@@ -95,9 +95,11 @@
   const dispatch = createEventDispatcher();
 
   $: envSupported = app?.capabilities?.includes('env') ?? false;
+  $: domainsReady = domainsLoaded && !domainsError;
   $: unsafeExposure = !!exposure.subdomain && (!exposure.tls || !exposure.auth);
   $: canInstall =
     !installing &&
+    domainsReady &&
     confirmed &&
     (!unsafeExposure || unsafeConfirmed) &&
     (!app?.privileged || privilegedConfirmed);
@@ -266,9 +268,11 @@
   function onSubmit() {
     error = '';
     if (activeStep === 'config') activeStep = 'exposure';
-    else if (activeStep === 'exposure') activeStep = 'review';
-    else if (activeStep === 'review') activeStep = 'confirm';
-    else if (canInstall) void install();
+    else if (activeStep === 'exposure') {
+      if (domainsReady) activeStep = 'review';
+    } else if (activeStep === 'review') {
+      if (domainsReady) activeStep = 'confirm';
+    } else if (canInstall) void install();
   }
 
   onMount(loadApp);
@@ -298,7 +302,9 @@
           <button
             type="button"
             class={`text-sm font-medium pb-2 border-b-2 ${activeStep === step ? 'border-naslos-primary text-naslos-link' : 'border-transparent text-gray-400'}`}
+            disabled={(step === 'review' || step === 'confirm') && !domainsReady}
             on:click={() => {
+              if ((step === 'review' || step === 'confirm') && !domainsReady) return;
               error = '';
               activeStep = step as typeof activeStep;
             }}
@@ -375,10 +381,10 @@
         <Button type="submit" form="install-form">Exposure →</Button>
       {:else if activeStep === 'exposure'}
         <Button variant="secondary" on:click={() => (activeStep = 'config')}>← Back</Button>
-        <Button type="submit" form="install-form">Review →</Button>
+        <Button type="submit" form="install-form" disabled={!domainsReady}>Review →</Button>
       {:else if activeStep === 'review'}
         <Button variant="secondary" on:click={() => (activeStep = 'exposure')}>← Back</Button>
-        <Button type="submit" form="install-form">Confirm →</Button>
+        <Button type="submit" form="install-form" disabled={!domainsReady}>Confirm →</Button>
       {:else}
         <Button variant="secondary" on:click={() => (activeStep = 'review')}>← Back</Button>
         <Button

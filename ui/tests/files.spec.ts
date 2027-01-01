@@ -135,6 +135,9 @@ interface MockOptions {
   chunkSize?: number;
   holdChunk?: HoldChunk;
   returnMoveJob?: boolean;
+  settingsFailures?: number;
+  settingsInvalid?: number;
+  previewFailures?: number;
   initialTrash?: TrashItem[];
   initialLinks?: ShareLinkFixture[];
   initialShareSettings?: {
@@ -174,6 +177,9 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
   const username = options.username ?? (groups.includes('naslos_admins') ? 'admin' : 'member');
   let entries = initialEntries();
   let rootsFailures = options.rootsFailures ?? 0;
+  let settingsFailures = options.settingsFailures ?? 0;
+  let settingsInvalid = options.settingsInvalid ?? 0;
+  let previewFailures = options.previewFailures ?? 0;
   let trash: TrashItem[] = structuredClone(options.initialTrash ?? []);
   let links: ShareLinkFixture[] = structuredClone(options.initialLinks ?? []);
   let shareSettings = {
@@ -295,6 +301,10 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
       const dataset = url.searchParams.get('dataset') ?? '';
       const filePath = url.searchParams.get('path') ?? '';
       previewRequests.push(`${dataset}:${filePath}`);
+      if (filePath === 'notes.txt' && previewFailures > 0) {
+        previewFailures -= 1;
+        return json(route, { error: 'preview unavailable' }, 503);
+      }
       if (filePath === 'notes.txt') {
         return route.fulfill({ status: 200, contentType: 'text/plain', body: 'hello world!' });
       }
@@ -482,6 +492,14 @@ async function mockFiles(page: Page, options: MockOptions = {}) {
     }
 
     if (pathName === '/api/system/settings' && method === 'GET') {
+      if (settingsFailures > 0) {
+        settingsFailures -= 1;
+        return json(route, { error: 'settings unavailable' }, 503);
+      }
+      if (settingsInvalid > 0) {
+        settingsInvalid -= 1;
+        return json(route, {});
+      }
       return json(route, { shareLinks: shareSettings });
     }
 
@@ -703,6 +721,16 @@ test('a locked dataset deep link shows the lock without requesting its contents'
   await expect(page.getByRole('alert')).toContainText('This dataset is locked');
   await expect(page.getByRole('button', { name: 'Upload' })).toBeDisabled();
   expect(mock.listQueries.some((query) => query.includes('ds-media'))).toBe(false);
+
+  const dataTransfer = await page.evaluateHandle(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['locked'], 'locked.txt', { type: 'text/plain' }));
+    return dt;
+  });
+  await page.getByTestId('files-dropzone').dispatchEvent('drop', { dataTransfer });
+  await page.getByTestId('files-dropzone').dispatchEvent('dragenter', { dataTransfer });
+  await page.waitForTimeout(50);
+  expect(mock.requests.some((r) => r.path === '/api/files/upload/begin')).toBe(false);
 });
 
 test('folder, rename, copy, move job, delete and safe preview operations', async ({ page }) => {
@@ -1014,6 +1042,51 @@ test('admin share-link controls save enable, public reach and max expiry', async
   });
 });
 
+test('admin share-link settings fail closed on settings load errors and recover on Retry', async ({
+  page
+}) => {
+  const mock = await mockFiles(page, { settingsFailures: 1 });
+  await page.goto('/files');
+  await page.getByRole('button', { name: 'My links' }).click();
+  const admin = page.getByTestId('share-links-admin');
+  await expect(admin.getByRole('alert')).toContainText('settings unavailable');
+  await expect(admin.getByRole('button', { name: 'Save share link settings' })).toHaveCount(0);
+  expect(mock.shareSettingsPuts).toHaveLength(0);
+
+  await admin.getByRole('button', { name: 'Retry' }).click();
+  await expect(admin.getByRole('button', { name: 'Save share link settings' })).toBeVisible();
+  await expect(admin.getByLabel('Enable share links')).toBeChecked();
+  expect(mock.shareSettingsPuts).toHaveLength(0);
+});
+
+test('admin share-link settings reject a 200 response without a shareLinks object', async ({
+  page
+}) => {
+  const mock = await mockFiles(page, { settingsInvalid: 1 });
+  await page.goto('/files');
+  await page.getByRole('button', { name: 'My links' }).click();
+  const admin = page.getByTestId('share-links-admin');
+  await expect(admin.getByRole('alert')).toContainText('unexpected share link settings response');
+  await expect(admin.getByRole('button', { name: 'Save share link settings' })).toHaveCount(0);
+  expect(mock.shareSettingsPuts).toHaveLength(0);
+
+  await admin.getByRole('button', { name: 'Retry' }).click();
+  await expect(admin.getByRole('button', { name: 'Save share link settings' })).toBeVisible();
+  await expect(admin.getByLabel('Enable share links')).toBeChecked();
+});
+
+test('a failed preview can be retried and recovers', async ({ page }) => {
+  const mock = await mockFiles(page, { previewFailures: 1 });
+  await page.goto('/files');
+  await expect(fileButton(page, 'notes.txt')).toBeVisible();
+  await fileButton(page, 'notes.txt').click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('alert')).toContainText('preview unavailable');
+  await dialog.getByRole('button', { name: 'Retry' }).click();
+  await expect(dialog.getByText('hello world!')).toBeVisible();
+  expect(mock.previewRequests).toEqual(['ds-docs:notes.txt', 'ds-docs:notes.txt']);
+});
+
 test('non-admin sidebar shows only Dashboard, Files, Search and Account in both modes', async ({
   page
 }) => {
@@ -1108,6 +1181,10 @@ test('the files browser, preview, trash and My links are axe-clean in both theme
     await page.getByRole('button', { name: 'My links' }).click();
     await expect(page.getByRole('heading', { name: 'No share links yet' })).toBeVisible();
     await expectAxeClean(page, `My links (${theme} theme)`);
+
+    await page.goto('/settings/share-links');
+    await expect(page.getByTestId('share-links-admin')).toBeVisible();
+    await expectAxeClean(page, `share links settings (${theme} theme)`);
   }
 });
 

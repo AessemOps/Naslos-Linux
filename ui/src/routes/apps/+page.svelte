@@ -6,7 +6,7 @@
   import PageHeader from '$lib/components/PageHeader.svelte';
   import SourceList from '$lib/components/SourceList.svelte';
   import { appUpdates, startAppUpdates } from '$lib/stores/appUpdates';
-  import { interfaceMode } from '$lib/stores/shell';
+  import { interfaceMode, isAdmin } from '$lib/stores/shell';
 
   let activeTab: 'catalog' | 'installed' | 'sources' = 'installed';
 
@@ -16,20 +16,22 @@
     { id: 'sources', label: 'Sources' }
   ] as const;
 
-  // The update summary is admin-only; follow the Easy/Advanced toggle so a
-  // switch to Easy stops the 60s poll instead of leaving it running.
+  // The update summary is admin-only; follow both the Easy/Advanced toggle and
+  // the loaded identity so a non-admin or Easy view never starts the 60s poll.
   let stopAppUpdates: (() => void) | null = null;
-  const unsubscribeMode = interfaceMode.subscribe((mode) => {
-    if (mode === 'advanced') {
-      if (!stopAppUpdates) stopAppUpdates = startAppUpdates();
-    } else if (stopAppUpdates) {
+  function syncAppUpdates(mode: 'easy' | 'advanced', admin: boolean) {
+    const shouldRun = mode === 'advanced' && admin;
+    if (shouldRun && !stopAppUpdates) {
+      stopAppUpdates = startAppUpdates();
+    } else if (!shouldRun && stopAppUpdates) {
       stopAppUpdates();
       stopAppUpdates = null;
     }
-  });
+  }
+  $: syncAppUpdates($interfaceMode, $isAdmin);
   onDestroy(() => {
-    unsubscribeMode();
     stopAppUpdates?.();
+    stopAppUpdates = null;
   });
 </script>
 

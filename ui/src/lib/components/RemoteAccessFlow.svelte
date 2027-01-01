@@ -232,19 +232,21 @@
     actionError = '';
     actionNotice = '';
     const key = setupKey.trim();
-    // The key is write-only: clear the component state immediately on submit
-    // and never render, log or echo it afterwards.
-    setupKey = '';
     if (!key) {
       actionError = 'Paste a NetBird setup key first.';
       return;
     }
+    // Validate the optional URL before discarding the one-time key so a typo
+    // does not force the operator to generate a new setup key.
     const urlError = validateManagementUrl();
     if (urlError) {
       actionError = urlError;
       return;
     }
     const url = managementUrl.trim();
+    // The key is write-only: clear the component state on submit and never
+    // render, log or echo it afterwards.
+    setupKey = '';
     const request: NetbirdSetupRequest = { setupKey: key };
     if (url) request.managementUrl = url;
     if (url && allowPrivateManagementUrl) request.allowPrivateManagementUrl = true;

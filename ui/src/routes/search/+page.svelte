@@ -577,6 +577,7 @@
               <p
                 class="mt-1 whitespace-pre-wrap break-words text-sm text-gray-200"
                 data-testid="ask-answer"
+                aria-live="polite"
               >
                 {turn.answer}
               </p>

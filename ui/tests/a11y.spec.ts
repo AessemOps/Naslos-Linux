@@ -19,6 +19,7 @@ const ROUTES = [
   '/groups',
   '/apps',
   '/backups',
+  '/backups/cloud',
   '/vms',
   '/terminal',
   '/domains',
@@ -28,6 +29,8 @@ const ROUTES = [
   '/settings',
   '/settings/mcp',
   '/settings/network',
+  '/settings/share-links',
+  '/account',
   '/system'
 ];
 
@@ -50,6 +53,7 @@ const LOADED_ROUTES = new Set([
   '/groups',
   '/apps',
   '/backups',
+  '/backups/cloud',
   '/vms',
   '/domains',
   '/dns',
@@ -79,9 +83,9 @@ async function scan(
 ) {
   await page.goto(route);
   if (LOADED_ROUTES.has(route)) {
-    // 5s per route keeps the total settle budget (15 x 5s) inside the 180s
-    // test cap: a stalled route fails fast with the route/theme in the
-    // message instead of a generic suite timeout.
+    // 5s per route keeps the total settle budget inside the 300s test cap: a
+    // stalled route fails fast with the route/theme in the message instead of
+    // a generic suite timeout.
     await page
       .waitForSelector('[data-testid="page-loading"]', { state: 'detached', timeout: 5_000 })
       .catch(() => {
@@ -98,7 +102,7 @@ async function scan(
 }
 
 test('every route is axe-clean in the dark theme', async ({ page }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(300_000);
   await setTheme(page, 'dark');
   for (const route of ROUTES) {
     await scan(page, route, 'dark');
@@ -106,7 +110,7 @@ test('every route is axe-clean in the dark theme', async ({ page }) => {
 });
 
 test('every route is axe-clean in the light theme', async ({ page }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(300_000);
   await setTheme(page, 'light');
   for (const route of ROUTES) {
     await scan(page, route, 'light');
