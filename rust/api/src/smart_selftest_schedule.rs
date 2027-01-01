@@ -526,43 +526,24 @@ pub async fn run(state: Arc<AppState>) {
     }
 }
 
-/// One scheduler tick. Public for the tests and the startup catch-up. Returns
-/// whether any disk present in the current health report still has a pending
-/// test, which drives the fast-poll cadence.
-pub async fn tick_once(state: &AppState, now: DateTime<Utc>) -> bool {
-    let Some(agent) = state.agent.as_ref() else {
-        return false;
-    };
-    // Fail closed: a corrupt or unwritable store cannot record a start or a
-    // result. Starting tests anyway would re-issue every disk every tick, so
-    // abort the tick and surface the reason once.
-    if let Err(e) = state.smart_selftests.require_loaded() {
-        tracing::warn!("SMART self-test scheduler paused: {e}");
-        return false;
-    }
-    let settings = state.node_settings.smart_selftests();
-
-    // Resolve the disks first; without them there is nothing to test.
-    let Ok(report) = agent.disk_health().await else {
-        return false;
-    };
-    let present: std::collections::HashSet<&str> = report
-        .disks
-        .iter()
-        .map(|disk| disk.device.as_str())
-        .collect();
-
-    // Expire pending markers for disks the agent no longer reports, so an
-    // unplugged/removed disk cannot pin the scheduler in fast-poll mode or
-    // leave an orphaned pending entry forever.
+/// Expire stored pending markers past their kind's timeout unless `keep`
+/// retains them (reported present disks, or all disks when health is
+/// unavailable). Returns whether any non-expired pending marker remains.
+fn expire_pending_markers<F>(state: &AppState, now: DateTime<Utc>, keep: F, reason: &str) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let mut has_unexpired = false;
     for stored in state.smart_selftests.list() {
-        if present.contains(stored.device.as_str()) {
-            continue;
-        }
         let Some(pending) = stored.pending else {
             continue;
         };
+        if keep(&stored.device) {
+            has_unexpired = true;
+            continue;
+        }
         if now - pending.started_at < pending_timeout(&pending.kind) {
+            has_unexpired = true;
             continue;
         }
         if let Err(e) = state.smart_selftests.update(&stored.device, |entry| {
@@ -572,7 +553,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) -> bool {
                     status: "unknown".to_string(),
                     passed: false,
                     hours: None,
-                    result: "the device is no longer reported by the agent; the self-test result is unknown".to_string(),
+                    result: format!("{reason}; the self-test result is unknown"),
                     finished_at: now,
                 };
                 if pending.kind == "long" {
@@ -589,6 +570,54 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) -> bool {
             );
         }
     }
+    has_unexpired
+}
+
+/// One scheduler tick. Public for the tests and the startup catch-up. Returns
+/// whether any disk present in the current health report still has a pending
+/// test, which drives the fast-poll cadence.
+pub async fn tick_once(state: &AppState, now: DateTime<Utc>) -> bool {
+    let Some(agent) = state.agent.as_ref() else {
+        return false;
+    };
+    // Fail closed: a corrupt or unwritable store cannot record a start or a
+    // result. Starting tests anyway would re-issue every disk every tick, so
+    // abort the tick and surface the reason once.
+    if let Err(e) = state.smart_selftests.require_loaded() {
+        tracing::warn!("SMART self-test scheduler paused: {e}");
+        return false;
+    }
+    let settings = state.node_settings.smart_selftests();
+
+    // Resolve the disks first. A transient health error must not drop an
+    // active test's fast-poll cadence, but a persistent outage still expires
+    // pending markers cleanly once past their timeout.
+    let report = match agent.disk_health().await {
+        Ok(report) => report,
+        Err(_) => {
+            return expire_pending_markers(
+                state,
+                now,
+                |_| false,
+                "the disk health report is unavailable",
+            );
+        }
+    };
+    let present: std::collections::HashSet<&str> = report
+        .disks
+        .iter()
+        .map(|disk| disk.device.as_str())
+        .collect();
+
+    // Expire pending markers for disks the agent no longer reports, so an
+    // unplugged/removed disk cannot pin the scheduler in fast-poll mode or
+    // leave an orphaned pending entry forever.
+    expire_pending_markers(
+        state,
+        now,
+        |device| present.contains(device),
+        "the device is no longer reported by the agent",
+    );
 
     // Finish or time out any pending test before deciding new starts.
     for disk in &report.disks {
@@ -1954,6 +1983,61 @@ mod tests {
         assert!(entry.pending_baseline.is_none());
         let outcome = entry.last_short.expect("expired outcome recorded");
         assert_eq!(outcome.status, "unknown");
+    }
+
+    #[tokio::test]
+    async fn transient_health_failure_keeps_fast_poll_until_pending_expires() {
+        use axum::routing::get;
+        use axum::Router;
+        let app = Router::new().route(
+            "/api/v1/disks/health",
+            get(|| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": "agent unavailable" })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.agent = Some(Arc::new(
+            crate::agent::Client::new(&format!("http://{addr}"), "", "").unwrap(),
+        ));
+        let now = utc(2026, 1, 5, 2, 0);
+        let _ = state.smart_selftests.put(DiskState {
+            device: "/dev/sdb".to_string(),
+            pending: Some(PendingTest {
+                kind: "short".to_string(),
+                started_at: now,
+                start_hours: Some(10),
+            }),
+            pending_baseline: Some(TestLogBaseline::default()),
+            ..Default::default()
+        });
+
+        // A transient health failure while the test is still within its
+        // timeout window keeps the 60-second fast-poll cadence.
+        assert!(
+            tick_once(&state, now + chrono::Duration::minutes(1)).await,
+            "an active pending test must keep fast polling during a health error"
+        );
+        let entry = state.smart_selftests.get("/dev/sdb").expect("state");
+        assert!(entry.pending.is_some());
+
+        // A persistent failure past the timeout expires the marker and drops
+        // back to the normal interval.
+        let after_timeout = now + SHORT_MAX + chrono::Duration::minutes(1);
+        assert!(!tick_once(&state, after_timeout).await);
+        let entry = state.smart_selftests.get("/dev/sdb").expect("state");
+        assert!(entry.pending.is_none());
+        assert!(entry.pending_baseline.is_none());
+        let outcome = entry.last_short.expect("expired outcome recorded");
+        assert_eq!(outcome.status, "unknown");
+        assert!(outcome.result.contains("health report is unavailable"));
     }
 
     async fn agent_with_statuses(list_status: u16, health_status: u16) -> crate::agent::Client {
