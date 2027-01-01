@@ -51,7 +51,10 @@ jobs:
       - name: Install scanners
         run: |
           set -euo pipefail
-          cargo install cargo-audit --locked
+          # Pinned (not floating) for determinism, current as of 2026-11-20:
+          # 0.23.0 is compatible with the pinned toolchain above. Bump
+          # deliberately, with the gate re-run.
+          cargo install cargo-audit --version 0.23.0 --locked
           # Pinned (not floating) for determinism, current as of 2026-11-20:
           # 0.22.0 declares rust-version 1.95, satisfied by the pinned
           # toolchain above. Bump deliberately, with the gate re-run.
@@ -75,7 +78,7 @@ jobs:
           "$trivy" --version
 
       - name: Rust advisories, licenses, bans, sources
-        run: cd rust && cargo audit --ignore RUSTSEC-2026-0119 --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 && cargo deny check advisories bans licenses sources
+        run: cd rust && cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 && cargo deny check advisories bans licenses sources
 
       - name: Filesystem vulnerability + secret scan
         run: |
@@ -118,6 +121,28 @@ jobs:
 
       - name: Gate sweep
         run: bash scripts/audit.sh
+
+  ui-mocked:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        run: cd ui && npm ci --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        run: cd ui && npx playwright install --with-deps chromium
+
+      # U-3: the fully mocked Playwright specs answer every /api/ path with
+      # page.route, so they run here with no live node and no Authelia session.
+      - name: Mocked Playwright specs
+        run: cd ui && npm run test:mocked
 
   gitleaks:
     runs-on: ubuntu-latest

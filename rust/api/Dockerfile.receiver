@@ -3,13 +3,13 @@
 # A two-volume container that stores AES-256-GCM ciphertext it cannot read: no
 # ZFS, no Kubernetes, no database, no shell.
 #
-#   docker build -f api/Dockerfile.receiver.rust -t naslos-buddy-receiver .
+#   docker build -f rust/api/Dockerfile.receiver -t naslos-buddy-receiver .
 #   docker run -d --name buddy-receiver -p 8484:8484 \
 #     -e BUDDY_ENROLL_TOKEN=one-time-token \
 #     -v /srv/buddy-data:/data -v /srv/buddy-config:/config \
 #     naslos-buddy-receiver
 
-FROM rust:1.100-alpine AS builder
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
 RUN apk add --no-cache musl-dev
 # Build the musl target statically for the distroless static runtime. The flag is
 # target-scoped so proc macros still build for the host (a global RUSTFLAGS makes
@@ -38,7 +38,7 @@ COPY rust/identity/src identity/src
 RUN touch agent/src/lib.rs agent/src/main.rs api/src/lib.rs api/src/main.rs api/src/bin/*.rs vmd/src/lib.rs vmd/src/main.rs identity/src/lib.rs \
     && cargo build --release --locked --target x86_64-unknown-linux-musl --package naslos-api --bin buddy-receiver
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 ARG VERSION=dev
 COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/buddy-receiver /app/buddy-receiver

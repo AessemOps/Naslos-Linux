@@ -996,8 +996,17 @@ openldap:
   # R-010: Authelia binds with a read-only account. It may authenticate and
   # read the directory but never write groups or passwords; the API/bootstrap
   # keeps cn=naslos-service above. Authelia's password comes from the
-  # `authelia-password` key of the naslos-openldap Secret.
+  # `authelia-password` key of the naslos-openldap Secret. The files broker
+  # also uses this read-only bind (via naslos-files-ldap).
   autheliaBindDN: "cn=authelia-service,ou=services,dc=naslos,dc=local"
+  # B-1: newly generated naslos-openldap-tls Secrets record the cross-namespace
+  # FQDN SAN in a `naslos.local/fqdn-san` annotation. On upgrade an existing
+  # Secret without that annotation fails the render while files.enabled is true
+  # (a missing SAN breaks naslos-files LDAPS silently); rotate the Secret via
+  # `kubectl delete secret naslos-openldap-tls` + upgrade, or set this to true
+  # to deliberately keep the legacy certificate.
+  tls:
+    allowLegacySan: false
   autheliaBindPassword: ""
   organisation: "Naslos"
   # Explicit credentials, used ONLY when the chart's `naslos-openldap` Secret
@@ -1377,8 +1386,9 @@ buddy:
   # `enabled` and `receiveHostPath` are MIGRATION SEED ONLY: the API reads them
   # on its first start (when node-settings.json does not exist) and then ignores
   # them forever. Leave them for a fresh install; set them only to migrate a
-  # node that used to enable receive through Helm. `enabled` also still gates the
-  # sender-side KEK Secret (receiving does not need a key).
+  # node that used to enable receive through Helm. The sender-side KEK Secret
+  # (`naslos-buddy-kek`) is always rendered (unless buddy.kekSecret overrides
+  # it), independent of `enabled`, so the installer profile ships it too.
   enabled: false
   receiveHostPath: ""
   # Name this instance reports to peers ("naslos-a", "backup-nas"). Display

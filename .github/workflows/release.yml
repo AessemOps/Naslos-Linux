@@ -430,7 +430,9 @@ jobs:
           # `all(... == "success")` is vacuously true for an empty array and
           # only the first page of check-runs was read, so a commit with none of
           # these checks (or with a re-run failure on page 2) passed. Paginate,
-          # keep the latest run per name, and require all three to be present.
+          # keep the newest run per name (ordered by completed_at, then id so a
+          # re-run recorded earlier in the payload cannot win), and require all
+          # three to be present.
           gh api --paginate \
             "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" \
             --jq '.check_runs[]' > /tmp/check-runs.ndjson
@@ -445,10 +447,17 @@ jobs:
                   if not line:
                       continue
                   run = json.loads(line)
-                  if run.get("name") in wanted:
-                      latest[run["name"]] = run.get("conclusion")
+                  name = run.get("name")
+                  if name not in wanted:
+                      continue
+                  key = (
+                      run.get("completed_at") or run.get("started_at") or "",
+                      run.get("id") or 0,
+                  )
+                  if name not in latest or key > latest[name][0]:
+                      latest[name] = (key, run.get("conclusion"))
           missing = sorted(wanted - set(latest))
-          bad = {k: v for k, v in latest.items() if v != "success"}
+          bad = {k: v[1] for k, v in latest.items() if v[1] != "success"}
           if missing or bad:
               raise SystemExit(
                   f"release: CI is not green for the tagged commit (missing={missing}, not-success={bad})"

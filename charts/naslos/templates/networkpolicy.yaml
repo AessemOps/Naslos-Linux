@@ -981,9 +981,10 @@ spec:
         values:
           - naslos-files
   egress:
-    # P-1/R5: node-local services, narrowed to the ports a pod actually dials:
-    # the API server (6443) and kubelet (10250) for every workload, and the
-    # Talos API (50000) for the upgrader Job's `talosctl`. The agent/vmd
+    # P-1/R5/C-4: node-local services, narrowed to the ports a pod actually
+    # dials: the API server (6443) and kubelet (10250) for every workload. The
+    # Talos API (:50000) is NOT granted namespace-wide; only the API pod and the
+    # upgrader Job may reach it (naslos-talos-api-egress). The agent/vmd
     # listeners (:9090/:9091) are granted separately to the API pod only.
     - toEntities:
         - host
@@ -994,8 +995,6 @@ spec:
             - port: "6443"
               protocol: TCP
             - port: "10250"
-              protocol: TCP
-            - port: "50000"
               protocol: TCP
     # Cluster DNS regardless of datapath (the upstream rule above covers the
     # CIDR/selector cases; this is the entity-based equivalent).
@@ -1032,6 +1031,8 @@ spec:
         values:
           - naslos-files
   egress:
+    # C-4: no namespace-wide Talos API (:50000) grant; only the API pod and the
+    # upgrader Job (naslos-system-op) may dial it (naslos-talos-api-egress).
     - toEntities:
         - host
         - kube-apiserver
@@ -1041,8 +1042,6 @@ spec:
             - port: "6443"
               protocol: TCP
             - port: "10250"
-              protocol: TCP
-            - port: "50000"
               protocol: TCP
     - toEndpoints:
         - matchLabels:
@@ -1082,6 +1081,34 @@ spec:
             - port: "9090"
               protocol: TCP
             - port: "9091"
+              protocol: TCP
+---
+# C-4: the Talos API (:50000) is reachable only from the API pod and the
+# upgrader Job (`naslos-system-op`) in the release namespace. The broad
+# `naslos-allow-host` policy no longer opens it to every pod in the namespace.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: naslos-talos-api-egress
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: naslos
+    app.kubernetes.io/part-of: naslos
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - naslos-api
+          - naslos-system-op
+  egress:
+    - toEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "50000"
               protocol: TCP
 {{- if .Values.networkPolicy.cilium.hostFirewall }}
 ---
