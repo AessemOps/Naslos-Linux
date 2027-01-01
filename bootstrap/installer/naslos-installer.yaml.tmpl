@@ -58,6 +58,21 @@ machine:
     # extraKernelArgs works on this platform (the siderolabs/zfs extension loads
     # the module itself; SDBoot rejects extraKernelArgs). See docs/deployment.md
     # → "ZFS ARC" for the evidence and the planned agent-initContainer fix.
+  # Encrypt Talos STATE and EPHEMERAL partitions at rest (LUKS2 bound to the
+  # node's deterministic hardware/machine ID so headless boots stay unattended
+  # without requiring TPM2 or an external KMS). Covers local-path PVCs
+  # (Authelia SQLite DB, smtp.json, share-links.json, audit trail, state).
+  systemDiskEncryption:
+    state:
+      provider: luks2
+      keys:
+        - nodeID: {}
+          slot: 0
+    ephemeral:
+      provider: luks2
+      keys:
+        - nodeID: {}
+          slot: 0
 ---
 # Pin etcd peer advertisement/listen to the node's LAN subnet (FR-NB-12) so
 # the NetBird wt0 overlay address is never advertised by etcd; the kubelet

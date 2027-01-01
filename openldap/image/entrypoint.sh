@@ -67,8 +67,8 @@ chown -R openldap:openldap "${SLAPD_CONFIG_DIR}"
 if [ ! -f "${SLAPD_CONFIG_DIR}/cn=config/olcDatabase={1}mdb.ldif" ]; then
     echo "Initializing OpenLDAP configuration..."
 
-    # Generate admin password hash
-    ADMIN_PW_HASH=$(slappasswd -h "{SSHA}" -s "${LDAP_ADMIN_PASSWORD}")
+    # Generate admin password hash using Argon2 (pw-argon2 from slapd-contrib).
+    ADMIN_PW_HASH=$(slappasswd -o module-load=pw-argon2 -h "{ARGON2}" -s "${LDAP_ADMIN_PASSWORD}")
 
     # Create the root cn=config entry first (schemas below are added as
     # children of cn=schema,cn=config, so cn=config must exist beforehand).
@@ -81,6 +81,7 @@ objectClass: olcGlobal
 cn: config
 olcServerID: 1
 olcLogLevel: none
+olcPasswordHash: {ARGON2}
 olcTLSCertificateFile: ${CERT_DIR}/ldap.crt
 olcTLSCertificateKeyFile: ${CERT_DIR}/ldap.key
 olcTLSCACertificateFile: ${CERT_DIR}/ca.crt
@@ -120,6 +121,7 @@ olcModulePath: /usr/lib/ldap
 olcModuleLoad: back_mdb
 olcModuleLoad: memberof
 olcModuleLoad: refint
+olcModuleLoad: pw-argon2
 
 dn: olcDatabase={0}config,cn=config
 objectClass: olcDatabaseConfig
@@ -232,6 +234,40 @@ olcAccess: {2}to *
 EOF
 }
 
+# Upgrade path: enable pw-argon2 and olcPasswordHash={ARGON2} on existing
+# directories initialised under legacy {SSHA}. Existing {SSHA} hashes keep
+# authenticating transparently while every new or rotated password (RFC 3062
+# PasswordModify) is hashed with Argon2.
+ensure_argon2_password_hash() {
+    local mods hash
+    mods="$(ldapsearch -H ldapi:/// -Y EXTERNAL -o nettimeout=1 \
+        -b 'cn=module{0},cn=config' -s base olcModuleLoad 2>/dev/null || true)"
+    case "$mods" in
+        *pw-argon2*) ;;
+        *)
+            echo "Loading pw-argon2 module into existing OpenLDAP directory..."
+            ldapmodify -Y EXTERNAL -H ldapi:/// >/dev/null <<EOF
+dn: cn=module{0},cn=config
+changetype: modify
+add: olcModuleLoad
+olcModuleLoad: pw-argon2
+EOF
+            ;;
+    esac
+    hash="$(ldapsearch -H ldapi:/// -Y EXTERNAL -o nettimeout=1 \
+        -b 'cn=config' -s base olcPasswordHash 2>/dev/null || true)"
+    case "$hash" in
+        *"{ARGON2}"*) return 0 ;;
+    esac
+    echo "Setting olcPasswordHash to {ARGON2} on existing OpenLDAP directory..."
+    ldapmodify -Y EXTERNAL -H ldapi:/// >/dev/null <<EOF
+dn: cn=config
+changetype: modify
+replace: olcPasswordHash
+olcPasswordHash: {ARGON2}
+EOF
+}
+
 echo "Starting slapd..."
 "$@" &
 slapd_pid=$!
@@ -250,4 +286,5 @@ for _ in $(seq 1 100); do
     sleep 0.2
 done
 ensure_authelia_acl
+ensure_argon2_password_hash
 wait "$slapd_pid"

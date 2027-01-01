@@ -924,11 +924,18 @@ authelia:
         password:
           secret_name: naslos-openldap
           path: authelia-password
-  # Mount that Secret where the password-file env var points. The subchart
-  # mounts each additionalSecrets entry at /secrets/<path>, and its env helper
-  # builds /secrets/<secret_name>/<password.path>, so `path` here has to be the
-  # Secret name for the two to line up. `items` keeps only the bind password in
-  # the pod — the admin-password key stays out.
+    # Keep the reset-password JWT signing key out of ConfigMap/authelia-config:
+    # the subchart wires AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE
+    # to the mounted Secret/naslos-authelia-jwt file below.
+    identity_validation:
+      reset_password:
+        secret:
+          secret_name: naslos-authelia-jwt
+          path: jwt-secret
+  # Mount those Secrets where the *_FILE env vars point. The subchart mounts
+  # each additionalSecrets entry at /secrets/<path>, and its env helper builds
+  # /secrets/<secret_name>/<secret.path>, so `path` here has to be the Secret
+  # name for the two to line up. `items` keeps only the needed keys in the pod.
   secret:
     additionalSecrets:
       naslos-openldap:
@@ -936,6 +943,11 @@ authelia:
         items:
           - key: authelia-password
             path: authelia-password
+      naslos-authelia-jwt:
+        path: naslos-authelia-jwt
+        items:
+          - key: jwt-secret
+            path: jwt-secret
   # Trust the openldap self-signed CA for the ldaps:// connection. R-036:
   # mount the CA-only Secret, never `naslos-openldap-tls`, whose `ldap.key` is
   # the LDAP server private key. The authelia chart mounts every key of this

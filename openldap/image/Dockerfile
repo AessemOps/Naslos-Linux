@@ -36,6 +36,7 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         slapd \
+        slapd-contrib \
         ldap-utils \
         openssl \
         && rm -rf /var/lib/apt/lists/*

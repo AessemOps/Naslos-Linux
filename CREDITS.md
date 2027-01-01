@@ -18,7 +18,7 @@ and [`charts/naslos/Chart.lock`](charts/naslos/Chart.lock); each remains under
 its own upstream license. Applications installed at runtime from the app catalog
 are third-party software chosen by the operator and are not listed here.
 
-**Last reviewed: 2027-01-01.** Maintenance: update this file whenever a direct dependency changes in
+**Last reviewed: 2027-01-02.** Maintenance: update this file whenever a direct dependency changes in
 `rust/api/Cargo.toml`, `rust/agent/Cargo.toml`, `rust/files/Cargo.toml`, `rust/identity/Cargo.toml`, `rust/vmd/Cargo.toml`, `ui/package.json`, `charts/naslos/Chart.yaml`, or the Dockerfiles.
 It also lists the GitHub Actions used by the CI/release workflows.
 
@@ -266,7 +266,7 @@ authoritative copyright file ships in the image at
 
 | Package | License (SPDX) | Upstream |
 | --- | --- | --- |
-| slapd, ldap-utils (OpenLDAP) | OpenLDAP Public License (OLDAP-2.8 style) | https://www.openldap.org/ |
+| slapd, slapd-contrib, ldap-utils (OpenLDAP) | OpenLDAP Public License (OLDAP-2.8 style) | https://www.openldap.org/ |
 | openssl | Apache-2.0 | https://www.openssl.org/ |
 
 ### files image (`files/Dockerfile`)

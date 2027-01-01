@@ -15,6 +15,9 @@ pub const IDENTITY_VERSION: i32 = 1;
 
 /// The environment variable that overrides the KEK in the identity file.
 pub const ENV_KEK: &str = "BUDDY_KEK";
+/// Path to a mounted Secret file supplying the KEK (preferred over `BUDDY_KEK`
+/// so the raw key never appears in `/proc/1/environ`).
+pub const ENV_KEK_FILE: &str = "BUDDY_KEK_FILE";
 
 /// The local instance's key material.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -34,11 +37,41 @@ pub struct Identity {
     pub created_at: DateTime<Utc>,
 }
 
-/// Whether the environment supplies the KEK.
+/// Read the externally supplied KEK from `BUDDY_KEK_FILE` (preferred) or
+/// `BUDDY_KEK`. A missing `BUDDY_KEK_FILE` (`NotFound`) is treated as absent
+/// because the Secret volume is mounted `optional: true`; any other I/O error
+/// fails closed.
+fn read_external_kek(
+    file_path: Option<&str>,
+    env_val: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = file_path.map(str::trim).filter(|p| !p.is_empty()) {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => {
+                let trimmed = contents.trim();
+                if !trimmed.is_empty() {
+                    return Ok(Some(trimmed.to_string()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("reading {ENV_KEK_FILE} ({path}): {e}")),
+        }
+    }
+    if let Some(raw) = env_val.map(str::trim).filter(|v| !v.is_empty()) {
+        return Ok(Some(raw.to_string()));
+    }
+    Ok(None)
+}
+
+fn configured_kek() -> Result<Option<String>, String> {
+    let file = std::env::var(ENV_KEK_FILE).ok();
+    let env = std::env::var(ENV_KEK).ok();
+    read_external_kek(file.as_deref(), env.as_deref())
+}
+
+/// Whether the environment or mounted Secret file supplies the KEK.
 fn env_kek_is_set() -> bool {
-    std::env::var(ENV_KEK)
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
+    configured_kek().ok().flatten().is_some()
 }
 
 /// Generate a fresh Ed25519 keypair and (unless the environment supplies one)
@@ -132,7 +165,7 @@ pub fn load_identity(path: &str) -> Result<Identity, String> {
     if id.private_key.is_empty() || id.public_key.is_empty() {
         return Err(format!("identity {path} is incomplete"));
     }
-    let env = std::env::var(ENV_KEK).ok();
+    let env = configured_kek()?;
     if reconcile_kek(path, &id.kek, env.as_deref())? {
         id.kek.clear();
         id.save(path)?;
@@ -194,18 +227,15 @@ impl Identity {
         Ok(pub_key.fingerprint(HashAlg::Sha256).to_string())
     }
 
-    /// Decode the KEK (env `BUDDY_KEK` takes precedence).
+    /// Decode the KEK (`BUDDY_KEK_FILE` or env `BUDDY_KEK` takes precedence).
     pub fn kek_bytes(&self) -> Result<Vec<u8>, String> {
         let mut source = self.kek.trim().to_string();
-        if let Ok(env) = std::env::var(ENV_KEK) {
-            let env = env.trim().to_string();
-            if !env.is_empty() {
-                source = env;
-            }
+        if let Some(ext) = configured_kek()? {
+            source = ext;
         }
         if source.is_empty() {
             return Err(format!(
-                "no KEK: set {ENV_KEK} (recommended) or restore the identity file's kek field"
+                "no KEK: set {ENV_KEK_FILE}/{ENV_KEK} (recommended) or restore the identity file's kek field"
             ));
         }
         decode_kek(&source)
@@ -295,5 +325,30 @@ mod tests {
                 .len(),
             32
         );
+    }
+
+    #[test]
+    fn read_external_kek_prefers_file_falls_back_when_missing_and_fails_on_dir_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kek");
+        let file_kek = base64::engine::general_purpose::STANDARD.encode([3u8; 32]);
+        let env_kek = base64::engine::general_purpose::STANDARD.encode([5u8; 32]);
+        std::fs::write(&file, format!("{file_kek}\n")).unwrap();
+
+        assert_eq!(
+            read_external_kek(Some(&file.display().to_string()), Some(&env_kek)).unwrap(),
+            Some(file_kek)
+        );
+        let missing = dir.path().join("absent");
+        assert_eq!(
+            read_external_kek(Some(&missing.display().to_string()), Some(&env_kek)).unwrap(),
+            Some(env_kek)
+        );
+        assert_eq!(
+            read_external_kek(Some(&missing.display().to_string()), None).unwrap(),
+            None
+        );
+        // Reading a directory is not NotFound and must fail closed.
+        assert!(read_external_kek(Some(&dir.path().display().to_string()), None).is_err());
     }
 }
