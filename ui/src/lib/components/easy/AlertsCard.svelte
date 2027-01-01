@@ -23,16 +23,16 @@
     loading = true;
     error = '';
     try {
-      const checks: Promise<unknown>[] = [
-        api<DashboardData>('/api/dashboard'),
-        api<UpsStatus>('/api/system/ups/status')
-      ];
-      const channelPaths = $isAdmin ? CHANNELS.map((channel) => channel.path) : [];
-      for (const path of channelPaths) checks.push(api<any>(path));
+      const checks: Promise<unknown>[] = [api<DashboardData>('/api/dashboard')];
+      if ($isAdmin) {
+        checks.push(api<UpsStatus>('/api/system/ups/status'));
+        for (const channel of CHANNELS) checks.push(api<any>(channel.path));
+      }
       const settled = (await Promise.allSettled(checks)) as PromiseSettledResult<any>[];
 
-      const [dashboard, ups] = settled;
-      if (dashboard.status === 'rejected' && ups.status === 'rejected') {
+      const dashboard = settled[0];
+      const ups = $isAdmin ? settled[1] : null;
+      if (dashboard.status === 'rejected' && (!ups || ups.status === 'rejected')) {
         error = 'Could not check alerts. Try again.';
         return;
       }
@@ -53,7 +53,7 @@
           );
         }
       }
-      if (ups.status === 'fulfilled') {
+      if (ups && ups.status === 'fulfilled') {
         const status = ups.value as UpsStatus | undefined;
         if (status?.onBattery || status?.phase === 'on-battery') {
           issues.push('The UPS is running on battery');
@@ -89,7 +89,7 @@
       }
 
       const partial =
-        dashboard.status === 'rejected' || ups.status === 'rejected'
+        dashboard.status === 'rejected' || (ups && ups.status === 'rejected')
           ? ' Some checks could not run.'
           : '';
       let channelLine = '';

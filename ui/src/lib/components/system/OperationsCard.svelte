@@ -76,7 +76,7 @@
       {/each}
     </ul>
     {#if operation.log}
-      <pre class="mt-4 max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-black/40 p-3 font-mono text-xs">{operation.log}</pre>
+      <pre class="mt-4 max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-naslos-border bg-naslos-dark p-3 font-mono text-xs">{operation.log}</pre>
     {/if}
   </section>
 {/if}

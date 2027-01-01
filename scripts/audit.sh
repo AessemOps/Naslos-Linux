@@ -2040,6 +2040,11 @@ if have npm; then
   fi
   if [ -d node_modules ]; then
     run "svelte-check" npm run check --silent
+    if [ -x node_modules/.bin/playwright ] && [ -f scripts/run-mocked-tests.mjs ]; then
+      run "ui mocked tests" npm run test:mocked
+    else
+      skip "ui mocked tests" "playwright or run-mocked-tests.mjs not installed"
+    fi
   else
     skip "svelte-check" "run npm ci first"
   fi

@@ -182,7 +182,7 @@
     <pre
       bind:this={logEl}
       on:scroll={onScroll}
-      class="h-64 overflow-auto rounded-lg bg-black/60 border border-naslos-border p-2 text-[11px] leading-4 font-mono whitespace-pre-wrap break-words"
+      class="h-64 overflow-auto rounded-lg bg-naslos-dark border border-naslos-border p-2 text-[11px] leading-4 font-mono whitespace-pre-wrap break-words"
       aria-label="Live application logs">{buffer}</pre
     >
     {#if error}

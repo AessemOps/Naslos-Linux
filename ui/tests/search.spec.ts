@@ -110,6 +110,7 @@ interface MockOptions {
   holdQuery?: { query: string; gate: Promise<void> };
   holdAsk?: { question: string; gate: Promise<void> };
   failOnce?: boolean;
+  roots?: typeof ROOTS;
 }
 
 async function mockSearch(page: Page, options: MockOptions = {}) {
@@ -157,7 +158,7 @@ async function mockSearch(page: Page, options: MockOptions = {}) {
       });
     }
     if (pathName === '/api/files/roots') {
-      return json(route, ROOTS);
+      return json(route, options.roots ?? ROOTS);
     }
     if (pathName === '/api/search' && method === 'POST') {
       const body = request.postDataJSON() as {
@@ -678,4 +679,23 @@ test('the dataset selector is disabled while Ask is streaming', async ({ page })
   gate.resolve();
   await expect(page.getByTestId('ask-answer')).toHaveText('The plan says [1].');
   await expect(page.getByLabel('Dataset')).toBeEnabled();
+});
+
+test('read-only unlocked datasets remain selectable for Search and Ask', async ({ page }) => {
+  const readonlyRoot = {
+    dataset: 'ds-readonly',
+    name: 'Read Only Docs',
+    datasetName: 'tank/ro',
+    writable: false,
+    locked: false,
+    scope: 'local',
+    indexingEnabled: true,
+    askAvailable: true,
+    askConsentRequired: false,
+    askUnavailableReason: null
+  };
+  await mockSearch(page, { roots: [...ROOTS, readonlyRoot] });
+  await page.goto('/search?dataset=ds-readonly');
+  await expect(page.getByLabel('Dataset')).toHaveValue('ds-readonly');
+  await expect(page.getByLabel('Question')).toBeEnabled();
 });

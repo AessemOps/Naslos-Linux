@@ -490,6 +490,7 @@ test('a non-admin Easy Home degrades admin-only cards without requesting admin e
     '/api/cloud/jobs',
     '/api/replication/jobs',
     '/api/system/updates',
+    '/api/system/ups/status',
     '/api/notifications',
     '/api/notifications/webhook',
     '/api/notifications/smtp',

@@ -66,7 +66,7 @@
   let askSeq = 0;
   let askAbort: AbortController | null = null;
 
-  $: readableRoots = roots.filter((root) => !root.locked && root.writable !== false);
+  $: readableRoots = roots.filter((root) => !root.locked);
   $: currentRoot =
     selectedDataset === ALL_DATASETS
       ? null
@@ -116,9 +116,7 @@
       const requested = page.url.searchParams.get('dataset') ?? '';
       if (
         requested &&
-        roots.some(
-          (root) => !root.locked && root.writable !== false && root.dataset === requested
-        )
+        roots.some((root) => !root.locked && root.dataset === requested)
       ) {
         selectedDataset = requested;
       }

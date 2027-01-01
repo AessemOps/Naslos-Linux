@@ -12,6 +12,7 @@
   import { statusTone } from '$lib/appStatus';
   import { trackAppJob } from '$lib/stores/appJobs';
   import { fmtTime } from '$lib/format';
+  import { safeExternalHref } from '$lib/url';
   import type { AppView, AppUsage, AppUsageHistory } from '$lib/appTypes';
 
   export let app: AppView;
@@ -27,6 +28,7 @@
   let dnsMessage = '';
 
   $: displayName = app.displayName || app.name;
+  $: safeAppUrl = safeExternalHref(app.url);
   $: sourceSwitch =
     !!app.latestSource &&
     (app.latestSource !== (app.source ?? '') || app.latestChannel !== (app.channel ?? ''));
@@ -163,9 +165,9 @@
         <h3 class="text-xs uppercase tracking-wide text-gray-500">Details</h3>
         <div class="flex justify-between gap-3">
           <span class="text-gray-500">URL</span>
-          {#if app.url}
-            <a class="text-naslos-link hover:underline truncate" href={app.url} target="_blank" rel="noreferrer"
-              >{app.url}</a
+          {#if safeAppUrl}
+            <a class="text-naslos-link hover:underline truncate" href={safeAppUrl} target="_blank" rel="noreferrer"
+              >{safeAppUrl}</a
             >
           {:else}
             <span class="text-gray-400">{exposure.subdomain || 'cluster-internal only'}</span>
@@ -233,8 +235,8 @@
     </div>
 
     <div class="flex flex-wrap gap-2 border-t border-naslos-border p-4">
-      {#if app.url}
-        <Button variant="secondary" href={app.url} target="_blank" rel="noreferrer">Open</Button>
+      {#if safeAppUrl}
+        <Button variant="secondary" href={safeAppUrl} target="_blank" rel="noreferrer">Open</Button>
       {:else}
         <Button variant="secondary" disabled title="No URL is configured">Open</Button>
       {/if}
