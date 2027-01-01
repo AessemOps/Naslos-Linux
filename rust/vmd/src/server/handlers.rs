@@ -238,6 +238,11 @@ pub async fn vm_disk_export(
     Path(name): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    // Validate before deriving any path from the name (vm_dir and the staging
+    // sweep both use it, and a bad name must never reach the filesystem).
+    if let Err(e) = crate::model::validate_name(&name) {
+        return write_error(StatusCode::BAD_REQUEST, e);
+    }
     let pool = query.get("pool").cloned().unwrap_or_default();
     if !crate::model::valid_pool_component(&pool) {
         return write_error(
@@ -256,7 +261,7 @@ pub async fn vm_disk_export(
     crate::disks::sweep_staging(&dir).await;
     match crate::disks::export_disk(&state.datasets_root, &pool, &name, format).await {
         Ok((size, stream)) => {
-            let filename = format!("{name}.{format}");
+            let filename = export_disposition_filename(&name, format);
             let body = Body::from_stream(stream);
             Response::builder()
                 .status(StatusCode::OK)
@@ -275,6 +280,27 @@ pub async fn vm_disk_export(
                 })
         }
         Err(e) => disk_error(e),
+    }
+}
+
+/// The attachment filename is derived from validated components and then
+/// sanitized again so no quote, CR/LF or path separator can enter the header.
+fn export_disposition_filename(name: &str, format: &str) -> String {
+    let candidate = format!("{name}.{format}");
+    let sanitized: String = candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.trim_matches('.').is_empty() {
+        "disk.download".to_string()
+    } else {
+        sanitized
     }
 }
 
@@ -571,5 +597,22 @@ pub async fn image_delete(
             &serde_json::json!({ "status": "deleted", "name": name }),
         ),
         Err(e) => image_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_disposition_filename;
+
+    #[test]
+    fn export_filename_sanitizes_header_unsafe_characters() {
+        assert_eq!(export_disposition_filename("alpha", "qcow2"), "alpha.qcow2");
+        let hostile = export_disposition_filename("a\"\r\n/b", "raw");
+        assert!(!hostile.contains('"'), "{hostile}");
+        assert!(!hostile.contains('\r'), "{hostile}");
+        assert!(!hostile.contains('\n'), "{hostile}");
+        assert!(!hostile.contains('/'), "{hostile}");
+        assert_eq!(hostile, "a____b.raw");
+        assert_eq!(export_disposition_filename("..", ".."), "disk.download");
     }
 }

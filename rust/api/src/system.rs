@@ -325,6 +325,9 @@ pub struct Checker {
     /// verification configured" and the sha256 from the release is the
     /// trust anchor (documented residual, R-063).
     pack_pubkey: String,
+    /// Serializes the whole check+sanitize+cache sequence so concurrent
+    /// ticker / POST / MCP checks cannot race on the pack cache (B-15).
+    check_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -392,6 +395,7 @@ impl Checker {
             client,
             interval,
             pack_pubkey,
+            check_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -434,6 +438,7 @@ impl Checker {
     /// ordered steps (Naslos → Talos → Kubernetes). Without this a node that
     /// upgraded Naslos first would have no way to complete the system steps.
     pub async fn check(&self, talos: &str, kubernetes: &str) -> UpdateCheck {
+        let _guard = self.check_lock.lock().await;
         match self.check_inner(talos, kubernetes).await {
             Ok(check) => {
                 if let Err(e) = self.save(&check) {
@@ -526,6 +531,10 @@ impl Checker {
         let (pack_url, pack_sha_url, pack_sig_url) = pack_assets(release, version)
             .ok_or_else(|| format!("release {} has no install pack", version.as_tag()))?;
         pack_url_allowed(&pack_url, &self.source)
+            .map_err(|e| format!("release {}: {e}", version.as_tag()))?;
+        // B-15: the sha256 sidecar URL comes from the same release asset list
+        // and must pass the same host allowlist before it is fetched.
+        pack_url_allowed(&pack_sha_url, &self.source)
             .map_err(|e| format!("release {}: {e}", version.as_tag()))?;
         let pack_sha = self
             .download_text(&pack_sha_url)
@@ -661,18 +670,10 @@ impl Checker {
         std::fs::create_dir_all(&self.cache_dir)
             .map_err(|e| format!("creating {}: {e}", self.cache_dir.display()))?;
         let path = Path::new(&candidate.pack_path);
-        let tmp = path.with_extension("tar.gz.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("renaming {}: {e}", tmp.display()))?;
+        write_file_atomic_unique(path, bytes, "pack")?;
         let sig_path = PathBuf::from(format!("{}.sig", path.display()));
         match signature {
-            Some(text) => {
-                let tmp = sig_path.with_extension("sig.tmp");
-                std::fs::write(&tmp, text.as_bytes())
-                    .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-                std::fs::rename(&tmp, &sig_path)
-                    .map_err(|e| format!("renaming {}: {e}", tmp.display()))?;
-            }
+            Some(text) => write_file_atomic_unique(&sig_path, text.as_bytes(), "sig")?,
             None => {
                 let _ = std::fs::remove_file(&sig_path);
             }
@@ -697,11 +698,37 @@ impl Checker {
         std::fs::create_dir_all(&self.cache_dir)
             .map_err(|e| format!("creating {}: {e}", self.cache_dir.display()))?;
         let path = self.cache_dir.join(CHECK_FILE);
-        let tmp = path.with_extension("json.tmp");
         let raw = serde_json::to_vec_pretty(check).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, raw).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("renaming {}: {e}", tmp.display()))
+        write_file_atomic_unique(&path, &raw, "check")
     }
+}
+
+/// A cache-local temp path unique per write. The caller serializes checks, but
+/// unique names also keep a stray concurrent writer from truncating or
+/// renaming another write's file.
+fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cache");
+    path.with_file_name(format!(
+        ".{label}-{name}-{}-{counter}.tmp",
+        std::process::id()
+    ))
+}
+
+fn write_file_atomic_unique(path: &Path, data: &[u8], label: &str) -> Result<(), String> {
+    let tmp = unique_temp_path(path, label);
+    let result = (|| -> Result<(), String> {
+        std::fs::write(&tmp, data).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("renaming {}: {e}", tmp.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// GitHub API vs static mirror (a drill can serve `releases.json`).
@@ -1778,6 +1805,120 @@ mod tests {
         assert_eq!(
             quoted_operands(&source, "m.name == '"),
             ["tmp", "talosconfig", "state"]
+        );
+    }
+    fn test_checker(source: &str, cache_dir: &Path) -> Checker {
+        Checker {
+            source: source.to_string(),
+            cache_dir: cache_dir.to_path_buf(),
+            facts: facts(),
+            client: pack_client(Duration::from_secs(5), source)
+                .expect("build the test update client"),
+            interval: Duration::from_secs(3600),
+            pack_pubkey: String::new(),
+            check_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[test]
+    fn temp_paths_are_unique_per_write() {
+        let path = Path::new("/tmp/naslos-updates-tests/pack-1.0.0.tar.gz");
+        let first = unique_temp_path(path, "pack");
+        let second = unique_temp_path(path, "pack");
+        assert_ne!(first, second);
+        assert_ne!(first, path);
+        assert_eq!(first.parent(), path.parent());
+        assert!(first
+            .to_string_lossy()
+            .starts_with("/tmp/naslos-updates-tests/."));
+    }
+
+    #[tokio::test]
+    async fn pack_sha_url_is_validated_before_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "https://api.github.com/repos/AessemOps/Naslos-Linux/releases";
+        let checker = test_checker(source, dir.path());
+        let release = ReleaseEntry {
+            tag_name: Some("v0.3.1".into()),
+            html_url: None,
+            body: None,
+            published_at: None,
+            assets: Some(vec![
+                Asset {
+                    name: Some("naslos-install-pack-0.3.1.tar.gz".into()),
+                    browser_download_url: Some(
+                        "https://github.com/aessemops/naslos/releases/download/v0.3.1/naslos-install-pack-0.3.1.tar.gz"
+                            .into(),
+                    ),
+                },
+                Asset {
+                    name: Some("naslos-install-pack-0.3.1.tar.gz.sha256".into()),
+                    browser_download_url: Some("https://evil.example/pack.sha256".into()),
+                },
+            ]),
+        };
+        let version = Version::parse("0.3.1").unwrap();
+        let error = checker
+            .fetch_candidate(&version, &release)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("not the update source"),
+            "the sha URL host must be checked before fetch: {error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_checks_are_serialized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let server_active = active.clone();
+        let server_max = max_active.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let active = server_active.clone();
+                let max_active = server_max.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let body = "[]";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!("http://{addr}/releases.json");
+        let checker = test_checker(&source, dir.path());
+        let (first, second) = tokio::join!(
+            checker.check("v1.14.1", "v1.37.0"),
+            checker.check("v1.14.1", "v1.37.0")
+        );
+        server.abort();
+        assert_eq!(first.error, "");
+        assert_eq!(second.error, "");
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "concurrent Checker::check calls must be serialized"
         );
     }
 }

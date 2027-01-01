@@ -375,6 +375,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_export_rejects_an_invalid_name_before_sweeping_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_dir = dir.path().join("tank/vms/bad_name");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let stale = stale_dir.join(".export-victim-1-1.tmp");
+        std::fs::write(&stale, b"stale").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let supervisor = Arc::new(Supervisor::with_datasets_root(
+            false,
+            1,
+            16,
+            dir.path().join("state"),
+            dir.path().to_path_buf(),
+        ));
+        let server = Server::new(
+            "127.0.0.1:0",
+            supervisor,
+            Options {
+                auth_token: "token".into(),
+                tls_cert_file: String::new(),
+                tls_key_file: String::new(),
+                datasets_root: dir.path().to_path_buf(),
+            },
+        );
+        let response = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/vms/bad_name/disk/export?pool=tank&format=qcow2")
+                    .header("authorization", "Bearer token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            stale.exists(),
+            "an invalid VM name must be rejected before sweep_staging runs"
+        );
+    }
+
+    #[tokio::test]
     async fn deleting_an_image_is_delete_only() {
         let server = test_server();
         for method in ["GET", "POST"] {

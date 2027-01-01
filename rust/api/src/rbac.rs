@@ -241,6 +241,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/volumes/zfs/{pool}/spare-autoreplace", ADMIN),
     route!("PUT", "/api/volumes/zfs/{pool}/spare-autoreplace", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/special", ADMIN),
+    route!("POST", "/api/volumes/zfs/{pool}/log", ADMIN),
+    route!("DELETE", "/api/volumes/zfs/{pool}/log", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/replace", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/offline", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/online", ADMIN),
@@ -305,6 +307,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/virt/vms/{name}/stop", ADMIN),
     route!("POST", "/api/virt/vms/{name}/force-stop", ADMIN),
     route!("POST", "/api/virt/vms/{name}/restart", ADMIN),
+    route!("POST", "/api/virt/vms/{name}/disk/import", ADMIN),
+    route!("GET", "/api/virt/vms/{name}/disk/export", ADMIN),
     route!("GET", "/api/virt/vms/{name}/snapshots", ADMIN),
     route!("POST", "/api/virt/vms/{name}/snapshots", ADMIN),
     route!(

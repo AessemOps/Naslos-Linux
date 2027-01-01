@@ -90,7 +90,9 @@ pub async fn naslos(cli: &Cli, writer: &mut Writer) -> Result<String, String> {
     writer
         .step("helm", "running", "Upgrading the Naslos release")
         .await;
-    let previous = helm_history_latest(cli).await.unwrap_or(0);
+    let previous = helm_history_latest(cli)
+        .await
+        .map_err(|e| format!("cannot determine the previous release revision: {e}"))?;
     let values = helm_current_values(cli).await?;
     // Seed the API-owned settings before the new pack is applied. The release
     // being upgraded *still* has the legacy `buddy.*` values; the new pack
@@ -639,8 +641,8 @@ async fn helm_current_values(cli: &Cli) -> Result<Value, String> {
     serde_json::from_str(out.trim()).map_err(|e| format!("parsing helm values: {e}"))
 }
 
-async fn helm_history_latest(cli: &Cli) -> Result<i64, String> {
-    let out = run_helm(
+async fn helm_history_latest(cli: &Cli) -> Result<u64, String> {
+    let out = match run_helm(
         cli,
         &[
             "history".into(),
@@ -652,13 +654,40 @@ async fn helm_history_latest(cli: &Cli) -> Result<i64, String> {
         ],
         KUBECTL_TIMEOUT,
     )
-    .await?;
-    let history: Vec<Value> = serde_json::from_str(out.trim()).unwrap_or_default();
-    Ok(history
+    .await
+    {
+        Ok(out) => out,
+        // A fresh install has no release yet, so there is nothing to roll
+        // back to. Any other failure must fail closed: treating an unreachable
+        // cluster or an unreadable history as revision 0 would skip rollback.
+        Err(e) if helm_history_release_missing(&e) => return Ok(0),
+        Err(e) => return Err(format!("reading the helm release history: {e}")),
+    };
+    parse_helm_history_latest(out.trim())
+}
+
+fn helm_history_release_missing(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("release: not found")
+        || (lower.contains("release") && lower.contains("not found"))
+}
+
+/// The previous revision to roll back to is the highest revision that actually
+/// deployed: a newer failed/superseded entry is not a runnable revision.
+fn parse_helm_history_latest(raw: &str) -> Result<u64, String> {
+    let history: Vec<Value> =
+        serde_json::from_str(raw).map_err(|e| format!("parsing helm history: {e}"))?;
+    history
         .iter()
-        .filter_map(|r| r.get("revision").and_then(Value::as_i64))
+        .filter(|entry| {
+            entry
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status.eq_ignore_ascii_case("deployed"))
+        })
+        .filter_map(|entry| entry.get("revision").and_then(Value::as_u64))
         .max()
-        .unwrap_or(0))
+        .ok_or_else(|| "helm history has no deployed revision".to_string())
 }
 
 fn helm_upgrade_args(
@@ -701,8 +730,8 @@ async fn helm_upgrade(cli: &Cli, chart: &Path, overrides: &Path) -> Result<(), S
     run_helm(cli, &args, HELM_TIMEOUT).await.map(|_| ())
 }
 
-async fn rollback(cli: &Cli, revision: i64) -> Result<(), String> {
-    if revision <= 0 {
+async fn rollback(cli: &Cli, revision: u64) -> Result<(), String> {
+    if revision == 0 {
         return Err("no previous revision to roll back to".into());
     }
     run_helm(
@@ -724,21 +753,32 @@ async fn rollback(cli: &Cli, revision: i64) -> Result<(), String> {
     .map(|_| ())
 }
 
-async fn wait_for_workloads(cli: &Cli) -> Result<(), String> {
-    let workload_ns =
-        std::env::var("NASLOS_WORKLOAD_NAMESPACE").unwrap_or_else(|_| "naslos-privileged".into());
-    for (namespace, kind, name) in [
-        (cli.namespace.as_str(), "statefulset", "naslos-openldap"),
-        (cli.namespace.as_str(), "statefulset", "naslos-authelia"),
-        (cli.namespace.as_str(), "deployment", "naslos-api"),
-        (cli.namespace.as_str(), "deployment", "naslos-ui"),
+fn workload_waits<'a>(
+    namespace: &'a str,
+    workload_ns: &'a str,
+) -> Vec<(&'a str, &'static str, &'static str)> {
+    vec![
+        (namespace, "statefulset", "naslos-openldap"),
+        (namespace, "statefulset", "naslos-authelia"),
+        (namespace, "deployment", "naslos-api"),
+        (namespace, "deployment", "naslos-ui"),
         // The terminal is in the same image-check set below; waiting for it
         // too keeps the two lists identical, so a Recreate window (its
         // strategy) cannot make the image check see no running pod and fail a
         // good upgrade. A workload the chart did not render is skipped by
         // `wait_rollout`, like every optional workload here.
-        (workload_ns.as_str(), "deployment", "naslos-terminal"),
-    ] {
+        (workload_ns, "deployment", "naslos-terminal"),
+        // Files and vmd are digest-verified in the image check too (all nine
+        // chart images), so their rollouts are part of the same gate.
+        (workload_ns, "deployment", "naslos-files"),
+        (workload_ns, "deployment", "naslos-vmd"),
+    ]
+}
+
+async fn wait_for_workloads(cli: &Cli) -> Result<(), String> {
+    let workload_ns =
+        std::env::var("NASLOS_WORKLOAD_NAMESPACE").unwrap_or_else(|_| "naslos-privileged".into());
+    for (namespace, kind, name) in workload_waits(&cli.namespace, &workload_ns) {
         wait_rollout(cli, namespace, kind, name).await?;
     }
     // I-5: the privileged DaemonSets carry the pack's digests too, so a
@@ -850,29 +890,27 @@ fn prune_snapshots(dir: &Path, keep: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn image_targets<'a>(
+    namespace: &'a str,
+    workload_ns: &'a str,
+) -> Vec<(&'static str, &'static str, &'static str, &'a str)> {
+    vec![
+        ("api", "deployment", "naslos-api", namespace),
+        ("ui", "deployment", "naslos-ui", namespace),
+        ("openldap", "statefulset", "naslos-openldap", namespace),
+        ("agent", "daemonset", "naslos-agent", workload_ns),
+        ("samba", "daemonset", "naslos-samba", workload_ns),
+        ("nfs", "daemonset", "naslos-nfs", workload_ns),
+        ("terminal", "deployment", "naslos-terminal", workload_ns),
+        ("files", "deployment", "naslos-files", workload_ns),
+        ("vmd", "deployment", "naslos-vmd", workload_ns),
+    ]
+}
+
 async fn verify_images(cli: &Cli, meta: &PackMetadata) -> Result<(), String> {
     let workload_ns =
         std::env::var("NASLOS_WORKLOAD_NAMESPACE").unwrap_or_else(|_| "naslos-privileged".into());
-    let targets = [
-        ("api", "deployment", "naslos-api", cli.namespace.as_str()),
-        ("ui", "deployment", "naslos-ui", cli.namespace.as_str()),
-        (
-            "openldap",
-            "statefulset",
-            "naslos-openldap",
-            cli.namespace.as_str(),
-        ),
-        ("agent", "daemonset", "naslos-agent", workload_ns.as_str()),
-        ("samba", "daemonset", "naslos-samba", workload_ns.as_str()),
-        ("nfs", "daemonset", "naslos-nfs", workload_ns.as_str()),
-        (
-            "terminal",
-            "deployment",
-            "naslos-terminal",
-            workload_ns.as_str(),
-        ),
-    ];
-    for (component, kind, name, namespace) in targets {
+    for (component, kind, name, namespace) in image_targets(&cli.namespace, &workload_ns) {
         let Some(expected) = meta.images.get(component) else {
             continue;
         };
@@ -1182,6 +1220,54 @@ mod tests {
         assert!(args.contains(&"--force-conflicts".to_string()), "{args:?}");
         assert!(args.contains(&"--reset-values".to_string()), "{args:?}");
         assert_eq!(args.first().map(String::as_str), Some("upgrade"));
+    }
+
+    #[test]
+    fn files_and_vmd_are_rollout_gated_and_digest_verified() {
+        let waits = workload_waits("naslos", "naslos-privileged");
+        assert!(waits.contains(&("naslos-privileged", "deployment", "naslos-files")));
+        assert!(waits.contains(&("naslos-privileged", "deployment", "naslos-vmd")));
+
+        let images = image_targets("naslos", "naslos-privileged");
+        assert_eq!(images.len(), 9, "all nine chart images are verified");
+        assert!(images.iter().any(|(component, kind, name, namespace)| {
+            *component == "files"
+                && *kind == "deployment"
+                && *name == "naslos-files"
+                && *namespace == "naslos-privileged"
+        }));
+        assert!(images.iter().any(|(component, kind, name, namespace)| {
+            *component == "vmd"
+                && *kind == "deployment"
+                && *name == "naslos-vmd"
+                && *namespace == "naslos-privileged"
+        }));
+    }
+
+    #[test]
+    fn helm_history_picks_the_highest_deployed_revision() {
+        let raw = r#"[
+            {"revision": 1, "status": "superseded"},
+            {"revision": 2, "status": "deployed"},
+            {"revision": 3, "status": "failed"},
+            {"revision": 4, "status": "superseded"}
+        ]"#;
+        assert_eq!(parse_helm_history_latest(raw).unwrap(), 2);
+        let upper =
+            r#"[{"revision": 5, "status": "DEPLOYED"}, {"revision": 6, "status": "failed"}]"#;
+        assert_eq!(parse_helm_history_latest(upper).unwrap(), 5);
+    }
+
+    #[test]
+    fn helm_history_errors_fail_closed_instead_of_returning_zero() {
+        assert!(parse_helm_history_latest("").is_err());
+        assert!(parse_helm_history_latest("not json").is_err());
+        assert!(parse_helm_history_latest("[]").is_err());
+        assert!(parse_helm_history_latest(r#"[{"revision": 3, "status": "failed"}]"#).is_err());
+        assert!(helm_history_release_missing("Error: release: not found"));
+        assert!(!helm_history_release_missing(
+            "Error: Kubernetes cluster unreachable: connection refused"
+        ));
     }
 
     #[test]

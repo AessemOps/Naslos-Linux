@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use crate::buddy::auth::{body_digest, Authenticator, RequestAuth};
 use crate::buddy::envelope::{validate_manifest_shape, Manifest, ENVELOPE_VERSION};
 use crate::buddy::keys::public_key_of;
-use crate::buddy::peers::{validate_source, PeerStore};
+use crate::buddy::peers::{validate_source, PeerAddError, PeerStore};
 use crate::buddy::store::{Store, StoreError};
 use crate::json;
 use crate::state::AppState;
@@ -119,7 +119,7 @@ pub fn receiver_from_env(root: Option<&str>) -> Arc<Receiver> {
     let peers_path = std::env::var("BUDDY_PEERS")
         .unwrap_or_else(|_| "/var/lib/naslos/buddy-peers.json".to_string());
     let peers = Arc::new(PeerStore::new(&peers_path));
-    if let Err(e) = peers.load() {
+    if let Some(e) = peers.load_error() {
         tracing::warn!("could not load buddy peers: {e}");
     }
     let store = Arc::new(Store::new(root.unwrap_or(DISABLED_STORE_ROOT)));
@@ -505,6 +505,18 @@ fn bad_request(msg: &str) -> Response {
     json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": msg }))
 }
 
+fn peer_add_error(e: &PeerAddError) -> Response {
+    match e {
+        PeerAddError::Invalid(msg) => bad_request(msg),
+        PeerAddError::Load(_) | PeerAddError::Save(_) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "error": format!("the peer registry could not be loaded or written ({e}); fix the state volume and retry"),
+            }),
+        ),
+    }
+}
+
 fn store_status(err: &StoreError) -> StatusCode {
     match err {
         StoreError::Quota { .. } => StatusCode::PAYLOAD_TOO_LARGE,
@@ -786,7 +798,7 @@ pub async fn enroll(State(receiver): State<BuddyState>, body: Body) -> Response 
                         }
                         Ok(receiver.peers.get(&req.name).unwrap_or_default())
                     }
-                    Err(e) => Err(bad_request(&e)),
+                    Err(e) => Err(peer_add_error(&e)),
                 },
             }
         }
