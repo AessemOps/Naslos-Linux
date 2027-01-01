@@ -1059,7 +1059,7 @@ search.
 - Readiness: `curl -sk https://naslos-files.naslos-privileged.svc.cluster.local:9092/ready`
   from a trusted pod; health is `/health`.
 - Identity comes from OpenLDAP through the workload-namespace copy
-  `naslos-files-ldap` (`service-password` + `ca.crt`, rendered from
+  `naslos-files-ldap` (read-only `authelia-password` + `ca.crt`, rendered from
   `naslos-openldap`/`api.ldapCA`) over the cross-namespace FQDN
   `naslos-openldap.<release-ns>.svc.cluster.local`; the OpenLDAP
   certificate SAN includes that FQDN (rotate `naslos-openldap-tls` before

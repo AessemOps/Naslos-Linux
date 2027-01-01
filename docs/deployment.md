@@ -908,7 +908,7 @@ the stable interfaces ([installer-contract.md](installer-contract.md); spec
 `FR-INSTALL`):
 
 ```bash
-make install-pack            # dist/naslos-install-pack-0.9.1.tar.gz (+ .sha256)
+make install-pack            # dist/naslos-install-pack-0.9.2.tar.gz (+ .sha256)
 ```
 
 The pack bundles the umbrella chart (with vendored subcharts),

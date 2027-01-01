@@ -1,6 +1,6 @@
 # Naslos System Specification
 
-**Version:** 0.9.1 · **Status:** Normative · **Supersedes:** none (complements the topical docs in this directory)
+**Version:** 0.9.2 · **Status:** Normative · **Supersedes:** none (complements the topical docs in this directory)
 
 This document is the complete normative specification of Naslos. It defines
 *what the system MUST do* — requirements, contracts, data models, and
@@ -6102,7 +6102,7 @@ corresponding test in the same PR.
 ## 8. Versioning & conformance
 
 - **VER-1** — The spec version matches the product version in `charts/naslos`
-  values (`0.9.1` at time of writing; the 1.0.0 bump follows the candidate
+  values (`0.9.2` at time of writing; the 1.0.0 bump follows the candidate
   drills and soak in [1.0.0-candidate.md](1.0.0-candidate.md)).
 - **VER-2** — Deployed images carry build suffixes (`naslos-api:0.1.0-r10`,
   `naslos-ui:0.1.0-r11`) because the registry reuses tags with
