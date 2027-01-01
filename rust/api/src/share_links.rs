@@ -41,6 +41,11 @@ pub const PER_LINK_PER_MINUTE: usize = 120;
 pub const PASSWORD_MAX_FAILURES: u32 = 5;
 /// Global concurrent download cap (FR-LINK-06).
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+/// Maximum concurrent Argon2id hash/verify tasks. Each Argon2id call holds
+/// roughly 19 MiB, so this cap keeps the API pod well below its memory limit.
+pub const MAX_CONCURRENT_ARGON2: usize = 4;
+/// Per-user request budget for password-protected link creation (per minute).
+pub const PASSWORD_LINK_CREATE_PER_MINUTE: usize = 10;
 /// Default file location on the state volume.
 pub const DEFAULT_CONFIG: &str = "/var/lib/naslos/share-links.json";
 
@@ -768,6 +773,13 @@ pub struct Runtime {
     pub password_backoff: PasswordBackoff,
     pub downloads: std::sync::Arc<tokio::sync::Semaphore>,
     pub download_sessions: Mutex<HashMap<String, DownloadSession>>,
+    /// Global cap on in-flight Argon2id hash/verify blocking tasks.
+    pub argon2: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Per-`(token_hash, ip)` attempt lock so concurrent guesses are checked and
+    /// recorded one at a time and cannot race past the backoff window.
+    password_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-user budget for password-protected link creation.
+    pub create_password_limiter: RateLimiter,
 }
 
 impl Default for Runtime {
@@ -778,6 +790,9 @@ impl Default for Runtime {
             password_backoff: PasswordBackoff::new(),
             downloads: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             download_sessions: Mutex::new(HashMap::new()),
+            argon2: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARGON2)),
+            password_locks: Mutex::new(HashMap::new()),
+            create_password_limiter: RateLimiter::per_minute(PASSWORD_LINK_CREATE_PER_MINUTE),
         }
     }
 }
@@ -785,6 +800,23 @@ impl Default for Runtime {
 impl Runtime {
     pub fn for_test() -> Self {
         Self::default()
+    }
+
+    /// Serialize password verification attempts for one `(token_hash, ip)`
+    /// key. The returned guard must be held while checking backoff, verifying
+    /// the password and recording the outcome.
+    pub async fn lock_password_attempt(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.password_locks.lock().unwrap();
+            if locks.len() > 4096 {
+                locks.retain(|_, entry| std::sync::Arc::strong_count(entry) > 1);
+            }
+            locks
+                .entry(key.to_string())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
     }
 }
 
@@ -951,12 +983,18 @@ mod tests {
         assert!(store.require_loaded().is_err());
         assert!(store.create(new_link()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), corrupt);
-        let backups = std::fs::read_dir(dir.path())
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
-            .count();
-        assert_eq!(backups, 1);
+            .collect();
+        assert_eq!(backups.len(), 1);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            backups[0].metadata().unwrap().permissions().mode() & 0o777,
+            0o600,
+            "corrupt-store backup must be owner-only"
+        );
     }
 
     #[test]

@@ -64,10 +64,10 @@ fn intern_key_error(message: String) -> Response {
     }
 }
 
-fn new_connection_id(existing: &[AiConnection]) -> String {
+fn new_connection_id(existing: &[AiConnection]) -> Result<String, String> {
     loop {
         let mut bytes = [0u8; 16];
-        let _ = getrandom::fill(&mut bytes);
+        getrandom::fill(&mut bytes).map_err(|e| format!("generating a connection id: {e}"))?;
         let id = format!(
             "aic-{}",
             bytes
@@ -76,9 +76,31 @@ fn new_connection_id(existing: &[AiConnection]) -> String {
                 .collect::<String>()
         );
         if !existing.iter().any(|connection| connection.id == id) {
-            return id;
+            return Ok(id);
         }
     }
+}
+
+fn normalized_saved_base_url(
+    saved: &AiConnection,
+    config: &crate::ai::AiNetConfig,
+) -> Option<String> {
+    crate::ai::egress::validate_url(&saved.base_url, saved.private_network, config)
+        .ok()
+        .map(|endpoint| endpoint.base_url)
+}
+
+/// Whether a normalized draft still points at the same saved connection
+/// identity `(provider, normalized base URL, private network)`.
+fn endpoint_identity_matches_saved(
+    validated: &ValidatedConnection,
+    saved: &AiConnection,
+    config: &crate::ai::AiNetConfig,
+) -> bool {
+    validated.provider == saved.provider
+        && validated.private_network == saved.private_network
+        && normalized_saved_base_url(saved, config).as_deref()
+            == Some(validated.endpoint.base_url.as_str())
 }
 
 fn validated_from_saved(
@@ -167,7 +189,10 @@ pub async fn connection_post(
             return response;
         }
     }
-    let id = new_connection_id(&settings.connections);
+    let id = match new_connection_id(&settings.connections) {
+        Ok(id) => id,
+        Err(message) => return err(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
     if let Some(key) = api_key.as_deref() {
         if let Err(message) = ai::write_api_key(&state, &id, key).await {
             return intern_key_error(message);
@@ -233,6 +258,13 @@ pub async fn connection_put(
             "supply either apiKey or clearApiKey, not both",
         );
     }
+    let identity_changed = !endpoint_identity_matches_saved(&validated, &existing, &state.ai_net);
+    if existing.has_api_key && identity_changed && new_key.is_none() && !input.clear_api_key {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "re-enter the API key when changing the provider or endpoint, or set clearApiKey",
+        );
+    }
     let has_api_key = if new_key.is_some() {
         if let Some(response) = key_store_unavailable(&state) {
             return response;
@@ -246,6 +278,28 @@ pub async fn connection_put(
     let previous_settings = settings.clone();
     let connection = validated.into_connection(id.clone(), has_api_key);
     settings.connections[position] = connection.clone();
+    if identity_changed {
+        // Consent is bound to the connection endpoint; a changed endpoint
+        // invalidates every dataset's recorded consent for this connection.
+        for dataset in &mut settings.datasets {
+            if dataset.embedding_connection_id == id
+                || dataset
+                    .cloud_consent
+                    .as_ref()
+                    .is_some_and(|consent| consent.connection_id == id)
+            {
+                dataset.cloud_consent = None;
+            }
+            if dataset.answer_connection_id == id
+                || dataset
+                    .answer_cloud_consent
+                    .as_ref()
+                    .is_some_and(|consent| consent.connection_id == id)
+            {
+                dataset.answer_cloud_consent = None;
+            }
+        }
+    }
     // Save metadata first, then mutate the Secret. If the Secret operation
     // fails, restore the previous metadata so the hasApiKey flag and the
     // Secret stay consistent.
@@ -336,6 +390,12 @@ pub async fn connection_test_draft(
             };
             if let Some(saved) = settings.connections.iter().find(|c| c.id == id) {
                 if saved.has_api_key {
+                    if !endpoint_identity_matches_saved(&validated, saved, &state.ai_net) {
+                        return err(
+                            StatusCode::BAD_REQUEST,
+                            "re-enter the API key when changing the provider or endpoint",
+                        );
+                    }
                     match ai::load_api_key(&state, id).await {
                         Ok(key) => api_key = key,
                         Err(message) => return intern_key_error(message),
@@ -802,6 +862,214 @@ esac
         assert!(!text.contains("sk-audit-secret"));
         // The id-bearing routes record the resolved connection id as target.
         assert!(text.contains(&format!("\"target\":\"{id}\"")));
+    }
+
+    fn state_with_key_store() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("kubectl");
+        let store = dir.path().join("secrets.txt");
+        let script_text = format!(
+            r#"#!/bin/sh
+case "$1" in
+  apply)
+    cat >> "{store}"
+    echo '{{}}'
+    ;;
+  get)
+    if grep -q '"name":"naslos-ai-' "{store}" 2>/dev/null; then
+      cat "{store}"
+    else
+      echo "Error from server (NotFound): secrets not found" >&2
+      exit 1
+    fi
+    ;;
+  delete)
+    : > "{store}"
+    echo '{{}}'
+    ;;
+  *) echo -n "" ;;
+esac
+"#,
+            store = store.display()
+        );
+        std::fs::write(&script, script_text).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = Arc::new(AppState {
+            kube: Some(Arc::new(crate::kube::Client::with_binary(
+                script.to_str().unwrap(),
+                "naslos-apps",
+            ))),
+            ..AppState::for_test("test-secret")
+        });
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn saved_key_is_never_sent_to_a_changed_endpoint_via_draft_test_or_put() {
+        let (_dir, state) = state_with_key_store();
+        let app = crate::server::internal_router(state.clone());
+        let create = openai_body(r#","apiKey":"sk-old-secret""#);
+        let resp = app
+            .clone()
+            .oneshot(admin_request("POST", "/api/ai/connections", Some(&create)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let id = state.node_settings.ai().connections[0].id.clone();
+
+        // /test with the saved id but a different baseUrl must demand the key.
+        let changed_url = format!(
+            r#"{{"id":"{id}","name":"openai-main","provider":"openai","baseUrl":"https://api.mistral.ai/v1","embeddingModel":"m","embeddingDimension":3,"answerModel":"a","privateNetwork":false,"enabled":true}}"#
+        );
+        let resp = app
+            .clone()
+            .oneshot(admin_request(
+                "POST",
+                "/api/ai/connections/test",
+                Some(&changed_url),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("re-enter the API key"));
+
+        // A changed provider (same public endpoint) is likewise refused.
+        let changed_provider = format!(
+            r#"{{"id":"{id}","name":"openai-main","provider":"custom","baseUrl":"https://api.openai.com/v1","embeddingModel":"m","embeddingDimension":3,"answerModel":"a","privateNetwork":false,"enabled":true}}"#
+        );
+        let resp = app
+            .clone()
+            .oneshot(admin_request(
+                "POST",
+                "/api/ai/connections/test",
+                Some(&changed_provider),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // PUT changing the endpoint with a stored key and no apiKey/clearApiKey.
+        let changed_put = r#"{"name":"openai-main","provider":"openai","baseUrl":"https://api.mistral.ai/v1","embeddingModel":"m","embeddingDimension":3,"answerModel":"a","privateNetwork":false,"enabled":true}"#;
+        let resp = app
+            .clone()
+            .oneshot(admin_request(
+                "PUT",
+                &format!("/api/ai/connections/{id}"),
+                Some(changed_put),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("re-enter the API key"));
+        assert_eq!(
+            state.node_settings.ai().connections[0].base_url,
+            "https://api.openai.com/v1"
+        );
+
+        // An explicit new key allows the endpoint change.
+        let with_new_key = r#"{"name":"openai-main","provider":"openai","baseUrl":"https://api.mistral.ai/v1","embeddingModel":"m","embeddingDimension":3,"answerModel":"a","privateNetwork":false,"enabled":true,"apiKey":"sk-new-secret"}"#;
+        let resp = app
+            .clone()
+            .oneshot(admin_request(
+                "PUT",
+                &format!("/api/ai/connections/{id}"),
+                Some(with_new_key),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state.node_settings.ai().connections[0].base_url,
+            "https://api.mistral.ai/v1"
+        );
+        assert!(state.node_settings.ai().connections[0].has_api_key);
+
+        // clearApiKey also allows changing the endpoint.
+        let clear_and_change = r#"{"name":"openai-main","provider":"openai","baseUrl":"https://api.openai.com/v1","embeddingModel":"m","embeddingDimension":3,"answerModel":"a","privateNetwork":false,"enabled":true,"clearApiKey":true}"#;
+        let resp = app
+            .oneshot(admin_request(
+                "PUT",
+                &format!("/api/ai/connections/{id}"),
+                Some(clear_and_change),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!state.node_settings.ai().connections[0].has_api_key);
+    }
+
+    #[tokio::test]
+    async fn put_clears_dataset_consents_when_the_connection_endpoint_changes() {
+        let (app, state) = app();
+        let resp = app
+            .clone()
+            .oneshot(admin_request(
+                "POST",
+                "/api/ai/connections",
+                Some(&openai_body("")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let id = state.node_settings.ai().connections[0].id.clone();
+        let consent = crate::node_settings::CloudConsent {
+            provider: crate::node_settings::AiProvider::Openai,
+            connection_id: id.clone(),
+            dataset: "g-docs".into(),
+            dataset_name: "tank/docs".into(),
+            accepted_at: Some(chrono::Utc::now()),
+        };
+        state
+            .node_settings
+            .update_ai_dataset(crate::node_settings::DatasetIndexSettings {
+                dataset: "g-docs".into(),
+                enabled: false,
+                embedding_connection_id: id.clone(),
+                answer_connection_id: id.clone(),
+                cloud_consent: Some(consent.clone()),
+                answer_cloud_consent: Some(consent),
+                ..Default::default()
+            })
+            .unwrap();
+        // A rename-only update preserves the consents.
+        let rename = r#"{"name":"renamed","provider":"openai","baseUrl":"https://api.openai.com/v1","embeddingModel":"m","embeddingDimension":3,"answerModel":"a","privateNetwork":false,"enabled":true}"#;
+        let resp = app
+            .clone()
+            .oneshot(admin_request(
+                "PUT",
+                &format!("/api/ai/connections/{id}"),
+                Some(rename),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let datasets = state.node_settings.ai().datasets;
+        assert!(datasets[0].cloud_consent.is_some());
+        assert!(datasets[0].answer_cloud_consent.is_some());
+
+        // Changing baseUrl clears both consents on datasets referencing the id.
+        let changed = r#"{"name":"renamed","provider":"openai","baseUrl":"https://api.mistral.ai/v1","embeddingModel":"m","embeddingDimension":3,"answerModel":"a","privateNetwork":false,"enabled":true}"#;
+        let resp = app
+            .oneshot(admin_request(
+                "PUT",
+                &format!("/api/ai/connections/{id}"),
+                Some(changed),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let datasets = state.node_settings.ai().datasets;
+        assert!(datasets[0].cloud_consent.is_none());
+        assert!(datasets[0].answer_cloud_consent.is_none());
     }
 
     #[tokio::test]

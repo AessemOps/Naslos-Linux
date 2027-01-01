@@ -136,6 +136,19 @@ async fn mock_broker(state: BrokerState) -> String {
                         "query": query,
                         "range": range,
                     }));
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("\"304\"")
+                    {
+                        let mut resp = Response::new(Body::empty());
+                        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+                        resp.headers_mut()
+                            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("123"));
+                        resp.headers_mut()
+                            .insert(header::ETAG, HeaderValue::from_static("\"e1\""));
+                        return resp.into_response();
+                    }
                     let delay = state.delay_ms.load(Ordering::SeqCst);
                     if delay > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -175,7 +188,11 @@ async fn mock_broker(state: BrokerState) -> String {
                     } else {
                         (StatusCode::OK, "hello".to_string(), None)
                     };
-                    let content_length = body.len().to_string();
+                    let content_length = if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                        "123".to_string()
+                    } else {
+                        body.len().to_string()
+                    };
                     let mut resp = Response::new(Body::from(body));
                     *resp.status_mut() = status;
                     resp.headers_mut().insert(
@@ -1209,6 +1226,182 @@ async fn link_management_is_unavailable_when_the_files_service_is_down() {
         .as_str()
         .unwrap()
         .contains("files service is unavailable"));
+}
+
+#[tokio::test]
+async fn concurrent_password_guesses_cannot_bypass_backoff() {
+    let agent = mock_agent(AgentState::default()).await;
+    let broker = mock_broker(BrokerState::default()).await;
+    let state = state_with(&agent, &broker, None, true).await;
+    let (status, body, token) =
+        create_link(&state, "notes.txt", json!({"password": "secret"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let uri = format!("/s/{token}");
+    let attempts = 10;
+    let futures = (0..attempts).map(|_| {
+        let state = state.clone();
+        let uri = uri.clone();
+        async move {
+            share_post(
+                &state,
+                &uri,
+                &[("content-type", "application/x-www-form-urlencoded")],
+                "password=wrong",
+            )
+            .await
+            .status()
+        }
+    });
+    let statuses = futures::future::join_all(futures).await;
+    let unauthorized = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::UNAUTHORIZED)
+        .count();
+    let throttled = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert!(
+        unauthorized <= (naslos_api::share_links::PASSWORD_MAX_FAILURES - 1) as usize,
+        "concurrent guesses bypassed the failure window: {statuses:?}"
+    );
+    assert_eq!(unauthorized + throttled, attempts, "{statuses:?}");
+
+    // The correct password is also blocked once the window is closed.
+    let blocked = share_post(
+        &state,
+        &uri,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        "password=secret",
+    )
+    .await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn argon2_saturation_returns_429_without_hashing() {
+    let agent = mock_agent(AgentState::default()).await;
+    let broker_state = BrokerState::default();
+    let broker = mock_broker(broker_state.clone()).await;
+    let state = state_with(&agent, &broker, None, true).await;
+    let (status, body, token) =
+        create_link(&state, "notes.txt", json!({"password": "secret"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut permits = Vec::new();
+    for _ in 0..naslos_api::share_links::MAX_CONCURRENT_ARGON2 {
+        permits.push(
+            state
+                .share_runtime
+                .argon2
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        );
+    }
+
+    // Password verification is refused before hashing.
+    let verify = share_post(
+        &state,
+        &format!("/s/{token}"),
+        &[("content-type", "application/x-www-form-urlencoded")],
+        "password=secret",
+    )
+    .await;
+    assert_eq!(verify.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(verify.headers().contains_key(header::RETRY_AFTER));
+    let _ = body_bytes(verify).await;
+
+    // Dataset/permission validation happens before hashing: a denied path is
+    // still a permission error, not a saturation response.
+    broker_state
+        .denied_paths
+        .lock()
+        .unwrap()
+        .insert("notes.txt".to_string());
+    let (denied_status, denied_body, _) =
+        create_link(&state, "notes.txt", json!({"password": "another"})).await;
+    assert_ne!(
+        denied_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{denied_body}"
+    );
+    assert_eq!(state.share_links.count_all(), 1);
+    broker_state.denied_paths.lock().unwrap().clear();
+
+    let (create_status, create_body, _) =
+        create_link(&state, "notes.txt", json!({"password": "another"})).await;
+    assert_eq!(
+        create_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{create_body}"
+    );
+    assert_eq!(state.share_links.count_all(), 1);
+
+    drop(permits);
+    let (status, body, _) = create_link(&state, "notes.txt", json!({"password": "another"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn password_protected_link_creation_is_rate_limited_per_user() {
+    let agent = mock_agent(AgentState::default()).await;
+    let broker = mock_broker(BrokerState::default()).await;
+    let state = state_with(&agent, &broker, None, true).await;
+    for _ in 0..naslos_api::share_links::PASSWORD_LINK_CREATE_PER_MINUTE {
+        assert!(state.share_runtime.create_password_limiter.allow("alice"));
+    }
+    let (status, body, _) = create_link(&state, "notes.txt", json!({"password": "secret"})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(state.share_links.count_all(), 0);
+
+    // Unprotected links are not subject to the password-hash budget.
+    let (status, body, _) = create_link(&state, "notes.txt", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn range_not_satisfiable_and_not_modified_drop_upstream_content_length() {
+    let agent = mock_agent(AgentState::default()).await;
+    let broker = mock_broker(BrokerState::default()).await;
+    let state = state_with(&agent, &broker, None, true).await;
+    let (status, body, token) = create_link(&state, "notes.txt", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let unsatisfied = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("range", "bytes=99-")],
+    )
+    .await;
+    assert_eq!(unsatisfied.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    // Axum may add `content-length: 0` for the empty body; the upstream 123
+    // must never be copied.
+    assert_ne!(
+        unsatisfied
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some("123")
+    );
+    let _ = body_bytes(unsatisfied).await;
+
+    let not_modified = share_get(
+        &state,
+        &format!("/s/{token}/download"),
+        &[("if-none-match", "\"304\"")],
+    )
+    .await;
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_ne!(
+        not_modified
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some("123")
+    );
+    let _ = body_bytes(not_modified).await;
 }
 
 #[tokio::test]

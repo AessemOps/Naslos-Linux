@@ -2139,7 +2139,9 @@ mod tests {
             .into_iter()
             .find(|settings| settings.dataset == "g-docs")
             .expect("dataset settings");
-        settings.cloud_consent = Some(cloud_consent(provider, "g-docs", "tank/docs"));
+        let mut consent = cloud_consent(provider, "g-docs", "tank/docs");
+        consent.connection_id = settings.embedding_connection_id.clone();
+        settings.cloud_consent = Some(consent);
         state.node_settings.update_ai_dataset(settings).unwrap();
     }
 
@@ -2154,7 +2156,9 @@ mod tests {
             .into_iter()
             .find(|settings| settings.dataset == "g-docs")
             .expect("dataset settings");
-        settings.answer_cloud_consent = Some(cloud_consent(provider, "g-docs", "tank/docs"));
+        let mut consent = cloud_consent(provider, "g-docs", "tank/docs");
+        consent.connection_id = settings.answer_connection_id.clone();
+        settings.answer_cloud_consent = Some(consent);
         state.node_settings.update_ai_dataset(settings).unwrap();
     }
 

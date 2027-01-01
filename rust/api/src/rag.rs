@@ -318,7 +318,9 @@ pub fn validated_connection(
     ai::normalize_connection(&input, &state.ai_net)
 }
 
-/// Whether the recorded consent covers this provider + dataset (FR-RAG-06).
+/// Whether the recorded consent covers this connection + dataset (FR-RAG-06).
+/// Consent is bound to the exact connection id as well as the provider, so
+/// switching between two connections sharing a provider requires re-consent.
 pub fn consent_valid(
     consent: Option<&CloudConsent>,
     connection: &AiConnection,
@@ -326,7 +328,8 @@ pub fn consent_valid(
     dataset_name: &str,
 ) -> bool {
     consent.is_some_and(|consent| {
-        consent.provider == connection.provider
+        consent.connection_id == connection.id
+            && consent.provider == connection.provider
             && consent.dataset == dataset_key
             && consent.dataset_name == dataset_name
             && consent.accepted_at.is_some()
@@ -372,12 +375,13 @@ pub fn answer_connection_consent_ok(
         connection,
         dataset_key,
         dataset_name,
-    ) || consent_valid(
-        settings.cloud_consent.as_ref(),
-        connection,
-        dataset_key,
-        dataset_name,
-    )
+    ) || (connection.id == settings.embedding_connection_id
+        && consent_valid(
+            settings.cloud_consent.as_ref(),
+            connection,
+            dataset_key,
+            dataset_name,
+        ))
 }
 
 pub fn effective_embedding_model(
@@ -575,6 +579,101 @@ fn index_settings_payload(
     })
 }
 
+fn normalized_connection_endpoint(
+    state: &AppState,
+    connection: &AiConnection,
+) -> Result<String, String> {
+    ai::egress::validate_url(
+        &connection.base_url,
+        connection.private_network,
+        &state.ai_net,
+    )
+    .map(|endpoint| endpoint.base_url)
+}
+
+/// Re-check the live settings before each provider call. Returns a stop
+/// `(phase, reason)` when the dataset was disabled, the embedding connection
+/// or its normalized endpoint changed, the model changed, or cloud consent
+/// no longer covers the connection.
+#[allow(clippy::too_many_arguments)]
+fn embedding_cycle_stop_reason(
+    state: &AppState,
+    key: &str,
+    dataset_name: &str,
+    started_settings: &DatasetIndexSettings,
+    started_connection: &AiConnection,
+    started_endpoint: &str,
+) -> Option<(&'static str, String)> {
+    let ai = state.node_settings.ai();
+    let Some(live_settings) = ai.datasets.iter().find(|entry| entry.dataset == key) else {
+        return Some((
+            "disabled",
+            "indexing settings were removed; indexing cycle stopped".to_string(),
+        ));
+    };
+    if !live_settings.enabled {
+        return Some((
+            "disabled",
+            "indexing was disabled; indexing cycle stopped".to_string(),
+        ));
+    }
+    if live_settings.embedding_connection_id != started_connection.id {
+        return Some((
+            "paused",
+            "the embedding connection changed; indexing cycle stopped".to_string(),
+        ));
+    }
+    let Some(live_connection) = ai
+        .connections
+        .iter()
+        .find(|connection| connection.id == started_connection.id)
+    else {
+        return Some((
+            "paused",
+            "the embedding connection was removed; indexing cycle stopped".to_string(),
+        ));
+    };
+    if !live_connection.enabled {
+        return Some((
+            "paused",
+            "the embedding connection was disabled; indexing cycle stopped".to_string(),
+        ));
+    }
+    if live_connection.provider != started_connection.provider
+        || live_connection.private_network != started_connection.private_network
+    {
+        return Some((
+            "paused",
+            "the embedding connection endpoint changed; indexing cycle stopped".to_string(),
+        ));
+    }
+    match normalized_connection_endpoint(state, live_connection) {
+        Ok(endpoint) if endpoint == started_endpoint => {}
+        _ => {
+            return Some((
+                "paused",
+                "the embedding connection endpoint changed; indexing cycle stopped".to_string(),
+            ))
+        }
+    }
+    if effective_embedding_model(live_settings, live_connection)
+        != effective_embedding_model(started_settings, started_connection)
+        || live_connection.embedding_dimension != started_connection.embedding_dimension
+    {
+        return Some((
+            "paused",
+            "the embedding model changed; indexing cycle stopped".to_string(),
+        ));
+    }
+    if !connection_consent_ok(live_settings, live_connection, key, dataset_name) {
+        return Some((
+            "paused",
+            "cloud consent is no longer valid; indexing cycle stopped".to_string(),
+        ));
+    }
+    None
+}
+
 async fn resolve_dataset(state: &AppState, key: &str) -> Result<crate::agent::Dataset, String> {
     let Some(agent) = state.agent.as_ref() else {
         return Err("the agent is unavailable; datasets cannot be resolved".to_string());
@@ -704,14 +803,7 @@ pub async fn run_dataset(state: &Arc<AppState>, key: &str) -> CycleOutcome {
         };
     }
     let scope = connection_scope(&connection);
-    if scope == "cloud"
-        && !consent_valid(
-            settings.cloud_consent.as_ref(),
-            &connection,
-            key,
-            &dataset_name,
-        )
-    {
+    if scope == "cloud" && !connection_consent_ok(&settings, &connection, key, &dataset_name) {
         let runtime = set_runtime(state, key, |runtime| {
             runtime.phase = "paused".to_string();
             runtime.reason = Some("cloud consent is required before indexing this dataset".into());
@@ -724,6 +816,23 @@ pub async fn run_dataset(state: &Arc<AppState>, key: &str) -> CycleOutcome {
             ..Default::default()
         };
     }
+    let started_endpoint = match normalized_connection_endpoint(state, &connection) {
+        Ok(endpoint) => endpoint,
+        Err(message) => {
+            let runtime = set_runtime(state, key, |runtime| {
+                runtime.phase = "paused".to_string();
+                runtime.reason = Some(message.clone());
+                runtime.last_error = Some(message);
+                runtime.dirty = false;
+            });
+            return CycleOutcome {
+                dataset: key.to_string(),
+                phase: runtime.phase,
+                reason: runtime.reason,
+                ..Default::default()
+            };
+        }
+    };
 
     // Backoff gate.
     let runtime = runtime_for_key(state, key);
@@ -1035,6 +1144,42 @@ pub async fn run_dataset(state: &Arc<AppState>, key: &str) -> CycleOutcome {
                 (pending.chunks.clone(), tokens, false)
             };
 
+            if let Some((phase, message)) = embedding_cycle_stop_reason(
+                state,
+                key,
+                &dataset_name,
+                &settings,
+                &connection,
+                &started_endpoint,
+            ) {
+                if let Some(build) = active_build.clone() {
+                    let _ = broker_post_value(
+                        state,
+                        "/api/v1/index/build/discard",
+                        &json!({ "dataset": dataset_name, "buildId": build }),
+                    )
+                    .await;
+                    set_runtime(state, key, |runtime| runtime.building = None);
+                }
+                let runtime = set_runtime(state, key, |runtime| {
+                    runtime.phase = phase.to_string();
+                    runtime.reason = Some(message.clone());
+                    if phase == "paused" {
+                        runtime.last_error = Some(message);
+                    }
+                    runtime.dirty = false;
+                });
+                return CycleOutcome {
+                    dataset: key.to_string(),
+                    phase: runtime.phase,
+                    reason: runtime.reason,
+                    chunks: sync.chunks,
+                    embedded: embedded_total,
+                    scanned,
+                    ..Default::default()
+                };
+            }
+
             let vectors = match embed_batch(state, &connection, &model, dimension, &batch).await {
                 Ok(vectors) => vectors,
                 Err(message) => {
@@ -1317,6 +1462,21 @@ mod tests {
         assert!(load_pause_reason(None, None, 1 << 30).is_none());
     }
 
+    fn cloud_test_connection(id: &str, provider: AiProvider, base_url: &str) -> AiConnection {
+        AiConnection {
+            id: id.into(),
+            name: "Test".into(),
+            provider,
+            base_url: base_url.into(),
+            embedding_model: "text-embedding-3-small".into(),
+            embedding_dimension: Some(1536),
+            answer_model: "gpt-6-luna".into(),
+            private_network: false,
+            enabled: true,
+            has_api_key: true,
+        }
+    }
+
     #[test]
     fn consent_matches_provider_and_dataset_and_rejects_provider_change() {
         let mut connection = AiConnection {
@@ -1356,12 +1516,215 @@ mod tests {
             !consent_valid(Some(&consent), &connection, "g-docs", "tank/docs"),
             "changing provider must require a new consent"
         );
+        // Consent is bound to the connection id, not just the provider enum.
+        connection.provider = AiProvider::Openai;
+        let mut other_connection = connection.clone();
+        other_connection.id = "aic-2".into();
+        assert!(
+            !consent_valid(Some(&consent), &other_connection, "g-docs", "tank/docs"),
+            "another connection with the same provider needs its own consent"
+        );
         connection.provider = AiProvider::Openai;
         connection.private_network = true;
+        // A public URL with a private-network flag is still cloud, not local.
+        assert_eq!(connection_scope(&connection), "cloud");
         connection.provider = AiProvider::Ollama;
+        assert_eq!(connection_scope(&connection), "cloud");
+        connection.base_url = "http://10.20.30.50:11434/v1".into();
         assert_eq!(connection_scope(&connection), "local");
         connection.provider = AiProvider::Openai;
         assert_eq!(connection_scope(&connection), "cloud");
+    }
+
+    #[test]
+    fn answer_consent_requires_the_same_connection_and_separate_custom_connections() {
+        let embedding = cloud_test_connection(
+            "aic-custom-a",
+            AiProvider::Custom,
+            "https://custom-a.example.com/v1",
+        );
+        let answer = cloud_test_connection(
+            "aic-custom-b",
+            AiProvider::Custom,
+            "https://custom-b.example.com/v1",
+        );
+        let embedding_consent = CloudConsent {
+            provider: AiProvider::Custom,
+            connection_id: "aic-custom-a".into(),
+            dataset: "g-docs".into(),
+            dataset_name: "tank/docs".into(),
+            accepted_at: Some(Utc::now()),
+        };
+        let mut settings = DatasetIndexSettings {
+            dataset: "g-docs".into(),
+            enabled: true,
+            embedding_connection_id: embedding.id.clone(),
+            answer_connection_id: answer.id.clone(),
+            cloud_consent: Some(embedding_consent.clone()),
+            ..Default::default()
+        };
+        assert!(connection_consent_ok(
+            &settings,
+            &embedding,
+            "g-docs",
+            "tank/docs"
+        ));
+        // The embedding consent for custom-a does not cover custom-b even
+        // though both use the Custom provider enum.
+        assert!(!answer_connection_consent_ok(
+            &settings,
+            &answer,
+            "g-docs",
+            "tank/docs"
+        ));
+        // The same connection id is covered by the embedding consent.
+        settings.answer_connection_id = embedding.id.clone();
+        assert!(answer_connection_consent_ok(
+            &settings,
+            &embedding,
+            "g-docs",
+            "tank/docs"
+        ));
+        // A dedicated answer consent for custom-b covers only custom-b.
+        settings.answer_connection_id = answer.id.clone();
+        settings.answer_cloud_consent = Some(CloudConsent {
+            provider: AiProvider::Custom,
+            connection_id: answer.id.clone(),
+            dataset: "g-docs".into(),
+            dataset_name: "tank/docs".into(),
+            accepted_at: Some(Utc::now()),
+        });
+        assert!(answer_connection_consent_ok(
+            &settings,
+            &answer,
+            "g-docs",
+            "tank/docs"
+        ));
+        assert!(!consent_valid(
+            settings.answer_cloud_consent.as_ref(),
+            &embedding,
+            "g-docs",
+            "tank/docs"
+        ));
+    }
+
+    #[test]
+    fn indexing_cycle_revalidation_stops_on_consent_revocation_or_endpoint_change() {
+        let mut state = AppState::for_test("test-secret");
+        state.ai_net.node_ip = Some("10.20.30.38".parse().unwrap());
+        state.ai_net.private_cidrs = vec!["10.20.30.0/24".parse().unwrap()];
+        let connection = AiConnection {
+            id: "aic-1".into(),
+            name: "Custom".into(),
+            provider: AiProvider::Custom,
+            base_url: "https://api.example.com/v1".into(),
+            embedding_model: "embed".into(),
+            embedding_dimension: Some(3),
+            answer_model: "answer".into(),
+            private_network: false,
+            enabled: true,
+            has_api_key: false,
+        };
+        let consent = CloudConsent {
+            provider: AiProvider::Custom,
+            connection_id: "aic-1".into(),
+            dataset: "g-docs".into(),
+            dataset_name: "tank/docs".into(),
+            accepted_at: Some(Utc::now()),
+        };
+        let settings = DatasetIndexSettings {
+            dataset: "g-docs".into(),
+            enabled: true,
+            embedding_connection_id: "aic-1".into(),
+            embedding_model: "embed".into(),
+            cloud_consent: Some(consent),
+            ..Default::default()
+        };
+        state
+            .node_settings
+            .update_ai(crate::node_settings::AiSettings {
+                connections: vec![connection.clone()],
+                datasets: vec![settings.clone()],
+            })
+            .unwrap();
+        let endpoint = normalized_connection_endpoint(&state, &connection).unwrap();
+        assert_eq!(
+            embedding_cycle_stop_reason(
+                &state,
+                "g-docs",
+                "tank/docs",
+                &settings,
+                &connection,
+                &endpoint,
+            ),
+            None
+        );
+
+        // Consent revocation is detected immediately.
+        let mut revoked = settings.clone();
+        revoked.cloud_consent = None;
+        state
+            .node_settings
+            .update_ai_dataset(revoked.clone())
+            .unwrap();
+        let stop = embedding_cycle_stop_reason(
+            &state,
+            "g-docs",
+            "tank/docs",
+            &settings,
+            &connection,
+            &endpoint,
+        )
+        .expect("revoked consent must stop the cycle");
+        assert_eq!(stop.0, "paused");
+        assert!(stop.1.contains("consent"), "{}", stop.1);
+        state
+            .node_settings
+            .update_ai_dataset(settings.clone())
+            .unwrap();
+
+        // A changed connection endpoint stops the cycle.
+        let mut changed = connection.clone();
+        changed.base_url = "https://api2.example.com/v1".into();
+        state
+            .node_settings
+            .update_ai(crate::node_settings::AiSettings {
+                connections: vec![changed],
+                datasets: vec![settings.clone()],
+            })
+            .unwrap();
+        let stop = embedding_cycle_stop_reason(
+            &state,
+            "g-docs",
+            "tank/docs",
+            &settings,
+            &connection,
+            &endpoint,
+        )
+        .expect("changed endpoint must stop the cycle");
+        assert!(stop.1.contains("endpoint"), "{}", stop.1);
+        state
+            .node_settings
+            .update_ai(crate::node_settings::AiSettings {
+                connections: vec![connection.clone()],
+                datasets: vec![settings.clone()],
+            })
+            .unwrap();
+
+        // Disabling the dataset stops the cycle.
+        let mut disabled = settings.clone();
+        disabled.enabled = false;
+        state.node_settings.update_ai_dataset(disabled).unwrap();
+        let stop = embedding_cycle_stop_reason(
+            &state,
+            "g-docs",
+            "tank/docs",
+            &settings,
+            &connection,
+            &endpoint,
+        )
+        .expect("disabled dataset must stop the cycle");
+        assert_eq!(stop.0, "disabled");
     }
 
     #[test]
