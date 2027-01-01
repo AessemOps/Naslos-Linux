@@ -1978,7 +1978,9 @@ async fn run_create_job(
                 job.fail_step("destroy-existing", &message);
                 return Err(message);
             }
-            if let Err(error) = client.delete_pool(&target, true).await {
+            let destroy_result = client.delete_pool(&target, true).await;
+            super::files::resume(state, &target, "pool-destroy").await;
+            if let Err(error) = destroy_result {
                 let (_, message) = super::zfs::agent_failure(&error);
                 let message = format!("destroying existing pool {target:?}: {message}");
                 job.fail_step("destroy-existing", &message);

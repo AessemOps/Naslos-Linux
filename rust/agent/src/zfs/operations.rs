@@ -385,8 +385,11 @@ impl ZfsClient {
         }
 
         // Wipe signatures when wipefs exists; Talos's ZFS extension may not ship it.
+        // The cache disk is wiped alongside the data disks (after the
+        // `disk_in_use` guard above) so `zpool add -f ... cache` cannot reuse
+        // stale labels.
         if self.host_bin_exists(WIPEFS_BIN) {
-            for disk in &disks {
+            for disk in &candidates {
                 if let Err(e) = self.host_exec(WIPEFS_BIN, &args(&["--all", disk])).await {
                     return Err(ZfsError::Other(format!("wiping {}: {}", disk, e.message)));
                 }
@@ -510,14 +513,14 @@ impl ZfsClient {
 
         if !cache.is_empty() {
             if let Err(e) = self
-                .host_exec(ZPOOL_BIN, &args(&["add", &cfg.name, "cache", &cache]))
+                .host_exec(ZPOOL_BIN, &args(&["add", "-f", &cfg.name, "cache", &cache]))
                 .await
             {
                 record_pool_failure(
                     &mut report,
                     &format!("adding cache device {cache}"),
                     format!("{}: {}", e.output.trim(), e.message),
-                    format!("zpool add {} cache {cache}", cfg.name),
+                    format!("zpool add -f {} cache {cache}", cfg.name),
                 );
             }
         }

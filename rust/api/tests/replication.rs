@@ -35,6 +35,7 @@ struct MockAgent {
     encryption: Arc<Mutex<HashMap<String, Value>>>,
     send_body: Arc<Vec<u8>>,
     send_delay: Duration,
+    receive_status: Arc<Mutex<Option<u16>>>,
 }
 
 impl Default for MockAgent {
@@ -51,6 +52,7 @@ impl Default for MockAgent {
             encryption: Arc::new(Mutex::new(HashMap::new())),
             send_body: Arc::new(b"zfs-stream".to_vec()),
             send_delay: Duration::ZERO,
+            receive_status: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -236,6 +238,7 @@ async fn spawn_mock(mock: MockAgent) -> String {
                  Query(q): Query<HashMap<String, String>>,
                  headers: axum::http::HeaderMap,
                  body: Body| async move {
+                    use axum::response::IntoResponse;
                     let unlock = headers
                         .get("x-naslos-unlock-key")
                         .and_then(|v| v.to_str().ok())
@@ -248,7 +251,14 @@ async fn spawn_mock(mock: MockAgent) -> String {
                         "unlock": unlock,
                     }));
                     let data = axum::body::to_bytes(body, 8 << 20).await.unwrap();
-                    Json(json!({ "status": "received", "bytes": data.len() }))
+                    if let Some(status) = *m.receive_status.lock().unwrap() {
+                        return (
+                            StatusCode::from_u16(status).unwrap(),
+                            Json(json!({ "error": "simulated receive failure" })),
+                        )
+                            .into_response();
+                    }
+                    Json(json!({ "status": "received", "bytes": data.len() })).into_response()
                 },
             ),
         )
@@ -338,6 +348,61 @@ fn state_with_agent_and_kube(
         share_runtime: Arc::new(naslos_api::share_links::Runtime::for_test()),
         search_runtime: Arc::new(naslos_api::search::SearchRuntime::for_test()),
     })
+}
+
+fn state_with_agent_files(base_url: &str, files_url: &str) -> Arc<AppState> {
+    let mut state = AppState::for_test(SECRET);
+    state.trusted_cidrs = vec![Cidr::parse("0.0.0.0/0").unwrap()];
+    state.agent = Some(Arc::new(AgentClient::new(base_url, "token", "").unwrap()));
+    state.files = Some(Arc::new(
+        naslos_api::files::Client::new(files_url, "token", "").unwrap(),
+    ));
+    Arc::new(state)
+}
+
+async fn spawn_files_broker() -> (String, Arc<Mutex<Vec<String>>>) {
+    async fn handle(
+        label: &'static str,
+        calls: Arc<Mutex<Vec<String>>>,
+        body: Body,
+    ) -> Json<Value> {
+        let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        calls.lock().unwrap().push(format!(
+            "{label}:{}:{}",
+            value["dataset"].as_str().unwrap_or_default(),
+            value["operation"].as_str().unwrap_or_default()
+        ));
+        Json(json!({ "status": "ok" }))
+    }
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/api/v1/quiesce",
+            post({
+                let calls = calls.clone();
+                move |body: Body| {
+                    let calls = calls.clone();
+                    async move { handle("quiesce", calls, body).await }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/resume",
+            post({
+                let calls = calls.clone();
+                move |body: Body| {
+                    let calls = calls.clone();
+                    async move { handle("resume", calls, body).await }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), calls)
 }
 
 async fn call(
@@ -749,6 +814,128 @@ async fn a_stale_child_replica_is_replaced_only_after_the_full_send_gate() {
     assert_eq!(receives.len(), 1, "{receives:?}");
     assert_eq!(receives[0]["dataset"], "backup/dst/child", "{receives:?}");
     assert_eq!(receives[0]["force"], "true", "{receives:?}");
+}
+
+#[tokio::test]
+async fn a_force_receive_quiesces_and_resumes_the_destination() {
+    let mock = MockAgent::with_pair();
+    let prefix = naslos_api::server::replication::snapshot_prefix("tank/src", "backup/dst");
+    mock.set_snapshots("tank/src", &[("snap", "g1")]);
+    mock.set_snapshots("backup/dst", &[(&format!("{prefix}old"), "g-old")]);
+    mock.set_paths("backup/dst", &[&format!("backup/dst@{prefix}old")]);
+    let base = spawn_mock(mock.clone()).await;
+    let (files_base, files_calls) = spawn_files_broker().await;
+    let state = state_with_agent_files(&base, &files_base);
+
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/replication/send",
+        Some(json!({
+            "source": "tank/src",
+            "destination": "backup/dst",
+            "snapshot": "snap"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job = wait_job(state, body["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    let receives = mock.receives.lock().unwrap().clone();
+    assert_eq!(receives[0]["force"], "true", "{receives:?}");
+    assert_eq!(
+        files_calls.lock().unwrap().clone(),
+        vec![
+            "quiesce:backup/dst:replication-receive".to_string(),
+            "resume:backup/dst:replication-receive".to_string()
+        ],
+        "a force receive must quiesce and resume the destination"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_force_receive_still_resumes_the_destination() {
+    let mock = MockAgent::with_pair();
+    let prefix = naslos_api::server::replication::snapshot_prefix("tank/src", "backup/dst");
+    mock.set_snapshots("tank/src", &[("snap", "g1")]);
+    mock.set_snapshots("backup/dst", &[(&format!("{prefix}old"), "g-old")]);
+    mock.set_paths("backup/dst", &[&format!("backup/dst@{prefix}old")]);
+    *mock.receive_status.lock().unwrap() = Some(500);
+    let base = spawn_mock(mock.clone()).await;
+    let (files_base, files_calls) = spawn_files_broker().await;
+    let state = state_with_agent_files(&base, &files_base);
+
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/replication/send",
+        Some(json!({
+            "source": "tank/src",
+            "destination": "backup/dst",
+            "snapshot": "snap"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job = wait_job(state, body["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(
+        files_calls.lock().unwrap().clone(),
+        vec![
+            "quiesce:backup/dst:replication-receive".to_string(),
+            "resume:backup/dst:replication-receive".to_string()
+        ],
+        "a failed force receive must not leave the destination quiesced"
+    );
+}
+
+#[tokio::test]
+async fn a_child_force_receive_quiesces_and_resumes_the_replica() {
+    let mock = MockAgent::with_pair();
+    let prefix = naslos_api::server::replication::snapshot_prefix("tank/src", "backup/dst");
+    mock.set_snapshots("tank/src", &[("snap", "g1")]);
+    mock.set_snapshots("backup/dst", &[("snap", "g1")]);
+    mock.set_snapshots("tank/src/child", &[("snap", "g1-child")]);
+    mock.set_snapshots("backup/dst/child", &[(&format!("{prefix}old"), "g-old")]);
+    mock.datasets.lock().unwrap().extend([
+        json!({ "name": "tank/src/child" }),
+        json!({ "name": "backup/dst/child" }),
+    ]);
+    mock.set_paths("tank/src", &["tank/src@snap", "tank/src/child@snap"]);
+    mock.set_paths(
+        "backup/dst",
+        &["backup/dst@snap", &format!("backup/dst/child@{prefix}old")],
+    );
+    mock.set_paths(
+        "backup/dst/child",
+        &[&format!("backup/dst/child@{prefix}old")],
+    );
+    let base = spawn_mock(mock.clone()).await;
+    let (files_base, files_calls) = spawn_files_broker().await;
+    let state = state_with_agent_files(&base, &files_base);
+
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/replication/send",
+        Some(json!({
+            "source": "tank/src",
+            "destination": "backup/dst",
+            "snapshot": "snap",
+            "recursive": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job = wait_job(state, body["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(
+        files_calls.lock().unwrap().clone(),
+        vec![
+            "quiesce:backup/dst/child:replication-receive".to_string(),
+            "resume:backup/dst/child:replication-receive".to_string()
+        ]
+    );
 }
 
 #[tokio::test]

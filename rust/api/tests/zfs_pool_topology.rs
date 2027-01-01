@@ -273,15 +273,16 @@ fn state(base: &str) -> Arc<AppState> {
     Arc::new(state)
 }
 
-/// The disks the node "reported": /dev/sdd and /dev/sde are free and usable,
-/// /dev/sdy is the system disk (must be refused), /dev/sdb is already a pool
-/// member (must be refused even with force). A test names a disk outside this
-/// set to prove the "not a disk this node can use" refusal.
+/// The disks the node "reported": /dev/sdd, /dev/sde and /dev/sdf are free and
+/// usable, /dev/sdy is the system disk (must be refused), /dev/sdb is already a
+/// pool member (must be refused even with force). A test names a disk outside
+/// this set to prove the "not a disk this node can use" refusal.
 fn disk_fixture() -> Vec<naslos_api::talos::Disk> {
     let mut out = Vec::new();
     for (name, system) in [
         ("/dev/sdd", false),
         ("/dev/sde", false),
+        ("/dev/sdf", false),
         ("/dev/sdy", true),
         ("/dev/sdb", false),
     ] {
@@ -600,12 +601,68 @@ async fn special_vdev_requires_exactly_two_disks() {
         state(&h.base),
         "POST",
         "/api/volumes/zfs/tank/special",
-        Some(json!({ "disks": ["/dev/sdd", "/dev/sde"] })),
+        Some(json!({
+            "disks": ["/dev/sdd", "/dev/sde"],
+            "wipeConfirmed": ["/dev/sde"]
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let requests = h.requests.lock().unwrap().clone();
     assert!(requests[0].starts_with("special tank"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn topology_disk_guards_refuse_signature_system_and_unknown_disks() {
+    // /dev/sde carries an ext4 signature; /dev/sdy is the Talos system disk;
+    // /dev/sdz was not reported by the node. None of the four disk-adding
+    // topology routes may reach the agent with them (unless the signature is
+    // explicitly acknowledged with wipeConfirmed).
+    let cases: [(&str, Value, Value, Value); 4] = [
+        (
+            "/api/volumes/zfs/tank/raidz/expand",
+            json!({ "disk": "/dev/sdy", "confirm": "/dev/sdy" }),
+            json!({ "disk": "/dev/sdz", "confirm": "/dev/sdz" }),
+            json!({ "disk": "/dev/sde", "confirm": "/dev/sde" }),
+        ),
+        (
+            "/api/volumes/zfs/tank/spares",
+            json!({ "disk": "/dev/sdy" }),
+            json!({ "disk": "/dev/sdz" }),
+            json!({ "disk": "/dev/sde" }),
+        ),
+        (
+            "/api/volumes/zfs/tank/special",
+            json!({ "disks": ["/dev/sdd", "/dev/sdy"] }),
+            json!({ "disks": ["/dev/sdd", "/dev/sdz"] }),
+            json!({ "disks": ["/dev/sdd", "/dev/sde"] }),
+        ),
+        (
+            "/api/volumes/zfs/tank/log",
+            json!({ "disk": "/dev/sdy" }),
+            json!({ "disk": "/dev/sdz" }),
+            json!({ "disk": "/dev/sde" }),
+        ),
+    ];
+    for (uri, system_body, unknown_body, signature_body) in cases {
+        let h = spawn(Health::idle()).await;
+        for (label, body) in [
+            ("system", system_body),
+            ("unknown", unknown_body),
+            ("unconfirmed signature", signature_body),
+        ] {
+            let (status, response) = call(state(&h.base), "POST", uri, Some(body)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{uri} {label} must be refused: {response}"
+            );
+            assert!(
+                h.requests.lock().unwrap().is_empty(),
+                "{uri} {label}: no operation may reach the agent"
+            );
+        }
+    }
 }
 
 #[tokio::test]

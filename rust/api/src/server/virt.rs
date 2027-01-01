@@ -376,7 +376,11 @@ pub async fn vm_detail_delete(
         let _ = state.vms.create(removed.clone());
         return resp;
     }
-    if let Err(e) = agent.destroy_dataset(&vm_dataset, true).await {
+    let destroyed = agent.destroy_dataset(&vm_dataset, true).await;
+    // Resume on both outcomes: a failed destroy leaves the dataset in place,
+    // and a successful one must not keep a stale entry for a reused name.
+    super::files::resume(&state, &vm_dataset, "destroy").await;
+    if let Err(e) = destroyed {
         let _ = state.vms.create(removed.clone());
         return json(
             StatusCode::BAD_GATEWAY,
@@ -739,7 +743,9 @@ pub async fn vm_snapshot_restore_post(
     if let Err(resp) = super::files::quiesce(&state, &vm_dataset, "rollback").await {
         return resp;
     }
-    match agent.rollback_snapshot(&vm_dataset, &snap).await {
+    let rolled_back = agent.rollback_snapshot(&vm_dataset, &snap).await;
+    super::files::resume(&state, &vm_dataset, "rollback").await;
+    match rolled_back {
         Ok(()) => json(
             StatusCode::OK,
             serde_json::json!({

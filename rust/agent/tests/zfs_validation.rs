@@ -260,6 +260,9 @@ async fn create_pool_refuses_disk_in_another_pool() {
 #[tokio::test]
 async fn create_pool_command_line() {
     let host = FakeHost::new();
+    // Seed wipefs so both the data disks and the cache disk are wiped.
+    std::fs::create_dir_all(host.root.join("usr/bin")).unwrap();
+    std::fs::write(host.root.join("usr/bin/wipefs"), b"").unwrap();
     let runner = Arc::new(FakeRunner::new(&[
         "ERR:cannot open 'tank': no such pool\n",
         "",
@@ -287,8 +290,13 @@ async fn create_pool_command_line() {
         calls.lock().unwrap()
     );
     assert!(
-        ran_command(&calls, "/usr/local/sbin/zpool add tank cache /dev/sdd"),
+        ran_command(&calls, "/usr/local/sbin/zpool add -f tank cache /dev/sdd"),
         "want the cache device added; calls: {:?}",
+        calls.lock().unwrap()
+    );
+    assert!(
+        ran_command(&calls, "/usr/bin/wipefs --all /dev/sdd"),
+        "the cache disk must be wiped alongside the data disks; calls: {:?}",
         calls.lock().unwrap()
     );
 

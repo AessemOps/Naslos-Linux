@@ -1374,7 +1374,17 @@ async fn run_job(
         }
         result.estimated_bytes = expected;
 
-        match stream_one(
+        if force {
+            if let Err((_, message)) =
+                crate::server::files::quiesce_pair(&state, &destination, "replication-receive")
+                    .await
+            {
+                fail!(format!(
+                    "cannot quiesce file workers for {destination} before replacing it: {message}"
+                ));
+            }
+        }
+        let streamed = stream_one(
             &agent,
             &job,
             opts,
@@ -1384,8 +1394,11 @@ async fn run_job(
             unlock_key.as_ref().map(|k| k.as_bytes()),
             &progress,
         )
-        .await
-        {
+        .await;
+        if force {
+            crate::server::files::resume(&state, &destination, "replication-receive").await;
+        }
+        match streamed {
             Ok((bytes, received)) => {
                 result.bytes = bytes;
                 if !received.mountpoint.is_empty() {
@@ -1474,7 +1487,17 @@ async fn run_job(
             } else {
                 None
             };
-            let (sent, received) = match stream_one(
+            if child_force {
+                if let Err((_, message)) =
+                    crate::server::files::quiesce_pair(&state, &replica, "replication-receive")
+                        .await
+                {
+                    fail!(format!(
+                        "cannot quiesce file workers for {replica} before replacing it: {message}"
+                    ));
+                }
+            }
+            let streamed = stream_one(
                 &agent,
                 &job,
                 opts,
@@ -1484,8 +1507,11 @@ async fn run_job(
                 child_key,
                 &progress,
             )
-            .await
-            {
+            .await;
+            if child_force {
+                crate::server::files::resume(&state, &replica, "replication-receive").await;
+            }
+            let (sent, received) = match streamed {
                 Ok(v) => v,
                 Err(e) => fail!(e),
             };

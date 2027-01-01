@@ -756,7 +756,17 @@ async fn cleanup_restore(
             return;
         }
         CleanupPlan::DestroyThenCheck => {
-            if let Err(e) = agent.destroy_dataset(dataset, true).await {
+            if let Err((_, message)) =
+                crate::server::files::quiesce_pair(state, dataset, "cloud-restore-cleanup").await
+            {
+                tracing::warn!(
+                    "cloud restore: refusing to destroy the partial dataset {dataset} without quiescing file workers: {message}; keeping it and its key Secret"
+                );
+                return;
+            }
+            let destroyed = agent.destroy_dataset(dataset, true).await;
+            crate::server::files::resume(state, dataset, "cloud-restore-cleanup").await;
+            if let Err(e) = destroyed {
                 tracing::warn!(
                     "cloud restore: could not destroy the partial dataset {dataset}: {e}"
                 );
@@ -862,6 +872,115 @@ mod tests {
         assert!(
             note.contains("failed first full leaves no dataset"),
             "{note}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_quiesces_and_resumes_the_partial_dataset_destroy() {
+        use axum::routing::{delete, get, post};
+        use axum::{Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let agent_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let agent_app = Router::new()
+            .route(
+                "/api/v1/datasets",
+                get({
+                    let destroyed = destroyed.clone();
+                    move || {
+                        let destroyed = destroyed.clone();
+                        async move {
+                            if destroyed.load(Ordering::SeqCst) {
+                                Json(serde_json::json!([]))
+                            } else {
+                                Json(serde_json::json!([{ "name": "tank/data" }]))
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/datasets/{*rest}",
+                delete({
+                    let destroyed = destroyed.clone();
+                    let agent_calls = agent_calls.clone();
+                    move |axum::extract::Path(rest): axum::extract::Path<String>| {
+                        let destroyed = destroyed.clone();
+                        let agent_calls = agent_calls.clone();
+                        async move {
+                            agent_calls.lock().unwrap().push(format!("destroy:{rest}"));
+                            destroyed.store(true, Ordering::SeqCst);
+                            Json(serde_json::json!({ "status": "destroyed" }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, agent_app).await;
+        });
+        let agent = crate::agent::Client::new(&format!("http://{addr}"), "", "").unwrap();
+
+        let files_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        async fn record(
+            label: &'static str,
+            calls: Arc<Mutex<Vec<String>>>,
+            body: axum::body::Body,
+        ) -> Json<serde_json::Value> {
+            let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            calls.lock().unwrap().push(format!(
+                "{label}:{}:{}",
+                value["dataset"].as_str().unwrap_or_default(),
+                value["operation"].as_str().unwrap_or_default()
+            ));
+            Json(serde_json::json!({ "status": "ok" }))
+        }
+        let files_app = Router::new()
+            .route(
+                "/api/v1/quiesce",
+                post({
+                    let calls = files_calls.clone();
+                    move |body: axum::body::Body| {
+                        let calls = calls.clone();
+                        async move { record("quiesce", calls, body).await }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/resume",
+                post({
+                    let calls = files_calls.clone();
+                    move |body: axum::body::Body| {
+                        let calls = calls.clone();
+                        async move { record("resume", calls, body).await }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, files_app).await;
+        });
+        let files_url = format!("http://{addr}");
+
+        let mut state = AppState::for_test("test-secret");
+        state.files = Some(Arc::new(
+            crate::files::Client::new(&files_url, "token", "").unwrap(),
+        ));
+        cleanup_restore(&state, &agent, "tank/data", false, false, false).await;
+        assert_eq!(
+            files_calls.lock().unwrap().clone(),
+            vec![
+                "quiesce:tank/data:cloud-restore-cleanup".to_string(),
+                "resume:tank/data:cloud-restore-cleanup".to_string()
+            ]
+        );
+        assert_eq!(
+            agent_calls.lock().unwrap().clone(),
+            vec!["destroy:tank/data".to_string()]
         );
     }
 

@@ -1459,7 +1459,9 @@ pub async fn pool_detail_delete(
     if let Err(resp) = super::files::quiesce(&state, &pool, "pool-destroy").await {
         return resp;
     }
-    match client.delete_pool(&pool, force).await {
+    let result = client.delete_pool(&pool, force).await;
+    super::files::resume(&state, &pool, "pool-destroy").await;
+    match result {
         Ok(()) => json(
             StatusCode::OK,
             serde_json::json!({ "status": "pool destroyed", "pool": pool }),
@@ -1653,6 +1655,10 @@ struct ExpandRaidzBody {
     confirm: String,
     #[serde(default)]
     force: bool,
+    /// Disks whose existing signature the operator explicitly confirmed to
+    /// wipe (same contract as pool create/add-vdev/attach/replace).
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
 }
 
 /// `POST /api/volumes/zfs/{pool}/raidz/expand` — attach one disk to an
@@ -1689,6 +1695,18 @@ pub async fn pool_raidz_expand_post(
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
         return resp;
     }
+    if let Err(e) = validate_add_disks_with_labels(
+        &state,
+        "single",
+        std::slice::from_ref(&disk),
+        &req.wipe_confirmed,
+        &[],
+        &[],
+    )
+    .await
+    {
+        return guard_error(e);
+    }
     let client = match agent(&state) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -1722,6 +1740,8 @@ struct SpareBody {
     disk: String,
     #[serde(default)]
     force: bool,
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
 }
 
 /// `POST /api/volumes/zfs/{pool}/spares` — add a hot spare (FR-STO-13).
@@ -1749,6 +1769,18 @@ pub async fn pool_spares_post(
     }
     if let Err(resp) = require_pool(&state, &pool).await {
         return resp;
+    }
+    if let Err(e) = validate_add_disks_with_labels(
+        &state,
+        "single",
+        std::slice::from_ref(&disk),
+        &req.wipe_confirmed,
+        &[],
+        &[],
+    )
+    .await
+    {
+        return guard_error(e);
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -1896,6 +1928,8 @@ struct SpecialBody {
     /// failure (the special mirror tolerates only one).
     #[serde(default)]
     confirm: String,
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
 }
 
 /// `POST /api/volumes/zfs/{pool}/special` — add a mirrored special vdev
@@ -1920,8 +1954,13 @@ pub async fn pool_special_post(
     if req.disks.len() != 2 {
         return bad_request("a special vdev must be a mirror of exactly two disks");
     }
-    for disk in &req.disks {
-        if !disk.trim().starts_with("/dev/") {
+    let disks: Vec<String> = req
+        .disks
+        .iter()
+        .map(|disk| disk.trim().to_string())
+        .collect();
+    for disk in &disks {
+        if !disk.starts_with("/dev/") {
             return bad_request(&format!(
                 "disk {disk:?} must be an absolute path under /dev"
             ));
@@ -1933,12 +1972,18 @@ pub async fn pool_special_post(
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
         return resp;
     }
+    if let Err(e) =
+        validate_add_disks_with_labels(&state, "mirror", &disks, &req.wipe_confirmed, &[], &[])
+            .await
+    {
+        return guard_error(e);
+    }
     let client = match agent(&state) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     match client
-        .add_pool_special(&pool, &req.disks, req.confirm.trim())
+        .add_pool_special(&pool, &disks, req.confirm.trim())
         .await
     {
         Ok(()) => {
@@ -1946,7 +1991,7 @@ pub async fn pool_special_post(
             json(
                 StatusCode::CREATED,
                 serde_json::json!({
-                    "status": "special vdev added", "pool": pool, "disks": req.disks
+                    "status": "special vdev added", "pool": pool, "disks": disks
                 }),
             )
         }
@@ -2015,6 +2060,19 @@ fn matches_spare_name(caller: &str, printed: &str) -> bool {
     caller == printed || caller.rsplit('/').next() == printed.rsplit('/').next()
 }
 
+/// Normalize one spare device name/path into the absolute `/dev/...` form the
+/// agent's replace path requires. A bare node (`sdj`) is prefixed with `/dev/`
+/// after checking it is a safe single component; a `/dev/...` path is
+/// preserved (and validated) unchanged.
+pub(crate) fn normalize_spare_device(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.starts_with("/dev/") {
+        normalize_dev_path(raw)
+    } else {
+        normalize_member_path(raw).filter(|path| path.starts_with("/dev/"))
+    }
+}
+
 /// The canonical `/dev/...` path the agent can write for a matched spare.
 ///
 /// `zpool status` prints a spare by whatever its label stores: a bare node
@@ -2024,17 +2082,7 @@ fn matches_spare_name(caller: &str, printed: &str) -> bool {
 /// The name the agent reported is authoritative and tried first; the caller's
 /// path is only a normalized fallback, never forwarded verbatim.
 fn spare_replace_path(caller: &str, printed: &str) -> Option<String> {
-    let printed = printed.trim();
-    if printed.starts_with("/dev/") {
-        if let Some(path) = normalize_dev_path(printed) {
-            return Some(path);
-        }
-    } else if let Some(path) = normalize_member_path(printed) {
-        if path.starts_with("/dev/") {
-            return Some(path);
-        }
-    }
-    normalize_dev_path(caller.trim())
+    normalize_spare_device(printed).or_else(|| normalize_dev_path(caller.trim()))
 }
 
 #[derive(Default, Deserialize)]
@@ -2043,6 +2091,8 @@ struct LogBody {
     disk: String,
     #[serde(default)]
     force: bool,
+    #[serde(default, rename = "wipeConfirmed")]
+    wipe_confirmed: Vec<String>,
 }
 
 /// `POST /api/volumes/zfs/{pool}/log` — add one whole disk as a separate log
@@ -2074,6 +2124,18 @@ pub async fn pool_log_post(
     }
     if let Err(resp) = ensure_pool_idle(&state, &pool).await {
         return resp;
+    }
+    if let Err(e) = validate_add_disks_with_labels(
+        &state,
+        "single",
+        std::slice::from_ref(&disk),
+        &req.wipe_confirmed,
+        &[],
+        &[],
+    )
+    .await
+    {
+        return guard_error(e);
     }
     let client = match agent(&state) {
         Ok(c) => c,
@@ -2965,6 +3027,10 @@ pub async fn datasets_rollback_post(
         Ok(client) => client,
         Err(resp) => return resp,
     };
+    // Serialize the whole check-then-act sequence (mutable check, writer
+    // check, GUID capture/re-verification, quiesce and the agent rollback)
+    // under the per-dataset API lock, matching destroy_dataset_internal.
+    let _guard = lock_dataset(&name).await;
     if let Err(resp) = require_mutable_dataset(&state, &client, &name).await {
         return resp;
     }
@@ -2973,20 +3039,58 @@ pub async fn datasets_rollback_post(
     {
         return resp;
     }
+    let datasets = match client.list_datasets().await {
+        Ok(datasets) => datasets,
+        Err(e) => return write_agent_error(&e),
+    };
+    let Some(target) = datasets.iter().find(|d| d.name == name).cloned() else {
+        return json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": format!("dataset {name} does not exist") }),
+        );
+    };
+    let expected_guid = target.guid.clone();
     if let Err(resp) = super::files::quiesce(&state, &name, "rollback").await {
         return resp;
     }
-    // `rollback_snapshot_checked` owns the per-dataset API lock; taking it
-    // here too would deadlock on the non-reentrant mutex.
-    match client
+    // Re-verify the dataset generation immediately before the agent call; on
+    // any verification failure the quiesce marker must be cleared.
+    let verify: Result<(), Response> = match client.list_datasets().await {
+        Err(e) => Err(write_agent_error(&e)),
+        Ok(current) => match current.iter().find(|d| d.name == name) {
+            None => Err(json(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": format!("dataset {name} disappeared; retry the request")
+                }),
+            )),
+            Some(current_target)
+                if !expected_guid.is_empty() && current_target.guid != expected_guid =>
+            {
+                Err(json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": format!("dataset {name} changed or was recreated; retry the request")
+                    }),
+                ))
+            }
+            Some(_) => Ok(()),
+        },
+    };
+    if let Err(resp) = verify {
+        super::files::resume(&state, &name, "rollback").await;
+        return resp;
+    }
+    let result = client
         .rollback_snapshot_checked(
             &name,
             &req.snapshot,
             req.destroy_newer,
             req.acknowledge_writers,
         )
-        .await
-    {
+        .await;
+    super::files::resume(&state, &name, "rollback").await;
+    match result {
         Ok(()) => {
             tracing::info!(
                 "rolled back {} to snapshot {} (destroyNewer={})",
@@ -3158,7 +3262,9 @@ pub async fn datasets_promote_post(
     if let Err(resp) = super::files::quiesce(&state, &name, "promote").await {
         return resp;
     }
-    match client.promote_dataset(&name).await {
+    let result = client.promote_dataset(&name).await;
+    super::files::resume(&state, &name, "promote").await;
+    match result {
         Ok(()) => {
             tracing::info!("promoted clone dataset {}", logsafe::field(&name));
             json(
@@ -3672,6 +3778,9 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
         return bad_request("dataset is not encrypted");
     }
     if status.keystatus == "available" {
+        // Clear any stale quiesce marker left by an earlier failed unlock so an
+        // operator can recover a stuck dataset from this route as well.
+        super::files::resume(&state, &req.name, "unlock").await;
         return json(
             StatusCode::OK,
             serde_json::json!({
@@ -3819,6 +3928,8 @@ pub async fn datasets_lock_post(State(state): State<Arc<AppState>>, body: Body) 
         return resp;
     }
     if let Err(e) = client.lock_dataset(&root).await {
+        // The dataset stayed mounted/unlocked, so it must not remain quiesced.
+        super::files::resume(&state, &root, "lock").await;
         return write_agent_error(&e);
     }
     let after = match client.encryption_status(&req.name).await {
@@ -4297,10 +4408,14 @@ pub(crate) async fn destroy_dataset_internal(
     }
 
     super::files::quiesce_pair(state, name, "destroy").await?;
-    client
+    let destroy_result = client
         .destroy_dataset_with_guid(name, options.recursive, expected_guid)
-        .await
-        .map_err(|e| agent_error_pair(&e))?;
+        .await;
+    // Resume on both outcomes: on failure the dataset survived and must be
+    // usable again; on success the quiesce entry would otherwise poison a
+    // future dataset created with the same name.
+    super::files::resume(state, name, "destroy").await;
+    destroy_result.map_err(|e| agent_error_pair(&e))?;
     tracing::info!(
         "destroyed dataset {} (recursive={}, encrypted={})",
         logsafe::field(name),
@@ -6510,6 +6625,78 @@ mod tests {
         )
         .await;
         assert_eq!(deleted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rollback_holds_the_dataset_lock_across_the_agent_call() {
+        use axum::routing::{get, post};
+        use tokio::net::TcpListener;
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/pools",
+                get(|| async {
+                    axum::Json(serde_json::json!([{
+                        "name": "tank", "size": "10T", "alloc": "1T", "free": "9T", "health": "ONLINE"
+                    }]))
+                }),
+            )
+            .route(
+                "/api/v1/datasets",
+                get(|| async { axum::Json(serde_json::json!([plain_ds("tank/data")])) }),
+            )
+            .route(
+                "/api/v1/rollback/{*rest}",
+                post({
+                    let started = started.clone();
+                    let release = release.clone();
+                    move || {
+                        let started = started.clone();
+                        let release = release.clone();
+                        async move {
+                            started.notify_one();
+                            release.notified().await;
+                            (StatusCode::OK, axum::Json(serde_json::json!({ "status": "ok" })))
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let state = state_with_agent(&format!("http://{addr}"));
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            datasets_rollback_post(
+                State(handler_state),
+                Path("tank/data".to_string()),
+                rollback_body("s1", true),
+            )
+            .await
+        });
+        started.notified().await;
+        // While the agent rollback is in flight the per-dataset API lock must
+        // be held, so another mutation cannot acquire it.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                lock_dataset("tank/data")
+            )
+            .await
+            .is_err(),
+            "rollback must hold the dataset lock across the agent call"
+        );
+        release.notify_one();
+        let response = handler.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Once the handler finishes the lock is released.
+        let _guard =
+            tokio::time::timeout(std::time::Duration::from_secs(1), lock_dataset("tank/data"))
+                .await
+                .expect("the dataset lock is released after the rollback");
     }
 
     #[tokio::test]

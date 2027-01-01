@@ -2444,6 +2444,9 @@ impl Client {
     /// still refuses when a newer snapshot is schedule-owned, held or cloned.
     /// Used by the VM restore and Buddy recovery paths.
     pub async fn rollback_snapshot(&self, dataset: &str, name: &str) -> Result<(), AgentError> {
+        // Recovery callers (VM restore, Buddy recovery) serialize the rollback
+        // under the per-dataset API lock here.
+        let _guard = crate::server::zfs::lock_dataset(dataset).await;
         self.rollback_snapshot_checked(dataset, name, true, true)
             .await
     }
@@ -2452,6 +2455,11 @@ impl Client {
     /// destroyed (FR-STO-19). The dataset lifecycle route passes the operator's
     /// `destroyNewer`; the agent refuses to destroy a schedule-owned, held or
     /// cloned newer snapshot in every case.
+    ///
+    /// Callers MUST hold the per-dataset API lock (`lock_dataset`) across this
+    /// call. The dataset rollback handler takes it once around its mutable
+    /// check, writer check, GUID capture/re-verification, quiesce and this
+    /// call; acquiring it here too would deadlock on the non-reentrant mutex.
     pub async fn rollback_snapshot_checked(
         &self,
         dataset: &str,
@@ -2459,9 +2467,6 @@ impl Client {
         destroy_newer: bool,
         acknowledge_writers: bool,
     ) -> Result<(), AgentError> {
-        // The VM restore route calls this directly; the agent also locks, but
-        // the API-side lock keeps its check-then-act sequence ordered too.
-        let _guard = crate::server::zfs::lock_dataset(dataset).await;
         let path = format!("/api/v1/rollback/{}", escape_dataset_path(dataset));
         self.do_empty(self.mutation_request(reqwest::Method::POST, &path).json(
             &serde_json::json!({

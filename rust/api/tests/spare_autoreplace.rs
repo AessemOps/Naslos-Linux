@@ -27,6 +27,15 @@ async fn spawn_agent(
     scan: &'static str,
     replace_calls: Arc<Mutex<Vec<String>>>,
 ) -> String {
+    spawn_agent_with_spare(enabled, scan, "/dev/sdd", replace_calls).await
+}
+
+async fn spawn_agent_with_spare(
+    enabled: bool,
+    scan: &'static str,
+    spare_name: &'static str,
+    replace_calls: Arc<Mutex<Vec<String>>>,
+) -> String {
     let health = Arc::new(json!({
         "name": "tank",
         "state": "DEGRADED",
@@ -47,7 +56,7 @@ async fn spawn_agent(
             }]
         }],
         "spares": [
-            { "name": "/dev/sdd", "state": "AVAIL", "read": "0", "write": "0", "cksum": "0" }
+            { "name": spare_name, "state": "AVAIL", "read": "0", "write": "0", "cksum": "0" }
         ]
     }));
     let pools = Arc::new(json!([{
@@ -152,6 +161,25 @@ async fn two_passes_activate_once_then_stop() {
     check_once(&state, &mut unhealthy).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(calls.lock().unwrap().len(), 1, "no double activation");
+}
+
+#[tokio::test]
+async fn a_bare_node_spare_is_normalized_to_a_dev_path() {
+    disable_disk_health();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    // A created pool's `zpool status` prints the spare by its bare node name.
+    // The agent's replace path only accepts `/dev/...`, so the watcher must
+    // normalize it or the failed replace latches forever.
+    let base = spawn_agent_with_spare(true, "none requested", "sdj", calls.clone()).await;
+    let state = state(&base);
+    let mut unhealthy = HashSet::new();
+    check_once(&state, &mut unhealthy).await;
+    check_once(&state, &mut unhealthy).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        calls.lock().unwrap().clone(),
+        vec!["/dev/sdc|/dev/sdj".to_string()]
+    );
 }
 
 #[tokio::test]

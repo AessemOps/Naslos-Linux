@@ -56,6 +56,49 @@ pub struct Outcome {
     pub finished_at: DateTime<Utc>,
 }
 
+/// Snapshot of the device's self-test log for one kind at start time, used to
+/// prove that a terminal entry belongs to the run we just started even when
+/// power-on hours are unavailable or unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestLogBaseline {
+    /// Number of matching-kind entries in the log at start time.
+    #[serde(default)]
+    pub kind_count: usize,
+    /// Fingerprint of the newest matching-kind entry at start time (empty when
+    /// the kind had no entries).
+    #[serde(default)]
+    pub newest: String,
+}
+
+impl TestLogBaseline {
+    fn capture(log: &crate::agent::SelfTestLog, kind: &str) -> Self {
+        let matching: Vec<&crate::agent::SelfTestEntry> = log
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == kind)
+            .collect();
+        let newest = matching
+            .first()
+            .map(|entry| {
+                format!(
+                    "{}|{}|{}|{:?}|{}",
+                    entry.kind, entry.status, entry.passed, entry.hours, entry.result
+                )
+            })
+            .unwrap_or_default();
+        Self {
+            kind_count: matching.len(),
+            newest,
+        }
+    }
+
+    fn changed(&self, log: &crate::agent::SelfTestLog, kind: &str) -> bool {
+        let current = Self::capture(log, kind);
+        current.kind_count != self.kind_count || current.newest != self.newest
+    }
+}
+
 /// A test the scheduler has started and not yet seen finish.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +127,10 @@ pub struct DiskState {
     pub last_long: Option<Outcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingTest>,
+    /// Self-test log snapshot captured before the pending test was started.
+    /// Kept beside `pending` so `PendingTest`'s public shape stays unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_baseline: Option<TestLogBaseline>,
 }
 
 impl DiskState {
@@ -470,7 +517,12 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
         };
         match agent.self_test_log(&disk.device).await {
             Ok(log) => {
-                if let Some(outcome) = evaluate_pending(&pending, &log, now) {
+                if let Some(outcome) = evaluate_pending_with_baseline(
+                    &pending,
+                    existing.pending_baseline.as_ref(),
+                    &log,
+                    now,
+                ) {
                     if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                         let is_long = outcome.kind == "long";
                         if is_long {
@@ -479,6 +531,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                             entry.last_short = Some(outcome.clone());
                         }
                         entry.pending = None;
+                        entry.pending_baseline = None;
                     }) {
                         tracing::warn!(
                             "could not record the SMART self-test result for {}: {e}",
@@ -490,6 +543,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                     // pending marker so the schedule can catch up.
                     if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                         entry.pending = None;
+                        entry.pending_baseline = None;
                     }) {
                         tracing::warn!(
                             "could not clear the stale SMART self-test on {}: {e}",
@@ -504,6 +558,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                 if is_stale(&pending, now) {
                     if let Err(write_error) = state.smart_selftests.update(&disk.device, |entry| {
                         entry.pending = None;
+                        entry.pending_baseline = None;
                     }) {
                         tracing::warn!(
                             "could not clear the stale SMART self-test on {}: {write_error}",
@@ -525,15 +580,8 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
     }
 
     // The scrub/resilver block is global: never start a test while any pool is
-    // scanning. Read it only when a pool exists.
-    let scrub_running = if settings.skip_during_scrub {
-        match agent.list_pools().await {
-            Ok(pools) => scrub_running_from_pools(agent, &pools).await,
-            Err(_) => false,
-        }
-    } else {
-        false
-    };
+    // scanning. If the guard cannot be verified, fail closed and skip starts.
+    let scrub_running = scrub_guard_blocks(agent, settings.skip_during_scrub).await;
 
     for disk in &report.disks {
         let state_for_disk = state.smart_selftests.get(&disk.device).unwrap_or_default();
@@ -563,6 +611,20 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
             // A disk without SMART cannot run a test; skip quietly.
             continue;
         }
+        // Record the previous newest self-test log entry before starting so a
+        // later poll can prove the terminal entry belongs to this run even when
+        // power-on hours are missing.
+        let baseline = match agent.self_test_log(&disk.device).await {
+            Ok(log) => TestLogBaseline::capture(&log, kind),
+            Err(e) => {
+                tracing::warn!(
+                    "not starting the {} self-test on {}: could not read the self-test log baseline: {e}",
+                    kind,
+                    disk.device
+                );
+                continue;
+            }
+        };
         // Record the pending test *before* the agent call so a crash cannot
         // start the same test twice; `last_*_started` is only set on success so
         // a transient start failure retries next tick rather than losing a week.
@@ -574,6 +636,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                 started_at: now,
                 start_hours: disk.smart.power_on_hours,
             });
+            entry.pending_baseline = Some(baseline);
         }) {
             tracing::warn!(
                 "not starting the {} self-test on {}: could not persist the pending marker: {e}",
@@ -611,9 +674,15 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                 // consult the log before discarding the pending marker, or a
                 // restart loses track of a running test and the next pass can
                 // never finalize it.
-                let running = match agent.self_test_log(&disk.device).await {
-                    Ok(log) => running_kind(&log),
-                    Err(_) => None,
+                let (running, running_baseline) = match agent.self_test_log(&disk.device).await {
+                    Ok(log) => {
+                        let running = running_kind(&log);
+                        let baseline = running
+                            .as_ref()
+                            .map(|kind| TestLogBaseline::capture(&log, kind));
+                        (running, baseline)
+                    }
+                    Err(_) => (None, None),
                 };
                 if let Some(running) = running {
                     tracing::info!(
@@ -627,6 +696,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                             started_at: now,
                             start_hours: disk.smart.power_on_hours,
                         });
+                        entry.pending_baseline = running_baseline.clone();
                         if running == "long" {
                             entry.last_long_started = Some(now);
                         } else {
@@ -647,6 +717,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                     );
                     if let Err(e) = state.smart_selftests.update(&disk.device, |entry| {
                         entry.pending = None;
+                        entry.pending_baseline = None;
                     }) {
                         tracing::warn!(
                             "could not clear the pending marker for {}: {e}",
@@ -659,6 +730,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                 tracing::warn!("{} self-test on {} failed to start: {e}", kind, disk.device);
                 if let Err(write_error) = state.smart_selftests.update(&disk.device, |entry| {
                     entry.pending = None;
+                    entry.pending_baseline = None;
                 }) {
                     tracing::warn!(
                         "could not clear the pending marker for {}: {write_error}",
@@ -670,14 +742,42 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
     }
 }
 
-async fn scrub_running_from_pools(agent: &crate::agent::Client, pools: &[Pool]) -> bool {
-    let mut healths = Vec::with_capacity(pools.len());
-    for pool in pools {
-        if let Ok(health) = agent.pool_health(&pool.name).await {
-            healths.push(health);
+/// Whether the scrub/resilver guard should block starting a test. Fails closed
+/// (`true`) when `skip_during_scrub` is set and the agent cannot list pools or
+/// read any pool's health.
+async fn scrub_guard_blocks(agent: &crate::agent::Client, skip_during_scrub: bool) -> bool {
+    if !skip_during_scrub {
+        return false;
+    }
+    match agent.list_pools().await {
+        Ok(pools) => scrub_running_from_pools(agent, &pools).await,
+        Err(e) => {
+            tracing::warn!(
+                "SMART self-test scrub guard could not list pools ({e}); treating a scan as active and skipping starts"
+            );
+            true
         }
     }
-    scrub_or_resilver_running(&healths)
+}
+
+async fn scrub_running_from_pools(agent: &crate::agent::Client, pools: &[Pool]) -> bool {
+    for pool in pools {
+        match agent.pool_health(&pool.name).await {
+            Ok(health) => {
+                if scrub_or_resilver_running(&[health]) {
+                    return true;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "SMART self-test scrub guard could not read health for pool {} ({e}); treating a scan as active and skipping starts",
+                    pool.name
+                );
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether a pending test has outlived its expected window.
@@ -698,31 +798,57 @@ pub fn evaluate_pending(
     log: &crate::agent::SelfTestLog,
     now: DateTime<Utc>,
 ) -> Option<Outcome> {
+    evaluate_pending_with_baseline(pending, None, log, now)
+}
+
+pub fn evaluate_pending_with_baseline(
+    pending: &PendingTest,
+    baseline: Option<&TestLogBaseline>,
+    log: &crate::agent::SelfTestLog,
+    now: DateTime<Utc>,
+) -> Option<Outcome> {
     if now - pending.started_at < START_GRACE {
         return None;
     }
     // Search for a completed/terminal entry BEFORE the stale check: a real
     // failure first seen after the MAX window (a long test, or a poll gap) must
     // still finalize and alert, not be discarded as `unknown`.
-    let entry = log
+    // A log entry from before this test started is a previous run, not this
+    // one's result. When a start-time baseline was captured, require the newest
+    // matching-kind entry (or the kind's entry count) to have changed; this
+    // works even when power-on hours are unavailable or unchanged. Legacy
+    // pending records without a baseline only match by lifetime hours and
+    // never blindly pick an old entry whose hours are unknown.
+    let matching: Vec<&crate::agent::SelfTestEntry> = log
         .entries
         .iter()
         .filter(|entry| entry.kind == pending.kind)
-        .find(|entry| {
-            // A log entry from before this test started is a previous run, not
-            // this one's result. Compare lifetime hours when both are known.
-            match (entry.hours, pending.start_hours) {
-                (Some(entry_hours), Some(start_hours)) => entry_hours >= start_hours,
-                _ => true,
-            }
-        })
-        .or_else(|| {
-            if pending.start_hours.is_none() {
-                log.entries.iter().find(|e| e.kind == pending.kind)
+        .collect();
+    let hours_ok = |entry: &&crate::agent::SelfTestEntry| match (entry.hours, pending.start_hours) {
+        (Some(entry_hours), Some(start_hours)) => entry_hours >= start_hours,
+        _ => true,
+    };
+    let entry = match baseline {
+        Some(baseline) => {
+            if baseline.changed(log, &pending.kind) {
+                matching
+                    .first()
+                    .copied()
+                    // When both hours are known, still refuse an entry from
+                    // before the start window.
+                    .filter(|entry| match (entry.hours, pending.start_hours) {
+                        (Some(entry_hours), Some(start_hours)) => entry_hours >= start_hours,
+                        _ => true,
+                    })
             } else {
                 None
             }
-        });
+        }
+        None => match pending.start_hours {
+            Some(_) => matching.iter().copied().find(|entry| hours_ok(entry)),
+            None => None,
+        },
+    };
     // A running entry (or none yet) keeps the test pending; only a terminal
     // status ends it, so a mid-run poll never clears `pending` prematurely.
     if let Some(entry) = entry {
@@ -1061,9 +1187,21 @@ mod tests {
             }],
             ..Default::default()
         };
+        let baseline = TestLogBaseline {
+            kind_count: 0,
+            newest: String::new(),
+        };
         // Within the grace window: not read yet.
-        assert!(evaluate_pending(&pending, &log, utc(2026, 1, 5, 2, 1)).is_none());
-        let outcome = evaluate_pending(&pending, &log, utc(2026, 1, 5, 2, 10)).unwrap();
+        assert!(evaluate_pending_with_baseline(
+            &pending,
+            Some(&baseline),
+            &log,
+            utc(2026, 1, 5, 2, 1)
+        )
+        .is_none());
+        let outcome =
+            evaluate_pending_with_baseline(&pending, Some(&baseline), &log, utc(2026, 1, 5, 2, 10))
+                .unwrap();
         assert_eq!(outcome.kind, "short");
         assert!(outcome.passed);
         assert_eq!(outcome.hours, Some(42));
@@ -1191,6 +1329,148 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_pending(&pending, &log, utc(2026, 1, 5, 2, 10)).is_none());
+    }
+
+    #[test]
+    fn missing_hours_do_not_attribute_an_older_completed_entry() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let pending = PendingTest {
+            kind: "short".to_string(),
+            started_at: utc(2026, 1, 5, 2, 0),
+            start_hours: None,
+        };
+        let old = SelfTestEntry {
+            kind: "short".to_string(),
+            status: "completed".to_string(),
+            passed: false,
+            hours: None,
+            result: "old failure".to_string(),
+        };
+        let old_log = SelfTestLog {
+            available: true,
+            entries: vec![old.clone()],
+            ..Default::default()
+        };
+        let baseline = TestLogBaseline::capture(&old_log, "short");
+        assert!(
+            evaluate_pending_with_baseline(
+                &pending,
+                Some(&baseline),
+                &old_log,
+                utc(2026, 1, 5, 2, 10)
+            )
+            .is_none(),
+            "an unchanged pre-existing entry must not be attributed to the new run"
+        );
+        let fresh = SelfTestEntry {
+            kind: "short".to_string(),
+            status: "completed".to_string(),
+            passed: true,
+            hours: None,
+            result: "new pass".to_string(),
+        };
+        let new_log = SelfTestLog {
+            available: true,
+            entries: vec![fresh, old],
+            ..Default::default()
+        };
+        let outcome = evaluate_pending_with_baseline(
+            &pending,
+            Some(&baseline),
+            &new_log,
+            utc(2026, 1, 5, 2, 10),
+        )
+        .expect("the newly completed entry is this run's result");
+        assert!(outcome.passed);
+        assert_eq!(outcome.result, "new pass");
+
+        // A legacy pending record with no baseline and no hours fails closed.
+        assert!(
+            evaluate_pending(&pending, &new_log, utc(2026, 1, 5, 2, 10)).is_none(),
+            "without a baseline an unknown-hours entry cannot be proven new"
+        );
+    }
+
+    async fn agent_with_statuses(list_status: u16, health_status: u16) -> crate::agent::Client {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/pools",
+                get(move || async move {
+                    if list_status == 200 {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!([{
+                                "name": "tank", "size": "1T", "alloc": "0", "free": "1T", "health": "ONLINE"
+                            }])),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            axum::http::StatusCode::from_u16(list_status).unwrap(),
+                            axum::Json(serde_json::json!({ "error": "list failed" })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/pools/{pool}",
+                get(move || async move {
+                    if health_status == 200 {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "name": "tank", "state": "ONLINE", "errors": "No known data errors",
+                                "scan": "none requested",
+                                "scanStatus": {
+                                    "function": "none", "state": "completed",
+                                    "inProgress": false
+                                },
+                                "config": []
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            axum::http::StatusCode::from_u16(health_status).unwrap(),
+                            axum::Json(serde_json::json!({ "error": "health failed" })),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        crate::agent::Client::new(&format!("http://{addr}"), "", "").unwrap()
+    }
+
+    #[tokio::test]
+    async fn scrub_guard_fails_closed_when_pools_cannot_be_listed() {
+        let client = agent_with_statuses(500, 200).await;
+        assert!(
+            scrub_guard_blocks(&client, true).await,
+            "a failed pool list must block starts rather than assume no scrub"
+        );
+        assert!(
+            !scrub_guard_blocks(&client, false).await,
+            "the guard is disabled when skipDuringScrub is off"
+        );
+    }
+
+    #[tokio::test]
+    async fn scrub_guard_fails_closed_when_pool_health_fails() {
+        let client = agent_with_statuses(200, 500).await;
+        assert!(
+            scrub_guard_blocks(&client, true).await,
+            "a failed pool health read must block starts"
+        );
+        let healthy = agent_with_statuses(200, 200).await;
+        assert!(!scrub_guard_blocks(&healthy, true).await);
     }
 
     #[test]

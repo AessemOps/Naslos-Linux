@@ -618,20 +618,18 @@ pub(super) async fn sync_smb_password(
     if uid.is_empty() || nt_hash.is_empty() {
         return Err("uid and NT hash are required to sync an SMB account".to_string());
     }
-    let (uid_number, gid_number) = if let Some(identity) = state.identity.clone() {
-        match identity.get_posix_ids(uid).await {
-            Ok((u, g)) => (u, g),
-            Err(e) => {
-                tracing::warn!(
-                    "could not read POSIX ids for {}: {e}",
-                    crate::logsafe::field(uid)
-                );
-                (0, 0)
-            }
-        }
-    } else {
-        (0, 0)
+    let Some(identity) = state.identity.clone() else {
+        return Err(format!(
+            "cannot sync the SMB account for {uid}: Identity/LDAP is not configured to resolve POSIX ids"
+        ));
     };
+    let (uid_number, gid_number) = identity.get_posix_ids(uid).await.map_err(|e| {
+        tracing::warn!(
+            "could not read POSIX ids for {}: {e}",
+            crate::logsafe::field(uid)
+        );
+        format!("cannot sync the SMB account for {uid}: could not read POSIX ids: {e}")
+    })?;
     state.samba_users.lock().unwrap().upsert(
         &PosixIdentity {
             uid: uid.to_string(),
@@ -677,7 +675,40 @@ async fn set_smb_user_enabled(state: &AppState, uid: &str, enabled: bool) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::membership_delta;
+    use super::{membership_delta, sync_smb_password};
+    use crate::state::AppState;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn smb_sync_refuses_instead_of_writing_uid_zero_when_identity_fails() {
+        let mut state = AppState::for_test("test-secret");
+        let error = sync_smb_password(&state, "alice", "0123456789abcdef0123456789abcdef")
+            .await
+            .expect_err("a missing identity client must not write uid/gid 0");
+        assert!(error.contains("POSIX ids"), "{error}");
+        assert!(state.samba_users.lock().unwrap().list().is_empty());
+
+        let cfg = crate::identity::Config {
+            host: "127.0.0.1".into(),
+            port: 1,
+            base_dn: "dc=example,dc=test".into(),
+            bind_dn: "cn=admin,dc=example,dc=test".into(),
+            bind_pass: "unused".into(),
+            ca_cert_path: String::new(),
+            use_tls: false,
+        };
+        state.identity = Some(Arc::new(
+            crate::identity::Client::new(&cfg).expect("identity client"),
+        ));
+        let error = sync_smb_password(&state, "alice", "0123456789abcdef0123456789abcdef")
+            .await
+            .expect_err("a failed POSIX id lookup must not write uid/gid 0");
+        assert!(error.contains("POSIX ids"), "{error}");
+        assert!(
+            state.samba_users.lock().unwrap().list().is_empty(),
+            "no SMB record may be written without real POSIX ids"
+        );
+    }
 
     fn normalize(s: &str) -> String {
         s.trim().to_lowercase()

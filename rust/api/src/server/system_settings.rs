@@ -574,7 +574,7 @@ async fn apply_ups(state: &Arc<AppState>, prepared: PreparedUps) -> Result<(), R
     match credential_change {
         None => {}
         Some(None) => {
-            if let Err(message) = write_credentials(state, "", "").await {
+            if let Err(message) = delete_credentials(state).await {
                 return Err(json(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({ "error": message }),
@@ -606,12 +606,20 @@ async fn apply_ups(state: &Arc<AppState>, prepared: PreparedUps) -> Result<(), R
     Ok(())
 }
 
+/// The namespace holding the UPS credential Secret. It must be the dataset
+/// key-custody namespace (the chart's `datasetEncryption.keysNamespace`, default
+/// `naslos-keys`), the only namespace where `naslos-api` holds Secret RBAC. The
+/// API has no Secret write access in the `naslos` namespace.
+fn ups_secret_namespace() -> String {
+    crate::dataset_encryption::keys_namespace()
+}
+
 /// Write the UPS credential Secret through the Kubernetes client.
 async fn write_credentials(state: &AppState, username: &str, password: &str) -> Result<(), String> {
     let Some(kube) = state.kube.as_ref() else {
         return Err("the Kubernetes client is unavailable; cannot store UPS credentials".into());
     };
-    let namespace = std::env::var("NASLOS_NAMESPACE").unwrap_or_else(|_| "naslos".to_string());
+    let namespace = ups_secret_namespace();
     let mut data = std::collections::HashMap::new();
     data.insert("username".to_string(), username.to_string());
     data.insert("password".to_string(), password.to_string());
@@ -619,6 +627,19 @@ async fn write_credentials(state: &AppState, username: &str, password: &str) -> 
         &namespace,
         crate::node_settings::UPS_CREDENTIALS_SECRET,
         &data,
+    )
+    .await
+}
+
+/// Remove the UPS credential Secret (ignoring an already-absent one).
+async fn delete_credentials(state: &AppState) -> Result<(), String> {
+    let Some(kube) = state.kube.as_ref() else {
+        return Err("the Kubernetes client is unavailable; cannot clear UPS credentials".into());
+    };
+    kube.delete(
+        "secret",
+        crate::node_settings::UPS_CREDENTIALS_SECRET,
+        &ups_secret_namespace(),
     )
     .await
 }
@@ -634,7 +655,7 @@ pub async fn read_credentials(state: &AppState) -> Result<(String, String), Stri
     let Some(kube) = state.kube.as_ref() else {
         return Ok((String::new(), String::new()));
     };
-    let namespace = std::env::var("NASLOS_NAMESPACE").unwrap_or_else(|_| "naslos".to_string());
+    let namespace = ups_secret_namespace();
     let Some(secret) = kube
         .get_json(
             "secret",
@@ -975,7 +996,17 @@ pub async fn dr_ack_put(State(state): State<Arc<AppState>>, body: Body) -> Respo
 
 #[cfg(test)]
 mod tests {
-    use super::settings_document;
+    use super::{settings_document, ups_secret_namespace};
+
+    #[test]
+    fn ups_credentials_use_the_dataset_keys_namespace() {
+        assert_eq!(
+            ups_secret_namespace(),
+            crate::dataset_encryption::keys_namespace(),
+            "UPS credentials must use the same namespace as dataset keys (naslos-api has no Secret RBAC in naslos)"
+        );
+        assert_ne!(ups_secret_namespace(), "naslos");
+    }
 
     #[test]
     fn settings_document_carries_ups_fields_without_secrets() {

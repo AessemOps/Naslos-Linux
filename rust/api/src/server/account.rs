@@ -185,6 +185,19 @@ fn validate_new_password(password: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Build the error returned when the SMB mirror failed after LDAP accepted
+/// the new password, naming whether the best-effort LDAP rollback succeeded.
+fn smb_sync_failure_message(sync_error: String, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => format!(
+            "{sync_error}; the LDAP password was rolled back to the previous password"
+        ),
+        Err(rollback_error) => format!(
+            "{sync_error}; rolling the LDAP password back to the previous password also failed: {rollback_error}"
+        ),
+    }
+}
+
 #[derive(Default, serde::Deserialize)]
 struct PasswordChangeBody {
     #[serde(default, rename = "currentPassword")]
@@ -207,6 +220,25 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
         return bad_request(&e);
     }
 
+    // Read and validate the request body BEFORE taking the per-uid lock so a
+    // slow client cannot hold the lock (and block its own retries) while the
+    // body is still streaming in.
+    let body: PasswordChangeBody = match super::zfs::read_json(req.into_body()).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.current_password.is_empty() {
+        return bad_request("current password is required");
+    }
+    if body.new_password.is_empty() {
+        return bad_request("new password is required");
+    }
+    // Check the policy before the bind: a weak new password must not consume a
+    // current-password attempt against the regulation window.
+    if let Err(message) = validate_new_password(&body.new_password) {
+        return bad_request(message);
+    }
+
     // Hold this uid's lock across the ban check, the bind and the record so a
     // parallel burst cannot pass the check before an earlier failure lands.
     let _attempt = state.account_guard.lock(&uid).await;
@@ -223,22 +255,6 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
             response.headers_mut().insert("retry-after", value);
         }
         return response;
-    }
-
-    let body: PasswordChangeBody = match super::zfs::read_json(req.into_body()).await {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    if body.current_password.is_empty() {
-        return bad_request("current password is required");
-    }
-    if body.new_password.is_empty() {
-        return bad_request("new password is required");
-    }
-    // Check the policy before the bind: a weak new password must not consume a
-    // current-password attempt against the regulation window.
-    if let Err(message) = validate_new_password(&body.new_password) {
-        return bad_request(message);
     }
 
     let Some(client) = state.identity.clone() else {
@@ -279,9 +295,17 @@ pub async fn account_password_put(State(state): State<Arc<AppState>>, req: Reque
         }
     };
     if let Err(e) = super::users::sync_smb_password(&state, &uid, &nt_hash).await {
+        // LDAP already holds the new password, but the SMB mirror failed. Roll
+        // the LDAP password back best-effort so the user is not left with
+        // split credentials, and report whether the rollback succeeded.
+        let rollback = client
+            .set_password(&uid, &body.current_password)
+            .await
+            .map(|_| ());
+        let message = smb_sync_failure_message(e, rollback);
         return json(
             StatusCode::INTERNAL_SERVER_ERROR,
-            serde_json::json!({ "error": e }),
+            serde_json::json!({ "error": message }),
         );
     }
     state.account_guard.record_success(&uid);
@@ -539,6 +563,71 @@ mod tests {
             guard.locks.lock().unwrap().is_empty(),
             "every lock entry is pruned after the burst"
         );
+    }
+
+    #[test]
+    fn smb_sync_failure_reports_whether_the_ldap_rollback_succeeded() {
+        let rolled_back =
+            smb_sync_failure_message("pushing the SMB account failed".to_string(), Ok(()));
+        assert!(rolled_back.contains("pushing the SMB account failed"));
+        assert!(rolled_back.contains("rolled back"), "{rolled_back}");
+
+        let failed_rollback = smb_sync_failure_message(
+            "pushing the SMB account failed".to_string(),
+            Err("ldap down".to_string()),
+        );
+        assert!(failed_rollback.contains("also failed"), "{failed_rollback}");
+        assert!(failed_rollback.contains("ldap down"), "{failed_rollback}");
+    }
+
+    #[tokio::test]
+    async fn password_body_is_read_before_the_per_uid_lock_is_taken() {
+        use crate::auth::UserInfo;
+        use axum::body::{Body, Bytes};
+        use axum::extract::Request as AxumRequest;
+        use std::time::Duration;
+        let state = Arc::new(AppState::for_test("test-secret"));
+        let (body_tx, body_rx) = tokio::sync::oneshot::channel::<Bytes>();
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel::<()>();
+        let stream = futures::stream::once(async move {
+            let _ = polled_tx.send(());
+            body_rx
+                .await
+                .map_err(|_| std::io::Error::other("body dropped"))
+        });
+        let mut req = AxumRequest::builder()
+            .method("PUT")
+            .uri("/api/account/password")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        req.extensions_mut().insert(Arc::new(UserInfo {
+            username: "alice".into(),
+            groups: vec!["naslos_users".into()],
+            email: String::new(),
+            display_name: "Alice".into(),
+        }));
+        let handle = tokio::spawn(account_password_put(State(state.clone()), req));
+        tokio::time::timeout(Duration::from_secs(2), polled_rx)
+            .await
+            .expect("the handler starts reading the body")
+            .expect("poll signal");
+        // The body has not arrived yet: if the handler held the uid lock while
+        // reading it, this acquisition would time out.
+        let guard = tokio::time::timeout(
+            Duration::from_millis(200),
+            state.account_guard.lock("alice"),
+        )
+        .await
+        .expect("the per-uid lock must not be held while the body is read");
+        drop(guard);
+        let _ = body_tx.send(Bytes::from_static(
+            br#"{"currentPassword":"OldPass1","newPassword":"NewPass1"}"#,
+        ));
+        let response = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("handler finishes")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

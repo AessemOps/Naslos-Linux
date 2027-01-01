@@ -2526,7 +2526,23 @@ impl Manager {
                 }
             }
         }
-        if !route_failed || updated.exposure.effective_level() != ExposureLevel::Private {
+        let is_private = updated.exposure.effective_level() == ExposureLevel::Private;
+        let withheld = self
+            .withheld_apps
+            .lock()
+            .map(|set| set.contains(&updated.name))
+            .unwrap_or(false);
+        if !route_failed && withheld && is_private {
+            // The dataset is locked (or its state is unknown): `apply_route`
+            // withdrew the route and marked the app withheld. Withdraw any
+            // owned Private A record too instead of publishing one.
+            if let Err(we) = self.withhold_private_record(&updated).await {
+                tracing::warn!(
+                    "app {:?}: withholding Private exposure for a locked dataset: {we}",
+                    updated.name
+                );
+            }
+        } else if !route_failed || !is_private {
             self.reconcile_app_dns(&updated).await;
         }
         self.view(name).await
@@ -2817,8 +2833,52 @@ impl Manager {
         }
     }
 
+    /// Whether a Private app currently wants its owned A record published.
+    /// While the route is withheld (locked/unknown dataset), reconcile must
+    /// still clear/queue an owned record when exposure is no longer desired
+    /// (disconnected, no managed domain), but must never publish a new one.
+    fn private_dns_desired(&self, rec: &Record) -> bool {
+        let ctx = self.remote_exposure();
+        if !ctx.known {
+            return false;
+        }
+        let subdomain = rec.exposure.subdomain.trim();
+        let managed = ctx
+            .managed_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let ip_ok = ctx.connected
+            && ctx
+                .netbird_ip
+                .as_deref()
+                .and_then(|value| value.trim().parse::<std::net::Ipv4Addr>().ok())
+                .is_some();
+        !subdomain.is_empty() && managed.is_some() && ip_ok
+    }
+
     /// Converge one app's DNS record and persist the result.
     async fn reconcile_app_dns(&self, rec: &Record) {
+        if self
+            .withheld_apps
+            .lock()
+            .map(|set| set.contains(&rec.name))
+            .unwrap_or(false)
+        {
+            // Withheld means the dataset is locked or its lock state is
+            // unknown: never publish a Private A record, but still allow the
+            // reconcile to clear/queue an owned record once exposure is no
+            // longer desired. When the remote state is not known yet, skip
+            // entirely (fail closed).
+            let ctx = self.remote_exposure();
+            if !ctx.known || self.private_dns_desired(rec) {
+                tracing::debug!(
+                    "app {:?}: skipping DNS publish while its route is withheld",
+                    rec.name
+                );
+                return;
+            }
+        }
         let Some(dns) = &self.app_dns else {
             return;
         };
@@ -9629,6 +9689,85 @@ mod route_lock_tests {
             ["invalid-locked"]
         );
         assert!(mgr.store.get("invalid-locked").unwrap().dns.is_none());
+    }
+
+    #[tokio::test]
+    async fn locked_private_set_exposure_does_not_publish_dns() {
+        struct TrackingDns {
+            reconciles: std::sync::atomic::AtomicUsize,
+            cleared: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AppDns for TrackingDns {
+            async fn reconcile(&self, _rec: &Record, _base_domain: &str) -> Option<DnsState> {
+                self.reconciles
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(DnsState::default())
+            }
+            async fn remove(&self, _rec: &Record) -> Result<(), String> {
+                self.cleared
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn clear_owned(&self, _rec: &Record) -> (Option<DnsState>, Option<String>) {
+                self.cleared
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (None, None)
+            }
+        }
+        let router = Arc::new(RecordingRouter::default());
+        let dns = Arc::new(TrackingDns {
+            reconciles: std::sync::atomic::AtomicUsize::new(0),
+            cleared: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut rec = record_with_dataset();
+        rec.base_domain = "apps.example.test".into();
+        rec.exposure = Exposure {
+            subdomain: "plex".into(),
+            tls: true,
+            auth: false,
+            level: ExposureLevel::Local,
+            ..Exposure::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.json");
+        let mgr = test_manager_with_dns(
+            &path.display().to_string(),
+            vec![rec],
+            Some(router.clone() as Arc<dyn Router>),
+            Some(registry_with("/var/mnt/tank/media")),
+            Some(dns.clone() as Arc<dyn AppDns>),
+        );
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        };
+        let patch = ExposurePatch {
+            subdomain: Some("plex".into()),
+            tls: Some(true),
+            auth: Some(false),
+            level: Some(ExposureLevel::Private),
+            ..Default::default()
+        };
+        // No agent is configured, so the dataset lock state is unknown and
+        // `apply_route` withholds the route exactly like a locked dataset.
+        mgr.set_exposure("plex", &patch, "apps.example.test")
+            .await
+            .expect("set_exposure succeeds while withholding the route");
+        assert_eq!(
+            dns.reconciles.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a withheld/locked app must not publish a Private A record"
+        );
+        assert_eq!(
+            dns.cleared.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the owned Private record is withdrawn/queued instead"
+        );
+        assert!(mgr.withheld_apps.lock().unwrap().contains("plex"));
+        assert!(router.applies.lock().unwrap().is_empty());
     }
 }
 
