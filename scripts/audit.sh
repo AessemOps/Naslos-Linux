@@ -648,6 +648,79 @@ PY
   rm -f "$f"
 }
 
+# B-1: the existing TLS Secret validation must inspect the DER SAN, not just the
+# annotation, so valid 0.9.0/0.9.1 certs upgrade while pre-0.9.0 certs without
+# the files FQDN fail closed (with an explicit legacy opt-out).
+check_openldap_tls_san_guard() {
+  d=$(mktemp -d) || return 1
+  mkdir -p "$d/templates"
+  cat >"$d/Chart.yaml" <<'EOF'
+apiVersion: v2
+name: san-guard-test
+version: 0.1.0
+EOF
+  cp "$root/charts/naslos/templates/_helpers.tpl" "$d/templates/_helpers.tpl"
+  cat >"$d/templates/test.yaml" <<'EOF'
+{{- $cn := "ldap.test" -}}
+{{- $fqdn := "naslos-openldap.naslos.svc.cluster.local" -}}
+{{- $ca := genCA "test-ca" 1 -}}
+{{- $altNames := list $cn "127.0.0.1" -}}
+{{- if .Values.includeFqdn -}}
+{{- $altNames = append $altNames $fqdn -}}
+{{- end -}}
+{{- $cert := genSignedCert $cn (list "127.0.0.1") $altNames 1 $ca -}}
+{{- $b64 := $cert.Cert | b64enc -}}
+{{- $has := include "naslos.openldapCertHasDnsName" (dict "certB64" $b64 "dnsName" $fqdn) -}}
+{{- if ne $has (printf "%t" .Values.expect) -}}
+{{- fail (printf "SAN helper returned %q, expected %t" $has .Values.expect) -}}
+{{- end -}}
+{{- $_ := include "naslos.openldapTlsSanGuard" (dict "certB64" $b64 "fqdn" $fqdn "filesEnabled" .Values.filesEnabled "allowLegacySan" .Values.allowLegacy "secretName" "test-tls" "namespace" "test-ns") -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: san-test
+data:
+  has: {{ $has | quote }}
+EOF
+  if ! grep -q 'naslos.openldapTlsSanGuard' "$root/charts/naslos/templates/openldap-secrets.yaml"; then
+    rm -rf "$d"
+    return 1
+  fi
+  # Valid cert with the FQDN SAN and no annotation: passes.
+  if ! helm template t "$d" \
+    --set includeFqdn=true --set expect=true \
+    --set filesEnabled=true --set allowLegacy=false >/dev/null 2>"$d/err"; then
+    rm -rf "$d"
+    return 1
+  fi
+  # Legacy cert without the FQDN SAN: fails closed with a clear rotation hint.
+  if helm template t "$d" \
+    --set includeFqdn=false --set expect=false \
+    --set filesEnabled=true --set allowLegacy=false >/dev/null 2>"$d/err"; then
+    rm -rf "$d"
+    return 1
+  fi
+  if ! grep -q 'allowLegacySan' "$d/err"; then
+    rm -rf "$d"
+    return 1
+  fi
+  # Explicit legacy opt-out passes; disabling files skips the fail-closed guard.
+  if ! helm template t "$d" \
+    --set includeFqdn=false --set expect=false \
+    --set filesEnabled=true --set allowLegacy=true >/dev/null 2>"$d/err"; then
+    rm -rf "$d"
+    return 1
+  fi
+  if ! helm template t "$d" \
+    --set includeFqdn=false --set expect=false \
+    --set filesEnabled=false --set allowLegacy=false >/dev/null 2>"$d/err"; then
+    rm -rf "$d"
+    return 1
+  fi
+  rm -rf "$d"
+  printf 'openldap TLS SAN DER guard: ok\n'
+}
+
 # C-6: every Dockerfile base stage must be digest-pinned (scratch and
 # multi-stage alias refs are exempt). A floating tag lets a rebuild pick up
 # different base content than the audited image.
@@ -1986,6 +2059,7 @@ if have helm; then
   run "security hardening renders (auth/KEK)" check_security_rendering
   run "api deployment renders with every optional feature off" check_all_off_volumes
   run "installer profile owns KEK and gates files LDAP secret" check_installer_profile_secrets
+  run "OpenLDAP TLS SAN validation inspects DER + legacy opt-out" check_openldap_tls_san_guard
   run "build integrity (checksums, host keys, lockfile)" check_build_integrity
   run "all Dockerfile FROM bases are digest-pinned (C-6)" check_dockerfile_base_pins
   run "agent smartctl is pinned and /sys is mounted" check_agent_smartctl

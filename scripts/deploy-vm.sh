@@ -377,9 +377,10 @@ with open(src) as f:
     cfg = yaml.safe_load(f)
 ctx = cfg["contexts"][cfg["context"]]
 ctx["endpoints"] = [vm_ip]
-with open(dst, "w") as f:
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, "w") as f:
     yaml.safe_dump(cfg, f)
-os.chmod(dst, 0o600)
 PYEOF
 kubectl create secret generic naslos-talosconfig -n naslos \
     --from-file=talosconfig="$TALOSCONFIG_POD" \

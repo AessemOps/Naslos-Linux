@@ -114,3 +114,36 @@ existing scalar values keep working (FR-NB-10).
 {{- define "naslos.cidrCsv" -}}
 {{- join "," (include "naslos.cidrList" . | fromJsonArray) -}}
 {{- end -}}
+
+{{/*
+B-1: return "true" when the base64-encoded PEM/DER X.509 certificate contains
+the given DNS SAN as literal ASCII bytes. In DER, dNSName is an IA5String, so
+the FQDN bytes appear verbatim inside the decoded certificate. This lets an
+upgrade accept a valid 0.9.0/0.9.1 certificate that predates the annotation.
+*/}}
+{{- define "naslos.openldapCertHasDnsName" -}}
+{{- $has := false -}}
+{{- if .certB64 -}}
+{{- $pem := b64dec .certB64 -}}
+{{- $derB64 := regexReplaceAll "-----[^-]+-----" $pem "" -}}
+{{- $derB64 = regexReplaceAll "\\s+" $derB64 "" -}}
+{{- $der := b64dec $derB64 -}}
+{{- if contains .dnsName $der -}}
+{{- $has = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $has -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+B-1 guard: an existing naslos-openldap-tls Secret must carry the files broker's
+FQDN in the actual certificate SAN while files.enabled is true, unless the
+operator explicitly opted into a legacy certificate. Fails closed with a clear
+rotation path otherwise.
+*/}}
+{{- define "naslos.openldapTlsSanGuard" -}}
+{{- $has := include "naslos.openldapCertHasDnsName" (dict "certB64" .certB64 "dnsName" .fqdn) -}}
+{{- if and .filesEnabled (ne $has "true") (not .allowLegacySan) -}}
+{{- fail (printf "B-1: existing Secret %s ldap.crt has no %q SAN (or ldap.crt is missing), so naslos-files LDAPS verification will fail. Rotate it with: kubectl -n %s delete secret %s && helm upgrade ... (the regenerated Secret carries the SAN and annotation). To accept the legacy certificate deliberately, set openldap.tls.allowLegacySan=true." .secretName .fqdn .namespace .secretName) -}}
+{{- end -}}
+{{- end -}}
