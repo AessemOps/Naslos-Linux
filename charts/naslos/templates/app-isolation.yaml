@@ -222,9 +222,11 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ $rels }}
-        - namespaceSelector:
-            matchLabels:
-              naslos.local/apps: "true"
+    # Same-namespace east-west only (e.g. app -> its own Postgres/Redis pods).
+    # Cross-app traffic is denied by default and opened only via explicit
+    # API-managed peer policies (`<app>-peers` / `<app>-peer-ingress`).
+    - from:
+        - podSelector: {}
   egress:
     - to:
         - namespaceSelector:
@@ -236,9 +238,7 @@ spec:
         - port: 53
           protocol: TCP
     - to:
-        - namespaceSelector:
-            matchLabels:
-              naslos.local/apps: "true"
+        - podSelector: {}
 ---
 apiVersion: v1
 kind: ResourceQuota
@@ -326,9 +326,10 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ $rels }}
-        - namespaceSelector:
-            matchLabels:
-              naslos.local/apps: "true"
+    # Same-namespace east-west only; cross-app traffic is denied by default
+    # and opened only via explicit API-managed peer policies.
+    - from:
+        - podSelector: {}
   egress:
     - to:
         - namespaceSelector:
@@ -340,13 +341,12 @@ spec:
         - port: 53
           protocol: TCP
     - to:
-        - namespaceSelector:
-            matchLabels:
-              naslos.local/apps: "true"
+        - podSelector: {}
     # Outbound Internet for VPN endpoints and indexers/downloads, but never
-    # the cluster/metadata ranges (a compromised privileged app must not reach
-    # the API, kubelet, or a cloud metadata service). Privileged namespaces
-    # always allow Internet, so the per-app toggle's opt-out is rejected there.
+    # the cluster, LAN, NetBird CGNAT or metadata ranges (a compromised
+    # privileged app must not reach the API, kubelet, NetBird peers or a cloud
+    # metadata service). Privileged namespaces always allow Internet, so the
+    # per-app toggle's opt-out is rejected there.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -355,6 +355,7 @@ spec:
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 169.254.0.0/16
+              - 100.64.0.0/10
 ---
 apiVersion: v1
 kind: ResourceQuota

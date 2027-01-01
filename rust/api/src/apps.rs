@@ -14,7 +14,8 @@ use crate::catalog::Catalog;
 use crate::chartsrepo::is_dns1123_label;
 use crate::helm;
 use crate::routing::{
-    internet_policy_name, validate_protected_paths, APP_LABEL, MANAGED_BY_LABEL, MANAGED_BY_VALUE,
+    internet_policy_name, peer_egress_policy_name, peer_ingress_policy_name,
+    validate_protected_paths, APP_LABEL, MANAGED_BY_LABEL, MANAGED_BY_VALUE,
 };
 
 const RELEASE_NAME_TEMPLATE: &str = "{{ .Release.Name }}";
@@ -178,9 +179,13 @@ pub struct Exposure {
     )]
     pub protected_paths: Vec<String>,
     /// Outbound Internet access (default on). Off keeps the app on the
-    /// namespace's DNS + app-to-app-only egress policy.
+    /// namespace's DNS + same-namespace egress policy (plus explicit peers).
     #[serde(default = "default_true")]
     pub internet: bool,
+    /// Other installed app release names this app is allowed to call across
+    /// per-app isolation namespaces. Cross-app traffic is denied by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub service: String,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -206,6 +211,8 @@ struct ExposureWire {
     protected_paths: Vec<String>,
     #[serde(default = "default_true")]
     internet: bool,
+    #[serde(default)]
+    peers: Vec<String>,
     #[serde(default)]
     service: String,
     #[serde(default)]
@@ -242,6 +249,7 @@ impl<'de> serde::Deserialize<'de> for Exposure {
             local_only,
             protected_paths: wire.protected_paths,
             internet: wire.internet,
+            peers: wire.peers,
             service: wire.service,
             port: wire.port,
             scheme: wire.scheme,
@@ -284,11 +292,34 @@ impl Default for Exposure {
             local_only: false,
             protected_paths: Vec::new(),
             internet: true,
+            peers: Vec::new(),
             service: String::new(),
             port: 0,
             scheme: String::new(),
         }
     }
+}
+
+/// Normalize and validate app peer links (DNS-1123 release labels, sorted and
+/// deduplicated, never referencing `owner` itself).
+pub fn normalize_peer_names(peers: &[String], owner: Option<&str>) -> Result<Vec<String>, String> {
+    let owner_norm = owner.map(|s| s.trim().to_ascii_lowercase());
+    let mut out = Vec::with_capacity(peers.len());
+    for raw in peers {
+        let name = raw.trim().to_ascii_lowercase();
+        if !is_dns1123_label(&name) {
+            return Err(format!(
+                "invalid peer app name {raw:?}: must be a DNS-1123 label"
+            ));
+        }
+        if owner_norm.as_deref() == Some(name.as_str()) {
+            return Err(format!("app {name:?} cannot list itself as a peer"));
+        }
+        out.push(name);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// Validate the level-specific exposure constraints. Private exposure requires
@@ -297,6 +328,7 @@ impl Default for Exposure {
 pub fn validate_exposure(exposure: &Exposure) -> Result<(), String> {
     validate_subdomain(&exposure.subdomain)?;
     validate_protected_paths(&exposure.protected_paths)?;
+    normalize_peer_names(&exposure.peers, None)?;
     if exposure.effective_level() == ExposureLevel::Private && !exposure.tls {
         return Err("private exposure requires TLS".to_string());
     }
@@ -465,6 +497,8 @@ pub struct ExposurePatch {
     #[serde(default)]
     pub internet: Option<bool>,
     #[serde(default)]
+    pub peers: Option<Vec<String>>,
+    #[serde(default)]
     pub service: Option<String>,
     #[serde(default)]
     pub port: Option<i64>,
@@ -500,6 +534,9 @@ impl ExposurePatch {
         }
         if let Some(v) = self.internet {
             merged.internet = v;
+        }
+        if let Some(v) = &self.peers {
+            merged.peers = v.clone();
         }
         if let Some(v) = &self.service {
             merged.service = v.clone();
@@ -1001,6 +1038,19 @@ pub trait Router: Send + Sync {
     /// The primary domain's portal is part of the platform chart.
     async fn reconcile_portals(&self, domains: &[String], primary: &str) -> Result<(), String> {
         let _ = (domains, primary);
+        Ok(())
+    }
+    /// Reconcile explicit app-to-app peer NetworkPolicies for `name` in
+    /// `namespace` (egress to `egress_namespaces`, ingress from
+    /// `ingress_namespaces`). Empty lists remove the corresponding policy.
+    async fn reconcile_peers(
+        &self,
+        name: &str,
+        namespace: &str,
+        egress_namespaces: &[String],
+        ingress_namespaces: &[String],
+    ) -> Result<(), String> {
+        let _ = (name, namespace, egress_namespaces, ingress_namespaces);
         Ok(())
     }
 }
@@ -1915,6 +1965,7 @@ impl Manager {
         let mut exposure = exposure_for(&app, req.exposure.as_ref(), &req.name);
         // The catalog's default subdomain was never validated on the install
         // path; an invalid host must not reach routing or an app CNAME.
+        exposure.peers = normalize_peer_names(&exposure.peers, Some(&req.name))?;
         validate_exposure(&exposure)?;
         let base_domain = if req.base_domain.is_empty() {
             self.base_domain.clone()
@@ -2138,6 +2189,12 @@ impl Manager {
         }
         if !route_failed || rec.exposure.effective_level() != ExposureLevel::Private {
             self.reconcile_app_dns(&rec).await;
+        }
+        if let Err(e) = self.reconcile_all_peer_policies().await {
+            tracing::warn!(
+                "app {:?}: reconciling peer policies after install: {e}",
+                rec.name
+            );
         }
         self.view(&rec.name).await
     }
@@ -2461,6 +2518,7 @@ impl Manager {
         let _guard = lock.lock().await;
         let rec = self.store.get(name)?;
         let mut merged = patch.apply(&rec.exposure);
+        merged.peers = normalize_peer_names(&merged.peers, Some(name))?;
         validate_exposure(&merged)?;
         let base_domain = if base_domain.is_empty() {
             if rec.base_domain.is_empty() {
@@ -2545,6 +2603,12 @@ impl Manager {
         } else if !route_failed || !is_private {
             self.reconcile_app_dns(&updated).await;
         }
+        if let Err(e) = self.reconcile_all_peer_policies().await {
+            tracing::warn!(
+                "app {:?}: reconciling peer policies after exposure edit: {e}",
+                updated.name
+            );
+        }
         self.view(name).await
     }
 
@@ -2601,7 +2665,11 @@ impl Manager {
             tracing::warn!("app {name}: dataset cleanup failed: {e}");
         }
         self.clear_image_drift(name);
-        self.store.delete(name)
+        self.store.delete(name)?;
+        if let Err(e) = self.reconcile_all_peer_policies().await {
+            tracing::warn!("app {name}: reconciling peer policies after uninstall: {e}");
+        }
+        Ok(())
     }
 
     /// All records with live status, resolved one `helm list` per target
@@ -3260,6 +3328,78 @@ impl Manager {
         // Traefik's default 404.
         if let Err(e) = router.reconcile_portals(&sso, &self.base_domain).await {
             errs.push(format!("sso portals: {e}"));
+        }
+        if let Err(e) = self.reconcile_all_peer_policies().await {
+            errs.push(format!("peer policies: {e}"));
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
+    /// Reconcile explicit app-to-app peer NetworkPolicies across all installed
+    /// non-orphaned apps. Each declared peer `A -> B` opens egress in `A`'s
+    /// namespace to `B`'s namespace and ingress in `B`'s namespace from `A`'s
+    /// namespace; removing a link or uninstalling an app prunes both sides.
+    pub async fn reconcile_all_peer_policies(&self) -> Result<(), String> {
+        let Some(router) = &self.router else {
+            return Ok(());
+        };
+        let records: Vec<Record> = self
+            .store
+            .list()
+            .into_iter()
+            .filter(|r| !r.orphaned)
+            .collect();
+        let namespaces: HashMap<String, String> = records
+            .iter()
+            .map(|r| (r.name.clone(), self.target_namespace(r)))
+            .collect();
+        let mut egress_by_app: HashMap<String, Vec<String>> = HashMap::new();
+        let mut ingress_by_app: HashMap<String, Vec<String>> = HashMap::new();
+        for rec in &records {
+            let Some(src_ns) = namespaces.get(&rec.name) else {
+                continue;
+            };
+            for peer in &rec.exposure.peers {
+                if peer == &rec.name {
+                    continue;
+                }
+                let Some(dst_ns) = namespaces.get(peer) else {
+                    continue;
+                };
+                if dst_ns == src_ns {
+                    continue;
+                }
+                egress_by_app
+                    .entry(rec.name.clone())
+                    .or_default()
+                    .push(dst_ns.clone());
+                ingress_by_app
+                    .entry(peer.clone())
+                    .or_default()
+                    .push(src_ns.clone());
+            }
+        }
+        let mut errs = Vec::new();
+        for rec in &records {
+            let Some(ns) = namespaces.get(&rec.name) else {
+                continue;
+            };
+            let mut egress = egress_by_app.remove(&rec.name).unwrap_or_default();
+            egress.sort();
+            egress.dedup();
+            let mut ingress = ingress_by_app.remove(&rec.name).unwrap_or_default();
+            ingress.sort();
+            ingress.dedup();
+            if let Err(e) = router
+                .reconcile_peers(&rec.name, ns, &egress, &ingress)
+                .await
+            {
+                errs.push(format!("app {:?}: {e}", rec.name));
+            }
         }
         if errs.is_empty() {
             Ok(())
@@ -4884,6 +5024,7 @@ pub fn exposure_for(
         local_only: app.exposure.local_only,
         protected_paths: app.exposure.protected_paths.clone(),
         internet: app.exposure.internet,
+        peers: app.exposure.peers.clone(),
         ..Default::default()
     };
     if !app.services.is_empty() {
@@ -4916,6 +5057,9 @@ pub fn exposure_for(
         }
         if let Some(v) = o.internet {
             e.internet = v;
+        }
+        if let Some(v) = &o.peers {
+            e.peers = v.clone();
         }
         if let Some(v) = &o.service {
             if !v.is_empty() {
@@ -4999,7 +5143,10 @@ pub fn orphan_internet_policies(
         let (Some(app), Some(name)) = (app, name) else {
             continue;
         };
-        if managed != Some(MANAGED_BY_VALUE) || name != internet_policy_name(app) {
+        let is_managed_name = name == internet_policy_name(app)
+            || name == peer_egress_policy_name(app)
+            || name == peer_ingress_policy_name(app);
+        if managed != Some(MANAGED_BY_VALUE) || !is_managed_name {
             continue;
         }
         if !active.contains(app) {
@@ -10148,5 +10295,136 @@ mod exposure_level_tests {
             })
             .unwrap_err();
         assert!(err.contains("media.example.test"), "{err}");
+    }
+
+    #[test]
+    fn normalize_peer_names_validates_dedupes_and_rejects_self() {
+        assert_eq!(
+            normalize_peer_names(
+                &["Prowlarr".into(), "qbittorrent".into(), "prowlarr".into(),],
+                Some("radarr"),
+            )
+            .unwrap(),
+            vec!["prowlarr".to_string(), "qbittorrent".to_string()]
+        );
+        assert!(normalize_peer_names(&["radarr".into()], Some("radarr")).is_err());
+        assert!(normalize_peer_names(&["bad_name!".into()], Some("radarr")).is_err());
+        assert!(normalize_peer_names(&["".into()], None).is_err());
+    }
+
+    #[test]
+    fn orphan_policy_sweep_includes_peer_egress_and_ingress_policies() {
+        let list = serde_json::json!({"items": [
+            {"metadata": {"name": "old-peers", "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_VALUE, APP_LABEL: "old"}}},
+            {"metadata": {"name": "old-peer-ingress", "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_VALUE, APP_LABEL: "old"}}},
+            {"metadata": {"name": "live-peers", "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_VALUE, APP_LABEL: "live"}}},
+            {"metadata": {"name": "live-peer-ingress", "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_VALUE, APP_LABEL: "live"}}}
+        ]});
+        let active = std::collections::HashSet::from(["live".to_string()]);
+        assert_eq!(
+            orphan_internet_policies(&list, &active),
+            vec!["old-peers".to_string(), "old-peer-ingress".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_all_peer_policies_wires_both_sides_and_prunes_unlinked() {
+        type PeerCall = (String, Vec<String>, Vec<String>);
+
+        #[derive(Default)]
+        struct PeerRecordingRouter {
+            calls: Mutex<HashMap<String, PeerCall>>,
+        }
+        #[async_trait::async_trait]
+        impl Router for PeerRecordingRouter {
+            async fn apply(
+                &self,
+                _: &Record,
+                _: &str,
+                _: &str,
+                _: &[String],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            async fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn reconcile_peers(
+                &self,
+                name: &str,
+                namespace: &str,
+                egress_namespaces: &[String],
+                ingress_namespaces: &[String],
+            ) -> Result<(), String> {
+                self.calls.lock().unwrap().insert(
+                    name.to_string(),
+                    (
+                        namespace.to_string(),
+                        egress_namespaces.to_vec(),
+                        ingress_namespaces.to_vec(),
+                    ),
+                );
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("apps.json");
+        let router = Arc::new(PeerRecordingRouter::default());
+        let mgr = test_manager_with_dns(
+            &store_path.display().to_string(),
+            vec![
+                Record {
+                    name: "radarr".into(),
+                    namespace: "naslos-app-5".into(),
+                    exposure: Exposure {
+                        peers: vec!["prowlarr".into(), "missing-app".into()],
+                        ..Exposure::default()
+                    },
+                    ..Record::default()
+                },
+                Record {
+                    name: "prowlarr".into(),
+                    namespace: "naslos-app-p2".into(),
+                    privileged: true,
+                    ..Record::default()
+                },
+                Record {
+                    name: "isolated".into(),
+                    namespace: "naslos-app-9".into(),
+                    ..Record::default()
+                },
+            ],
+            Some(router.clone()),
+            None,
+            None,
+        );
+
+        mgr.reconcile_all_peer_policies().await.unwrap();
+        let calls = router.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.get("radarr"),
+            Some(&(
+                "naslos-app-5".to_string(),
+                vec!["naslos-app-p2".to_string()],
+                vec![]
+            ))
+        );
+        assert_eq!(
+            calls.get("prowlarr"),
+            Some(&(
+                "naslos-app-p2".to_string(),
+                vec![],
+                vec!["naslos-app-5".to_string()]
+            ))
+        );
+        assert_eq!(
+            calls.get("isolated"),
+            Some(&("naslos-app-9".to_string(), vec![], vec![]))
+        );
     }
 }

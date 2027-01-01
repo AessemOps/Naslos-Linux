@@ -392,6 +392,16 @@ pub fn internet_policy_name(name: &str) -> String {
     format!("{name}-internet")
 }
 
+/// Name of the per-app explicit peer-egress NetworkPolicy.
+pub fn peer_egress_policy_name(name: &str) -> String {
+    format!("{name}-peers")
+}
+
+/// Name of the per-app explicit peer-ingress NetworkPolicy.
+pub fn peer_ingress_policy_name(name: &str) -> String {
+    format!("{name}-peer-ingress")
+}
+
 /// Label marking a policy the API created, so a sweep can find and remove one
 /// a failed install left behind.
 pub const MANAGED_BY_LABEL: &str = "naslos.local/managed-by";
@@ -401,10 +411,11 @@ pub const MANAGED_BY_VALUE: &str = "naslos-api";
 pub const APP_LABEL: &str = "naslos.local/app";
 
 /// The additive Egress policy that grants public Internet access. It never
-/// opens the cluster, LAN or link-local ranges, so an app cannot use it to
-/// reach the API, kubelet, the host or a metadata service. It also repeats the
-/// base DNS and app-to-app allows so it stays correct where the chart's base
-/// policies are disabled (`networkPolicy.enabled=false`).
+/// opens the cluster, LAN, NetBird CGNAT or link-local ranges, so an app
+/// cannot use it to reach the API, kubelet, the host, NetBird peers or a
+/// metadata service. It also repeats the base DNS and same-namespace allows so
+/// it stays correct where the chart's base policies are disabled
+/// (`networkPolicy.enabled=false`). Cross-app access is never opened here.
 pub fn internet_policy(spec: &Spec) -> serde_json::Value {
     internet_policy_for(&spec.name, &spec.namespace)
 }
@@ -433,7 +444,8 @@ pub fn internet_policy_for(name: &str, namespace: &str) -> serde_json::Value {
                             "10.0.0.0/8",
                             "172.16.0.0/12",
                             "192.168.0.0/16",
-                            "169.254.0.0/16"
+                            "169.254.0.0/16",
+                            "100.64.0.0/10"
                         ]}},
                         { "ipBlock": { "cidr": "::/0", "except": [
                             "fc00::/7",
@@ -451,11 +463,99 @@ pub fn internet_policy_for(name: &str, namespace: &str) -> serde_json::Value {
                     ]
                 },
                 {
-                    "to": [{ "namespaceSelector": { "matchLabels": {
-                        "naslos.local/apps": "true"
-                    }}}]
+                    "to": [{ "podSelector": {} }]
                 }
             ]
+        }
+    })
+}
+
+/// Additive Egress policy allowing `name` in `namespace` to reach only the
+/// explicitly linked peer app namespaces.
+pub fn peer_egress_policy(
+    name: &str,
+    namespace: &str,
+    target_namespaces: &[String],
+) -> serde_json::Value {
+    let mut targets: Vec<&str> = target_namespaces
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != namespace)
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let to: Vec<serde_json::Value> = targets
+        .into_iter()
+        .map(|ns| {
+            serde_json::json!({
+                "namespaceSelector": {
+                    "matchLabels": {
+                        "kubernetes.io/metadata.name": ns
+                    }
+                }
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": peer_egress_policy_name(name),
+            "namespace": namespace,
+            "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_VALUE,
+                APP_LABEL: name,
+            },
+        },
+        "spec": {
+            "podSelector": {},
+            "policyTypes": ["Egress"],
+            "egress": [{ "to": to }],
+        }
+    })
+}
+
+/// Additive Ingress policy allowing only explicitly linked caller app
+/// namespaces to reach `name` in `namespace`.
+pub fn peer_ingress_policy(
+    name: &str,
+    namespace: &str,
+    source_namespaces: &[String],
+) -> serde_json::Value {
+    let mut sources: Vec<&str> = source_namespaces
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != namespace)
+        .collect();
+    sources.sort_unstable();
+    sources.dedup();
+    let from: Vec<serde_json::Value> = sources
+        .into_iter()
+        .map(|ns| {
+            serde_json::json!({
+                "namespaceSelector": {
+                    "matchLabels": {
+                        "kubernetes.io/metadata.name": ns
+                    }
+                }
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": peer_ingress_policy_name(name),
+            "namespace": namespace,
+            "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_VALUE,
+                APP_LABEL: name,
+            },
+        },
+        "spec": {
+            "podSelector": {},
+            "policyTypes": ["Ingress"],
+            "ingress": [{ "from": from }],
         }
     })
 }
@@ -1267,6 +1367,61 @@ impl Router for KubeRouter {
             .await
     }
 
+    async fn reconcile_peers(
+        &self,
+        name: &str,
+        namespace: &str,
+        egress_namespaces: &[String],
+        ingress_namespaces: &[String],
+    ) -> Result<(), String> {
+        let mut errs = Vec::new();
+        let egress_filtered: Vec<String> = egress_namespaces
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != namespace)
+            .collect();
+        if egress_filtered.is_empty() {
+            if let Err(e) = self
+                .kube
+                .delete("networkpolicy", &peer_egress_policy_name(name), namespace)
+                .await
+            {
+                errs.push(e);
+            }
+        } else if let Err(e) = self
+            .apply_object(&peer_egress_policy(name, namespace, &egress_filtered))
+            .await
+        {
+            errs.push(e);
+        }
+
+        let ingress_filtered: Vec<String> = ingress_namespaces
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != namespace)
+            .collect();
+        if ingress_filtered.is_empty() {
+            if let Err(e) = self
+                .kube
+                .delete("networkpolicy", &peer_ingress_policy_name(name), namespace)
+                .await
+            {
+                errs.push(e);
+            }
+        } else if let Err(e) = self
+            .apply_object(&peer_ingress_policy(name, namespace, &ingress_filtered))
+            .await
+        {
+            errs.push(e);
+        }
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
     async fn delete(&self, namespace: &str, name: &str) -> Result<(), String> {
         let namespace = if namespace.is_empty() {
             self.opts.namespace.clone()
@@ -1275,6 +1430,12 @@ impl Router for KubeRouter {
         };
         self.kube
             .delete("networkpolicy", &internet_policy_name(name), &namespace)
+            .await?;
+        self.kube
+            .delete("networkpolicy", &peer_egress_policy_name(name), &namespace)
+            .await?;
+        self.kube
+            .delete("networkpolicy", &peer_ingress_policy_name(name), &namespace)
             .await?;
         self.delete_route_in(&namespace, name).await?;
         // The route now lives in the platform apps namespace; remove any route
@@ -1657,6 +1818,7 @@ mod tests {
             "172.16.0.0/12",
             "192.168.0.0/16",
             "169.254.0.0/16",
+            "100.64.0.0/10",
         ] {
             assert!(except.contains(&cidr), "must exclude {cidr}");
         }
@@ -1668,15 +1830,65 @@ mod tests {
             .collect();
         assert!(v6.contains(&"fc00::/7"));
         assert!(v6.contains(&"fe80::/10"));
-        // The policy repeats the base DNS and app-to-app allows so it stays
-        // correct when `networkPolicy.enabled=false`.
+        // The policy repeats the base DNS and same-namespace allows so it stays
+        // correct when `networkPolicy.enabled=false`, without opening
+        // cross-app access across `naslos.local/apps=true`.
         assert_eq!(
             egress[1]["to"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
             "kube-system"
         );
+        assert_eq!(egress[2]["to"][0]["podSelector"], serde_json::json!({}));
+        assert!(
+            !p.to_string().contains("naslos.local/apps"),
+            "internet policy must not open wildcard cross-app egress: {p}"
+        );
+    }
+
+    #[test]
+    fn peer_policies_scope_egress_and_ingress_to_explicit_namespaces() {
+        let eg = peer_egress_policy(
+            "radarr",
+            "naslos-app-5",
+            &[
+                "naslos-app-p2".into(),
+                "naslos-app-5".into(),
+                "naslos-app-p1".into(),
+                "naslos-app-p2".into(),
+            ],
+        );
+        assert_eq!(eg["metadata"]["name"], "radarr-peers");
+        assert_eq!(eg["metadata"]["namespace"], "naslos-app-5");
+        assert_eq!(eg["metadata"]["labels"][MANAGED_BY_LABEL], MANAGED_BY_VALUE);
+        assert_eq!(eg["metadata"]["labels"][APP_LABEL], "radarr");
+        assert_eq!(eg["spec"]["policyTypes"], serde_json::json!(["Egress"]));
+        let to = eg["spec"]["egress"][0]["to"].as_array().unwrap();
+        assert_eq!(to.len(), 2);
         assert_eq!(
-            egress[2]["to"][0]["namespaceSelector"]["matchLabels"]["naslos.local/apps"],
-            "true"
+            to[0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "naslos-app-p1"
+        );
+        assert_eq!(
+            to[1]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "naslos-app-p2"
+        );
+
+        let ig = peer_ingress_policy(
+            "prowlarr",
+            "naslos-app-p2",
+            &["naslos-app-6".into(), "naslos-app-5".into()],
+        );
+        assert_eq!(ig["metadata"]["name"], "prowlarr-peer-ingress");
+        assert_eq!(ig["metadata"]["namespace"], "naslos-app-p2");
+        assert_eq!(ig["spec"]["policyTypes"], serde_json::json!(["Ingress"]));
+        let from = ig["spec"]["ingress"][0]["from"].as_array().unwrap();
+        assert_eq!(from.len(), 2);
+        assert_eq!(
+            from[0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "naslos-app-5"
+        );
+        assert_eq!(
+            from[1]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "naslos-app-6"
         );
     }
 

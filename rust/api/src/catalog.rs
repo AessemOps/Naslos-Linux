@@ -100,6 +100,10 @@ pub struct ExposureDefaults {
     /// namespace NetworkPolicy is the enforcement point.
     #[serde(default = "default_true")]
     pub internet: bool,
+    /// Other installed app release names this app may initiate connections to.
+    /// Cross-app traffic is denied by default unless explicitly listed here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -125,6 +129,7 @@ impl Default for ExposureDefaults {
             local_only: false,
             protected_paths: Vec::new(),
             internet: true,
+            peers: Vec::new(),
         }
     }
 }

@@ -254,6 +254,53 @@ if ".traefik.yml" not in plugin_cms[0].get("data", {}):
 if "plugin.go" not in plugin_cms[0].get("data", {}):
     fail("the local plugin source (plugin.go) is missing")
 
+# App-to-app default deny & NetBird CGNAT exclusion:
+# Every per-app isolation NetworkPolicy and legacy shared-app allow policy must
+# forbid wildcard cross-namespace `naslos.local/apps: "true"` traffic, allow
+# same-namespace pods (`podSelector: {}`), and exclude 100.64.0.0/10 on
+# privileged outbound Internet rules.
+app_isolation_nps = [
+    d for d in by_kind("NetworkPolicy")
+    if d.get("metadata", {}).get("name") in (
+        "naslos-app-isolation",
+        "naslos-apps-allow",
+        "naslos-apps-priv-allow",
+    )
+]
+if not app_isolation_nps:
+    fail("no app isolation NetworkPolicies rendered")
+for np in app_isolation_nps:
+    ns = np["metadata"].get("namespace", "")
+    name = np["metadata"].get("name", "")
+    spec = np.get("spec", {})
+    for direction, key in (("ingress", "from"), ("egress", "to")):
+        for rule in spec.get(direction, []):
+            for peer in rule.get(key, []):
+                labels = peer.get("namespaceSelector", {}).get("matchLabels", {})
+                if labels.get("naslos.local/apps") == "true":
+                    fail(f"NetworkPolicy/{ns}/{name} still allows wildcard cross-app {direction} via naslos.local/apps=true")
+    if name == "naslos-app-isolation":
+        has_same_ns_in = any(
+            peer == {"podSelector": {}}
+            for rule in spec.get("ingress", [])
+            for peer in rule.get("from", [])
+        )
+        has_same_ns_out = any(
+            peer == {"podSelector": {}}
+            for rule in spec.get("egress", [])
+            for peer in rule.get("to", [])
+        )
+        if not (has_same_ns_in and has_same_ns_out):
+            fail(f"NetworkPolicy/{ns}/{name} must keep same-namespace podSelector allow")
+    for rule in spec.get("egress", []):
+        for peer in rule.get("to", []):
+            ipb = peer.get("ipBlock")
+            if ipb and ipb.get("cidr") == "0.0.0.0/0":
+                exc = ipb.get("except", [])
+                for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"):
+                    if cidr not in exc:
+                        fail(f"NetworkPolicy/{ns}/{name} egress 0.0.0.0/0 missing except {cidr}: {exc}")
+
 print("app-isolation chart assertions: ok")
 PY
 

@@ -2137,7 +2137,7 @@ with a sibling `naslos-app.yaml` install-config. See
   fall back to the stale clone when the remote is unreachable. *(chartsrepo
   tests)*
 - **FR-APP-10** — Exposure MUST be orthogonal toggles: `baseDomain`, `subdomain`,
-  `tls`, `auth`, `localOnly`, `internet`, plus the D9 `level` (FR-NB-13);
+  `tls`, `auth`, `localOnly`, `internet`, `peers`, plus the D9 `level` (FR-NB-13);
   `localOnly` stays derived/backward compatible (`true` for Local, `false` for
   Private/Public) and older records without `level` migrate on load. The
   `baseDomain` MUST be selectable
@@ -2148,8 +2148,12 @@ with a sibling `naslos-app.yaml` install-config. See
   effective SSO list. `internet` MUST default to on. Turning it off MUST be
   accepted only for an app in a dedicated (isolated) baseline namespace, where
   the app MUST be denied public egress while keeping cluster DNS and
-  app-to-app traffic; the API MUST reject the opt-out for privileged or shared
-  namespaces, whose policy always allows public egress. The exposure editor
+  same-namespace traffic; the API MUST reject the opt-out for privileged or
+  shared namespaces, whose policy always allows public egress (excluding
+  cluster, LAN, link-local, and NetBird CGNAT `100.64.0.0/10` ranges).
+  Cross-app traffic across per-app namespaces MUST be denied by default and
+  opened only for explicitly declared `peers` via API-managed `<app>-peers`
+  (egress) and `<app>-peer-ingress` (ingress) NetworkPolicies. The exposure editor
   MUST flag an exposed route without auth or TLS and MUST require an explicit
   acknowledgement before saving it; changing to a non-SSO domain MUST warn
   that Authelia login was turned off rather than doing so silently.

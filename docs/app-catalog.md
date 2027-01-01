@@ -50,7 +50,8 @@ exposure:                      # defaults shown in the install UI
   tls: true
   auth: true
   localOnly: false
-  internet: true               # on by default; false = DNS + app-to-app only
+  internet: true               # on by default; false = DNS + same-namespace (+ explicit peers) only
+  peers: []                    # optional explicit peer app release names allowed to be called
 # Optional. Install into the privileged apps namespace (PSA privileged) instead
 # of naslos-apps (baseline). Required for a VPN sidecar that needs NET_ADMIN
 # (e.g. gluetun in the Prowlarr/qBittorrent charts).
@@ -326,7 +327,8 @@ parent-domain SSO cookie.
 | `level` | D9 exposure level `local` (LAN only), `private` (LAN + NetBird), `public` (Internet); legacy records without it migrate from `localOnly` (true → local, false → public); Private requires TLS and auth+TLS both off stays local |
 | `localOnly` | legacy flag kept derived from `level`: true for Local, false for Private/Public; on ⇒ `IPAllowList.sourceRange` rendered from the comma-separated `EXPOSURE_LOCAL_ONLY_CIDR` list |
 | Private routing | keeps `Host(<subdomain>.<baseDomain>)` for LAN and adds `Host(<subdomain>.<selected-managed-domain>)` (or one combined route when equal) with `IPAllowList.sourceRange` = `[LAN CIDRs, NetBird CIDRs]` (`REMOTE_ACCESS_NETBIRD_CIDRS`, default `100.64.0.0/10`); distinct hosts get separate IngressRoutes with their own domain wildcard TLS Secret and per-domain Authelia URL, the managed domain must be SSO for authenticated Private (FR-NB-15); never an un-allowlisted route |
-| `internet` | on (default) ⇒ additive `<app>-internet` `NetworkPolicy` allowing public egress (never the cluster, LAN or metadata ranges); off ⇒ only the base DNS + app-to-app policy |
+| `internet` | on (default) ⇒ additive `<app>-internet` `NetworkPolicy` allowing public egress (never the cluster, LAN, NetBird CGNAT `100.64.0.0/10`, or metadata ranges); off ⇒ only the base DNS + same-namespace policy |
+| `peers` | explicit list of other installed app release names this app may call across per-app isolation namespaces; cross-app traffic is denied by default and opened only via API-managed `<app>-peers` (egress) and `<app>-peer-ingress` (ingress) policies |
 
 The opt-out is enforced only for a baseline app with a dedicated namespace
 (`apps.isolation.enabled`, the install default). Privileged namespaces (their
