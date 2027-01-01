@@ -665,15 +665,17 @@ impl IndexManager {
         quiesced.remove(dataset);
         let still_quiesced = dataset_related(&quiesced, dataset);
         drop(quiesced);
+        if still_quiesced {
+            // Preserve any pending deferred rebuild for the final resume of the
+            // remaining quiesced ancestor/descendant.
+            return false;
+        }
         let deferred = {
             let mut set = self.deferred_rebuild.lock().unwrap();
             let had = set.iter().any(|entry| related(entry, dataset));
             set.retain(|entry| !related(entry, dataset));
             had
         };
-        if still_quiesced {
-            return deferred;
-        }
         let corrupt = self
             .index_dir_if_exists(dataset)
             .ok()
@@ -887,5 +889,37 @@ mod tests {
             "resuming a child must not clear the parent quiesce"
         );
         assert!(manager.is_quiesced("tank"));
+    }
+
+    #[test]
+    fn resume_preserves_a_deferred_rebuild_until_the_final_related_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tank/docs")).unwrap();
+        let manager = test_manager(dir.path());
+        manager.quiesce("tank");
+        manager.quiesce("tank/docs");
+        manager
+            .deferred_rebuild
+            .lock()
+            .unwrap()
+            .insert("tank/docs".to_string());
+
+        assert!(
+            !manager.resume("tank/docs"),
+            "a remaining parent quiesce must not report a deferred rebuild"
+        );
+        assert!(manager
+            .deferred_rebuild
+            .lock()
+            .unwrap()
+            .contains("tank/docs"));
+        assert!(manager.is_quiesced("tank/docs"));
+
+        assert!(
+            manager.resume("tank"),
+            "the final resume must consume and report the deferred rebuild"
+        );
+        assert!(manager.deferred_rebuild.lock().unwrap().is_empty());
+        assert!(!manager.is_quiesced("tank"));
     }
 }

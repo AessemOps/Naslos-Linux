@@ -127,9 +127,10 @@ pub async fn dry_scan(State(state): State<Arc<AppState>>, body: Body) -> Respons
         Ok(dataset) => dataset,
         Err(resp) => return resp,
     };
-    if let Err(e) = state.index.begin_activity(&dataset).await {
-        return write_scan_error(e);
-    }
+    let _activity = match state.index.begin_activity(&dataset).await {
+        Ok(guard) => guard,
+        Err(e) => return write_scan_error(e),
+    };
     let root = state.datasets_root.clone();
     match tokio::task::spawn_blocking(move || run_dry_scan(&root, &req)).await {
         Ok(Ok(report)) => json_response(StatusCode::OK, &report),

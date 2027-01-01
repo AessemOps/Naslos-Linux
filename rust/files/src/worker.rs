@@ -576,7 +576,7 @@ impl StopSignal {
     }
 
     fn signal(&self) {
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 
     async fn wait(&self) {
@@ -1529,6 +1529,15 @@ NoNewPrivs:\t1
         );
         let pid: i32 = wait_for_file(&pidlog).await.parse().unwrap();
         wait_until_dead(pid).await;
+    }
+
+    #[tokio::test]
+    async fn stop_signal_signal_before_wait_is_not_lost() {
+        let stop = StopSignal::new();
+        stop.signal();
+        tokio::time::timeout(Duration::from_millis(100), stop.wait())
+            .await
+            .expect("a signal emitted before wait must be observable by late waiters");
     }
 
     #[tokio::test]

@@ -218,13 +218,13 @@ pub async fn run_extractor_server(socket_path: &Path) -> anyhow::Result<()> {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_EXTRACTOR_CONNECTIONS));
     loop {
+        // Bound accepted connections and spawned tasks before accepting the
+        // next socket so the accept loop cannot queue unbounded work.
+        let connection = connections.clone().acquire_owned().await?;
         let (mut stream, _) = listener.accept().await?;
         let semaphore = semaphore.clone();
-        let connections = connections.clone();
         tokio::spawn(async move {
-            let Ok(_connection) = connections.acquire_owned().await else {
-                return;
-            };
+            let _connection = connection;
             let result = read_frame_and_extract(&mut stream, semaphore).await;
             let response = match result {
                 Ok(response) => response,
