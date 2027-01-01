@@ -757,6 +757,19 @@ async fn evaluate_spare_autoreplace(state: &AppState, pools: &[Pool]) {
         let crate::spare_autoreplace::Decision::Activate { vdev, spare } = decision else {
             continue;
         };
+        // `zpool status` reports a created pool's spare by its bare node name
+        // (`sdj`); the agent's replace path only accepts `/dev/...`. An
+        // unusable spare name is a terminal failure: latch it and alert like a
+        // rejected replace instead of skipping silently on every tick.
+        let spare_path = crate::server::zfs::normalize_spare_device(&spare.name);
+        let invalid_spare = if spare_path.is_none() {
+            Some(format!(
+                "spare device name {:?} is not a usable /dev path",
+                spare.name
+            ))
+        } else {
+            None
+        };
 
         // Durability-before-action: persist an `attempting` latch first. If it
         // cannot be written we must NOT replace — a failure to persist would
@@ -772,12 +785,17 @@ async fn evaluate_spare_autoreplace(state: &AppState, pools: &[Pool]) {
         }
         current = attempting;
 
-        let result = agent
-            .replace_pool_disk(&pool.name, &vdev.name, &spare.name, false)
-            .await;
-        let (ok, detail) = match &result {
-            Ok(()) => (true, String::new()),
-            Err(e) => (false, e.to_string()),
+        let (ok, detail) = if let Some(detail) = invalid_spare {
+            (false, detail)
+        } else {
+            let spare_path = spare_path.expect("checked above");
+            let result = agent
+                .replace_pool_disk(&pool.name, &vdev.name, &spare_path, false)
+                .await;
+            match &result {
+                Ok(()) => (true, String::new()),
+                Err(e) => (false, e.to_string()),
+            }
         };
         let attempted = crate::spare_autoreplace::record_attempt(
             &current,

@@ -504,14 +504,18 @@ async fn management_url_validation_enforces_https_origin_and_ssrf_rules() {
             "must reject {bad}"
         );
     }
+    // Use an injected resolver so the test is deterministic offline.
+    async fn public_resolver(_host: String, _port: u16) -> Option<Vec<std::net::IpAddr>> {
+        Some(vec![std::net::IpAddr::from([93, 184, 216, 34])])
+    }
     assert_eq!(
-        validate_management_url("https://api.netbird.io:443", false)
+        validate_management_url_with_resolver("https://api.netbird.io:443", false, public_resolver)
             .await
             .unwrap(),
         DEFAULT_MANAGEMENT_URL
     );
     assert_eq!(
-        validate_management_url("https://api.netbird.io", false)
+        validate_management_url_with_resolver("https://api.netbird.io", false, public_resolver)
             .await
             .unwrap(),
         DEFAULT_MANAGEMENT_URL
@@ -1047,6 +1051,34 @@ async fn dns_name_resolving_to_a_private_address_is_rejected() {
         validate_management_url_with_resolver("https://mgmt.example:443", false, public)
             .await
             .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn unresolvable_management_host_fails_closed_without_private_opt_in() {
+    let unresolved = |_host: String, _port: u16| async move { None };
+    let err = validate_management_url_with_resolver("https://mgmt.example:443", false, unresolved)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be resolved"), "{err}");
+    let unresolved = |_host: String, _port: u16| async move { None };
+    assert_eq!(
+        validate_management_url_with_resolver("https://mgmt.example:443", true, unresolved)
+            .await
+            .unwrap(),
+        "https://mgmt.example:443"
+    );
+    let empty = |_host: String, _port: u16| async move { Some(Vec::new()) };
+    let err = validate_management_url_with_resolver("https://mgmt.example:443", false, empty)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be resolved"), "{err}");
+    let empty = |_host: String, _port: u16| async move { Some(Vec::new()) };
+    assert_eq!(
+        validate_management_url_with_resolver("https://mgmt.example:443", true, empty)
+            .await
+            .unwrap(),
+        "https://mgmt.example:443"
     );
 }
 
@@ -3091,6 +3123,59 @@ async fn management_dns_publishes_only_the_nas_a_record() {
     tick(&state).await;
     assert!(state.remote_access.dns_state().is_none());
     assert_eq!(fake.requested_fqdns(), vec!["nas.example.test".to_string()]);
+}
+
+#[tokio::test]
+async fn unloaded_node_settings_never_tear_down_live_remote_services() {
+    let node = FakeNode::new(MACHINE_CONFIG);
+    let keys = FakeKeys::new();
+    let mut state = AppState::for_test("test-secret");
+    state.node_settings = Arc::new(SettingsStore::new(""));
+    state.remote_access = Manager::new(node.clone(), keys, "");
+    let mut state = Arc::new(state);
+    add_dns_domain(&state, "example.test");
+    state
+        .node_settings
+        .update_remote_access(RemoteAccessSettings {
+            enabled: true,
+            management_url: DEFAULT_MANAGEMENT_URL.to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let fake = Arc::new(FakeManagementDns::default());
+    set_fake_dns(&state, fake.clone());
+
+    // Establish the live DNS record while settings are loaded.
+    reconcile_remote_services(&state, true, Some("100.64.7.9")).await;
+    let counts_before = fake.counts();
+    assert_eq!(counts_before.0, 1, "the live record was created");
+    assert!(fake.target().is_some());
+    let patches_before = node.patches().len();
+
+    // A corrupt node-settings file fails to load and reads as enabled:false.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node-settings.json");
+    std::fs::write(&path, b"{not json").unwrap();
+    Arc::get_mut(&mut state).unwrap().node_settings =
+        Arc::new(SettingsStore::new(path.to_str().unwrap()));
+    assert!(!state.node_settings.loaded());
+
+    reconcile_remote_services(&state, false, None).await;
+    assert_eq!(
+        fake.counts(),
+        counts_before,
+        "an unloaded node-settings store must not delete live DNS records"
+    );
+    assert!(fake.target().is_some(), "the live DNS record must survive");
+    assert_eq!(
+        node.patches().len(),
+        patches_before,
+        "certSANs must not be rewritten from default settings"
+    );
+    assert!(
+        state.remote_access.dns_state().is_some(),
+        "the recorded DNS state must be preserved"
+    );
 }
 
 #[tokio::test]

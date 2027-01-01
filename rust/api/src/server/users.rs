@@ -102,9 +102,21 @@ pub async fn users_post(State(state): State<Arc<AppState>>, body: Body) -> Respo
         Ok(p) => p,
         Err(e) => return bad_request(&e),
     };
+    // Resolve POSIX ids before setting the LDAP password: a transient lookup
+    // failure then cannot leave LDAP and Samba out of sync.
+    let posix_ids = match resolve_posix_ids(&state, &req.uid).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e, "partial": true }),
+            )
+        }
+    };
     match client.set_password(&req.uid, &req.password).await {
         Ok(nt_hash) => {
-            if let Err(e) = sync_smb_password(&state, &req.uid, &nt_hash).await {
+            if let Err(e) = sync_smb_password_with_ids(&state, &req.uid, &nt_hash, posix_ids).await
+            {
                 return json(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     serde_json::json!({ "error": e }),
@@ -296,6 +308,17 @@ pub async fn user_password_post(
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    // Resolve POSIX ids before changing LDAP, so a transient lookup failure
+    // leaves both stores untouched.
+    let posix_ids = match resolve_posix_ids(&state, &uid).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            )
+        }
+    };
     let nt_hash = match client.set_password(&uid, &req.password).await {
         Ok(h) => h,
         Err(e) => {
@@ -305,7 +328,7 @@ pub async fn user_password_post(
             )
         }
     };
-    if let Err(e) = sync_smb_password(&state, &uid, &nt_hash).await {
+    if let Err(e) = sync_smb_password_with_ids(&state, &uid, &nt_hash, posix_ids).await {
         return json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": e }),
@@ -609,29 +632,64 @@ pub enum MembershipTarget {
     GroupMembers { cn: String },
 }
 
-/// Record the NT hash, persist it, and push the account file to the node.
-pub(super) async fn sync_smb_password(
+/// Resolve a user's POSIX uid/gid from LDAP before any password write.
+pub(super) async fn resolve_posix_ids(state: &AppState, uid: &str) -> Result<(i32, i32), String> {
+    let Some(identity) = state.identity.clone() else {
+        return Err(format!(
+            "cannot sync the SMB account for {uid}: Identity/LDAP is not configured to resolve POSIX ids"
+        ));
+    };
+    identity.get_posix_ids(uid).await.map_err(|e| {
+        tracing::warn!(
+            "could not read POSIX ids for {}: {e}",
+            crate::logsafe::field(uid)
+        );
+        format!("cannot sync the SMB account for {uid}: could not read POSIX ids: {e}")
+    })
+}
+
+/// Restore the Samba mirror to its previous record (or remove a newly created
+/// one) when a password sync fails after the upsert.
+fn restore_smb_record(
+    state: &AppState,
+    uid: &str,
+    previous: Option<&crate::shares::smbusers::SambaUser>,
+) -> Result<(), String> {
+    let mut store = state.samba_users.lock().unwrap();
+    match previous {
+        Some(prev) => {
+            store.upsert(
+                &PosixIdentity {
+                    uid: prev.uid.clone(),
+                    uid_num: prev.uid_number,
+                    gid_num: prev.gid_number,
+                    gecos: prev.gecos.clone(),
+                    home_dir: String::new(),
+                    shell: String::new(),
+                },
+                &prev.nt_hash,
+            )?;
+            store.set_enabled(&prev.uid, prev.enabled)?;
+            Ok(())
+        }
+        None => store.remove(uid),
+    }
+}
+
+/// Record the NT hash for already-resolved POSIX ids, persist it, and push the
+/// account file to the node. On a push failure the previous Samba record is
+/// restored/removed so a later share reconcile cannot resurrect the new hash.
+pub(super) async fn sync_smb_password_with_ids(
     state: &AppState,
     uid: &str,
     nt_hash: &str,
+    posix_ids: (i32, i32),
 ) -> Result<(), String> {
     if uid.is_empty() || nt_hash.is_empty() {
         return Err("uid and NT hash are required to sync an SMB account".to_string());
     }
-    let (uid_number, gid_number) = if let Some(identity) = state.identity.clone() {
-        match identity.get_posix_ids(uid).await {
-            Ok((u, g)) => (u, g),
-            Err(e) => {
-                tracing::warn!(
-                    "could not read POSIX ids for {}: {e}",
-                    crate::logsafe::field(uid)
-                );
-                (0, 0)
-            }
-        }
-    } else {
-        (0, 0)
-    };
+    let (uid_number, gid_number) = posix_ids;
+    let previous = state.samba_users.lock().unwrap().get(uid).cloned();
     state.samba_users.lock().unwrap().upsert(
         &PosixIdentity {
             uid: uid.to_string(),
@@ -644,11 +702,25 @@ pub(super) async fn sync_smb_password(
         nt_hash,
     )?;
     if let Err(e) = super::shares::apply_shares_config(state).await {
-        return Err(format!(
-            "SMB account recorded but pushing it to the node failed: {e}"
-        ));
+        let restored = restore_smb_record(state, uid, previous.as_ref());
+        return Err(match restored {
+            Ok(()) => format!("SMB account recorded but pushing it to the node failed: {e}"),
+            Err(restore_error) => format!(
+                "SMB account recorded but pushing it to the node failed: {e}; restoring the previous SMB account also failed: {restore_error}"
+            ),
+        });
     }
     Ok(())
+}
+
+/// Record the NT hash, persist it, and push the account file to the node.
+pub(super) async fn sync_smb_password(
+    state: &AppState,
+    uid: &str,
+    nt_hash: &str,
+) -> Result<(), String> {
+    let posix_ids = resolve_posix_ids(state, uid).await?;
+    sync_smb_password_with_ids(state, uid, nt_hash, posix_ids).await
 }
 
 async fn remove_smb_user(state: &AppState, uid: &str) -> Result<(), String> {
@@ -677,7 +749,44 @@ async fn set_smb_user_enabled(state: &AppState, uid: &str, enabled: bool) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::membership_delta;
+    use super::{
+        membership_delta, sync_smb_password, sync_smb_password_with_ids, user_password_post,
+    };
+    use crate::state::AppState;
+    use axum::body::Body;
+    use axum::extract::{Path, State};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn smb_sync_refuses_instead_of_writing_uid_zero_when_identity_fails() {
+        let mut state = AppState::for_test("test-secret");
+        let error = sync_smb_password(&state, "alice", "0123456789abcdef0123456789abcdef")
+            .await
+            .expect_err("a missing identity client must not write uid/gid 0");
+        assert!(error.contains("POSIX ids"), "{error}");
+        assert!(state.samba_users.lock().unwrap().list().is_empty());
+
+        let cfg = crate::identity::Config {
+            host: "127.0.0.1".into(),
+            port: 1,
+            base_dn: "dc=example,dc=test".into(),
+            bind_dn: "cn=admin,dc=example,dc=test".into(),
+            bind_pass: "unused".into(),
+            ca_cert_path: String::new(),
+            use_tls: false,
+        };
+        state.identity = Some(Arc::new(
+            crate::identity::Client::new(&cfg).expect("identity client"),
+        ));
+        let error = sync_smb_password(&state, "alice", "0123456789abcdef0123456789abcdef")
+            .await
+            .expect_err("a failed POSIX id lookup must not write uid/gid 0");
+        assert!(error.contains("POSIX ids"), "{error}");
+        assert!(
+            state.samba_users.lock().unwrap().list().is_empty(),
+            "no SMB record may be written without real POSIX ids"
+        );
+    }
 
     fn normalize(s: &str) -> String {
         s.trim().to_lowercase()
@@ -749,6 +858,117 @@ mod tests {
         assert!(
             add.is_empty() && remove.is_empty(),
             "empty inputs should yield empty deltas: add={add:?} remove={remove:?}"
+        );
+    }
+    fn samba_store_with_previous(path: &str, uid: &str, hash: &str) {
+        let record = serde_json::json!([{
+            "uid": uid,
+            "uidNumber": 1000,
+            "gidNumber": 1000,
+            "gecos": "Alice",
+            "ntHash": hash,
+            "passwordSetAt": null,
+            "enabled": true
+        }]);
+        std::fs::write(path, record.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_smb_push_restores_the_previous_samba_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let smb_path = dir.path().join("smbusers.json");
+        samba_store_with_previous(
+            &smb_path.display().to_string(),
+            "alice",
+            "00000000000000000000000000000001",
+        );
+        let shares_path = dir.path().join("shares.json");
+        std::fs::write(&shares_path, b"{not json").unwrap();
+
+        let mut state = AppState::for_test("test-secret");
+        state.samba_users = std::sync::Mutex::new(crate::shares::SambaUserStore::new(
+            &smb_path.display().to_string(),
+        ));
+        state.shares = std::sync::Mutex::new(crate::shares::Manager::new(
+            &shares_path.display().to_string(),
+            "/var/mnt",
+        ));
+        let error = sync_smb_password_with_ids(
+            &state,
+            "alice",
+            "ffffffffffffffffffffffffffffffff",
+            (1001, 1001),
+        )
+        .await
+        .expect_err("the corrupt share store makes the push fail");
+        assert!(error.contains("pushing it to the node failed"), "{error}");
+        let store = state.samba_users.lock().unwrap();
+        let restored = store
+            .get("alice")
+            .expect("the previous account is restored");
+        assert_eq!(restored.nt_hash, "00000000000000000000000000000001");
+        assert_eq!(restored.uid_number, 1000);
+        assert_eq!(restored.gid_number, 1000);
+    }
+
+    #[tokio::test]
+    async fn a_failed_smb_push_removes_a_newly_created_samba_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let smb_path = dir.path().join("smbusers.json");
+        let shares_path = dir.path().join("shares.json");
+        std::fs::write(&shares_path, b"{not json").unwrap();
+        let mut state = AppState::for_test("test-secret");
+        state.samba_users = std::sync::Mutex::new(crate::shares::SambaUserStore::new(
+            &smb_path.display().to_string(),
+        ));
+        state.shares = std::sync::Mutex::new(crate::shares::Manager::new(
+            &shares_path.display().to_string(),
+            "/var/mnt",
+        ));
+        let error = sync_smb_password_with_ids(
+            &state,
+            "bob",
+            "ffffffffffffffffffffffffffffffff",
+            (1001, 1001),
+        )
+        .await
+        .expect_err("the corrupt share store makes the push fail");
+        assert!(error.contains("pushing it to the node failed"), "{error}");
+        assert!(state.samba_users.lock().unwrap().get("bob").is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_password_change_resolves_posix_ids_before_setting_the_ldap_password() {
+        let mut state = AppState::for_test("test-secret");
+        let cfg = crate::identity::Config {
+            host: "127.0.0.1".into(),
+            port: 1,
+            base_dn: "dc=example,dc=test".into(),
+            bind_dn: "cn=admin,dc=example,dc=test".into(),
+            bind_pass: "unused".into(),
+            ca_cert_path: String::new(),
+            use_tls: false,
+        };
+        state.identity = Some(Arc::new(
+            crate::identity::Client::new(&cfg).expect("identity client"),
+        ));
+        let response = user_password_post(
+            State(Arc::new(state)),
+            Path("alice".to_string()),
+            Body::from(r#"{"password":"NewPass1"}"#),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("POSIX ids"),
+            "the lookup must run before set_password: {body}"
         );
     }
 }

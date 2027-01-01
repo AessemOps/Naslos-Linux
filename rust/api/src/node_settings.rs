@@ -252,7 +252,7 @@ fn default_index_max_file_bytes() -> u64 {
 /// dataset to a cloud provider (FR-RAG-06). Local/private connections do not
 /// require one. Changing to another provider requires a new consent.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CloudConsent {
     #[serde(default)]
     pub provider: AiProvider,
@@ -270,7 +270,7 @@ pub struct CloudConsent {
 
 /// Per-dataset indexing settings (FR-RAG-05/06), additive in schema v9.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetIndexSettings {
     /// Dataset GUID (or dataset name when the assistant has no GUID).
     #[serde(default)]
@@ -2074,10 +2074,20 @@ fn parse_document(data: &[u8]) -> Result<(NodeSettings, bool), String> {
     let value: serde_json::Value =
         serde_json::from_slice(data).map_err(|e| format!("not valid JSON: {e}"))?;
     let had_setup = value.get("setup").is_some_and(|setup| !setup.is_null());
-    let version = value
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
+    let version = match value.get("version") {
+        None => 0,
+        Some(raw) => {
+            let Some(number) = raw.as_u64() else {
+                return Err(format!(
+                    "schema version must be a non-negative integer, got {raw}"
+                ));
+            };
+            if number > u32::MAX as u64 {
+                return Err(format!("schema version {number} is out of range"));
+            }
+            number as u32
+        }
+    };
     if version > SCHEMA_VERSION {
         return Err(format!(
             "schema version {version} is newer than this API supports ({SCHEMA_VERSION})"
@@ -3858,6 +3868,51 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
         assert_eq!(backup_value["version"], 8);
         assert!(backup_value["ai"].get("datasets").is_none());
+    }
+
+    #[test]
+    fn invalid_schema_version_fields_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (raw, needle) in [
+            (r#"{"version":"9"}"#, "non-negative integer"),
+            (r#"{"version":-1}"#, "non-negative integer"),
+            (r#"{"version":1.5}"#, "non-negative integer"),
+            (r#"{"version":4294967296}"#, "out of range"),
+        ] {
+            let path = dir.path().join("node-settings.json");
+            std::fs::write(&path, raw).unwrap();
+            let store = Store::new(path.to_str().unwrap());
+            assert!(!store.loaded(), "{raw} must not load");
+            let error = store.load_error().expect("load error recorded");
+            assert!(error.contains(needle), "{raw}: {error}");
+        }
+        // A missing version is still a legacy document and loads.
+        let path = dir.path().join("legacy.json");
+        std::fs::write(&path, r#"{"buddy":{"receiveEnabled":true}}"#).unwrap();
+        let legacy = Store::new(path.to_str().unwrap());
+        assert!(legacy.loaded(), "{:?}", legacy.load_error());
+    }
+
+    #[test]
+    fn unknown_dataset_index_and_consent_fields_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (raw, name) in [
+            (
+                r#"{"version":9,"ai":{"datasets":[{"dataset":"g1","enabled":true,"unexpectedField":true}]}}"#,
+                "dataset index",
+            ),
+            (
+                r#"{"version":9,"ai":{"datasets":[{"dataset":"g1","enabled":true,"cloudConsent":{"provider":"openai","unexpectedField":true}}]}}"#,
+                "cloud consent",
+            ),
+        ] {
+            let path = dir.path().join(format!("{}.json", name.replace(' ', "-")));
+            std::fs::write(&path, raw).unwrap();
+            let store = Store::new(path.to_str().unwrap());
+            assert!(!store.loaded(), "{name} unknown field must be rejected");
+            let error = store.load_error().expect("load error recorded");
+            assert!(error.contains("unknown field"), "{name}: {error}");
+        }
     }
 
     #[test]

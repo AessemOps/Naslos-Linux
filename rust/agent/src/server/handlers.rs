@@ -1362,6 +1362,12 @@ struct SnapshotRequest {
     /// recorded atomically with the snapshot (FR-STO-10/19).
     #[serde(default)]
     schedule: Option<String>,
+    /// Explicit acknowledgement that an enabled share serves the dataset
+    /// (FR-STO-19). The agent has no share store, so the API enforces the
+    /// guard; the field is accepted explicitly for wire compatibility and
+    /// audit logging instead of being silently ignored during deserialization.
+    #[serde(default, rename = "acknowledgeWriters")]
+    acknowledge_writers: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -1647,6 +1653,13 @@ pub async fn rollback_post(
         Ok(req) => req,
         Err(resp) => return resp,
     };
+    // `acknowledgeWriters` is validated by the API against its share store; the
+    // agent has no share view and only records that the caller acknowledged it.
+    tracing::debug!(
+        dataset = %dataset,
+        acknowledge_writers = req.acknowledge_writers,
+        "rollback requested"
+    );
     match zfs.rollback(&dataset, &req.name, req.destroy_newer).await {
         Ok(()) => {
             tracing::info!("rolled back {} to snapshot {}", dataset, req.name);

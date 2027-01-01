@@ -1264,15 +1264,25 @@ where
         if !allow_private && is_private_hostname(&lower) {
             return Err(blocked_url_message());
         }
-        // Best-effort resolution: a resolvable name pointing into a blocked
-        // range is refused now; an unresolvable name is left for the node's
-        // NetBird client (the API does not connect to it).
-        if let Some(addrs) = resolver(host.clone(), port).await {
-            for ip in addrs {
-                if management_ip_blocked(&ip, allow_private) {
-                    return Err(blocked_url_message());
+        // A resolvable name pointing into a blocked range is refused now.
+        // Without the private opt-in, a name that cannot be resolved or times
+        // out is also refused (fail closed): accepting an unverified hostname
+        // could let it point at a private address later. With the opt-in, an
+        // unresolvable name is left for the node's NetBird client.
+        match resolver(host.clone(), port).await {
+            Some(addrs) if !addrs.is_empty() => {
+                for ip in addrs {
+                    if management_ip_blocked(&ip, allow_private) {
+                        return Err(blocked_url_message());
+                    }
                 }
             }
+            _ if !allow_private => {
+                return Err(format!(
+                    "managementUrl host {host:?} could not be resolved; refusing an unverified hostname (set allowPrivateManagementUrl to skip this check)"
+                ));
+            }
+            _ => {}
         }
         canonical_host = lower;
     }
@@ -2192,6 +2202,14 @@ async fn reconcile_remote_services(
     connected: bool,
     netbird_ip: Option<&str>,
 ) {
+    // If `node-settings.json` failed to load, the defaults read as
+    // `enabled: false`; reconciling from that would tear down live DNS,
+    // routes, Authelia raw-IP SSO, certSANs and Private app exposure. Keep
+    // the deployed state untouched until the store can be read again.
+    if let Err(e) = state.node_settings.require_loaded() {
+        tracing::warn!("remote access reconcile skipped because node settings are not loaded: {e}");
+        return;
+    }
     let _guard = state.remote_access.lock_reconcile().await;
     let enabled = state.node_settings.remote_access().enabled;
     reconcile_remote_services_inner(state, enabled, connected, netbird_ip).await;
@@ -2970,6 +2988,10 @@ pub async fn advance_pending(state: &Arc<AppState>) {
 }
 
 async fn poll_once(state: &Arc<AppState>) {
+    if let Err(e) = state.node_settings.require_loaded() {
+        tracing::warn!("remote access poll skipped because node settings are not loaded: {e}");
+        return;
+    }
     let manager = &state.remote_access;
     if !manager.node.configured() {
         return;
@@ -3003,7 +3025,22 @@ pub async fn run(state: Arc<AppState>) {
     const WATCHDOG_TICK: Duration = Duration::from_secs(2);
     let poll_every = poll_interval();
     let mut last_poll: Option<tokio::time::Instant> = None;
+    let mut settings_warning_logged = false;
     loop {
+        // Never reconcile or advance from defaults when node settings failed
+        // to load: the default `enabled: false` would tear down the live
+        // deployment.
+        if let Err(e) = state.node_settings.require_loaded() {
+            if !settings_warning_logged {
+                tracing::warn!(
+                    "remote access watchdog paused because node settings are not loaded: {e}"
+                );
+                settings_warning_logged = true;
+            }
+            tokio::time::sleep(WATCHDOG_TICK).await;
+            continue;
+        }
+        settings_warning_logged = false;
         advance_pending(&state).await;
         let due = last_poll.is_none_or(|at| at.elapsed() >= poll_every);
         if due {

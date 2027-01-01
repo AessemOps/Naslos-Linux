@@ -1204,6 +1204,54 @@ fn finish_succeeded(job: &ReplicationJob, result: ReplicationResult) {
     p.finished_at = Some(Utc::now());
 }
 
+/// Arms a `files::quiesce` and guarantees a matching `files::resume` even when
+/// the replication job future is aborted (`job_detail_delete` aborts the task).
+/// Normal paths call [`Self::resume`] to await the resume inline; on drop while
+/// still armed, a resume task is spawned on the current Tokio runtime.
+struct QuiesceResumeGuard {
+    state: Arc<AppState>,
+    dataset: String,
+    operation: &'static str,
+    armed: bool,
+}
+
+impl QuiesceResumeGuard {
+    async fn arm(
+        state: &Arc<AppState>,
+        dataset: &str,
+        operation: &'static str,
+    ) -> Result<Self, (StatusCode, String)> {
+        crate::server::files::quiesce_pair(state, dataset, operation).await?;
+        Ok(Self {
+            state: state.clone(),
+            dataset: dataset.to_string(),
+            operation,
+            armed: true,
+        })
+    }
+
+    async fn resume(mut self) {
+        crate::server::files::resume(&self.state, &self.dataset, self.operation).await;
+        self.armed = false;
+    }
+}
+
+impl Drop for QuiesceResumeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = self.state.clone();
+            let dataset = self.dataset.clone();
+            let operation = self.operation;
+            handle.spawn(async move {
+                crate::server::files::resume(&state, &dataset, operation).await;
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_job(
     state: Arc<AppState>,
@@ -1374,7 +1422,17 @@ async fn run_job(
         }
         result.estimated_bytes = expected;
 
-        match stream_one(
+        let resume_guard = if force {
+            match QuiesceResumeGuard::arm(&state, &destination, "replication-receive").await {
+                Ok(guard) => Some(guard),
+                Err((_, message)) => fail!(format!(
+                    "cannot quiesce file workers for {destination} before replacing it: {message}"
+                )),
+            }
+        } else {
+            None
+        };
+        let streamed = stream_one(
             &agent,
             &job,
             opts,
@@ -1384,8 +1442,11 @@ async fn run_job(
             unlock_key.as_ref().map(|k| k.as_bytes()),
             &progress,
         )
-        .await
-        {
+        .await;
+        if let Some(guard) = resume_guard {
+            guard.resume().await;
+        }
+        match streamed {
             Ok((bytes, received)) => {
                 result.bytes = bytes;
                 if !received.mountpoint.is_empty() {
@@ -1474,7 +1535,17 @@ async fn run_job(
             } else {
                 None
             };
-            let (sent, received) = match stream_one(
+            let resume_guard = if child_force {
+                match QuiesceResumeGuard::arm(&state, &replica, "replication-receive").await {
+                    Ok(guard) => Some(guard),
+                    Err((_, message)) => fail!(format!(
+                        "cannot quiesce file workers for {replica} before replacing it: {message}"
+                    )),
+                }
+            } else {
+                None
+            };
+            let streamed = stream_one(
                 &agent,
                 &job,
                 opts,
@@ -1484,8 +1555,11 @@ async fn run_job(
                 child_key,
                 &progress,
             )
-            .await
-            {
+            .await;
+            if let Some(guard) = resume_guard {
+                guard.resume().await;
+            }
+            let (sent, received) = match streamed {
                 Ok(v) => v,
                 Err(e) => fail!(e),
             };
