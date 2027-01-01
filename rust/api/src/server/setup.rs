@@ -2375,6 +2375,7 @@ async fn run_drive_checks(state: &AppState, devices: &[String]) -> Result<String
                 let _ = state.smart_selftests.update(device, |entry| {
                     entry.last_short = Some(outcome.clone());
                     entry.pending = None;
+                    entry.pending_baseline = None;
                 });
                 if !outcome.passed {
                     let detail = if outcome.result.trim().is_empty() {
@@ -2390,6 +2391,7 @@ async fn run_drive_checks(state: &AppState, devices: &[String]) -> Result<String
             if std::time::Instant::now() >= deadline {
                 let _ = state.smart_selftests.update(device, |entry| {
                     entry.pending = None;
+                    entry.pending_baseline = None;
                 });
                 return Err(format!(
                     "the SMART short test on {device} did not finish within {timeout_secs}s"

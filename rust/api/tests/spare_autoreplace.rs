@@ -183,6 +183,32 @@ async fn a_bare_node_spare_is_normalized_to_a_dev_path() {
 }
 
 #[tokio::test]
+async fn an_unusable_spare_name_is_latched_and_alerts_without_a_replace_call() {
+    disable_disk_health();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let base = spawn_agent_with_spare(true, "none requested", "../bad", calls.clone()).await;
+    let state = state(&base);
+    let mut unhealthy = HashSet::new();
+    check_once(&state, &mut unhealthy).await;
+    check_once(&state, &mut unhealthy).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "an unusable spare name must never reach the agent"
+    );
+    let latches = state.spare_autoreplace.state().latches;
+    assert_eq!(latches.len(), 1, "the failure must be latched");
+    let latch = latches.values().next().unwrap();
+    assert_eq!(latch.outcome, "failed");
+    assert!(latch.detail.contains("usable"), "{}", latch.detail);
+
+    // The failed latch is terminal: another pass neither retries nor re-alerts.
+    check_once(&state, &mut unhealthy).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_opted_out_pool_never_activates() {
     disable_disk_health();
     let calls = Arc::new(Mutex::new(Vec::new()));

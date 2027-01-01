@@ -351,56 +351,10 @@ pub async fn restore(State(state): State<Arc<AppState>>, body: Body) -> Response
         plain_bytes: 0,
         rollback_lost: false,
     };
-    match agent.create_snapshot(&dataset, &progress.snapshot).await {
-        Ok(()) => {}
-        Err(e) => {
-            // A new destination dataset has nothing to snapshot. An existing
-            // one must have a rollback point, or a failed receive would leave
-            // it half-restored.
-            let exists = agent
-                .list_datasets()
-                .await
-                .map(|datasets| datasets.iter().any(|d| d.name == dataset))
-                .unwrap_or(true);
-            if exists {
-                return json(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({ "error": format!("cannot snapshot the restore destination {dataset} before applying: {e}") }),
-                );
-            }
-            tracing::warn!(
-                "buddy restore: {dataset} does not exist yet, so there is no rollback snapshot"
-            );
-            progress.snapshot.clear();
-        }
-    }
-    if let Err(e) = save_restore_index(&progress, &progress_path) {
-        // Fail closed: without the crash marker a partially applied receive
-        // could not be recovered, so do not start receiving data.
-        if !progress.snapshot.is_empty() {
-            if let Err(cleanup) = agent.destroy_snapshot(&dataset, &progress.snapshot).await {
-                if !snapshot_already_gone(&cleanup) {
-                    tracing::warn!(
-                        "buddy restore: cannot remove the pre-restore snapshot {} after the marker write failed: {cleanup}",
-                        progress.snapshot
-                    );
-                }
-            }
-        }
-        return json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            serde_json::json!({
-                "error": format!("cannot record the restore index before receiving into {dataset}; refusing to continue: {e}")
-            }),
-        );
-    }
-
-    // Quiesce file workers before any receive changes the destination, and
-    // resume on both success and failure so the dataset is usable again.
-    if let Err((status, message)) =
-        crate::server::files::quiesce_pair(&state, &dataset, "buddy-restore-receive").await
+    if let Err(resp) =
+        prepare_restore_target(&state, &agent, &dataset, &mut progress, &progress_path).await
     {
-        return json(status, serde_json::json!({ "error": message }));
+        return resp;
     }
     let outcome: Result<(Vec<String>, usize, i64), (StatusCode, String)> = async {
         let mut applied = Vec::new();
@@ -586,6 +540,71 @@ pub(crate) async fn live_dataset_exists(
         .await
         .map_err(|e| format!("the agent could not list datasets: {e}"))?;
     Ok(datasets.iter().any(|entry| entry.name == dataset))
+}
+
+/// Quiesce file workers, take the pre-restore snapshot and persist the crash
+/// marker — in that order. Quiescing first means a broker refusal leaves no
+/// snapshot or marker behind that the next restore would treat as an
+/// interrupted attempt and roll back. Every failure after the quiesce resumes
+/// the workers before returning.
+async fn prepare_restore_target(
+    state: &AppState,
+    agent: &crate::agent::Client,
+    dataset: &str,
+    progress: &mut RestoreProgress,
+    progress_path: &str,
+) -> Result<(), Response> {
+    if let Err((status, message)) =
+        crate::server::files::quiesce_pair(state, dataset, "buddy-restore-receive").await
+    {
+        return Err(json(status, serde_json::json!({ "error": message })));
+    }
+    match agent.create_snapshot(dataset, &progress.snapshot).await {
+        Ok(()) => {}
+        Err(e) => {
+            // A new destination dataset has nothing to snapshot. An existing
+            // one must have a rollback point, or a failed receive would leave
+            // it half-restored.
+            let exists = agent
+                .list_datasets()
+                .await
+                .map(|datasets| datasets.iter().any(|d| d.name == dataset))
+                .unwrap_or(true);
+            if exists {
+                crate::server::files::resume(state, dataset, "buddy-restore-receive").await;
+                return Err(json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({ "error": format!("cannot snapshot the restore destination {dataset} before applying: {e}") }),
+                ));
+            }
+            tracing::warn!(
+                "buddy restore: {dataset} does not exist yet, so there is no rollback snapshot"
+            );
+            progress.snapshot.clear();
+        }
+    }
+    if let Err(e) = save_restore_index(progress, progress_path) {
+        // Fail closed: without the crash marker a partially applied receive
+        // could not be recovered, so do not start receiving data.
+        if !progress.snapshot.is_empty() {
+            if let Err(cleanup) = agent.destroy_snapshot(dataset, &progress.snapshot).await {
+                if !snapshot_already_gone(&cleanup) {
+                    tracing::warn!(
+                        "buddy restore: cannot remove the pre-restore snapshot {} after the marker write failed: {cleanup}",
+                        progress.snapshot
+                    );
+                }
+            }
+        }
+        crate::server::files::resume(state, dataset, "buddy-restore-receive").await;
+        return Err(json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "error": format!("cannot record the restore index before receiving into {dataset}; refusing to continue: {e}")
+            }),
+        ));
+    }
+    Ok(())
 }
 
 /// Persist the restore marker, failing closed with a clear message when the
@@ -990,8 +1009,9 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_failed_restore, guard_force_restore_consumers, recover_interrupted_restore,
-        restore_progress_path, save_restore_index, RestoreFlight, RestoreProgress,
+        cleanup_failed_restore, guard_force_restore_consumers, prepare_restore_target,
+        recover_interrupted_restore, restore_progress_path, save_restore_index, RestoreFlight,
+        RestoreProgress,
     };
 
     fn test_state() -> crate::state::AppState {
@@ -1778,5 +1798,68 @@ mod tests {
         let error = save_restore_index(&progress, &impossible.display().to_string())
             .expect_err("an unwritable marker path must fail");
         assert!(error.contains("could not be written"), "{error}");
+    }
+    #[tokio::test]
+    async fn a_quiesce_failure_leaves_no_restore_marker_or_snapshot() {
+        use axum::routing::post;
+        let files_app = axum::Router::new().route(
+            "/api/v1/quiesce",
+            post(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({ "error": "files broker unavailable" })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind failing files broker");
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, files_app).await;
+        });
+        let state = state_with_files(&format!("http://{addr}"));
+
+        let agent_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls = agent_calls.clone();
+        let (url, stub) = agent_stub(move |method, path| {
+            calls.lock().unwrap().push(format!("{method} {path}"));
+            (
+                500,
+                "Internal Server Error",
+                r#"{"error":"unexpected call"}"#,
+            )
+        })
+        .await;
+        let agent = crate::agent::Client::new(&url, "test", "").expect("agent client");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("restore.json");
+        let mut progress = RestoreProgress {
+            dataset: "test/restored".to_string(),
+            source: "naslos-a/data".to_string(),
+            receiver: "https://naslos-b".to_string(),
+            snapshot: "buddy-restore-fixed".to_string(),
+            ..Default::default()
+        };
+        let response = prepare_restore_target(
+            &state,
+            &agent,
+            "test/restored",
+            &mut progress,
+            &marker.display().to_string(),
+        )
+        .await
+        .expect_err("the broker refusal stops the restore");
+        stub.abort();
+        assert!(!response.status().is_success());
+        assert!(
+            !marker.exists(),
+            "a quiesce refusal must not leave a restore marker behind"
+        );
+        assert!(
+            agent_calls.lock().unwrap().is_empty(),
+            "no pre-restore snapshot may be created before quiesce succeeds: {:?}",
+            agent_calls.lock().unwrap()
+        );
     }
 }

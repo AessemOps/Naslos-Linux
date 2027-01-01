@@ -62,41 +62,49 @@ pub struct Outcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TestLogBaseline {
-    /// Number of matching-kind entries in the log at start time.
+    /// Ordered fingerprints (newest first) of every matching-kind entry seen at
+    /// start time. Comparing the full ordered sequence detects a new entry even
+    /// when the log is at its 21-entry cap and the count no longer changes, and
+    /// keeps repeated identical entries distinguishable by multiplicity/order.
     #[serde(default)]
-    pub kind_count: usize,
-    /// Fingerprint of the newest matching-kind entry at start time (empty when
-    /// the kind had no entries).
-    #[serde(default)]
-    pub newest: String,
+    pub fingerprints: Vec<String>,
 }
 
 impl TestLogBaseline {
-    fn capture(log: &crate::agent::SelfTestLog, kind: &str) -> Self {
-        let matching: Vec<&crate::agent::SelfTestEntry> = log
+    fn capture(log: &crate::agent::SelfTestLog, kind: &str) -> Option<Self> {
+        if !log.available {
+            return None;
+        }
+        let fingerprints: Vec<String> = log
             .entries
             .iter()
             .filter(|entry| entry.kind == kind)
-            .collect();
-        let newest = matching
-            .first()
             .map(|entry| {
                 format!(
                     "{}|{}|{}|{:?}|{}",
                     entry.kind, entry.status, entry.passed, entry.hours, entry.result
                 )
             })
-            .unwrap_or_default();
-        Self {
-            kind_count: matching.len(),
-            newest,
-        }
+            .collect();
+        Some(Self { fingerprints })
     }
 
     fn changed(&self, log: &crate::agent::SelfTestLog, kind: &str) -> bool {
-        let current = Self::capture(log, kind);
-        current.kind_count != self.kind_count || current.newest != self.newest
+        match Self::capture(log, kind) {
+            Some(current) => current.fingerprints != self.fingerprints,
+            None => false,
+        }
     }
+}
+
+/// Capture the pre-start self-test log baseline for `kind`. An unavailable or
+/// unreadable log yields `None` so callers can fail safe instead of recording
+/// an empty baseline that would make every old entry look new.
+pub(crate) fn capture_selftest_baseline(
+    log: &crate::agent::SelfTestLog,
+    kind: &str,
+) -> Option<TestLogBaseline> {
+    TestLogBaseline::capture(log, kind)
 }
 
 /// A test the scheduler has started and not yet seen finish.
@@ -615,7 +623,17 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
         // later poll can prove the terminal entry belongs to this run even when
         // power-on hours are missing.
         let baseline = match agent.self_test_log(&disk.device).await {
-            Ok(log) => TestLogBaseline::capture(&log, kind),
+            Ok(log) => match capture_selftest_baseline(&log, kind) {
+                Some(baseline) => baseline,
+                None => {
+                    tracing::warn!(
+                        "not starting the {} self-test on {}: its self-test log is unavailable, so the result could not be attributed",
+                        kind,
+                        disk.device
+                    );
+                    continue;
+                }
+            },
             Err(e) => {
                 tracing::warn!(
                     "not starting the {} self-test on {}: could not read the self-test log baseline: {e}",
@@ -679,7 +697,7 @@ pub async fn tick_once(state: &AppState, now: DateTime<Utc>) {
                         let running = running_kind(&log);
                         let baseline = running
                             .as_ref()
-                            .map(|kind| TestLogBaseline::capture(&log, kind));
+                            .and_then(|kind| capture_selftest_baseline(&log, kind));
                         (running, baseline)
                     }
                     Err(_) => (None, None),
@@ -826,6 +844,7 @@ pub fn evaluate_pending_with_baseline(
         .collect();
     let hours_ok = |entry: &&crate::agent::SelfTestEntry| match (entry.hours, pending.start_hours) {
         (Some(entry_hours), Some(start_hours)) => entry_hours >= start_hours,
+        (None, Some(_)) => false,
         _ => true,
     };
     let entry = match baseline {
@@ -1187,10 +1206,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let baseline = TestLogBaseline {
-            kind_count: 0,
-            newest: String::new(),
-        };
+        let baseline = TestLogBaseline::default();
         // Within the grace window: not read yet.
         assert!(evaluate_pending_with_baseline(
             &pending,
@@ -1351,7 +1367,7 @@ mod tests {
             entries: vec![old.clone()],
             ..Default::default()
         };
-        let baseline = TestLogBaseline::capture(&old_log, "short");
+        let baseline = capture_selftest_baseline(&old_log, "short").expect("available log");
         assert!(
             evaluate_pending_with_baseline(
                 &pending,
@@ -1388,6 +1404,98 @@ mod tests {
         assert!(
             evaluate_pending(&pending, &new_log, utc(2026, 1, 5, 2, 10)).is_none(),
             "without a baseline an unknown-hours entry cannot be proven new"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_self_test_log_never_yields_a_baseline() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let log = SelfTestLog {
+            available: false,
+            entries: vec![SelfTestEntry {
+                kind: "short".to_string(),
+                status: "completed".to_string(),
+                passed: true,
+                hours: Some(10),
+                result: "ok".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert!(capture_selftest_baseline(&log, "short").is_none());
+        let baseline = TestLogBaseline::default();
+        assert!(!baseline.changed(&log, "short"));
+    }
+
+    #[test]
+    fn baseline_fingerprint_sequence_detects_cap_shift_and_repeats() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        fn entry(result: &str) -> SelfTestEntry {
+            SelfTestEntry {
+                kind: "short".to_string(),
+                status: "completed".to_string(),
+                passed: true,
+                hours: None,
+                result: result.to_string(),
+            }
+        }
+        let baseline = capture_selftest_baseline(
+            &SelfTestLog {
+                available: true,
+                entries: vec![entry("a"), entry("a")],
+                ..Default::default()
+            },
+            "short",
+        )
+        .unwrap();
+        // A repeated identical entry still increases the sequence.
+        let more = SelfTestLog {
+            available: true,
+            entries: vec![entry("a"), entry("a"), entry("a")],
+            ..Default::default()
+        };
+        assert!(baseline.changed(&more, "short"));
+        // A full 21-entry log whose oldest entry falls off still changes order.
+        let mut old_entries: Vec<_> = (0..21).map(|i| entry(&format!("old-{i}"))).collect();
+        let capped_baseline = capture_selftest_baseline(
+            &SelfTestLog {
+                available: true,
+                entries: old_entries.clone(),
+                ..Default::default()
+            },
+            "short",
+        )
+        .unwrap();
+        old_entries.pop();
+        let capped_new = SelfTestLog {
+            available: true,
+            entries: std::iter::once(entry("new")).chain(old_entries).collect(),
+            ..Default::default()
+        };
+        assert!(capped_baseline.changed(&capped_new, "short"));
+    }
+
+    #[test]
+    fn legacy_hours_check_rejects_an_entry_with_unknown_hours() {
+        use crate::agent::{SelfTestEntry, SelfTestLog};
+        let pending = PendingTest {
+            kind: "short".to_string(),
+            started_at: utc(2026, 1, 5, 2, 0),
+            start_hours: Some(100),
+        };
+        let log = SelfTestLog {
+            available: true,
+            entries: vec![SelfTestEntry {
+                kind: "short".to_string(),
+                status: "completed".to_string(),
+                passed: true,
+                hours: None,
+                result: "unknown-hour".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            evaluate_pending(&pending, &log, utc(2026, 1, 5, 2, 10)).is_none(),
+            "an old entry with unknown hours must not be accepted by the legacy check"
         );
     }
 

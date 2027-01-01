@@ -78,11 +78,17 @@ async fn spawn_agent(
         .route(
             "/api/v1/encryption/status/{*rest}",
             get(|Path(name): Path<String>| async move {
+                let available = name.contains("still-available") || name.contains("child");
+                let root = if name.contains("child") {
+                    "tank/root".to_string()
+                } else {
+                    name.clone()
+                };
                 Json(json!({
                     "name": name,
-                    "keystatus": "unavailable",
+                    "keystatus": if available { "available" } else { "unavailable" },
                     "encryption": "aes-256-gcm",
-                    "encryptionRoot": name,
+                    "encryptionRoot": root,
                     "keyFormat": "raw"
                 }))
             }),
@@ -409,11 +415,66 @@ async fn failed_lock_resumes_file_workers() {
     assert_eq!(calls.lock().unwrap().as_slice(), ["lock"]);
     assert_eq!(
         files_calls.lock().unwrap().clone(),
+        vec!["quiesce:tank/enc:lock".to_string()],
+        "a failed lock whose re-check still reports unavailable leaves the lock quiesced"
+    );
+}
+
+#[tokio::test]
+async fn failed_lock_resumes_when_the_dataset_is_still_available() {
+    let (agent_base, calls) = spawn_agent(
+        vec![json!([{
+            "name": "tank/still-available",
+            "guid": "9",
+            "mountpoint": "/var/mnt/tank/still-available",
+            "encryption": "aes-256-gcm",
+            "keystatus": "available",
+            "encryptionRoot": "tank/still-available"
+        }])],
+        200,
+        200,
+        200,
+        500,
+        None,
+    )
+    .await;
+    let (files_base, files_calls) = spawn_files().await;
+    let state = state(&agent_base, &files_base);
+    let response = naslos_api::server::zfs::datasets_lock_post(
+        State(state),
+        Body::from(json!({ "name": "tank/still-available" }).to_string()),
+    )
+    .await;
+    let (code, body) = body_json(response).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["lock"]);
+    assert_eq!(
+        files_calls.lock().unwrap().clone(),
         vec![
-            "quiesce:tank/enc:lock".to_string(),
-            "resume:tank/enc:lock".to_string()
+            "quiesce:tank/still-available:lock".to_string(),
+            "resume:tank/still-available:lock".to_string()
         ],
-        "a failed lock must not leave the dataset quiesced"
+        "a failed lock that left the dataset available must resume it"
+    );
+}
+
+#[tokio::test]
+async fn already_unlocked_child_resumes_the_encryption_root() {
+    let (agent_base, _calls) = spawn_agent(vec![json!([])], 200, 200, 200, 200, None).await;
+    let (files_base, files_calls) = spawn_files().await;
+    let state = state(&agent_base, &files_base);
+    let response = naslos_api::server::zfs::datasets_unlock_post(
+        State(state),
+        Body::from(json!({ "name": "tank/child" }).to_string()),
+    )
+    .await;
+    let (code, body) = body_json(response).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["alreadyUnlocked"], true, "{body}");
+    assert_eq!(
+        files_calls.lock().unwrap().clone(),
+        vec!["resume:tank/root:unlock".to_string()],
+        "the already-unlocked path must clear the encryption root, not the child name"
     );
 }
 

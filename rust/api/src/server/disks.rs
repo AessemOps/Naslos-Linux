@@ -193,12 +193,16 @@ pub(crate) async fn start_selftest_now(
             .find(|d| d.device == device)
             .and_then(|d| d.smart.power_on_hours)
     });
+    let baseline = agent.self_test_log(device).await.ok().and_then(|log| {
+        crate::smart_selftest_schedule::capture_selftest_baseline(&log, kind.as_str())
+    });
     let _ = state.smart_selftests.update(device, |entry| {
         entry.pending = Some(crate::smart_selftest_schedule::PendingTest {
             kind: kind.as_str().to_string(),
             started_at: now,
             start_hours,
         });
+        entry.pending_baseline = baseline;
     });
 
     match agent.start_self_test(device, kind, skip_standby).await {
@@ -215,11 +219,16 @@ pub(crate) async fn start_selftest_now(
                 // A refused start can still leave a test running (or one was
                 // already running between our check and this call). Only clear
                 // the marker when the log really shows nothing in progress.
-                let running = agent
-                    .self_test_log(device)
-                    .await
-                    .ok()
-                    .and_then(|log| crate::smart_selftest_schedule::running_kind(&log));
+                let (running, running_baseline) = match agent.self_test_log(device).await {
+                    Ok(log) => {
+                        let running = crate::smart_selftest_schedule::running_kind(&log);
+                        let baseline = running.as_ref().and_then(|kind| {
+                            crate::smart_selftest_schedule::capture_selftest_baseline(&log, kind)
+                        });
+                        (running, baseline)
+                    }
+                    Err(_) => (None, None),
+                };
                 let _ = state.smart_selftests.update(device, |entry| {
                     if running.is_some() {
                         if kind == crate::agent::SelfTestKind::Long {
@@ -227,8 +236,10 @@ pub(crate) async fn start_selftest_now(
                         } else {
                             entry.last_short_started = Some(now);
                         }
+                        entry.pending_baseline = running_baseline;
                     } else {
                         entry.pending = None;
+                        entry.pending_baseline = None;
                     }
                 });
             }
@@ -237,6 +248,7 @@ pub(crate) async fn start_selftest_now(
         Err(e) => {
             let _ = state.smart_selftests.update(device, |entry| {
                 entry.pending = None;
+                entry.pending_baseline = None;
             });
             Err((StatusCode::BAD_REQUEST, e.message))
         }
@@ -559,6 +571,61 @@ mod tests {
         assert!(!is_virtual_device("/dev/sdc"));
         assert!(is_real_disk(&disk("/dev/sdc", "HDD")));
         assert!(is_real_disk(&disk("/dev/nvme0n1", "NVME")));
+    }
+
+    #[tokio::test]
+    async fn manual_start_records_the_self_test_log_baseline() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        let app = Router::new()
+            .route(
+                "/api/v1/disks/health",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "smartctlAvailable": true,
+                        "disks": [{
+                            "device": "/dev/sdb",
+                            "smart": { "available": true, "powerOnHours": 100 }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/disks/selftest",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "available": true,
+                        "inProgress": false,
+                        "entries": [{
+                            "kind": "short",
+                            "status": "completed",
+                            "passed": true,
+                            "hours": 90,
+                            "result": "old"
+                        }]
+                    }))
+                })
+                .post(|| async { Json(serde_json::json!({ "started": true })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut state = crate::state::AppState::for_test("test-secret");
+        state.agent = Some(std::sync::Arc::new(
+            crate::agent::Client::new(&format!("http://{addr}"), "token", "").unwrap(),
+        ));
+        let started =
+            start_selftest_now(&state, "/dev/sdb", crate::agent::SelfTestKind::Short, None)
+                .await
+                .expect("manual self-test start");
+        assert!(started.started);
+        let entry = state.smart_selftests.get("/dev/sdb").expect("state");
+        assert!(entry.pending.is_some());
+        let baseline = entry.pending_baseline.expect("baseline recorded");
+        assert_eq!(baseline.fingerprints.len(), 1);
+        assert!(baseline.fingerprints[0].contains("|completed|"));
     }
 
     #[test]

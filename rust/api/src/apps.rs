@@ -2838,6 +2838,9 @@ impl Manager {
     /// still clear/queue an owned record when exposure is no longer desired
     /// (disconnected, no managed domain), but must never publish a new one.
     fn private_dns_desired(&self, rec: &Record) -> bool {
+        if rec.exposure.effective_level() != ExposureLevel::Private {
+            return false;
+        }
         let ctx = self.remote_exposure();
         if !ctx.known {
             return false;
@@ -9768,6 +9771,69 @@ mod route_lock_tests {
         );
         assert!(mgr.withheld_apps.lock().unwrap().contains("plex"));
         assert!(router.applies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn locked_app_switched_to_local_clears_stale_private_dns() {
+        struct TrackingDns {
+            reconciles: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AppDns for TrackingDns {
+            async fn reconcile(&self, _rec: &Record, _base_domain: &str) -> Option<DnsState> {
+                self.reconciles
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            }
+            async fn remove(&self, _rec: &Record) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let router = Arc::new(RecordingRouter::default());
+        let dns = Arc::new(TrackingDns {
+            reconciles: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut rec = record_with_dataset();
+        rec.base_domain = "apps.example.test".into();
+        rec.exposure = Exposure {
+            subdomain: "plex".into(),
+            tls: true,
+            auth: false,
+            level: ExposureLevel::Private,
+            ..Exposure::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.json");
+        let mgr = test_manager_with_dns(
+            &path.display().to_string(),
+            vec![rec],
+            Some(router.clone() as Arc<dyn Router>),
+            Some(registry_with("/var/mnt/tank/media")),
+            Some(dns.clone() as Arc<dyn AppDns>),
+        );
+        *mgr.remote_exposure_handle().write().unwrap() = RemoteExposure {
+            known: true,
+            connected: true,
+            netbird_ip: Some("100.64.7.9".into()),
+            managed_domain: Some("example.test".into()),
+        };
+        let patch = ExposurePatch {
+            subdomain: Some("plex".into()),
+            tls: Some(true),
+            auth: Some(false),
+            level: Some(ExposureLevel::Local),
+            ..Default::default()
+        };
+        // No agent configured => lock state unknown, so the route is withheld.
+        mgr.set_exposure("plex", &patch, "apps.example.test")
+            .await
+            .expect("set_exposure succeeds while withholding the route");
+        assert_eq!(
+            dns.reconciles.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "switching a locked app to Local must reconcile DNS to clear the stale Private A record"
+        );
+        assert!(mgr.withheld_apps.lock().unwrap().contains("plex"));
     }
 }
 

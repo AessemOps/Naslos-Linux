@@ -3777,18 +3777,6 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
     if !status.is_encrypted() {
         return bad_request("dataset is not encrypted");
     }
-    if status.keystatus == "available" {
-        // Clear any stale quiesce marker left by an earlier failed unlock so an
-        // operator can recover a stuck dataset from this route as well.
-        super::files::resume(&state, &req.name, "unlock").await;
-        return json(
-            StatusCode::OK,
-            serde_json::json!({
-                "status": "unlocked", "name": status.name,
-                "keystatus": status.keystatus, "alreadyUnlocked": true
-            }),
-        );
-    }
     let root = if status.encryption_root.is_empty() {
         status.name.clone()
     } else {
@@ -3797,8 +3785,22 @@ pub async fn datasets_unlock_post(State(state): State<Arc<AppState>>, body: Body
     // Hold the same per-root lock rotation takes, so the passphrase-unlock
     // Secret cleanup cannot delete a key a concurrent `change-key` just
     // promoted (which would leave the dataset unrecoverable after reboot). A
-    // concurrent rotation queues behind this unlock.
+    // concurrent rotation queues behind this unlock. The already-unlocked path
+    // takes the same lock and clears the root's quiesce marker, never a child
+    // name.
     let _unlock_guard = lock_dataset(&root).await;
+    if status.keystatus == "available" {
+        // Clear any stale quiesce marker left by an earlier failed unlock so an
+        // operator can recover a stuck dataset from this route as well.
+        super::files::resume(&state, &root, "unlock").await;
+        return json(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "unlocked", "name": status.name,
+                "keystatus": status.keystatus, "alreadyUnlocked": true
+            }),
+        );
+    }
     // Classify by the encryption ROOT, not the requested (possibly child)
     // dataset: `zfs get keyformat` on a child that inherits an ancestor's key
     // reports no key format, so a passphrase root unlocked through a child
@@ -3928,8 +3930,24 @@ pub async fn datasets_lock_post(State(state): State<Arc<AppState>>, body: Body) 
         return resp;
     }
     if let Err(e) = client.lock_dataset(&root).await {
-        // The dataset stayed mounted/unlocked, so it must not remain quiesced.
-        super::files::resume(&state, &root, "lock").await;
+        // Only resume when the dataset is still unlocked/available; an error
+        // after `unload-key` actually succeeded (timeout, lost response) must
+        // keep the quiesce marker. If the re-check fails, fail closed and keep
+        // it quiesced.
+        let still_available = match client.encryption_status(&root).await {
+            Ok(after) => after.keystatus == "available",
+            Err(check_error) => {
+                tracing::warn!(
+                    "could not re-check the keystatus of {} after a failed lock: {}; leaving it quiesced",
+                    logsafe::field(&root),
+                    check_error
+                );
+                false
+            }
+        };
+        if still_available {
+            super::files::resume(&state, &root, "lock").await;
+        }
         return write_agent_error(&e);
     }
     let after = match client.encryption_status(&req.name).await {
@@ -6697,6 +6715,50 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(1), lock_dataset("tank/data"))
                 .await
                 .expect("the dataset lock is released after the rollback");
+    }
+
+    #[tokio::test]
+    async fn already_unlocked_resume_waits_for_the_root_lock() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+        let app = axum::Router::new().route(
+            "/api/v1/encryption/status/{*rest}",
+            get(|Path(name): Path<String>| async move {
+                axum::Json(serde_json::json!({
+                    "name": name,
+                    "keystatus": "available",
+                    "encryption": "aes-256-gcm",
+                    "encryptionRoot": "tank/root",
+                    "keyFormat": "raw"
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let state = state_with_agent(&format!("http://{addr}"));
+        let held = lock_dataset("tank/root").await;
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            datasets_unlock_post(
+                State(handler_state),
+                Body::from(serde_json::json!({ "name": "tank/child" }).to_string()),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            !handler.is_finished(),
+            "the already-unlocked path must wait for the encryption root lock"
+        );
+        drop(held);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), handler)
+            .await
+            .expect("unlock completes once the lock is free")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ struct MockAgent {
     encryption: Arc<Mutex<HashMap<String, Value>>>,
     send_body: Arc<Vec<u8>>,
     send_delay: Duration,
+    receive_delay: Duration,
     receive_status: Arc<Mutex<Option<u16>>>,
 }
 
@@ -52,6 +53,7 @@ impl Default for MockAgent {
             encryption: Arc::new(Mutex::new(HashMap::new())),
             send_body: Arc::new(b"zfs-stream".to_vec()),
             send_delay: Duration::ZERO,
+            receive_delay: Duration::ZERO,
             receive_status: Arc::new(Mutex::new(None)),
         }
     }
@@ -251,6 +253,9 @@ async fn spawn_mock(mock: MockAgent) -> String {
                         "unlock": unlock,
                     }));
                     let data = axum::body::to_bytes(body, 8 << 20).await.unwrap();
+                    if !m.receive_delay.is_zero() {
+                        tokio::time::sleep(m.receive_delay).await;
+                    }
                     if let Some(status) = *m.receive_status.lock().unwrap() {
                         return (
                             StatusCode::from_u16(status).unwrap(),
@@ -886,6 +891,82 @@ async fn a_failed_force_receive_still_resumes_the_destination() {
             "resume:backup/dst:replication-receive".to_string()
         ],
         "a failed force receive must not leave the destination quiesced"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_force_receive_still_resumes_the_destination() {
+    let mut mock = MockAgent::with_pair();
+    let prefix = naslos_api::server::replication::snapshot_prefix("tank/src", "backup/dst");
+    mock.set_snapshots("tank/src", &[("snap", "g1")]);
+    mock.set_snapshots("backup/dst", &[(&format!("{prefix}old"), "g-old")]);
+    mock.set_paths("backup/dst", &[&format!("backup/dst@{prefix}old")]);
+    mock.receive_delay = Duration::from_secs(5);
+    let base = spawn_mock(mock.clone()).await;
+    let (files_base, files_calls) = spawn_files_broker().await;
+    let state = state_with_agent_files(&base, &files_base);
+
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/api/replication/send",
+        Some(json!({
+            "source": "tank/src",
+            "destination": "backup/dst",
+            "snapshot": "snap"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["jobId"].as_str().unwrap().to_string();
+    // Wait until the force receive is quiesced and the agent receive is in
+    // flight, then abort the job through the cancel route.
+    for _ in 0..300 {
+        if files_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "quiesce:backup/dst:replication-receive")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        files_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "quiesce:backup/dst:replication-receive"),
+        "the job should have quiesced before receiving"
+    );
+    let (status, body) = call(
+        state.clone(),
+        "DELETE",
+        &format!("/api/replication/jobs/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job = wait_job(state, &id).await;
+    assert_eq!(job["state"], "cancelled", "{job}");
+    // The aborted future drops the guard, which spawns the resume task.
+    let mut resumed = false;
+    for _ in 0..300 {
+        if files_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "resume:backup/dst:replication-receive")
+        {
+            resumed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        resumed,
+        "cancelling a force receive must still resume the destination"
     );
 }
 
