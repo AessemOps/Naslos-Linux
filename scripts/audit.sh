@@ -258,6 +258,12 @@ assert tls_secret, "naslos-openldap-tls missing from a fresh-install render"
 tls_data = secret_values(tls_secret)
 assert sorted(tls_data) == ["ca.crt", "ldap.crt", "ldap.key"], sorted(tls_data)
 assert tls_data["ca.crt"] == secret_values(ca_secret).get("ca.crt"), "LDAP TLS and CA Secrets disagree on the CA"
+# B-1: a freshly generated TLS Secret records the cross-namespace FQDN SAN in
+# an annotation, so a later upgrade can detect a pre-0.9.0 certificate that
+# lacks the SAN (naslos-files LDAPS verification would fail silently).
+fqdn_san = "naslos-openldap.naslos.svc.cluster.local"
+tls_annotations = tls_secret.get("metadata", {}).get("annotations", {})
+assert tls_annotations.get("naslos.local/fqdn-san") == fqdn_san, tls_annotations
 # R-037: OpenLDAP receives its admin password as a file, and the backup Job is
 # hardened and never mounts a service-account token.
 sts = find("StatefulSet", "naslos-openldap")
@@ -323,11 +329,49 @@ assert len(base64.b64decode(raw)) == 32, "buddy KEK must be 32 bytes"
 headers = find("Middleware", "security-headers")
 csp = headers["spec"]["headers"].get("contentSecurityPolicy", "")
 assert "default-src 'self'" in csp and "frame-ancestors 'none'" in csp, csp
+# B-9: FilePreviewModal plays audio/video and previews PDFs from blob: URLs,
+# which CSP3 blocks unless media-src/frame-src also allow blob:.
+assert "object-src 'none'" in csp and "frame-ancestors 'none'" in csp, csp
+assert "media-src 'self' blob:" in csp, csp
+assert "frame-src 'self' blob:" in csp, csp
 priv = find("NetworkPolicy", "naslos-apps-priv-allow")
 ipblock = [r for r in priv["spec"]["egress"] if "ipBlock" in r["to"][0]][0]["to"][0]["ipBlock"]
 assert "169.254.0.0/16" in ipblock.get("except", []), ipblock
 ui_doc = find("Deployment", "naslos-ui")
-assert ui_doc["spec"]["template"]["spec"]["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+ui_pod = ui_doc["spec"]["template"]["spec"]
+assert ui_pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+# C-5: both UI containers are hardened; nginx gets a read-only rootfs with a
+# writable /tmp emptyDir for its pid/temp files.
+ui_ctr = next(c for c in ui_pod["containers"] if c["name"] == "ui")
+ui_sc = ui_ctr.get("securityContext", {})
+for key, value in {
+    "allowPrivilegeEscalation": False,
+    "readOnlyRootFilesystem": True,
+    "runAsNonRoot": True,
+    "runAsUser": 101,
+}.items():
+    assert ui_sc.get(key) is value, ("ui", key, ui_sc)
+assert ui_sc.get("capabilities", {}).get("drop") == ["ALL"], ui_sc
+assert ui_sc.get("seccompProfile", {}).get("type") == "RuntimeDefault", ui_sc
+assert any(
+    m.get("name") == "tmp" and m.get("mountPath") == "/tmp"
+    for m in ui_ctr.get("volumeMounts", [])
+), ui_ctr.get("volumeMounts")
+assert any(
+    v.get("name") == "tmp" and "emptyDir" in v
+    for v in ui_pod.get("volumes", [])
+), ui_pod.get("volumes")
+ui_init = next(c for c in ui_pod.get("initContainers", []) if c["name"] == "wait-for-api")
+ui_init_sc = ui_init.get("securityContext", {})
+for key, value in {
+    "allowPrivilegeEscalation": False,
+    "readOnlyRootFilesystem": True,
+    "runAsNonRoot": True,
+    "runAsUser": 101,
+}.items():
+    assert ui_init_sc.get(key) is value, ("wait-for-api", key, ui_init_sc)
+assert ui_init_sc.get("capabilities", {}).get("drop") == ["ALL"], ui_init_sc
+assert ui_init_sc.get("seccompProfile", {}).get("type") == "RuntimeDefault", ui_init_sc
 for kind, name in [
     ("Deployment", "naslos-ui"),
     ("DaemonSet", "naslos-agent"),
@@ -443,11 +487,24 @@ for env_name in ("FILES_BASE_URL", "FILES_TOKEN", "FILES_CA_FILE"):
 files_env = {e["name"]: e for e in files_ctr.get("env", [])}
 assert "LDAP_BIND_PASS_FILE" in files_env and "LDAP_BIND_PASS" not in files_env, files_env
 assert files_env["LDAP_HOST"]["value"].endswith(".svc.cluster.local"), files_env["LDAP_HOST"]
+# C-2: the files broker uses the read-only Authelia bind account, never the
+# write-capable cn=naslos-service bind.
+assert files_env["LDAP_BIND_DN"]["value"] == "cn=authelia-service,ou=services,dc=naslos,dc=local", \
+    files_env["LDAP_BIND_DN"]
+assert files_env["LDAP_BIND_PASS_FILE"]["value"] == "/var/run/secrets/ldap/authelia-password", \
+    files_env["LDAP_BIND_PASS_FILE"]
 ldap_secret = [d for d in docs if d.get("kind") == "Secret" and d["metadata"]["name"] == "naslos-files-ldap" and d["metadata"].get("namespace") == "naslos-privileged"]
 assert ldap_secret, "naslos-files-ldap Secret missing in naslos-privileged"
 ldap_data = ldap_secret[0].get("stringData") or ldap_secret[0].get("data") or {}
-assert "service-password" in ldap_data and "ca.crt" in ldap_data, ldap_data.keys()
+assert "authelia-password" in ldap_data and "ca.crt" in ldap_data, ldap_data.keys()
+assert "service-password" not in ldap_data, "naslos-files-ldap must not carry the write-capable service-password"
 assert any(v.get("name") == "files-ldap" for v in files_vols.values()), files_vols
+files_ldap_items = {
+    i.get("key"): i.get("path")
+    for i in files_vols["files-ldap"].get("secret", {}).get("items", [])
+}
+assert files_ldap_items.get("authelia-password") == "authelia-password", files_ldap_items
+assert "service-password" not in files_ldap_items, files_ldap_items
 # The shared privileged-namespace egress policy must exclude naslos-files so
 # the broker's dedicated DNS+LDAP-only policy is the effective egress bound.
 for ns_name in ("naslos", "naslos-privileged"):
@@ -542,6 +599,111 @@ assert any(m["mountPath"] == env["AUDIT_DIR"]["value"] for m in audit_mounts), (
 )
 PY
   rm -f "$f"
+}
+
+# C-1/C-2: the installer profile disables Buddy receive and must still get the
+# KEK Secret (PF-M14), and disabling files must drop the workload-namespace LDAP
+# credential Secret (C-2 gating).
+check_installer_profile_secrets() {
+  f=$(mktemp) || return 1
+  if ! helm template naslos "$root/charts/naslos" -n naslos \
+    -f "$root/charts/naslos/values.yaml" \
+    -f "$root/charts/naslos/values-installer.yaml" >"$f" 2>/dev/null; then
+    rm -f "$f"
+    return 1
+  fi
+  if ! python3 - "$f" <<'PY'
+import sys
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
+secrets = {d["metadata"]["name"] for d in docs if d.get("kind") == "Secret"}
+assert "naslos-buddy-kek" in secrets, (
+    "C-1: naslos-buddy-kek must render even when buddy.enabled=false (installer profile)"
+)
+PY
+  then
+    rm -f "$f"
+    return 1
+  fi
+  rm -f "$f"
+  f=$(mktemp) || return 1
+  if ! helm template naslos "$root/charts/naslos" -n naslos \
+    -f "$root/charts/naslos/values.yaml" -f "$root/charts/naslos/values-vm.yaml" \
+    --set openldap.bindPassword=lint-only \
+    --set files.enabled=false >"$f" 2>/dev/null; then
+    rm -f "$f"
+    return 1
+  fi
+  if ! python3 - "$f" <<'PY'
+import sys
+import os as _os, sys as _sys; _sys.path.insert(0, _os.environ["NASLOS_AUDIT_SCRIPTS"]); from audit_yaml import load_render
+docs = load_render(sys.argv[1])
+ldap = [d for d in docs if d.get("kind") == "Secret" and d["metadata"]["name"] == "naslos-files-ldap"]
+assert not ldap, "C-2: naslos-files-ldap must not render when files.enabled=false"
+PY
+  then
+    rm -f "$f"
+    return 1
+  fi
+  rm -f "$f"
+}
+
+# C-6: every Dockerfile base stage must be digest-pinned (scratch and
+# multi-stage alias refs are exempt). A floating tag lets a rebuild pick up
+# different base content than the audited image.
+check_dockerfile_base_pins() {
+  python3 - "$root" <<'PY'
+import os, re, subprocess, sys
+
+root = sys.argv[1]
+try:
+    tracked = subprocess.check_output(
+        ["git", "-C", root, "ls-files"], text=True
+    ).splitlines()
+except Exception:
+    tracked = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames if d not in (".git", "node_modules", "target", "dist")
+        ]
+        for name in filenames:
+            if "Dockerfile" in name:
+                tracked.append(os.path.relpath(os.path.join(dirpath, name), root))
+dockerfiles = sorted(
+    rel for rel in tracked if "Dockerfile" in os.path.basename(rel)
+)
+assert dockerfiles, "no Dockerfiles found"
+bad = []
+for rel in dockerfiles:
+    aliases = set()
+    with open(os.path.join(root, rel), encoding="utf-8") as fh:
+        for raw in fh:
+            match = re.match(r"^\s*FROM\s+(.*)$", raw, re.IGNORECASE)
+            if not match:
+                continue
+            parts = match.group(1).split()
+            while parts and parts[0].startswith("--"):
+                parts.pop(0)
+            if not parts:
+                continue
+            ref = parts[0]
+            upper = [p.upper() for p in parts]
+            alias = None
+            if "AS" in upper:
+                index = upper.index("AS")
+                if index + 1 < len(parts):
+                    alias = parts[index + 1]
+            is_alias = ref in aliases
+            if ref.lower() != "scratch" and not is_alias and "@sha256:" not in ref:
+                bad.append(f"{rel}: FROM {ref} is not digest-pinned")
+            if alias:
+                aliases.add(alias)
+if bad:
+    for line in bad:
+        print(line, file=sys.stderr)
+    sys.exit(1)
+print(f"all {len(dockerfiles)} Dockerfiles pin their FROM bases by digest")
+PY
 }
 
 check_build_integrity() {
@@ -882,6 +1044,47 @@ for r in cnps["naslos-allow-host"]["spec"].get("egress", []):
     entities.update(r.get("toEntities", []))
 assert "host" in entities, "allow-host must permit the host entity (API server/kubelet)"
 assert "kube-apiserver" in entities, "allow-host must permit the kube-apiserver entity"
+# C-4: the Talos API (:50000) is no longer granted namespace-wide; only the API
+# pod and the upgrader Job may reach it in the release namespace.
+for d in docs:
+    if d.get("kind") != "CiliumNetworkPolicy" or d["metadata"]["name"] != "naslos-allow-host":
+        continue
+    for rule in d["spec"].get("egress", []):
+        ports = {
+            str(p.get("port"))
+            for tp in rule.get("toPorts", [])
+            for p in tp.get("ports", [])
+        }
+        assert "50000" not in ports, (
+            f"naslos-allow-host in {d['metadata'].get('namespace')} must not grant Talos API :50000"
+        )
+talos_api = [
+    d for d in docs
+    if d.get("kind") == "CiliumNetworkPolicy"
+    and d["metadata"]["name"] == "naslos-talos-api-egress"
+]
+assert len(talos_api) == 1, "missing CiliumNetworkPolicy naslos-talos-api-egress"
+talos_api = talos_api[0]
+assert talos_api["metadata"].get("namespace") == "naslos", talos_api["metadata"]
+talos_sel = talos_api["spec"]["endpointSelector"]
+assert not talos_sel.get("matchLabels"), talos_sel
+talos_exprs = {
+    e.get("key"): e for e in talos_sel.get("matchExpressions", [])
+}
+assert talos_exprs.get("app.kubernetes.io/name", {}).get("operator") == "In", talos_exprs
+assert set(talos_exprs["app.kubernetes.io/name"].get("values", [])) == {
+    "naslos-api", "naslos-system-op"
+}, talos_exprs
+talos_rules = talos_api["spec"].get("egress", [])
+assert talos_rules, "naslos-talos-api-egress has no egress rules"
+for rule in talos_rules:
+    assert set(rule.get("toEntities", [])) == {"host", "remote-node"}, rule
+    ports = {
+        (str(p.get("port")), p.get("protocol"))
+        for tp in rule.get("toPorts", [])
+        for p in tp.get("ports", [])
+    }
+    assert ports == {("50000", "TCP")}, ports
 
 # AUDIT-M6: the privileged workloads must be in their own namespace, the API
 # must point at the agent in the new namespace, and the API's exec RBAC must
@@ -1782,7 +1985,9 @@ if have helm; then
   run "strict chart-render YAML loader self-test" python3 "$root/scripts/audit_yaml.py"
   run "security hardening renders (auth/KEK)" check_security_rendering
   run "api deployment renders with every optional feature off" check_all_off_volumes
+  run "installer profile owns KEK and gates files LDAP secret" check_installer_profile_secrets
   run "build integrity (checksums, host keys, lockfile)" check_build_integrity
+  run "all Dockerfile FROM bases are digest-pinned (C-6)" check_dockerfile_base_pins
   run "agent smartctl is pinned and /sys is mounted" check_agent_smartctl
   run "files extractor tooling + sqlite-vec pins (FR-RAG)" check_files_extractor_tooling
 else

@@ -11,9 +11,11 @@ private key in buddy-identity.json. Resolution order:
 buddy.kekSecret still bypasses this template entirely.
 
 Only rendered for the built-in Secret; the API mounts `kek` from whichever
-Secret is selected.
+Secret is selected. It is rendered unconditionally (not gated on buddy.enabled)
+so a fresh installer-profile install (`buddy.enabled: false`) still keeps the
+KEK out of buddy-identity.json beside the signing key (PF-M14).
 */}}
-{{- if and .Values.buddy.enabled (not .Values.buddy.kekSecret) }}
+{{- if not .Values.buddy.kekSecret }}
 {{- $name := "naslos-buddy-kek" }}
 {{- $key := .Values.buddy.kekSecretKey | default "kek" }}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace $name }}

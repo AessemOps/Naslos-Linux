@@ -368,6 +368,7 @@ done
 echo "=== Creating naslos-talosconfig secret for the API pod ==="
 TALOSCONFIG_POD="$REPO_ROOT/bootstrap/vm/talosconfig-pod"
 python3 - "$TALOSCONFIG" "$TALOSCONFIG_POD" "$VM_IP" <<'PYEOF'
+import os
 import sys
 import yaml
 
@@ -378,6 +379,7 @@ ctx = cfg["contexts"][cfg["context"]]
 ctx["endpoints"] = [vm_ip]
 with open(dst, "w") as f:
     yaml.safe_dump(cfg, f)
+os.chmod(dst, 0o600)
 PYEOF
 kubectl create secret generic naslos-talosconfig -n naslos \
     --from-file=talosconfig="$TALOSCONFIG_POD" \

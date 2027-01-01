@@ -301,7 +301,7 @@ naslos-talosconfig:
 	@test -n "$(VM_IP)" || { echo "ERROR: VM_IP is required (set VM_IP=<node-ip>)"; exit 1; }
 	@test -f $(VM_CONFIG_DIR)/talosconfig || { echo "ERROR: $(VM_CONFIG_DIR)/talosconfig is missing; run 'make bootstrap-vm' first"; exit 1; }
 	$(KUBECTL) create namespace naslos --dry-run=client -o yaml | $(KUBECTL) apply -f -
-	@python3 -c 'import sys,yaml; src,dst,ip=sys.argv[1:4]; cfg=yaml.safe_load(open(src)); ctx=cfg["contexts"][cfg["context"]]; ctx["endpoints"]=[ip]; open(dst,"w").write(yaml.safe_dump(cfg))' $(VM_CONFIG_DIR)/talosconfig $(VM_CONFIG_DIR)/talosconfig-pod $(VM_IP)
+	@python3 -c 'import os,sys,yaml; src,dst,ip=sys.argv[1:4]; cfg=yaml.safe_load(open(src)); ctx=cfg["contexts"][cfg["context"]]; ctx["endpoints"]=[ip]; f=open(dst,"w"); f.write(yaml.safe_dump(cfg)); f.close(); os.chmod(dst, 0o600)' $(VM_CONFIG_DIR)/talosconfig $(VM_CONFIG_DIR)/talosconfig-pod $(VM_IP)
 	$(KUBECTL) create secret generic naslos-talosconfig -n naslos --from-file=talosconfig=$(VM_CONFIG_DIR)/talosconfig-pod --dry-run=client -o yaml | $(KUBECTL) apply -f -
 
 # Fail clearly before the Helm upgrade if the prerequisites above did not land.

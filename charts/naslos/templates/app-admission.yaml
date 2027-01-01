@@ -14,11 +14,12 @@ this ValidatingAdmissionPolicy independently enforces the same boundary:
     and issuers; a chart must not mint one for a host it does not own);
   - no Services other than ClusterIP without externalIPs (no NodePort,
     LoadBalancer or ExternalName exposure from a chart);
-  - no writes to the platform's reserved Secrets, enumerated below (proxy
-    and wildcard TLS, agent/vmd tokens and their pinned TLS CAs, Buddy
-    identity and KEK, Authelia, OpenLDAP, Talos config, the chart deploy
-    key, DDNS credentials, the API-written `naslos-env-*` app environment
-    Secrets and the `naslos-dataset-key-*` dataset encryption keys). The
+  - no writes (CREATE, UPDATE or DELETE) to the platform's reserved Secrets,
+    enumerated below (proxy and wildcard TLS, agent/vmd tokens and their pinned
+    TLS CAs, Buddy identity and KEK, Authelia and its notifier, OpenLDAP, Talos
+    config, NetBird setup, UPS credentials, the chart deploy key, DDNS
+    credentials, the API-written `naslos-env-*`/`naslos-ai-*` app Secrets and
+    the `naslos-dataset-key-*` dataset encryption keys). The
     list is enumerated rather than a blanket `naslos-` prefix because a Helm
     release whose own name starts with `naslos-` is legal and must be able
     to create its `<release>-...` Secrets;
@@ -43,36 +44,40 @@ spec:
     resourceRules:
       - apiGroups: ["*"]
         apiVersions: ["*"]
-        operations: ["CREATE", "UPDATE"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["*"]
         scope: Namespaced
   matchConditions:
     - name: helm-identity
       expression: "request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:naslos-helm'"
   validations:
-    - expression: "!has(object.metadata.namespace) || object.metadata.namespace == request.namespace"
+    # DELETE has object == null; Allow an existing object to be deleted (the
+    # namespace check only constrains CREATE/UPDATE payloads).
+    - expression: "object == null || !has(object.metadata.namespace) || object.metadata.namespace == request.namespace"
       message: "The Helm identity may not create or update an object whose metadata.namespace differs from the request namespace."
       reason: Forbidden
     - expression: "!(request.resource.group == 'networking.k8s.io' && (request.resource.resource == 'ingresses' || request.resource.resource == 'networkpolicies'))"
-      message: "The Helm identity may not create or update Ingress or NetworkPolicy objects; the Naslos API owns app routing and isolation policy."
+      message: "The Helm identity may not create, update or delete Ingress or NetworkPolicy objects; the Naslos API owns app routing and isolation policy."
       reason: Forbidden
     - expression: "request.resource.group != 'traefik.io'"
-      message: "The Helm identity may not create or update traefik.io objects (IngressRoute, Middleware, TLSOption, ...); the Naslos API owns every route, so a chart cannot hijack a host or bypass forwardAuth."
+      message: "The Helm identity may not create, update or delete traefik.io objects (IngressRoute, Middleware, TLSOption, ...); the Naslos API owns every route, so a chart cannot hijack a host or bypass forwardAuth."
       reason: Forbidden
     - expression: "request.resource.group != 'cert-manager.io' && request.resource.group != 'acme.cert-manager.io'"
-      message: "The Helm identity may not create or update cert-manager objects; the Naslos API owns certificates and issuers."
+      message: "The Helm identity may not create, update or delete cert-manager objects; the Naslos API owns certificates and issuers."
       reason: Forbidden
+    # DELETE has object == null and oldObject holds the resource being removed,
+    # so the name comes from oldObject on that operation.
     - expression: >-
         !(request.resource.group == '' && request.resource.resource == 'secrets' && (
         ['naslos-proxy', 'naslos-tls', 'naslos-agent', 'naslos-agent-tls', 'naslos-agent-tls-ca',
         'naslos-vmd', 'naslos-vmd-tls', 'naslos-vmd-tls-ca', 'naslos-files', 'naslos-files-tls', 'naslos-files-tls-ca', 'naslos-files-ldap', 'naslos-buddy',
-        'naslos-buddy-kek', 'naslos-authelia', 'naslos-authelia-jwt', 'naslos-openldap',
-        'naslos-openldap-tls', 'naslos-openldap-ca', 'naslos-talosconfig',
-        'naslos-charts-deploy-key'].exists(n, object.metadata.name == n)
-        || ['naslos-ddns-', 'naslos-env-', 'naslos-dataset-key-', 'naslos-cloud-'].exists(p, object.metadata.name.startsWith(p))))
-      message: "The Helm identity may not create or update the platform's reserved Secrets (proxy/TLS, agent and vmd tokens, Buddy identity and KEK, Authelia, OpenLDAP, DDNS credentials, per-app env, Talos config, chart deploy key). Name chart Secrets `<release>-...`. A release whose own name collides with one of these reserved names or prefixes is refused."
+        'naslos-buddy-kek', 'naslos-authelia', 'naslos-authelia-jwt', 'naslos-authelia-notifier',
+        'naslos-openldap', 'naslos-openldap-tls', 'naslos-openldap-ca', 'naslos-talosconfig',
+        'naslos-netbird-setup', 'naslos-ups-credentials', 'naslos-charts-deploy-key'].exists(n, (object != null ? object.metadata.name : oldObject.metadata.name) == n)
+        || ['naslos-ddns-', 'naslos-env-', 'naslos-ai-', 'naslos-dataset-key-', 'naslos-cloud-'].exists(p, (object != null ? object.metadata.name : oldObject.metadata.name).startsWith(p))))
+      message: "The Helm identity may not create, update or delete the platform's reserved Secrets (proxy/TLS, agent and vmd tokens, Buddy identity and KEK, Authelia and notifier, OpenLDAP, NetBird setup, UPS credentials, DDNS credentials, per-app env/AI keys, Talos config, chart deploy key). Name chart Secrets `<release>-...`. A release whose own name collides with one of these reserved names or prefixes is refused."
       reason: Forbidden
-    - expression: "!(request.resource.group == '' && request.resource.resource == 'services' && ((has(object.spec.type) && object.spec.type != 'ClusterIP') || (has(object.spec.externalIPs) && size(object.spec.externalIPs) > 0)))"
+    - expression: "!(request.resource.group == '' && request.resource.resource == 'services' && object != null && ((has(object.spec.type) && object.spec.type != 'ClusterIP') || (has(object.spec.externalIPs) && size(object.spec.externalIPs) > 0)))"
       message: "The Helm identity may only create ClusterIP Services without externalIPs; exposure goes through the Naslos API's IngressRoute."
       reason: Forbidden
 ---

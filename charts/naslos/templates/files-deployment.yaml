@@ -8,7 +8,8 @@ Mounts:
             datasets mounted later (pool import/create) appear without a
             restart. The rootfs is read-only; /tmp is a small emptyDir.
   files-tls secret - server cert/key (TLS always on by default).
-  files-ldap secret - workload-namespace copy of the LDAP service password + CA.
+  files-ldap secret - workload-namespace copy of the read-only LDAP bind
+            password (authelia-service) + CA.
 
 Capabilities: root with the minimum set for worker spawning and `.naslos/`:
 CHOWN (trash/<uid> owner), DAC_OVERRIDE (create `.naslos` in a user dataset),
@@ -103,9 +104,9 @@ spec:
             - name: LDAP_BASE_DN
               value: {{ .Values.openldap.baseDN | default "dc=naslos,dc=local" | quote }}
             - name: LDAP_BIND_DN
-              value: {{ .Values.openldap.bindDN | default "cn=naslos-service,ou=services,dc=naslos,dc=local" | quote }}
+              value: {{ include "naslos.openldapAutheliaBindDN" . | quote }}
             - name: LDAP_BIND_PASS_FILE
-              value: /var/run/secrets/ldap/service-password
+              value: /var/run/secrets/ldap/authelia-password
             - name: LDAP_CA_CERT
               value: /var/run/secrets/ldap/ca.crt
             # Extraction requests go to the unprivileged sidecar over a Unix
@@ -215,8 +216,8 @@ spec:
             # namespace.
             secretName: naslos-files-ldap
             items:
-              - key: service-password
-                path: service-password
+              - key: authelia-password
+                path: authelia-password
               - key: ca.crt
                 path: ca.crt
 ---

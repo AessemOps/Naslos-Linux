@@ -134,18 +134,56 @@ done
 # release facts drive the web upgrader, so a stale value makes the node report
 # an older release than the chart it runs.
 vm="$root/charts/naslos/values-vm.yaml"
-for field in naslosVersion chartVersion; do
-    value=$(awk -v key="$field" '
+vm_release_field() {
+    awk -v key="$1" '
         /^release:/ { inside = 1; next }
         inside && $1 == key ":" { gsub(/"/, "", $2); print $2; exit }
-    ' "$vm")
+    ' "$vm"
+}
+for field in naslosVersion chartVersion; do
+    value=$(vm_release_field "$field")
     if [ "$value" != "$version" ]; then
         printf 'release guard: values-vm.yaml release.%s is %s, expected %s\n' "$field" "${value:-<empty>}" "$version" >&2
         fails=$((fails + 1))
     fi
 done
 
+# values-vm.yaml advertises the same Talos/Kubernetes/schematic facts the pack
+# build publishes; drift would make the node report an upgrade image the pack
+# did not build.
+pack="$root/scripts/build-install-pack.sh"
+pack_talos=$(sed -n 's/^TALOS_VERSION="\([^"]*\)".*/\1/p' "$pack")
+pack_kube=$(sed -n 's/^KUBERNETES_VERSION="\([^"]*\)".*/\1/p' "$pack")
+pack_schematic=$(sed -n 's/^SCHEMATIC_ID="\([^"]*\)".*/\1/p' "$pack")
+for pair in "talosVersion=$pack_talos" "kubernetesVersion=$pack_kube" "schematicId=$pack_schematic"; do
+    field=${pair%%=*}
+    expected=${pair#*=}
+    if [ -z "$expected" ]; then
+        printf 'release guard: scripts/build-install-pack.sh does not define the %s default\n' "$field" >&2
+        fails=$((fails + 1))
+        continue
+    fi
+    value=$(vm_release_field "$field")
+    if [ "$value" != "$expected" ]; then
+        printf 'release guard: values-vm.yaml release.%s is %s, expected %s (build-install-pack.sh)\n' \
+            "$field" "${value:-<empty>}" "$expected" >&2
+        fails=$((fails + 1))
+    fi
+done
+
+# The production node manifest must install the same metal-installer image
+# (schematic + Talos version) the pack publishes.
+node_manifest="$root/bootstrap/vm/naslos-vm.yaml"
+expected_installer="factory.talos.dev/metal-installer/${pack_schematic}:${pack_talos}"
+node_installer=$(grep -m1 -E '^[[:space:]]*image:[[:space:]]*factory\.talos\.dev/metal-installer/' "$node_manifest" \
+    | awk '{print $2}')
+if [ "$node_installer" != "$expected_installer" ]; then
+    printf 'release guard: bootstrap/vm/naslos-vm.yaml metal-installer is %s, expected %s\n' \
+        "${node_installer:-<empty>}" "$expected_installer" >&2
+    fails=$((fails + 1))
+fi
+
 if [ "$fails" -ne 0 ]; then
     exit 1
 fi
-printf 'release guard: %s matches Chart.yaml version/appVersion, ui/package.json, image tags and values-vm release facts\n' "$version"
+printf 'release guard: %s matches Chart.yaml version/appVersion, ui/package.json, image tags, values-vm release facts and the node installer image\n' "$version"

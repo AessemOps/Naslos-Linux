@@ -76,10 +76,18 @@ pol = policies.get("naslos-helm-app-isolation")
 if not pol:
     fail("ValidatingAdmissionPolicy/naslos-helm-app-isolation is missing")
 ex = [v.get("expression", "") for v in pol.get("spec", {}).get("validations", [])]
+ops = pol.get("spec", {}).get("matchConstraints", {}).get("resourceRules", [])
+if not any("DELETE" in rule.get("operations", []) for rule in ops):
+    fail("admission policy does not match DELETE (a Helm uninstall could remove reserved Secrets)")
 if not any("networking.k8s.io" in e and "ingresses" in e for e in ex):
     fail("admission policy does not deny Helm Ingress/NetworkPolicy writes")
 if not any("request.namespace" in e for e in ex):
     fail("admission policy does not reject cross-namespace metadata")
+# On DELETE object is null and oldObject holds the resource being removed.
+if not any("object == null" in e for e in ex):
+    fail("admission policy does not guard object == null on DELETE")
+if not any("oldObject.metadata.name" in e for e in ex):
+    fail("admission policy does not read the secret name from oldObject on DELETE")
 for needle, what in (
     ("traefik.io", "traefik.io IngressRoute/Middleware writes"),
     ("cert-manager.io", "cert-manager.io writes"),
@@ -112,13 +120,17 @@ for reserved in (
     "naslos-buddy-kek",
     "naslos-authelia",
     "naslos-authelia-jwt",
+    "naslos-authelia-notifier",
     "naslos-openldap",
     "naslos-openldap-tls",
     "naslos-openldap-ca",
     "naslos-talosconfig",
+    "naslos-netbird-setup",
+    "naslos-ups-credentials",
     "naslos-charts-deploy-key",
     "naslos-ddns-",
     "naslos-env-",
+    "naslos-ai-",
     "naslos-dataset-key-",
 ):
     if f"'{reserved}'" not in secret_expr:

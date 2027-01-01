@@ -35,6 +35,15 @@ spec:
         - name: wait-for-api
           image: {{ include "naslos.image" .Values.ui.image }}
           imagePullPolicy: {{ .Values.ui.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 101
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           command:
             - sh
             - -c
@@ -59,6 +68,7 @@ spec:
           # nginx serves static files only and needs no privilege (AUDIT-L2).
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
             runAsNonRoot: true
@@ -70,6 +80,11 @@ spec:
             # 80 (AUDIT-L2).
             - containerPort: 8080
               name: http
+          volumeMounts:
+            # nginx-unprivileged writes its pid/temp files under /tmp; the
+            # rootfs is read-only (C-5).
+            - name: tmp
+              mountPath: /tmp
           # nginx answers / for the static SPA; a wedged worker must not keep
           # receiving Service traffic (SEC-2026-F10).
           readinessProbe:
@@ -86,6 +101,9 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.ui.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
