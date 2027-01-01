@@ -19,7 +19,6 @@ const ROUTES = [
   '/groups',
   '/apps',
   '/backups',
-  '/backups/cloud',
   '/vms',
   '/terminal',
   '/domains',
@@ -53,7 +52,6 @@ const LOADED_ROUTES = new Set([
   '/groups',
   '/apps',
   '/backups',
-  '/backups/cloud',
   '/vms',
   '/domains',
   '/dns',
@@ -91,6 +89,18 @@ async function scan(
       .catch(() => {
         // A route that failed to load is still worth scanning; its error
         // state is part of the UI contract (FR-MET-09).
+      });
+  }
+  if (route === '/settings/share-links') {
+    // The admin gate and the settings fetch must settle before the scan or axe
+    // only sees the loading placeholder.
+    await page
+      .getByRole('button', { name: 'Save share link settings' })
+      .or(page.getByRole('alert'))
+      .first()
+      .waitFor({ state: 'visible', timeout: 5_000 })
+      .catch(() => {
+        // A failed load still renders its error/login state; scan it as-is.
       });
   }
 

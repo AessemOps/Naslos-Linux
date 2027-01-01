@@ -1184,6 +1184,7 @@ test('the files browser, preview, trash and My links are axe-clean in both theme
 
     await page.goto('/settings/share-links');
     await expect(page.getByTestId('share-links-admin')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save share link settings' })).toBeVisible();
     await expectAxeClean(page, `share links settings (${theme} theme)`);
   }
 });
