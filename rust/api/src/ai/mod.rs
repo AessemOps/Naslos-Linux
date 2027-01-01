@@ -302,7 +302,7 @@ pub struct ConnectionView {
 /// Whether a normalized base URL clearly targets a private/intranet host.
 /// The private-network flag alone is not enough: a public Internet URL must
 /// stay classified as `cloud` so cloud consent cannot be bypassed.
-fn base_url_is_private(base_url: &str) -> bool {
+fn base_url_is_private(base_url: &str, config: &AiNetConfig) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
         return false;
     };
@@ -338,20 +338,37 @@ fn base_url_is_private(base_url: &str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
+    // A Kubernetes Service in an allowed Naslos app namespace is private.
+    if config.service_host(&host).is_some() {
+        return true;
+    }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() == 1 {
         return true;
     }
     let last = *labels.last().unwrap_or(&"");
-    matches!(last, "local" | "lan" | "internal" | "home" | "arpa" | "svc")
-        || labels.contains(&"svc")
+    matches!(last, "local" | "lan" | "internal" | "home" | "arpa")
 }
 
-pub fn connection_view(connection: &AiConnection) -> ConnectionView {
+pub(crate) fn fallback_net_config() -> AiNetConfig {
+    AiNetConfig {
+        app_namespaces: vec!["naslos-apps".into(), "naslos-apps-priv".into()],
+        cluster_domain: "cluster.local".into(),
+        ..Default::default()
+    }
+}
+
+/// Connection view using the API's live AI network policy. Callers with an
+/// `AppState` should pass `&state.ai_net` so allowed app namespaces match the
+/// deployment.
+pub fn connection_view_with_config(
+    connection: &AiConnection,
+    config: &AiNetConfig,
+) -> ConnectionView {
     let lower = connection.base_url.trim_start().to_ascii_lowercase();
     let local = preset_for(connection.provider).allow_private_network
         && connection.private_network
-        && base_url_is_private(&connection.base_url);
+        && base_url_is_private(&connection.base_url, config);
     ConnectionView {
         id: connection.id.clone(),
         name: connection.name.clone(),
@@ -370,6 +387,10 @@ pub fn connection_view(connection: &AiConnection) -> ConnectionView {
             None
         },
     }
+}
+
+pub fn connection_view(connection: &AiConnection) -> ConnectionView {
+    connection_view_with_config(connection, &fallback_net_config())
 }
 
 pub fn validate_api_key(raw: &str) -> Result<String, String> {
@@ -807,6 +828,55 @@ mod tests {
         assert_eq!(
             normalized.endpoint.base_url,
             "http://ollama.naslos-apps.svc.cluster.local:11434/v1"
+        );
+    }
+
+    #[test]
+    fn private_network_classifies_kubernetes_service_hosts_and_rejects_svc_lookalikes() {
+        let cfg = AiNetConfig {
+            app_namespaces: vec![
+                "naslos-apps".into(),
+                "naslos-apps-priv".into(),
+                "naslos-app-1".into(),
+            ],
+            ..config()
+        };
+        let mut connection = AiConnection {
+            id: "aic".into(),
+            name: "own".into(),
+            provider: AiProvider::Custom,
+            base_url: "http://ollama.naslos-apps:11434/v1".into(),
+            embedding_model: "m".into(),
+            embedding_dimension: Some(3),
+            answer_model: "a".into(),
+            private_network: true,
+            enabled: true,
+            has_api_key: false,
+        };
+        // Two-label Kubernetes Service in an allowed Naslos app namespace.
+        assert_eq!(connection_view(&connection).scope, "local");
+        assert_eq!(
+            connection_view_with_config(&connection, &cfg).scope,
+            "local"
+        );
+        // Fully-qualified Service name and svc short form.
+        connection.base_url = "http://ollama.naslos-app-1.svc.cluster.local:11434/v1".into();
+        assert_eq!(
+            connection_view_with_config(&connection, &cfg).scope,
+            "local"
+        );
+        assert_eq!(connection_view(&connection).scope, "local");
+        connection.base_url = "http://ollama.naslos-apps.svc:11434/v1".into();
+        assert_eq!(
+            connection_view_with_config(&connection, &cfg).scope,
+            "local"
+        );
+        // A public hostname with an `svc` label is still cloud.
+        connection.base_url = "https://svc.example.com/v1".into();
+        assert_eq!(connection_view(&connection).scope, "cloud");
+        assert_eq!(
+            connection_view_with_config(&connection, &cfg).scope,
+            "cloud"
         );
     }
 

@@ -299,6 +299,15 @@ pub fn connection_scope(connection: &AiConnection) -> String {
     ai::connection_view(connection).scope.to_string()
 }
 
+pub fn connection_scope_with_config(
+    connection: &AiConnection,
+    config: &crate::ai::AiNetConfig,
+) -> String {
+    ai::connection_view_with_config(connection, config)
+        .scope
+        .to_string()
+}
+
 pub fn validated_connection(
     state: &AppState,
     connection: &AiConnection,
@@ -345,7 +354,23 @@ pub fn connection_consent_ok(
     dataset_key: &str,
     dataset_name: &str,
 ) -> bool {
-    if connection_scope(connection) != "cloud" {
+    connection_consent_ok_with_config(
+        settings,
+        connection,
+        dataset_key,
+        dataset_name,
+        &crate::ai::fallback_net_config(),
+    )
+}
+
+pub fn connection_consent_ok_with_config(
+    settings: &DatasetIndexSettings,
+    connection: &AiConnection,
+    dataset_key: &str,
+    dataset_name: &str,
+    config: &crate::ai::AiNetConfig,
+) -> bool {
+    if connection_scope_with_config(connection, config) != "cloud" {
         return true;
     }
     consent_valid(
@@ -367,7 +392,23 @@ pub fn answer_connection_consent_ok(
     dataset_key: &str,
     dataset_name: &str,
 ) -> bool {
-    if connection_scope(connection) != "cloud" {
+    answer_connection_consent_ok_with_config(
+        settings,
+        connection,
+        dataset_key,
+        dataset_name,
+        &crate::ai::fallback_net_config(),
+    )
+}
+
+pub fn answer_connection_consent_ok_with_config(
+    settings: &DatasetIndexSettings,
+    connection: &AiConnection,
+    dataset_key: &str,
+    dataset_name: &str,
+    config: &crate::ai::AiNetConfig,
+) -> bool {
+    if connection_scope_with_config(connection, config) != "cloud" {
         return true;
     }
     consent_valid(
@@ -665,7 +706,13 @@ fn embedding_cycle_stop_reason(
             "the embedding model changed; indexing cycle stopped".to_string(),
         ));
     }
-    if !connection_consent_ok(live_settings, live_connection, key, dataset_name) {
+    if !connection_consent_ok_with_config(
+        live_settings,
+        live_connection,
+        key,
+        dataset_name,
+        &state.ai_net,
+    ) {
         return Some((
             "paused",
             "cloud consent is no longer valid; indexing cycle stopped".to_string(),
@@ -802,8 +849,16 @@ pub async fn run_dataset(state: &Arc<AppState>, key: &str) -> CycleOutcome {
             ..Default::default()
         };
     }
-    let scope = connection_scope(&connection);
-    if scope == "cloud" && !connection_consent_ok(&settings, &connection, key, &dataset_name) {
+    let scope = connection_scope_with_config(&connection, &state.ai_net);
+    if scope == "cloud"
+        && !connection_consent_ok_with_config(
+            &settings,
+            &connection,
+            key,
+            &dataset_name,
+            &state.ai_net,
+        )
+    {
         let runtime = set_runtime(state, key, |runtime| {
             runtime.phase = "paused".to_string();
             runtime.reason = Some("cloud consent is required before indexing this dataset".into());

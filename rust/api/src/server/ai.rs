@@ -145,7 +145,7 @@ pub async fn connections_get(
     let connections: Vec<ai::ConnectionView> = settings
         .connections
         .iter()
-        .map(ai::connection_view)
+        .map(|connection| ai::connection_view_with_config(connection, &state.ai_net))
         .collect();
     json(
         StatusCode::OK,
@@ -210,7 +210,7 @@ pub async fn connection_post(
     }
     json(
         StatusCode::CREATED,
-        serde_json::json!({ "connection": ai::connection_view(&connection) }),
+        serde_json::json!({ "connection": ai::connection_view_with_config(&connection, &state.ai_net) }),
     )
 }
 
@@ -323,7 +323,7 @@ pub async fn connection_put(
     }
     json(
         StatusCode::OK,
-        serde_json::json!({ "connection": ai::connection_view(&connection) }),
+        serde_json::json!({ "connection": ai::connection_view_with_config(&connection, &state.ai_net) }),
     )
 }
 

@@ -695,7 +695,11 @@ fn redact_values(
 }
 
 fn value_looks_sensitive_value(value: &serde_json::Value) -> bool {
-    matches!(value, serde_json::Value::String(text) if value_looks_sensitive(text))
+    match value {
+        serde_json::Value::String(text) => value_looks_sensitive(text),
+        serde_json::Value::Array(items) => items.iter().any(value_looks_sensitive_value),
+        _ => false,
+    }
 }
 
 fn redact_value(
@@ -723,6 +727,7 @@ fn redact_value(
         serde_json::Value::Array(items) => serde_json::Value::Array(
             items
                 .iter()
+                .filter(|item| !value_looks_sensitive_value(item))
                 .map(|item| redact_value(item, secret_keys, redacted))
                 .collect(),
         ),
@@ -1494,6 +1499,44 @@ mod tests {
         assert_eq!(value["values"]["replicas"], 2);
         let redacted = value["redactedKeys"].as_array().unwrap();
         for key in ["note", "callback", "url"] {
+            assert!(
+                redacted.contains(&json!(key)),
+                "{key} missing from redactedKeys: {redacted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_values_with_credential_shaped_strings_inside_arrays_are_redacted() {
+        let app = App {
+            name: "demo".into(),
+            schema: json!({"type": "object", "properties": {}}),
+            ..Default::default()
+        };
+        let mut record = Record {
+            name: "demo".into(),
+            ..Default::default()
+        };
+        record.values = json!({
+            "args": ["--port", "8080", "password=hunter2"],
+            "urls": ["https://example.test/ok", "https://user:pass@example.test/update"],
+            "nested": {"tokens": [["token=abc"], "safe"], "plain": "hello"},
+            "safe": ["hello", "world"],
+            "replicas": 2
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let exported = AppExport::project(&record, Some(&app));
+        let value = serde_json::to_value(&exported).unwrap();
+        assert!(value["values"].get("args").is_none());
+        assert!(value["values"].get("urls").is_none());
+        assert!(value["values"]["nested"].get("tokens").is_none());
+        assert_eq!(value["values"]["nested"]["plain"], "hello");
+        assert_eq!(value["values"]["safe"], json!(["hello", "world"]));
+        assert_eq!(value["values"]["replicas"], 2);
+        let redacted = value["redactedKeys"].as_array().unwrap();
+        for key in ["args", "urls", "tokens"] {
             assert!(
                 redacted.contains(&json!(key)),
                 "{key} missing from redactedKeys: {redacted:?}"

@@ -22,7 +22,7 @@ use crate::node_settings::{
     DEFAULT_INDEX_MAX_FILE_BYTES, OCR_LANGUAGES,
 };
 use crate::rag::{
-    broker_delete_index, broker_status, connection_scope, consent_valid, dataset_encrypted,
+    broker_delete_index, broker_status, consent_valid, dataset_encrypted,
     effective_embedding_model, BrokerStatus, ENCRYPTED_WARNING,
 };
 use crate::state::AppState;
@@ -131,8 +131,11 @@ pub(crate) fn display_name(state: &AppState, dataset: &crate::agent::Dataset) ->
         .unwrap_or_else(|| dataset.name.clone())
 }
 
-fn connection_view_json(connection: &crate::node_settings::AiConnection) -> Value {
-    serde_json::to_value(ai::connection_view(connection)).unwrap_or(Value::Null)
+fn connection_view_json(
+    connection: &crate::node_settings::AiConnection,
+    config: &crate::ai::AiNetConfig,
+) -> Value {
+    serde_json::to_value(ai::connection_view_with_config(connection, config)).unwrap_or(Value::Null)
 }
 
 fn settings_json(
@@ -141,8 +144,10 @@ fn settings_json(
     answer_connection: Option<&crate::node_settings::AiConnection>,
     dataset_name: &str,
     key: &str,
+    config: &crate::ai::AiNetConfig,
 ) -> Value {
-    let scope = connection.map(connection_scope);
+    let scope =
+        connection.map(|connection| crate::rag::connection_scope_with_config(connection, config));
     let consent_required = settings.enabled
         && scope.as_deref() == Some("cloud")
         && !connection.is_some_and(|connection| {
@@ -157,7 +162,13 @@ fn settings_json(
     let provider_label = connection.map(|c| ai::preset_for(c.provider).label);
     let answer_consent_required = settings.enabled
         && answer_connection.is_some_and(|answer| {
-            !crate::rag::answer_connection_consent_ok(settings, answer, key, dataset_name)
+            !crate::rag::answer_connection_consent_ok_with_config(
+                settings,
+                answer,
+                key,
+                dataset_name,
+                config,
+            )
         });
     json!({
         "dataset": settings.dataset,
@@ -214,9 +225,18 @@ async fn dataset_view(
         "encrypted": encrypted,
         "encryptedWarning": if encrypted { Some(ENCRYPTED_WARNING) } else { None },
         "readOnly": read_only,
-        "settings": settings_json(&settings, connection, answer_connection, &dataset.name, &key),
+        "settings": settings_json(
+            &settings,
+            connection,
+            answer_connection,
+            &dataset.name,
+            &key,
+            &state.ai_net,
+        ),
         "enabled": settings.enabled,
-        "scope": connection.map(connection_scope),
+        "scope": connection.map(|connection| {
+            crate::rag::connection_scope_with_config(connection, &state.ai_net)
+        }),
         "runtime": runtime,
         "index": index,
         "statusError": status_error,
@@ -257,7 +277,7 @@ pub async fn datasets_get(
     let connections: Vec<Value> = ai_settings
         .connections
         .iter()
-        .map(connection_view_json)
+        .map(|connection| connection_view_json(connection, &state.ai_net))
         .collect();
     let languages: Vec<Value> = OCR_LANGUAGES
         .iter()
@@ -499,8 +519,12 @@ pub async fn dataset_put(
         None
     };
 
-    let scope = embedding_connection.as_ref().map(connection_scope);
-    let answer_scope = answer_connection.as_ref().map(connection_scope);
+    let scope = embedding_connection
+        .as_ref()
+        .map(|connection| crate::rag::connection_scope_with_config(connection, &state.ai_net));
+    let answer_scope = answer_connection
+        .as_ref()
+        .map(|connection| crate::rag::connection_scope_with_config(connection, &state.ai_net));
     let mut consent_changed = false;
     let mut answer_consent_changed = false;
 
@@ -865,7 +889,7 @@ pub fn connections_json(ai_settings: &crate::node_settings::AiSettings) -> Vec<V
     ai_settings
         .connections
         .iter()
-        .map(connection_view_json)
+        .map(|connection| connection_view_json(connection, &ai::fallback_net_config()))
         .collect()
 }
 
