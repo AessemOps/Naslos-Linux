@@ -1986,8 +1986,9 @@ impl Manager {
             .await;
         self.remove_stale_release(&req.name, app.privileged, &namespace)
             .await?;
-        // Reject an unenforceable opt-out before creating any storage.
+        // Reject an unenforceable opt-out or shared-namespace peer link before creating storage.
         self.validate_internet(&namespace, &exposure)?;
+        self.validate_peers(&namespace, &exposure)?;
         // A namespace whose previous install died before recording a release
         // can still carry that attempt's namespace-wide egress allow.
         self.prune_orphan_internet_policies(&namespace).await;
@@ -2538,6 +2539,7 @@ impl Manager {
         self.validate_private_auth_domain(&merged)?;
         let namespace = self.target_namespace(&rec);
         self.validate_internet(&namespace, &merged)?;
+        self.validate_peers(&namespace, &merged)?;
         if let Some(service) = &patch.service {
             if !service.is_empty() {
                 merged.service = render_service_name(service, &rec.name);
@@ -3340,9 +3342,12 @@ impl Manager {
     }
 
     /// Reconcile explicit app-to-app peer NetworkPolicies across all installed
-    /// non-orphaned apps. Each declared peer `A -> B` opens egress in `A`'s
-    /// namespace to `B`'s namespace and ingress in `B`'s namespace from `A`'s
-    /// namespace; removing a link or uninstalling an app prunes both sides.
+    /// non-orphaned apps in dedicated per-app isolation namespaces. Each
+    /// declared peer `A -> B` opens egress in `A`'s namespace to `B`'s
+    /// namespace and ingress in `B`'s namespace from `A`'s namespace; legacy
+    /// shared namespaces (`naslos-apps` / `naslos-apps-priv`) are never granted
+    /// namespace-wide peer policies, and removing a link or uninstalling an app
+    /// prunes both sides.
     pub async fn reconcile_all_peer_policies(&self) -> Result<(), String> {
         let Some(router) = &self.router else {
             return Ok(());
@@ -3363,6 +3368,9 @@ impl Manager {
             let Some(src_ns) = namespaces.get(&rec.name) else {
                 continue;
             };
+            if !self.is_isolated_namespace(src_ns) {
+                continue;
+            }
             for peer in &rec.exposure.peers {
                 if peer == &rec.name {
                     continue;
@@ -3370,7 +3378,7 @@ impl Manager {
                 let Some(dst_ns) = namespaces.get(peer) else {
                     continue;
                 };
-                if dst_ns == src_ns {
+                if dst_ns == src_ns || !self.is_isolated_namespace(dst_ns) {
                     continue;
                 }
                 egress_by_app
@@ -3388,6 +3396,9 @@ impl Manager {
             let Some(ns) = namespaces.get(&rec.name) else {
                 continue;
             };
+            if !self.is_isolated_namespace(ns) {
+                continue;
+            }
             let mut egress = egress_by_app.remove(&rec.name).unwrap_or_default();
             egress.sort();
             egress.dedup();
@@ -3751,6 +3762,29 @@ impl Manager {
                 "Internet access can only be turned off for a baseline app with per-app isolation (apps.isolation.enabled); privileged app namespaces always allow outbound Internet"
                     .to_string(),
             );
+        }
+        Ok(())
+    }
+
+    fn validate_peers(&self, namespace: &str, exposure: &Exposure) -> Result<(), String> {
+        if exposure.peers.is_empty() {
+            return Ok(());
+        }
+        if !self.is_isolated_namespace(namespace) {
+            return Err(
+                "peer app links require per-app isolation (apps.isolation.enabled); reinstall the app into a dedicated namespace first"
+                    .to_string(),
+            );
+        }
+        for peer in &exposure.peers {
+            if let Ok(rec) = self.store.get(peer) {
+                let peer_ns = self.target_namespace(&rec);
+                if !self.is_isolated_namespace(&peer_ns) {
+                    return Err(format!(
+                        "peer app {peer:?} runs in a shared namespace; reinstall it into a dedicated per-app namespace before linking"
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -10375,14 +10409,14 @@ mod exposure_level_tests {
         let dir = tempfile::tempdir().unwrap();
         let store_path = dir.path().join("apps.json");
         let router = Arc::new(PeerRecordingRouter::default());
-        let mgr = test_manager_with_dns(
+        let mut mgr = test_manager_with_dns(
             &store_path.display().to_string(),
             vec![
                 Record {
                     name: "radarr".into(),
                     namespace: "naslos-app-5".into(),
                     exposure: Exposure {
-                        peers: vec!["prowlarr".into(), "missing-app".into()],
+                        peers: vec!["prowlarr".into(), "shared-app".into(), "missing-app".into()],
                         ..Exposure::default()
                     },
                     ..Record::default()
@@ -10398,11 +10432,22 @@ mod exposure_level_tests {
                     namespace: "naslos-app-9".into(),
                     ..Record::default()
                 },
+                Record {
+                    name: "shared-app".into(),
+                    namespace: "naslos-apps".into(),
+                    exposure: Exposure {
+                        peers: vec!["prowlarr".into()],
+                        ..Exposure::default()
+                    },
+                    ..Record::default()
+                },
             ],
             Some(router.clone()),
             None,
             None,
         );
+        mgr.namespace_pool = vec!["naslos-app-5".into(), "naslos-app-9".into()];
+        mgr.privileged_namespace_pool = vec!["naslos-app-p2".into()];
 
         mgr.reconcile_all_peer_policies().await.unwrap();
         let calls = router.calls.lock().unwrap().clone();
@@ -10426,5 +10471,36 @@ mod exposure_level_tests {
             calls.get("isolated"),
             Some(&("naslos-app-9".to_string(), vec![], vec![]))
         );
+        assert!(
+            !calls.contains_key("shared-app"),
+            "shared namespace apps must never receive namespace-wide peer policies"
+        );
+        assert!(mgr
+            .validate_peers(
+                "naslos-apps",
+                &Exposure {
+                    peers: vec!["prowlarr".into()],
+                    ..Exposure::default()
+                }
+            )
+            .is_err());
+        assert!(mgr
+            .validate_peers(
+                "naslos-app-5",
+                &Exposure {
+                    peers: vec!["shared-app".into()],
+                    ..Exposure::default()
+                }
+            )
+            .is_err());
+        assert!(mgr
+            .validate_peers(
+                "naslos-app-5",
+                &Exposure {
+                    peers: vec!["prowlarr".into()],
+                    ..Exposure::default()
+                }
+            )
+            .is_ok());
     }
 }

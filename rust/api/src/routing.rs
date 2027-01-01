@@ -471,12 +471,14 @@ pub fn internet_policy_for(name: &str, namespace: &str) -> serde_json::Value {
 }
 
 /// Additive Egress policy allowing `name` in `namespace` to reach only the
-/// explicitly linked peer app namespaces.
+/// explicitly linked peer app namespaces. Returns `None` when no distinct
+/// target namespace remains so we never emit an empty `to: []` (which
+/// Kubernetes treats as allow-all).
 pub fn peer_egress_policy(
     name: &str,
     namespace: &str,
     target_namespaces: &[String],
-) -> serde_json::Value {
+) -> Option<serde_json::Value> {
     let mut targets: Vec<&str> = target_namespaces
         .iter()
         .map(|s| s.trim())
@@ -484,6 +486,9 @@ pub fn peer_egress_policy(
         .collect();
     targets.sort_unstable();
     targets.dedup();
+    if targets.is_empty() {
+        return None;
+    }
     let to: Vec<serde_json::Value> = targets
         .into_iter()
         .map(|ns| {
@@ -496,7 +501,7 @@ pub fn peer_egress_policy(
             })
         })
         .collect();
-    serde_json::json!({
+    Some(serde_json::json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
         "metadata": {
@@ -512,16 +517,18 @@ pub fn peer_egress_policy(
             "policyTypes": ["Egress"],
             "egress": [{ "to": to }],
         }
-    })
+    }))
 }
 
 /// Additive Ingress policy allowing only explicitly linked caller app
-/// namespaces to reach `name` in `namespace`.
+/// namespaces to reach `name` in `namespace`. Returns `None` when no distinct
+/// source namespace remains so we never emit an empty `from: []` (which
+/// Kubernetes treats as allow-all).
 pub fn peer_ingress_policy(
     name: &str,
     namespace: &str,
     source_namespaces: &[String],
-) -> serde_json::Value {
+) -> Option<serde_json::Value> {
     let mut sources: Vec<&str> = source_namespaces
         .iter()
         .map(|s| s.trim())
@@ -529,6 +536,9 @@ pub fn peer_ingress_policy(
         .collect();
     sources.sort_unstable();
     sources.dedup();
+    if sources.is_empty() {
+        return None;
+    }
     let from: Vec<serde_json::Value> = sources
         .into_iter()
         .map(|ns| {
@@ -541,7 +551,7 @@ pub fn peer_ingress_policy(
             })
         })
         .collect();
-    serde_json::json!({
+    Some(serde_json::json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
         "metadata": {
@@ -557,7 +567,7 @@ pub fn peer_ingress_policy(
             "policyTypes": ["Ingress"],
             "ingress": [{ "from": from }],
         }
-    })
+    }))
 }
 
 fn security_headers_middleware(spec: &Spec) -> serde_json::Value {
@@ -1375,44 +1385,38 @@ impl Router for KubeRouter {
         ingress_namespaces: &[String],
     ) -> Result<(), String> {
         let mut errs = Vec::new();
-        let egress_filtered: Vec<String> = egress_namespaces
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != namespace)
-            .collect();
-        if egress_filtered.is_empty() {
-            if let Err(e) = self
-                .kube
-                .delete("networkpolicy", &peer_egress_policy_name(name), namespace)
-                .await
-            {
-                errs.push(e);
+        match peer_egress_policy(name, namespace, egress_namespaces) {
+            None => {
+                if let Err(e) = self
+                    .kube
+                    .delete("networkpolicy", &peer_egress_policy_name(name), namespace)
+                    .await
+                {
+                    errs.push(e);
+                }
             }
-        } else if let Err(e) = self
-            .apply_object(&peer_egress_policy(name, namespace, &egress_filtered))
-            .await
-        {
-            errs.push(e);
+            Some(policy) => {
+                if let Err(e) = self.apply_object(&policy).await {
+                    errs.push(e);
+                }
+            }
         }
 
-        let ingress_filtered: Vec<String> = ingress_namespaces
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != namespace)
-            .collect();
-        if ingress_filtered.is_empty() {
-            if let Err(e) = self
-                .kube
-                .delete("networkpolicy", &peer_ingress_policy_name(name), namespace)
-                .await
-            {
-                errs.push(e);
+        match peer_ingress_policy(name, namespace, ingress_namespaces) {
+            None => {
+                if let Err(e) = self
+                    .kube
+                    .delete("networkpolicy", &peer_ingress_policy_name(name), namespace)
+                    .await
+                {
+                    errs.push(e);
+                }
             }
-        } else if let Err(e) = self
-            .apply_object(&peer_ingress_policy(name, namespace, &ingress_filtered))
-            .await
-        {
-            errs.push(e);
+            Some(policy) => {
+                if let Err(e) = self.apply_object(&policy).await {
+                    errs.push(e);
+                }
+            }
         }
 
         if errs.is_empty() {
@@ -1846,6 +1850,18 @@ mod tests {
 
     #[test]
     fn peer_policies_scope_egress_and_ingress_to_explicit_namespaces() {
+        assert!(peer_egress_policy("radarr", "naslos-app-5", &[]).is_none());
+        assert!(peer_egress_policy(
+            "radarr",
+            "naslos-app-5",
+            &["naslos-app-5".into(), "".into()]
+        )
+        .is_none());
+        assert!(peer_ingress_policy("prowlarr", "naslos-app-p2", &[]).is_none());
+        assert!(
+            peer_ingress_policy("prowlarr", "naslos-app-p2", &["naslos-app-p2".into()]).is_none()
+        );
+
         let eg = peer_egress_policy(
             "radarr",
             "naslos-app-5",
@@ -1855,7 +1871,8 @@ mod tests {
                 "naslos-app-p1".into(),
                 "naslos-app-p2".into(),
             ],
-        );
+        )
+        .expect("non-empty egress policy");
         assert_eq!(eg["metadata"]["name"], "radarr-peers");
         assert_eq!(eg["metadata"]["namespace"], "naslos-app-5");
         assert_eq!(eg["metadata"]["labels"][MANAGED_BY_LABEL], MANAGED_BY_VALUE);
@@ -1876,7 +1893,8 @@ mod tests {
             "prowlarr",
             "naslos-app-p2",
             &["naslos-app-6".into(), "naslos-app-5".into()],
-        );
+        )
+        .expect("non-empty ingress policy");
         assert_eq!(ig["metadata"]["name"], "prowlarr-peer-ingress");
         assert_eq!(ig["metadata"]["namespace"], "naslos-app-p2");
         assert_eq!(ig["spec"]["policyTypes"], serde_json::json!(["Ingress"]));

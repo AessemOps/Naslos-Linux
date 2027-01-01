@@ -210,6 +210,9 @@ pub struct ExposureRecord {
     pub local_only: bool,
     pub protected_paths: Vec<String>,
     pub internet: bool,
+    /// Optional so exports predating explicit app-to-app peer allowlists still import.
+    #[serde(default)]
+    pub peers: Vec<String>,
     pub service: String,
     pub port: i64,
     pub scheme: String,
@@ -2162,6 +2165,7 @@ fn validate_app(record: &AppRecord) -> Result<(), String> {
     }
     apps::validate_subdomain(&record.exposure.subdomain)?;
     crate::routing::validate_protected_paths(&record.exposure.protected_paths)?;
+    apps::normalize_peer_names(&record.exposure.peers, Some(&record.name))?;
     if record.exposure.port != 0 && !(1..=65535).contains(&record.exposure.port) {
         return Err("exposure.port must be 0 or 1..65535".to_string());
     }

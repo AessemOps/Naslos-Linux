@@ -269,6 +269,18 @@ app_isolation_nps = [
 ]
 if not app_isolation_nps:
     fail("no app isolation NetworkPolicies rendered")
+per_app_nps = [
+    d for d in app_isolation_nps
+    if d.get("metadata", {}).get("name") == "naslos-app-isolation"
+]
+if not per_app_nps:
+    fail("no per-app naslos-app-isolation NetworkPolicies rendered")
+per_app_priv_nps = [
+    d for d in per_app_nps
+    if d.get("metadata", {}).get("namespace", "").startswith("naslos-app-p")
+]
+if not per_app_priv_nps:
+    fail("no privileged per-app naslos-app-isolation NetworkPolicies rendered")
 for np in app_isolation_nps:
     ns = np["metadata"].get("namespace", "")
     name = np["metadata"].get("name", "")
