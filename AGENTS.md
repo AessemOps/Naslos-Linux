@@ -106,24 +106,26 @@ local preview with `cd ui && npm run test:mocked`; they skip in a bare live run.
 
 - `.github/workflows/ci.yml` — on `pull_request`, `push` to `master` and
   `workflow_dispatch`: `audit` (the full `bash scripts/audit.sh` sweep with
-  `gitleaks`, `helm`, PyYAML and
-  the UI deps), `gitleaks` (the MIT CLI, working tree + history), `images-build`
+  `helm`, PyYAML and the UI deps; `gitleaks` is a separate job, not inside
+  `audit`), `gitleaks` (the MIT CLI, working tree + history), `images-build`
   (no-push Docker build of all 10 CI images: 9 chart images plus the standalone
   `buddy-receiver`) and `pack` (`make install-pack` +
   checksum).
 - `.github/workflows/release.yml` — on a `vX.Y.Z` tag: `guard` (the tag must
   equal `Chart.yaml` `version`/`appVersion` and `ui/package.json` `version`, and
   every image tag in `values.yaml`/`values-installer.yaml` must match
-  `appVersion`, via `scripts/check-release-version.sh`) → build + push all 8
-  images to `ghcr.io/aessemops/naslos-*` (linux/amd64) → build the install pack
-  with every chart image pinned by digest (FR-INSTALL-13) → attach the pack to
+  `appVersion`, via `scripts/check-release-version.sh`) → build + push all 10
+  images (9 chart images plus `buddy-receiver`) to `ghcr.io/aessemops/naslos-*`
+  (linux/amd64) → build the install pack with every chart image pinned by
+  digest (FR-INSTALL-13) → attach the pack to
   the release → dispatch `Naslos-Installer`. Bump the version fields and image
   tags in the release commit or `guard` fails.
 - Release prerequisites (operator, documented in `docs/deployment.md`): the
   `INSTALLER_DISPATCH_TOKEN` secret (the dispatch is skipped without it) and the
   GHCR packages made **public** (the provisioned node has no `imagePullSecret`).
-- `.github/image-matrix.json` is the single source for the 8 image build
-  contexts: both workflows read it, so add/remove an image there. A
+- `.github/image-matrix.json` is the single source for all 10 image build
+  contexts (9 chart images plus `buddy-receiver`): both workflows read it, so
+  add/remove an image there. A
   `publish=false` dry run pushes only `:sha-<commit>`, never the mutable
   `:<version>` tag; a failed `vX.Y.Z` run leaves a packless tag, so delete the
   tag before retrying.
@@ -201,7 +203,8 @@ local preview with `cd ui && npm run test:mocked`; they skip in a bare live run.
 ## Environment facts
 
 - Production node: bare-metal `talos-zgr-9yg` at `192.168.1.38` (Talos v1.15.0
-  after the 0.9.1 rollout, k8s v1.37.0; the 0.7.90 deploy ran v1.14.8); the old `192.168.1.117` VM is powered off. UI
+  after the 0.9.1 rollout, k8s v1.37.0; the 0.7.90 deploy actually ran
+  v1.14.7 with the ZFS-only schematic); the old `192.168.1.117` VM is powered off. UI
   `https://naslos.local` (the only listener; no NodePort), images from public
   GHCR only (the old private registry `192.168.1.2:30095` is retired),
   `TALOSCONFIG=bootstrap/vm/talosconfig` (historical path, endpoint `.38`).

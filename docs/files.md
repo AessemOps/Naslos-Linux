@@ -507,15 +507,16 @@ chart assertions in `scripts/audit.sh`, and mocked UI coverage in
   `values-installer.yaml` and `values-vm.yaml`; `scripts/pin-installer-values.py`,
   the release workflow digest/stale maps, `scripts/audit.sh`, and the Makefile
   all include the image (9 chart images).
-- **Operator action on the 0.9.0 release:** make the
-  `ghcr.io/aessemops/naslos-files` GHCR package **public**, like the other 8
-  chart packages; the provisioned node has no imagePullSecret. No 0.9.0 release
-  has been tagged or deployed yet, and the production node remains on 0.7.90
-  until an approved release and deployment (tag/publish/deploy and live drills
-  require explicit user/operator approval). Model connections are
-  operator-supplied (cloud keys or a local Ollama/compatible server); indexing
-  is off until enabled after a dry scan, provider+dataset consent and optional
-  token cap.
+- **Release status (2026-12-31):** `v0.9.0` and `v0.9.1` are tagged/released,
+  and `v0.9.1` is deployed on the production node (Helm revision 98, Talos
+  v1.15.0, Kubernetes v1.37.0) with the
+  `ghcr.io/aessemops/naslos-files` package public like the other 8 chart
+  packages (the provisioned node has no imagePullSecret). The 0.9.0/0.9.1 live
+  drills remain pending; existing nodes whose `naslos-openldap-tls` predates
+  the `naslos-files` FQDN SAN still need the live rotation below. Model
+  connections are operator-supplied (cloud keys or a local Ollama/compatible
+  server); indexing is off until enabled after a dry scan, provider+dataset
+  consent and optional token cap.
 - The chart generates `naslos-files` (token) and `naslos-files-tls` /
   `naslos-files-tls-ca`. Because Secrets cannot cross namespaces,
   `openldap-secrets.yaml` also renders `naslos-files-ldap` in the workload

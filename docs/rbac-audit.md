@@ -738,6 +738,20 @@ Still open (deferred, not silently accepted):
   component. Recommended follow-up: mTLS or projected, rotated credentials
   (design task, not a quick fix). This is documented here rather than
   silently changed.
+- **Residual risk — accepted: `get`/`patch` on the Cilium DaemonSet** — the
+  `naslos-api-cilium-restart` ClusterRole/ClusterRoleBinding in
+  `charts/naslos/templates/rbac-apps.yaml` grants the API `get` and `patch` on
+  the single `apps/v1` `DaemonSet` named `cilium` in `kube-system`. FR-NET uses
+  it after an MTU change so Cilium re-detects the interface MTU. RBAC cannot
+  narrow the verb below `patch` for a restart-style rollout, and a `patch` on
+  that DaemonSet lets a compromised API change the CNI pod template or
+  configuration (a node networking impact) — but it grants no create/delete
+  and no other cluster-wide write. This is an **explicitly accepted risk for
+  1.0**, in the same category as the accepted `nodes/proxy` read grant in
+  [monitoring.md](monitoring.md): the API is already owner-gated and holds the
+  platform-admin Talos config, so the grant does not add a new trust boundary.
+  Revisit if the API's credential model is split or a dedicated network agent
+  is introduced.
 
 ### 10.1 Reusable audit helper (WP-03 / WP-06)
 

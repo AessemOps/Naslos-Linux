@@ -286,8 +286,9 @@ The admin password is only required while the `admin` step is still pending.
 
 ### 0.9.1 rollout notes (Talos v1.15.0)
 
-0.9.1 moves the Talos pin from v1.14.8 to **v1.15.0** (Kubernetes stays
-**v1.37.0**, Cilium stays **v1.20.2**; the schematic ID is unchanged,
+0.9.1 moves the Talos pin from v1.14.8 (the 0.7.90 release pin; the production
+node was still running v1.14.7 before this upgrade) to **v1.15.0** (Kubernetes
+stays **v1.37.0**, Cilium stays **v1.20.2**; the schematic ID is unchanged,
 `e9b08940…0c21`, which Image Factory resolves to `zfs 2.4.5-v1.15.0` +
 `netbird 0.85.0`). The installer image is now the platform-specific
 `factory.talos.dev/metal-installer/<schematic>:<version>`; the legacy
@@ -316,7 +317,8 @@ The admin password is only required while the `admin` step is still pending.
   `extensions`, `volumestatus`, pools, pods, `/api/health` and
   `/api/system/version`.
 - **Rollback:** Talos A/B `talosctl rollback` returns to the previous
-  v1.14.9/v1.14.8 slot with pools intact; chart rollback
+  Talos slot (the production node's pre-upgrade v1.14.7, or the v1.14.9
+  checkpoint if one was installed) with pools intact; chart rollback
   `helm -n naslos rollback naslos <previous>`; restore etcd only from the
   pre-upgrade snapshot if the control plane is gone.
 - **Follow-up:** Kubernetes 1.38.0 + Cilium 1.21 is a separate release gated on
@@ -335,22 +337,26 @@ The 0.9.0 wave adds the `naslos-files` broker and `/api/files/*`, the `/files`
 UI, download-only share links (off by default), admin-only AI model
 connections with no Helm toggle, per-dataset extraction/indexing (C2, off by
 default) and permission-checked `/search` plus streamed cited Ask (C3). The
-0.9.0 release is merged on `master` and prepared but **nothing is tagged,
-published, or deployed until explicit user/operator approval**; the production
-node remains on 0.7.90. The 1.0.0 candidate readiness, validation matrix,
-drill/soak checklist and operator approvals are tracked in
-[1.0.0-candidate.md](1.0.0-candidate.md). Before an approved release or
-deployment:
+0.9.0 wave is **tagged and released as `v0.9.0`** (2026-12-31) and was
+superseded the same day by `v0.9.1`, which is **deployed on the production
+node** (Helm revision 98, Talos v1.15.0, Kubernetes v1.37.0; the production
+live Playwright run reported 156 passed / 0 failed / 167 skipped). The
+0.9.0/0.9.1 live feature drills, the scratch installer N-1→N / rollback /
+fresh-install drills, the 2027-01-01 full-audit remediation PRs, the live
+OpenLDAP SAN rotation, and the 1.0.0 candidate gates are still pending and are
+tracked in [1.0.0-candidate.md](1.0.0-candidate.md). Release and deploy
+checklist:
 
-- make the `ghcr.io/aessemops/naslos-files` GHCR package **public** like the
-  other 8 chart packages (9 chart packages total), and confirm
-  `INSTALLER_DISPATCH_TOKEN` is configured;
-- cut/publish with the same-version `naslos-v0.9.0` installer (never an
+- the `ghcr.io/aessemops/naslos-files` GHCR package is **public** like the
+  other 8 chart packages (9 chart packages total), and `INSTALLER_DISPATCH_TOKEN`
+  is configured;
+- the same-version `naslos-v0.9.1` installer was published (never an
   installer-only patch); the release workflow attaches the pack and dispatches
   the installer rebuild, but does not deploy;
 - take an etcd snapshot and back up `/var/lib/naslos` (and the Buddy KEK) first;
-- rotate `naslos-openldap-tls` before upgrading an older node so its SAN
-  includes the cross-namespace `naslos-files` FQDN ([files.md](files.md));
+- rotate `naslos-openldap-tls` on existing nodes so its SAN includes the
+  cross-namespace `naslos-files` FQDN ([files.md](files.md)); this rotation is
+  still owed on the production node;
 - plan the operator-supplied model connection: Naslos bundles no model runtime
   or GPU, so configure either cloud API keys (OpenAI, Mistral, Gemini,
   OpenRouter) or a local Ollama/OpenAI-compatible server reachable from the
@@ -1039,9 +1045,10 @@ media/data claim, not its persistence PVCs.
 
 The file broker, the `/api/files/*` API routes, the `/files` web UI,
 download-only share links, extraction/indexing and search/Ask are implemented
-and merged on `master` for the 0.9.0 release (not tagged or deployed). The
-production node remains on 0.7.90 until an approved release carrying these
-images is deployed. See [files.md](files.md) for the full architecture, API
+and merged on `master` for the 0.9.0 release. `v0.9.0` was tagged/released and
+`v0.9.1` is deployed on the production node (Helm revision 98, Talos v1.15.0,
+Kubernetes v1.37.0); the 0.9.0/0.9.1 live feature drills remain pending. See
+[files.md](files.md) for the full architecture, API
 and failure semantics and [search.md](search.md) for model connections and
 search.
 

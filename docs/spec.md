@@ -1,6 +1,6 @@
 # Naslos System Specification
 
-**Version:** 0.1.0 · **Status:** Normative · **Supersedes:** none (complements the topical docs in this directory)
+**Version:** 0.9.1 · **Status:** Normative · **Supersedes:** none (complements the topical docs in this directory)
 
 This document is the complete normative specification of Naslos. It defines
 *what the system MUST do* — requirements, contracts, data models, and
@@ -877,8 +877,11 @@ and `zfs change-key` only rewraps an existing key.
   NOT receive or derive the KEK, and a ZFS-encrypted source MUST still be
   wrapped by Buddy. For an encrypted source, Buddy SHOULD send raw ciphertext
   (`zfs send -w`) so the API never handles plaintext; that choice MUST NOT
-  change the receiver's zero-knowledge guarantee. **[OPEN]** for the raw-send
-  choice.
+  change the receiver's zero-knowledge guarantee. **[IMPLEMENTED]** —
+  `POST /api/buddy/send` defaults `raw: true` (an explicit `raw: false` opts
+  out) and the send job passes it to `zfs send` (`rust/api/src/server/
+  buddy_send.rs`); the receiver still stores only its own sealed envelope and
+  never derives the KEK.
 - **FR-ENC-09** — Destroying an encrypted dataset (or a subtree containing one)
   MUST require the same explicit confirmation as any destroy (the key is
   destroyed with it and the data is unrecoverable without a backup); after a
@@ -1017,102 +1020,123 @@ and `zfs change-key` only rewraps an existing key.
   document (verified by review; no Rust test).
 ### 3.1.3 Block storage — NVMe-oF TCP (`FR-NVME`)
 
-**Status: design spike only (2026-11-21).** No target, API route, chart
-object, or test exists in this tree. These requirements reserve stable IDs and
-define the bar for a future implementation; every one is **[OPEN]**. The
-evidence and the go/no-go decision are in [nvmeof.md](nvmeof.md). The
-`T-NVME-*` references name the validation items in that document's
+**Status: post-1.0 design spike only (2026-11-21); re-scoped for 1.0 under
+VER-5(b).** No target, API route, chart object, or test exists in this tree.
+These requirements reserve stable IDs and define the bar for a future
+implementation. Because this feature is not part of the 1.0 release, each
+requirement below is re-scoped in place from MUST to **SHOULD/MAY (post-1.0)**
+with the rationale that the spike is design-only and the go/no-go decision is
+deferred; the original technical bar is preserved. The evidence and the
+go/no-go decision are in [nvmeof.md](nvmeof.md). The `T-NVME-*` references name
+the validation items in that document's
 [validation plan](nvmeof.md#13-validation-plan); they are planned checks, not
 executable tests.
 
-- **FR-NVME-01** — An NVMe-oF TCP export MUST be offered only when the pinned
-  Talos node exposes `nvmet`, `nvmet-tcp`, configfs, and target-side
-  DH-HMAC-CHAP, and a capability endpoint MUST report each capability (module,
-  configfs, authentication, TLS) with a reason. An unsupported node MUST fail
-  closed: no listener and no partial export. The supported initiator scope MUST
-  be documented as Linux kernels with `nvme-tcp`; VMware ESXi and production
-  Windows initiators MUST NOT be claimed (the kernel target does not implement
-  the fused-command path ESXi requires, and the native Windows initiator was
-  preview-only at spike time). **[OPEN]** (tests: `T-NVME-01`, `T-NVME-10`)
-- **FR-NVME-02** — Every namespace MUST be backed by a ZFS zvol created through
-  the agent, with `volmode=dev`, a validated `volblocksize`,
-  `refreservation=none` unless thick provisioning is explicitly selected, and
-  a stable `/dev/zvol/<pool>/<zvol>` path. The supervisor MUST resolve and
-  verify that the path is a block device and a zvol under an allowed pool
-  before enabling it; it MUST NOT accept a raw disk, file, partition, mounted
-  volume, or arbitrary device path. v1 MUST expose exactly one namespace per
-  subsystem; multi-namespace subsystems are a future extension. **[OPEN]**
-  (tests: `T-NVME-02`, `T-NVME-10`)
-- **FR-NVME-03** — Export records (name, pool/zvol, NQN, host NQNs, listener
-  address/port, authentication mode, enabled state) MUST be validated and
-  persisted by the API, which MUST push the full desired state to a dedicated
-  supervisor. The supervisor MUST reconcile configfs idempotently on startup
-  and on change, adopt an existing tree after its own restart, and build every
-  path from validated components only (no shell, no user-controlled path
-  interpolation). State MUST be derived live from the kernel/supervisor, never
-  invented. **[OPEN]** (tests: `T-NVME-04`, `T-NVME-10`)
-- **FR-NVME-04** — `attr_allow_any_host` MUST be 0. Every subsystem MUST have
-  at least one allowed host NQN, and discovery MUST be filtered to the caller's
-  allowed subsystems. DH-HMAC-CHAP MUST be supported for Linux initiators
-  (host key, optional controller key, negotiated hash and FFDHE group). CHAP
-  secrets MUST live in a Kubernetes Secret, never in values, logs, API
-  responses, or error strings, and rotation MUST require a reconnect. TLS MUST
-  NOT be claimed unless the pinned kernel implements it and the operator
-  enables it; when it is absent, the docs MUST state that data is cleartext on
-  the wire. **[OPEN]** (tests: `T-NVME-03`, `T-NVME-10`)
-- **FR-NVME-05** — The target MUST run in the node's network namespace
-  (`hostNetwork`), bind one concrete configured IPv4 address on 4420/tcp (no
-  wildcard/`0.0.0.0` advertisement), and MUST NOT be exposed through
-  Traefik/Ingress or a public route. A node-level firewall or host policy MUST
-  restrict 4420 to configured initiator CIDRs; a pod NetworkPolicy alone is
-  insufficient for host-network pods. An address change or loss MUST stop new
-  connections and require an explicit rebind; a stale listener MUST NOT
-  survive. **[OPEN]** (tests: `T-NVME-05`, `T-NVME-09`)
-- **FR-NVME-06** — The system MUST refuse to export a zvol that is mounted or
-  otherwise in use, and MUST refuse zvol delete/resize/rollback and pool
-  export/destroy while a namespace is enabled or a controller is connected.
-  Tearing down a live subsystem MUST require an explicit disconnect, or a
-  separate force path with a written warning. Snapshotting a live exported
-  zvol is crash-consistent; restore MUST require a disconnect. The UI/docs MUST
-  state that formatting the exported device on the initiator destroys the
-  zvol. **[OPEN]** (tests: `T-NVME-02`, `T-NVME-06`)
-- **FR-NVME-07** — The API/UI MUST expose, read-only: export and namespace
-  state, NQN, backing zvol and size, listener address/port, configured hosts
-  (never secrets), pool free space and thin-provisioning usage, and controller
-  or namespace errors the kernel exposes. If the kernel does not expose
-  connected-host identity, the API MUST report it as unknown rather than
-  fabricate it. Events MUST cover controller loss, namespace I/O errors,
-  pool-full/thin-space warnings, and reconcile failures. **[OPEN]** (tests:
-  `T-NVME-05`, `T-NVME-06`)
-- **FR-NVME-08** — The target MUST NOT advertise a maximum data transfer size
-  it cannot honor. If the pinned kernel advertises an unlimited MDTS while
-  enforcing a smaller transport limit, the feature MUST be blocked, or MUST
-  require a proven initiator-side cap and document it; large-I/O tests
-  (8/16/32 MiB) MUST pass with zero I/O errors before enablement. A documented
-  benchmark matrix (local zvol vs remote, 4K/1M, QD1/32, 1/4 jobs, MTU
-  1500/9000) and agreed throughput/latency thresholds MUST pass before any
-  release claim. **[OPEN]** (test: `T-NVME-07`)
-- **FR-NVME-09** — `nvmet` and `nvmet-tcp` MUST be loaded through the
-  declarative Talos machine-config install path (`KernelModuleConfig` in both
-  the node overlay and the installer template where the pinned Talos provides
-  it; the deprecated `.machine.kernel.modules` form is acceptable only where
-  the pinned Talos requires it). There MUST be no custom kernel,
-  kernel-module extension, or runtime `modprobe` from a pod. The feature MUST
-  be off by default, use a `Recreate` supervisor, re-apply configfs after
-  reboot, preserve zvol data
+- **FR-NVME-01** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* An NVMe-oF TCP export SHOULD be
+  offered only when the pinned Talos node exposes `nvmet`, `nvmet-tcp`,
+  configfs, and target-side DH-HMAC-CHAP, and a capability endpoint SHOULD
+  report each capability (module, configfs, authentication, TLS) with a
+  reason. An unsupported node SHOULD fail closed: no listener and no partial
+  export. The supported initiator scope SHOULD be documented as Linux kernels
+  with `nvme-tcp`; VMware ESXi and production Windows initiators SHOULD NOT be
+  claimed (the kernel target does not implement the fused-command path ESXi
+  requires, and the native Windows initiator was preview-only at spike time).
+  *(post-1.0; planned tests: `T-NVME-01`, `T-NVME-10`)*
+- **FR-NVME-02** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* Every namespace SHOULD be
+  backed by a ZFS zvol created through the agent, with `volmode=dev`, a
+  validated `volblocksize`, `refreservation=none` unless thick provisioning is
+  explicitly selected, and a stable `/dev/zvol/<pool>/<zvol>` path. The
+  supervisor SHOULD resolve and verify that the path is a block device and a
+  zvol under an allowed pool before enabling it; it SHOULD NOT accept a raw
+  disk, file, partition, mounted volume, or arbitrary device path. v1 SHOULD
+  expose exactly one namespace per subsystem; multi-namespace subsystems are a
+  future extension. *(post-1.0; planned tests: `T-NVME-02`, `T-NVME-10`)*
+- **FR-NVME-03** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* Export records (name,
+  pool/zvol, NQN, host NQNs, listener address/port, authentication mode,
+  enabled state) SHOULD be validated and persisted by the API, which SHOULD
+  push the full desired state to a dedicated supervisor. The supervisor SHOULD
+  reconcile configfs idempotently on startup and on change, adopt an existing
+  tree after its own restart, and build every path from validated components
+  only (no shell, no user-controlled path interpolation). State SHOULD be
+  derived live from the kernel/supervisor, never invented. *(post-1.0; planned
+  tests: `T-NVME-04`, `T-NVME-10`)*
+- **FR-NVME-04** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* `attr_allow_any_host` SHOULD be
+  0. Every subsystem SHOULD have at least one allowed host NQN, and discovery
+  SHOULD be filtered to the caller's allowed subsystems. DH-HMAC-CHAP SHOULD
+  be supported for Linux initiators (host key, optional controller key,
+  negotiated hash and FFDHE group). CHAP secrets SHOULD live in a Kubernetes
+  Secret, never in values, logs, API responses, or error strings, and rotation
+  SHOULD require a reconnect. TLS SHOULD NOT be claimed unless the pinned
+  kernel implements it and the operator enables it; when it is absent, the
+  docs SHOULD state that data is cleartext on the wire. *(post-1.0; planned
+  tests: `T-NVME-03`, `T-NVME-10`)*
+- **FR-NVME-05** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* The target SHOULD run in the
+  node's network namespace (`hostNetwork`), bind one concrete configured IPv4
+  address on 4420/tcp (no wildcard/`0.0.0.0` advertisement), and SHOULD NOT be
+  exposed through Traefik/Ingress or a public route. A node-level firewall or
+  host policy SHOULD restrict 4420 to configured initiator CIDRs; a pod
+  NetworkPolicy alone is insufficient for host-network pods. An address change
+  or loss SHOULD stop new connections and require an explicit rebind; a stale
+  listener SHOULD NOT survive. *(post-1.0; planned tests: `T-NVME-05`,
+  `T-NVME-09`)*
+- **FR-NVME-06** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* The system SHOULD refuse to
+  export a zvol that is mounted or otherwise in use, and SHOULD refuse zvol
+  delete/resize/rollback and pool export/destroy while a namespace is enabled
+  or a controller is connected. Tearing down a live subsystem SHOULD require
+  an explicit disconnect, or a separate force path with a written warning.
+  Snapshotting a live exported zvol is crash-consistent; restore SHOULD
+  require a disconnect. The UI/docs SHOULD state that formatting the exported
+  device on the initiator destroys the zvol. *(post-1.0; planned tests:
+  `T-NVME-02`, `T-NVME-06`)*
+- **FR-NVME-07** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* The API/UI SHOULD expose,
+  read-only: export and namespace state, NQN, backing zvol and size, listener
+  address/port, configured hosts (never secrets), pool free space and
+  thin-provisioning usage, and controller or namespace errors the kernel
+  exposes. If the kernel does not expose connected-host identity, the API
+  SHOULD report it as unknown rather than fabricate it. Events SHOULD cover
+  controller loss, namespace I/O errors, pool-full/thin-space warnings, and
+  reconcile failures. *(post-1.0; planned tests: `T-NVME-05`, `T-NVME-06`)*
+- **FR-NVME-08** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* The target SHOULD NOT advertise
+  a maximum data transfer size it cannot honor. If the pinned kernel
+  advertises an unlimited MDTS while enforcing a smaller transport limit, the
+  feature SHOULD be blocked, or SHOULD require a proven initiator-side cap and
+  document it; large-I/O tests (8/16/32 MiB) SHOULD pass with zero I/O errors
+  before enablement. A documented benchmark matrix (local zvol vs remote,
+  4K/1M, QD1/32, 1/4 jobs, MTU 1500/9000) and agreed throughput/latency
+  thresholds SHOULD pass before any release claim. *(post-1.0; planned test:
+  `T-NVME-07`)*
+- **FR-NVME-09** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* `nvmet` and `nvmet-tcp` SHOULD
+  be loaded through the declarative Talos machine-config install path
+  (`KernelModuleConfig` in both the node overlay and the installer template
+  where the pinned Talos provides it; the deprecated
+  `.machine.kernel.modules` form is acceptable only where the pinned Talos
+  requires it). There SHOULD be no custom kernel, kernel-module extension, or
+  runtime `modprobe` from a pod. The feature SHOULD be off by default, use a
+  `Recreate` supervisor, re-apply configfs after reboot, preserve zvol data
   across disable/re-enable, and be provable with `make -n install-vm` and
-  `helm template` on both values profiles. Uninstall MUST stop the target
-  before modules can be unloaded and MUST NOT delete zvols. **[OPEN]** (tests:
-  `T-NVME-08`, `T-NVME-09`)
-- **FR-NVME-10** — A future privileged container or system extension MUST pass
-  a security review covering: command construction (no shell; validated
-  NQN/NSID/port/path), egress (none), host mounts (`/dev` only; configfs
-  mounted read-write inside the pod), secrets (Secret file, 0600, never
-  logged/returned), device-path allowlist (zvols under allowed pools, never the
-  system disk), configfs global-state blast radius, kernel CVE/patch cadence,
-  and a documented recovery for a bad host-firewall rule. The review MUST be
-  signed off before enablement; a system extension is not approved by this
-  spike. **[OPEN]** (test: `T-NVME-10`)
+  `helm template` on both values profiles. Uninstall SHOULD stop the target
+  before modules can be unloaded and SHOULD NOT delete zvols. *(post-1.0;
+  planned tests: `T-NVME-08`, `T-NVME-09`)*
+- **FR-NVME-10** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  design spike only, not in the 1.0 release.)* A future privileged container
+  or system extension SHOULD pass a security review covering: command
+  construction (no shell; validated NQN/NSID/port/path), egress (none), host
+  mounts (`/dev` only; configfs mounted read-write inside the pod), secrets
+  (Secret file, 0600, never logged/returned), device-path allowlist (zvols
+  under allowed pools, never the system disk), configfs global-state blast
+  radius, kernel CVE/patch cadence, and a documented recovery for a bad
+  host-firewall rule. The review SHOULD be signed off before enablement; a
+  system extension is not approved by this spike. *(post-1.0; planned test:
+  `T-NVME-10`)*
 
 ### 3.1.4 Block volumes — ZFS zvol (`FR-ZVOL`)
 
@@ -1157,9 +1181,10 @@ executable tests.
   `volblocksize`/`compression` surface), resize one (growth only), and destroy
   one only after the operator types the full `<pool>/<name>` as confirmation.
   *(ui/tests/zvols.spec.ts: create → resize → typed-confirm destroy, plus the
-  API validation refusals)* An iSCSI target export is `[OPEN]`; the iSCSI
-  spike, privilege/network review and go/no-go gates are in
-  [iscsi.md](iscsi.md).
+  API validation refusals)* An iSCSI target export is not part of the 1.0
+  release (MAY be added post-1.0; re-scoped under VER-5(b) because the spike
+  is design-only and the go/no-go decision is deferred); the iSCSI spike,
+  privilege/network review and go/no-go gates are in [iscsi.md](iscsi.md).
 
 ### 3.1.5 Local replication and cloud backup (`FR-REP`)
 
@@ -1167,7 +1192,8 @@ Local replication copies a ZFS dataset to another dataset on the **same node**
 through the agent's streaming `zfs send`/`zfs receive`. Cloud backup
 (FR-REP-11/12/13) streams the same `zfs send` output into an S3-compatible
 bucket as separately sealed chunks plus a signed manifest. Remote replication,
-rsync and provider **file sync** remain `[OPEN]` below.
+rsync and provider **file sync** are post-1.0 features (MAY; re-scoped under
+VER-5(b) and kept below in place for tracking).
 
 - **FR-REP-01** — A local replication MUST run as a server-owned async job:
   `POST /api/replication/send` validates, enqueues and answers `202 {jobId}`
@@ -1253,15 +1279,18 @@ rsync and provider **file sync** remain `[OPEN]` below.
   one runs. *(tests:
   `replication::a_full_replication_job_snapshots_streams_and_finishes`,
   `replication::a_second_job_for_the_destination_conflicts_and_cancels`)*
-- **FR-REP-07** — `[OPEN]` Remote replication (another node or a standalone
-  receiver), including auto-resume of an interrupted transfer and remote
-  encrypted replication, is not implemented in this slice.
-- **FR-REP-08** — `[OPEN]` rsync-over-SSH tasks (pull/push) are not implemented
-  in this slice.
+- **FR-REP-07** — *(Post-1.0, MAY; re-scoped under VER-5(b): remote
+  replication is not part of 1.0, where Buddy covers remote peer backup and
+  cloud backup covers object storage.)* Remote replication (another node or a
+  standalone receiver), including auto-resume of an interrupted transfer and
+  remote encrypted replication, MAY be added post-1.0.
+- **FR-REP-08** — *(Post-1.0, MAY; re-scoped under VER-5(b): not part of the
+  1.0 backup story.)* rsync-over-SSH tasks (pull/push) MAY be added post-1.0.
 - **FR-REP-09** — ZFS-stream backup to S3-compatible object storage (Backblaze
   B2, Amazon S3, Cloudflare R2, MinIO and compatible gateways) is implemented
   as FR-REP-11/12/13. It is **not** a file/data sync: rsync-style file
-  synchronization and provider-native (non-ZFS) backup APIs remain `[OPEN]`.
+  synchronization and provider-native (non-ZFS) backup APIs are out of scope
+  for 1.0 (MAY be added post-1.0 under VER-5(b)).
   Buddy remains the zero-knowledge path with no cloud credential.
 - **FR-REP-11** — Cloud destinations and jobs. Destinations are declarative
   records (endpoint, region, bucket, prefix, path style, HTTPS policy) whose
@@ -1415,13 +1444,16 @@ never by name: the agent runs only
   `skips_entries_missing_a_number_or_with_junk`)*
 - **FR-QUO-05** — The pool page MUST offer per-user/per-group quotas for a
   dataset: list usage and quota with human sizes, set a quota for a directory
-  user or group, and clear one. `[OPEN]` for a Playwright row: the live suite
-  has no quota spec yet (see §7).
+  user or group, and clear one. **[IMPLEMENTED]** —
+  `ui/src/lib/components/pools/DatasetQuotasModal.svelte` on the pool page,
+  backed by the FR-QUO-04 API. The Playwright coverage row is still absent
+  from the live suite and is tracked in §7 (not a requirement gap).
 - **FR-QUO-06** — Setting or clearing a quota MUST be serialized with the
   dataset's other mutations and MUST NOT modify `quota` (the dataset-level
   property, FR-STO-07) or any other ZFS property.
-- **FR-QUO-07** — Object-count quotas (`userobjquota`/`groupobjquota`) are
-  `[OPEN]`: the UI and API expose only byte quotas (FR-QUO-04).
+- **FR-QUO-07** — Object-count quotas (`userobjquota`/`groupobjquota`) are out
+  of scope for 1.0 (MAY be added post-1.0 under VER-5(b): 1.0 exposes only
+  byte quotas per FR-QUO-04).
 
 ### 3.1.7 Guided storage setup (`FR-SETUP`)
 
@@ -1702,7 +1734,8 @@ An operator MAY configure an external LDAP directory as an additional identity
 source. Phase 1 is configuration-only: the internal OpenLDAP store remains the
 default and the system of record, and **FR-IDN-01…16 continue to apply
 unchanged**. Live source selection, AD domain join, Kerberos and the UI are
-later phases and are marked **[OPEN]** below.
+later phases; their requirements below are re-scoped in place to SHOULD/MAY
+(post-1.0) with a written rationale under VER-5(b).
 
 - **FR-EXT-01** — External-directory integration MUST be disabled by default,
   MUST NOT change request-time authentication, and MUST NOT alter the internal
@@ -1741,25 +1774,34 @@ later phases and are marked **[OPEN]** below.
 - **FR-EXT-06** — Phase 1 MUST accept only the `ldap` provider; an Active
   Directory provider value MUST be rejected until phase 2 implements it.
   *(tests: `directory::tests::active_directory_is_reserved_for_phase_two`)*
-- **FR-EXT-07** — **[OPEN]** Live external identity reads MUST be read-only and
-  lazy, with the same outage semantics as FR-IDN-11/12, and MUST NOT write
-  password or account changes back to the external directory.
-- **FR-EXT-08** — **[OPEN]** External identities MUST be merged with internal
-  identities deterministically: name/uid/gid collisions MUST be rejected or
-  resolved by a documented, stable rule, and an external user MUST NOT
-  silently shadow an internal user.
-- **FR-EXT-09** — **[OPEN]** External users and groups MUST feed the Samba
-  account mirror (FR-IDN-13) and share access (FR-SHR-07) only after their
-  POSIX uid/gid mapping is stable and collision-checked.
-- **FR-EXT-10** — **[OPEN]** Authelia MUST authenticate external identities
-  only after the read-only merge and group mapping are implemented; enabling an
-  external source MUST NOT lock out internal administrators.
-- **FR-EXT-11** — **[OPEN]** Active Directory domain join (Samba winbind/idmap)
-  and the UI for configuring either provider are phase 2.
-- **FR-EXT-12** — **[OPEN]** Kerberos realms/keytabs and NFS `sec=krb5` are
-  phase 3 and MUST NOT be offered until NFS-Ganesha supports Kerberos. The NFS
-  export path MUST remain `AUTH_SYS` (`SecType = sys`, `Active_krb5 = false`)
-  and the UI MUST NOT advertise Kerberos before then.
+- **FR-EXT-07** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  external directory live reads are a phase-2 feature and phase 1 is
+  configuration-only, so this is not part of 1.0.)* Live external identity
+  reads SHOULD be read-only and lazy, with the same outage semantics as
+  FR-IDN-11/12, and SHOULD NOT write password or account changes back to the
+  external directory.
+- **FR-EXT-08** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  phase-2 feature, not part of 1.0.)* External identities SHOULD be merged
+  with internal identities deterministically: name/uid/gid collisions SHOULD
+  be rejected or resolved by a documented, stable rule, and an external user
+  SHOULD NOT silently shadow an internal user.
+- **FR-EXT-09** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  phase-2 feature, not part of 1.0.)* External users and groups SHOULD feed
+  the Samba account mirror (FR-IDN-13) and share access (FR-SHR-07) only after
+  their POSIX uid/gid mapping is stable and collision-checked.
+- **FR-EXT-10** — *(Post-1.0, SHOULD; re-scoped from MUST under VER-5(b):
+  phase-2 feature, not part of 1.0.)* Authelia SHOULD authenticate external
+  identities only after the read-only merge and group mapping are implemented;
+  enabling an external source SHOULD NOT lock out internal administrators.
+- **FR-EXT-11** — *(Post-1.0, MAY; re-scoped from MUST under VER-5(b):
+  AD domain join is phase 2, not part of 1.0.)* Active Directory domain join
+  (Samba winbind/idmap) and the UI for configuring either provider are phase 2
+  and MAY be added post-1.0.
+- **FR-EXT-12** — *(Post-1.0, SHOULD/MAY; re-scoped from MUST under VER-5(b):
+  Kerberos is phase 3, not part of 1.0.)* Kerberos realms/keytabs and NFS
+  `sec=krb5` are phase 3 and SHOULD NOT be offered until NFS-Ganesha supports
+  Kerberos. The NFS export path SHOULD remain `AUTH_SYS` (`SecType = sys`,
+  `Active_krb5 = false`) and the UI SHOULD NOT advertise Kerberos before then.
 
 ### 3.3 Shares (`FR-SHR`)
 
@@ -5727,7 +5769,7 @@ The authoritative executable acceptance suite is the Playwright suite in
 | `replication.spec.ts` — replication page | FR-REP-10 (identical pair refused in the browser, nested pairs and the retention bound refused by the API, a job to a terminal result, the history row, and the encrypted-source free-path/raw hint with a mocked API; throwaway datasets only) |
 | `zvols.spec.ts` — block volumes on the pool page | FR-ZVOL-04 (create → resize → typed-confirm destroy, API validation refusals; a throwaway zvol only) |
 | `dataset-lifecycle.spec.ts` — dataset properties, snapshots, rollback, clone | FR-STO-17…20 (edit properties, create/hold/release/destroy snapshots with typed confirm and hold/clone refusals, newer-snapshot and held-snapshot rollback refusals, clone + promote; a throwaway dataset only) |
-| Per-user/per-group quotas (no live spec yet) | FR-QUO-01…04 covered by the Rust agent/API tests listed in §3.1.6; FR-QUO-05 has no Playwright row yet (`[OPEN]`; the live drill would set and clear a quota for a throwaway directory identity only) |
+| Per-user/per-group quotas (no live spec yet) | FR-QUO-01…04 covered by the Rust agent/API tests listed in §3.1.6; FR-QUO-05 is implemented in the pool-page modal but has no Playwright row yet (open verification row; the live drill would set and clear a quota for a throwaway directory identity only) |
 | `disk-health.spec.ts` — per-disk inventory | FR-DHK-02/03/04/07 (API/UI shape, SMART-unavailable path, run-now actions, self-test settings validation) |
 | `dashboard.spec.ts` — auto-refresh | FR-MET-08 (5 s re-render without reload) |
 | `dashboard.spec.ts` — CPU detail | FR-MET-11/12 (model, load averages, one bar per core, unavailable-temperature note) |
@@ -5890,8 +5932,9 @@ there is no live cloud drill in CI):
 | `server::config_export::tests::export_shape_uses_an_allow_list_and_deterministic_arrays`, `secret_material_is_never_exported` | FR-CFG-01/03 (cloud sections and no credential/Secret-name export) |
 
 Dataset encryption is verified by the pure planners, key-custody tests and
-the agent's command/keyfile tests (FR-ENC-05/08/10 remain `[OPEN]`; their tests
-ship with the implementation):
+the agent's command/keyfile tests (FR-ENC-05/08/10 are implemented; FR-ENC-08
+raw Buddy sends default `raw: true` in `server/buddy_send.rs`; migration
+tooling FR-ENC-01 in `docs/dataset-encryption.md` remains future work):
 
 | Test | Verifies |
 | --- | --- |
@@ -5899,7 +5942,7 @@ ship with the implementation):
 | `shares::tests::a_share_on_a_locked_dataset_is_skipped_and_restored_on_unlock`, `a_share_below_a_locked_dataset_is_skipped_and_prefix_siblings_are_not`, `a_locked_share_is_not_counted_as_applied`, `a_failed_read_withdraws_only_shares_under_a_known_encrypted_dataset`, `a_cold_start_read_failure_withdraws_every_share`, `a_failed_push_keeps_the_apply_pending_until_acknowledged` (`naslos_api::shares`), `share_apply_failure::a_later_dataset_read_failure_withdraws_shares_under_encrypted_datasets` | FR-ENC-09 (share reconcile skips a locked/…-beneath path in both renderers, prefix sibling is unaffected, unlock restores it; a read failure withdraws shares under a known-encrypted dataset, cold start withdraws all, and a failed push stays pending until acknowledged) |
 | `apps::dataset_layout_tests::an_attachment_on_a_locked_dataset_is_refused`, `an_attachment_on_an_unlocked_or_plain_dataset_is_allowed`, `an_attachment_below_a_locked_dataset_is_refused_but_a_prefix_sibling_is_not` (`naslos_api::apps`) | FR-ENC-09 (app attach preflight refuses a locked path, allows unlocked/plain, boundary-aware) |
 | `naslos_agent::zfs::encryption::tests::planner_matches_shared_fixture`, `naslos_api::dataset_encryption::tests::planner_matches_shared_fixture` | FR-ENC-01/02 (algorithm and key-format allow-list, `keylocation` refusal, `copies=3`, `encryption=off` consistency; the shared fixture is the API/agent parity oracle) |
-| `naslos_api::server::zfs::tests::encryption_options_accept_raw_keys_and_refuse_passphrases`, `naslos_agent::zfs::encryption::tests::raw_key_creation_is_accepted_and_passphrase_is_refused` | FR-ENC-02/05 (raw is implemented, passphrase is refused with `[OPEN]`) |
+| `naslos_api::server::zfs::tests::encryption_options_accept_raw_keys_and_refuse_passphrases`, `naslos_agent::zfs::encryption::tests::raw_key_creation_is_accepted_and_passphrase_is_refused` | FR-ENC-02/05 (raw key creation accepted; passphrase create/unlock implemented on the dedicated route/stdin path) |
 | `key_material_is_never_a_dataset_option` (both crates) | FR-ENC-02/03 (a `key`/`passphrase` field is rejected and its value is not echoed) |
 | `generated_keys_are_32_bytes_and_redacted`, `secret_names_are_deterministic_and_dns_safe`, `key_secret_object_keeps_the_key_out_of_metadata`, `key_secret_parsing_refuses_mismatches_without_echoing_the_key` (`naslos_api::dataset_encryption`) | FR-ENC-03 (CSPRNG, Secret shape, deterministic names, no key in metadata/errors, redacted `Debug`) |
 | `keyfiles_are_private_and_removed`, `keyfiles_never_replace_a_directory`, `raw_keys_must_be_exactly_32_bytes` (`naslos_agent::zfs::encryption`) | FR-ENC-03/06 (0600 tmpfs file, removal, path safety, key length) |
