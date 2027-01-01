@@ -346,11 +346,12 @@ The 1.0.0 version bump/tag comes only after those gates. See
   equivalent) before `talosctl upgrade-k8s --to v1.38.0`; `upgrade-k8s` has no
   automatic rollback — dry-run first and take an etcd snapshot.
 - **0.9.1 / Talos 1.15.0 follow-ups:** production rollout and verification are
-  **done** (see production instance). Still owed: scratch-VM N-1→N web-upgrade,
-  rollback, and fresh-install drills from the 0.9.1 pack; the 0.9.0/0.9.1 live
-  feature drills and soak; and confirming the published `naslos-v0.9.1`
-  installer bundles the v1.15.0 contract (the dispatched release run was
-  green).
+  **done** (see production instance). The `naslos-v0.9.1` installer release
+  was rebuilt from the PR-66 merge commit (`640a782`) and its tag moved to it,
+  so the macOS bundles are ad-hoc signed and the `.app.tar.gz` restores
+  executable bits (verified `_CodeSignature/CodeResources` and `755` modes).
+  Still owed: scratch-VM N-1→N web-upgrade, rollback, and fresh-install drills
+  from the 0.9.1 pack, and the 0.9.0/0.9.1 live feature drills and soak.
 - **1.0 roadmap (P0):** items 1, 2, 4, 8 and 9 shipped in 0.7.79; items 3
   (FR-STO-13), 5 (FR-DHK-07), 6 (FR-UPS) and 10 (FR-CFG-08) shipped in 0.7.82
   and were drilled on 2026-12-12. Item 7 (dataset lifecycle, FR-STO-17…20)
