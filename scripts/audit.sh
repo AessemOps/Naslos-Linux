@@ -661,14 +661,22 @@ version: 0.1.0
 EOF
   cp "$root/charts/naslos/templates/_helpers.tpl" "$d/templates/_helpers.tpl"
   cat >"$d/templates/test.yaml" <<'EOF'
-{{- $cn := "ldap.test" -}}
 {{- $fqdn := "naslos-openldap.naslos.svc.cluster.local" -}}
-{{- $ca := genCA "test-ca" 1 -}}
-{{- $altNames := list $cn "127.0.0.1" -}}
-{{- if .Values.includeFqdn -}}
-{{- $altNames = append $altNames $fqdn -}}
+{{- $cn := "ldap.test" -}}
+{{- $ips := list "127.0.0.1" -}}
+{{- $dnsNames := list -}}
+{{- if eq .Values.certCase "exact" -}}
+{{- $dnsNames = list $fqdn -}}
+{{- else if eq .Values.certCase "wildcard" -}}
+{{- $dnsNames = list "*.naslos.svc.cluster.local" -}}
+{{- else if eq .Values.certCase "legacy" -}}
+{{- $dnsNames = list "naslos-openldap" -}}
+{{- else if eq .Values.certCase "cn-only" -}}
+{{- $cn = $fqdn -}}
+{{- $ips = list -}}
 {{- end -}}
-{{- $cert := genSignedCert $cn (list "127.0.0.1") $altNames 1 $ca -}}
+{{- $ca := genCA "test-ca" 1 -}}
+{{- $cert := genSignedCert $cn $ips $dnsNames 1 $ca -}}
 {{- $b64 := $cert.Cert | b64enc -}}
 {{- $has := include "naslos.openldapCertHasDnsName" (dict "certB64" $b64 "dnsName" $fqdn) -}}
 {{- if ne $has (printf "%t" .Values.expect) -}}
@@ -686,16 +694,34 @@ EOF
     rm -rf "$d"
     return 1
   fi
-  # Valid cert with the FQDN SAN and no annotation: passes.
+  # Valid 0.9.0/0.9.1 cert with the exact FQDN SAN and no annotation: passes.
   if ! helm template t "$d" \
-    --set includeFqdn=true --set expect=true \
+    --set certCase=exact --set expect=true \
     --set filesEnabled=true --set allowLegacy=false >/dev/null 2>"$d/err"; then
     rm -rf "$d"
     return 1
   fi
-  # Legacy cert without the FQDN SAN: fails closed with a clear rotation hint.
+  # Valid wildcard one label above the service FQDN: passes.
+  if ! helm template t "$d" \
+    --set certCase=wildcard --set expect=true \
+    --set filesEnabled=true --set allowLegacy=false >/dev/null 2>"$d/err"; then
+    rm -rf "$d"
+    return 1
+  fi
+  # Legacy cert with only the Service short name: fails closed.
   if helm template t "$d" \
-    --set includeFqdn=false --set expect=false \
+    --set certCase=legacy --set expect=false \
+    --set filesEnabled=true --set allowLegacy=false >/dev/null 2>"$d/err"; then
+    rm -rf "$d"
+    return 1
+  fi
+  if ! grep -q 'allowLegacySan' "$d/err"; then
+    rm -rf "$d"
+    return 1
+  fi
+  # FQDN only in Subject CN (no SAN extension): rejected, never matched.
+  if helm template t "$d" \
+    --set certCase=cn-only --set expect=false \
     --set filesEnabled=true --set allowLegacy=false >/dev/null 2>"$d/err"; then
     rm -rf "$d"
     return 1
@@ -706,13 +732,13 @@ EOF
   fi
   # Explicit legacy opt-out passes; disabling files skips the fail-closed guard.
   if ! helm template t "$d" \
-    --set includeFqdn=false --set expect=false \
+    --set certCase=legacy --set expect=false \
     --set filesEnabled=true --set allowLegacy=true >/dev/null 2>"$d/err"; then
     rm -rf "$d"
     return 1
   fi
   if ! helm template t "$d" \
-    --set includeFqdn=false --set expect=false \
+    --set certCase=legacy --set expect=false \
     --set filesEnabled=false --set allowLegacy=false >/dev/null 2>"$d/err"; then
     rm -rf "$d"
     return 1

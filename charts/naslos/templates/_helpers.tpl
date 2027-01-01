@@ -116,10 +116,13 @@ existing scalar values keep working (FR-NB-10).
 {{- end -}}
 
 {{/*
-B-1: return "true" when the base64-encoded PEM/DER X.509 certificate contains
-the given DNS SAN as literal ASCII bytes. In DER, dNSName is an IA5String, so
-the FQDN bytes appear verbatim inside the decoded certificate. This lets an
-upgrade accept a valid 0.9.0/0.9.1 certificate that predates the annotation.
+B-1: return "true" when the base64-encoded PEM X.509 certificate carries the
+given DNS name in its subjectAltName extension (OID 2.5.29.17). In DER the
+extension is `06 03 55 1d 11` and each dNSName is `82 <len> <ascii>` (IA5String
+tag). Matching only the SAN section rejects CN-only certificates (Go/rustls
+ignore CN) and accepts the exact FQDN or a single-label wildcard one level
+above it. This lets a valid 0.9.0/0.9.1 certificate upgrade even without the
+newer annotation.
 */}}
 {{- define "naslos.openldapCertHasDnsName" -}}
 {{- $has := false -}}
@@ -128,8 +131,20 @@ upgrade accept a valid 0.9.0/0.9.1 certificate that predates the annotation.
 {{- $derB64 := regexReplaceAll "-----[^-]+-----" $pem "" -}}
 {{- $derB64 = regexReplaceAll "\\s+" $derB64 "" -}}
 {{- $der := b64dec $derB64 -}}
-{{- if contains .dnsName $der -}}
+{{- $parts := splitList "\x06\x03\x55\x1d\x11" $der -}}
+{{- if ge (len $parts) 2 -}}
+{{- $afterSan := index $parts 1 -}}
+{{- $dns := .dnsName -}}
+{{- if and (lt (len $dns) 128) (contains (printf "\x82%c%s" (len $dns) $dns) $afterSan) -}}
 {{- $has = true -}}
+{{- end -}}
+{{- $labels := splitList "." $dns -}}
+{{- if and (not $has) (ge (len $labels) 3) -}}
+{{- $wildcard := printf "*.%s" (join "." (rest $labels)) -}}
+{{- if and (lt (len $wildcard) 128) (contains (printf "\x82%c%s" (len $wildcard) $wildcard) $afterSan) -}}
+{{- $has = true -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if $has -}}true{{- else -}}false{{- end -}}
