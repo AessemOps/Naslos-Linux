@@ -19,7 +19,7 @@ use crate::extract::{ExtractRequest, ExtractorClient};
 use crate::index::manager::IndexManager;
 use crate::index::{
     chunk_extracted, classify_path, current_month, estimate_tokens, max_chunks_for_dimension,
-    ExtractKind, ExtractLimits, FileRecord, IndexSettings, SearchHit, VectorRecord,
+    ExtractKind, ExtractLimits, FileRecord, IndexSettings, SearchHit, VectorRecord, VectorStore,
 };
 use crate::path::{open_beneath, open_dataset_root};
 
@@ -177,6 +177,7 @@ pub struct SearchResponse {
 #[derive(Debug, Clone)]
 struct WalkedFile {
     path: String,
+    dev: u64,
     inode: i64,
     size: i64,
     mtime: i64,
@@ -309,7 +310,8 @@ fn walk_dir(
             return Err("dataset has too many entries to index".to_string());
         }
         let os_name = name.to_string_lossy();
-        if os_name == ".naslos" || os_name == ".zfs" {
+        if os_name == ".naslos" || os_name == ".zfs" || crate::path::is_internal_temp_name(&os_name)
+        {
             continue;
         }
         if os_name.contains('\0') || os_name.contains('/') {
@@ -395,6 +397,7 @@ fn walk_dir(
         let ctime = st.st_ctime as i64 * 1_000_000_000 + st.st_ctime_nsec as i64;
         outcome.files.push(WalkedFile {
             path: rel.clone(),
+            dev: st.st_dev as u64,
             inode: st.st_ino as i64,
             size: st.st_size.max(0),
             mtime,
@@ -459,11 +462,39 @@ fn read_file_bounded(
     datasets_root: &Path,
     dataset: &str,
     path: &str,
+    expected_dev: u64,
+    expected_inode: i64,
+    expected_size: i64,
     max_bytes: u64,
 ) -> Result<Vec<u8>, String> {
     let root_fd = open_dataset_root(datasets_root, dataset).map_err(|e| e.to_string())?;
-    let fd = open_beneath(root_fd.as_raw_fd(), path, libc::O_RDONLY)
-        .map_err(|e| format!("opening {}: {e}", path))?;
+    // O_NONBLOCK prevents a FIFO swap from blocking the broker thread; the
+    // opened descriptor is then verified as the regular file seen by the walk.
+    let fd = open_beneath(
+        root_fd.as_raw_fd(),
+        path,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )
+    .map_err(|e| format!("opening {}: {e}", path))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "stat {}: {}",
+            path,
+            std::io::Error::last_os_error()
+        ));
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(format!("{} is not a regular file", path));
+    }
+    if st.st_dev as u64 != expected_dev
+        || st.st_ino as i64 != expected_inode
+        || st.st_size.max(0) != expected_size
+    {
+        return Err(format!(
+            "{path} changed while the dataset was being scanned"
+        ));
+    }
     let mut file = std::fs::File::from(fd);
     let mut bytes = Vec::new();
     let mut limited = file.by_ref().take(max_bytes.saturating_add(1));
@@ -545,6 +576,24 @@ fn failed_retry_budget(batch: usize) -> usize {
     (batch / 4).max(1)
 }
 
+/// Run a SQLite/index store closure off the async runtime thread.
+async fn with_store_blocking<T: Send + 'static>(
+    manager: &IndexManager,
+    dataset: &str,
+    build_id: Option<&str>,
+    dimension: u32,
+    f: impl FnOnce(&mut dyn VectorStore) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let manager = manager.clone();
+    let dataset = dataset.to_string();
+    let build_id = build_id.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        manager.with_store(&dataset, build_id.as_deref(), dimension, f)
+    })
+    .await
+    .map_err(|e| format!("index store task failed: {e}"))?
+}
+
 /// Run one bounded sync pass over a dataset: detect changes, remove deleted
 /// files, extract changed files through the sidecar and store chunks.
 pub async fn sync_dataset(
@@ -584,13 +633,14 @@ pub async fn sync_dataset(
 
     // Enforce that a model change uses a build alongside the current index.
     if request.build_id.is_none() {
-        let signature_state = manager.with_store(&dataset, None, dimension, |store| {
+        let signature_state = with_store_blocking(manager, &dataset, None, dimension, |store| {
             Ok((
                 store.signature()?,
                 store.counts()?.files,
                 store.get_meta("needs_rebuild")?.as_deref() == Some("1"),
             ))
-        })?;
+        })
+        .await?;
         let (existing_sig, file_count, _needs_rebuild) = signature_state;
         if let Some(existing) = existing_sig {
             if existing != signature && file_count > 0 {
@@ -605,11 +655,19 @@ pub async fn sync_dataset(
     let walk_root = manager.datasets_root().to_path_buf();
     let walk_excludes = excludes.clone();
     let walk_dataset_name = dataset.clone();
+    let walk_activity = manager.begin_activity(&dataset).await?;
     let walk = tokio::task::spawn_blocking(move || {
         walk_dataset(&walk_root, &walk_dataset_name, &walk_excludes)
     })
     .await
-    .map_err(|e| format!("dataset walk failed: {e}"))??;
+    .map_err(|e| format!("dataset walk failed: {e}"))?;
+    drop(walk_activity);
+    let walk = walk?;
+    if manager.is_quiesced(&dataset) {
+        return Err(format!(
+            "dataset {dataset} is quiesced for maintenance; indexing paused"
+        ));
+    }
     if walk.read_only {
         return Err(format!(
             "dataset {dataset} is read-only; indexing is refused"
@@ -619,9 +677,10 @@ pub async fn sync_dataset(
     // Snapshot the existing records for change detection.
     let build_id = request.build_id.clone();
     let existing_files: Vec<FileRecord> =
-        manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+        with_store_blocking(manager, &dataset, build_id.as_deref(), dimension, |store| {
             store.list_files()
-        })?;
+        })
+        .await?;
     let existing_by_path: HashMap<String, FileRecord> = existing_files
         .iter()
         .cloned()
@@ -631,24 +690,36 @@ pub async fn sync_dataset(
     // Initialize signature/cap metadata on the target store.
     let chunk_cap = max_chunks_for_dimension(dimension);
     let month = current_month();
-    let cap_state = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-        if store.signature()?.is_none() {
-            store.set_signature(&signature, dimension)?;
-        }
-        // Ensure vec0 table exists even for a fresh index before vectors arrive.
-        store.dimension()?;
-        let counts = store.counts()?;
-        let tokens = store.usage(&month)?;
-        store.set_meta("last_scan_started", &chrono::Utc::now().to_rfc3339())?;
-        if let Some(cap) = settings.monthly_token_cap {
-            store.set_meta("monthly_token_cap", &cap.to_string())?;
-        }
-        Ok((
-            counts,
-            tokens,
-            store.get_meta("needs_rebuild")?.as_deref() == Some("1"),
-        ))
-    })?;
+    let cap_state = {
+        let signature_for_store = signature.clone();
+        let month_for_store = month.clone();
+        let monthly_cap = settings.monthly_token_cap;
+        with_store_blocking(
+            manager,
+            &dataset,
+            build_id.as_deref(),
+            dimension,
+            move |store| {
+                if store.signature()?.is_none() {
+                    store.set_signature(&signature_for_store, dimension)?;
+                }
+                // Ensure vec0 table exists even for a fresh index before vectors arrive.
+                store.dimension()?;
+                let counts = store.counts()?;
+                let tokens = store.usage(&month_for_store)?;
+                store.set_meta("last_scan_started", &chrono::Utc::now().to_rfc3339())?;
+                if let Some(cap) = monthly_cap {
+                    store.set_meta("monthly_token_cap", &cap.to_string())?;
+                }
+                Ok((
+                    counts,
+                    tokens,
+                    store.get_meta("needs_rebuild")?.as_deref() == Some("1"),
+                ))
+            },
+        )
+        .await?
+    };
     let (_start_counts, _tokens_used, needs_rebuild) = cap_state;
     let walk_incomplete = !walk.errors.is_empty();
 
@@ -707,18 +778,27 @@ pub async fn sync_dataset(
                 "dataset {dataset} is quiesced for maintenance; indexing paused"
             ));
         }
-        if manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-            store.remove_file(&path)
-        })? {
+        let path_for_store = path.clone();
+        if with_store_blocking(
+            manager,
+            &dataset,
+            build_id.as_deref(),
+            dimension,
+            move |store| store.remove_file(&path_for_store),
+        )
+        .await?
+        {
             report.removed += 1;
         }
     }
 
     // Recompute from the store after deletions so removed chunks do not drift
     // the chunk-cap accounting.
-    let mut chunks_now = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-        Ok(store.counts()?.chunks)
-    })?;
+    let mut chunks_now =
+        with_store_blocking(manager, &dataset, build_id.as_deref(), dimension, |store| {
+            Ok(store.counts()?.chunks)
+        })
+        .await?;
     let mut changed_processed = 0usize;
     let mut more = false;
     let mut cap_reached = chunks_now >= chunk_cap;
@@ -756,13 +836,22 @@ pub async fn sync_dataset(
                 "name_only",
                 Some("file exceeds maximum size".to_string()),
             );
-            manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                store.upsert_file(&record)?;
-                Ok(())
-            })?;
-            chunks_now = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                Ok(store.counts()?.chunks)
-            })?;
+            with_store_blocking(
+                manager,
+                &dataset,
+                build_id.as_deref(),
+                dimension,
+                move |store| {
+                    store.upsert_file(&record)?;
+                    Ok(())
+                },
+            )
+            .await?;
+            chunks_now =
+                with_store_blocking(manager, &dataset, build_id.as_deref(), dimension, |store| {
+                    Ok(store.counts()?.chunks)
+                })
+                .await?;
             report.changed += 1;
             changed_processed += 1;
             continue;
@@ -788,13 +877,22 @@ pub async fn sync_dataset(
                 "name_only",
                 None,
             );
-            manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                store.upsert_file(&record)?;
-                Ok(())
-            })?;
-            chunks_now = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                Ok(store.counts()?.chunks)
-            })?;
+            with_store_blocking(
+                manager,
+                &dataset,
+                build_id.as_deref(),
+                dimension,
+                move |store| {
+                    store.upsert_file(&record)?;
+                    Ok(())
+                },
+            )
+            .await?;
+            chunks_now =
+                with_store_blocking(manager, &dataset, build_id.as_deref(), dimension, |store| {
+                    Ok(store.counts()?.chunks)
+                })
+                .await?;
             report.changed += 1;
             changed_processed += 1;
             continue;
@@ -846,24 +944,48 @@ pub async fn sync_dataset(
                     "name_only",
                     Some("chunk cap reached".to_string()),
                 );
-                manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                    store.upsert_file(&record)?;
-                    Ok(())
-                })?;
-                chunks_now =
-                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                        Ok(store.counts()?.chunks)
-                    })?;
+                with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    move |store| {
+                        store.upsert_file(&record)?;
+                        Ok(())
+                    },
+                )
+                .await?;
+                chunks_now = with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    |store| Ok(store.counts()?.chunks),
+                )
+                .await?;
             }
             continue;
         }
 
-        // Read + hash off the async runtime.
+        // Read + hash off the async runtime under an activity guard so a
+        // quiesce waits for the in-flight read before returning.
         let root = manager.datasets_root().to_path_buf();
         let ds = dataset.clone();
         let path_for_read = file.path.clone();
+        let expected_dev = file.dev;
+        let expected_inode = file.inode;
+        let expected_size = file.size;
+        let read_activity = manager.begin_activity(&dataset).await?;
         let read_result = tokio::task::spawn_blocking(move || {
-            let bytes = read_file_bounded(&root, &ds, &path_for_read, max_file_bytes);
+            let bytes = read_file_bounded(
+                &root,
+                &ds,
+                &path_for_read,
+                expected_dev,
+                expected_inode,
+                expected_size,
+                max_file_bytes,
+            );
             match bytes {
                 Ok(bytes) => {
                     let hash = sha256_hex(&bytes);
@@ -874,6 +996,12 @@ pub async fn sync_dataset(
         })
         .await
         .map_err(|e| format!("reading file failed: {e}"))?;
+        drop(read_activity);
+        if manager.is_quiesced(&dataset) {
+            return Err(format!(
+                "dataset {dataset} is quiesced for maintenance; indexing paused"
+            ));
+        }
         let (bytes, hash) = match read_result {
             Ok(value) => value,
             Err(message) => {
@@ -890,15 +1018,27 @@ pub async fn sync_dataset(
                     "failed",
                     Some(message.clone()),
                 );
-                manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                    store.upsert_file(&record)?;
-                    store.set_meta("last_error", &message)?;
-                    Ok(())
-                })?;
-                chunks_now =
-                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                        Ok(store.counts()?.chunks)
-                    })?;
+                let message_for_store = message.clone();
+                with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    move |store| {
+                        store.upsert_file(&record)?;
+                        store.set_meta("last_error", &message_for_store)?;
+                        Ok(())
+                    },
+                )
+                .await?;
+                chunks_now = with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    |store| Ok(store.counts()?.chunks),
+                )
+                .await?;
                 continue;
             }
         };
@@ -910,10 +1050,17 @@ pub async fn sync_dataset(
                 // Metadata changed but content is identical: keep chunks.
                 let record =
                     record_from_walk(file, &hash, &existing.status, existing.reason.clone());
-                manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                    store.upsert_file(&record)?;
-                    Ok(())
-                })?;
+                with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    move |store| {
+                        store.upsert_file(&record)?;
+                        Ok(())
+                    },
+                )
+                .await?;
                 report.hash_unchanged += 1;
                 continue;
             }
@@ -937,6 +1084,11 @@ pub async fn sync_dataset(
                 .unwrap_or_else(|| "extraction failed".to_string())),
             Err(message) => Err(message),
         };
+        if manager.is_quiesced(&dataset) {
+            return Err(format!(
+                "dataset {dataset} is quiesced for maintenance; indexing paused"
+            ));
+        }
         match outcome {
             Ok(text) => {
                 let chunks: Vec<(String, u64)> = if text.trim().is_empty() {
@@ -976,10 +1128,15 @@ pub async fn sync_dataset(
                 let mut record = record_from_walk(file, &hash, record_status, reason);
                 record.chunks = accepted.len() as i64;
                 record.tokens = accepted.iter().map(|(_, tokens)| *tokens as i64).sum();
-                let inserted =
-                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
+                let path_for_store = file.path.clone();
+                let inserted = with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    move |store| {
                         let id = store.upsert_file(&record)?;
-                        let count = store.replace_chunks(id, &file.path, &accepted)?;
+                        let count = store.replace_chunks(id, &path_for_store, &accepted)?;
                         if count == 0 && record_status == "name_only" {
                             // upsert_file set status name_only already; keep it.
                         }
@@ -988,11 +1145,17 @@ pub async fn sync_dataset(
                                 .set_meta("last_error", "chunk cap reached; embeddings stopped")?;
                         }
                         Ok(count)
-                    })?;
-                chunks_now =
-                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                        Ok(store.counts()?.chunks)
-                    })?;
+                    },
+                )
+                .await?;
+                chunks_now = with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    |store| Ok(store.counts()?.chunks),
+                )
+                .await?;
                 report.extracted += 1;
                 report.chunks += inserted as u64;
                 if truncated_cap || chunks_now >= chunk_cap {
@@ -1014,32 +1177,52 @@ pub async fn sync_dataset(
                     });
                 }
                 let record = record_from_walk(file, &hash, "failed", Some(message.clone()));
-                manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                    store.upsert_file(&record)?;
-                    store.set_meta("last_error", &message)?;
-                    Ok(())
-                })?;
-                chunks_now =
-                    manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-                        Ok(store.counts()?.chunks)
-                    })?;
+                let message_for_store = message.clone();
+                with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    move |store| {
+                        store.upsert_file(&record)?;
+                        store.set_meta("last_error", &message_for_store)?;
+                        Ok(())
+                    },
+                )
+                .await?;
+                chunks_now = with_store_blocking(
+                    manager,
+                    &dataset,
+                    build_id.as_deref(),
+                    dimension,
+                    |store| Ok(store.counts()?.chunks),
+                )
+                .await?;
             }
         }
     }
 
     // A completed full pass (with an error-free walk) clears the corrupt
     // rebuild marker.
-    let final_state = manager.with_store(&dataset, build_id.as_deref(), dimension, |store| {
-        if !more && !report.cap_reached && !walk_incomplete {
-            store.set_meta("needs_rebuild", "0")?;
-            store.set_meta("last_error", "")?;
-        }
-        store.set_meta("last_scan_finished", &chrono::Utc::now().to_rfc3339())?;
-        let pending = store.pending_count()?;
-        let counts = store.counts()?;
-        let needs_rebuild = store.get_meta("needs_rebuild")?.as_deref() == Some("1");
-        Ok((pending, counts.chunks, needs_rebuild))
-    })?;
+    let cap_reached_before_final = report.cap_reached;
+    let final_state = with_store_blocking(
+        manager,
+        &dataset,
+        build_id.as_deref(),
+        dimension,
+        move |store| {
+            if !more && !cap_reached_before_final && !walk_incomplete {
+                store.set_meta("needs_rebuild", "0")?;
+                store.set_meta("last_error", "")?;
+            }
+            store.set_meta("last_scan_finished", &chrono::Utc::now().to_rfc3339())?;
+            let pending = store.pending_count()?;
+            let counts = store.counts()?;
+            let needs_rebuild = store.get_meta("needs_rebuild")?.as_deref() == Some("1");
+            Ok((pending, counts.chunks, needs_rebuild))
+        },
+    )
+    .await?;
     report.pending_chunks = final_state.0;
     report.chunks = final_state.1;
     report.more = more;
@@ -2321,6 +2504,10 @@ mod rrf_tests {
             kind: kind.to_string(),
             snippet: format!("snippet for {path}"),
             score,
+            inode: 0,
+            size: 0,
+            mtime: 0,
+            ctime: 0,
         }
     }
 
@@ -2448,5 +2635,64 @@ mod rrf_tests {
             .is_some_and(|m| m.contains("semantic search unavailable")));
         assert!(mismatch.hits.iter().any(|hit| hit.path == "a.txt"));
         assert!(mismatch.hits.iter().all(|hit| hit.kind != "semantic"));
+    }
+
+    #[test]
+    fn read_file_bounded_refuses_fifos_and_changed_identity() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("tank/docs")).unwrap();
+        std::fs::write(root.join("tank/docs/regular.txt"), b"hello").unwrap();
+        let md = std::fs::metadata(root.join("tank/docs/regular.txt")).unwrap();
+        let dev = md.dev();
+        let ino = md.ino() as i64;
+        let size = md.size() as i64;
+        let bytes =
+            read_file_bounded(root, "tank/docs", "regular.txt", dev, ino, size, 1024).unwrap();
+        assert_eq!(bytes, b"hello");
+        assert!(
+            read_file_bounded(root, "tank/docs", "regular.txt", dev, ino + 1, size, 1024)
+                .unwrap_err()
+                .contains("changed"),
+            "inode mismatch must refuse the read"
+        );
+        assert!(
+            read_file_bounded(root, "tank/docs", "regular.txt", dev, ino, size + 1, 1024)
+                .unwrap_err()
+                .contains("changed"),
+            "size mismatch must refuse the read"
+        );
+
+        // A FIFO swapped at the path must be refused without blocking.
+        let fifo = root.join("tank/docs/pipe");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let fmd = std::fs::symlink_metadata(&fifo).unwrap();
+        let err = read_file_bounded(
+            root,
+            "tank/docs",
+            "pipe",
+            fmd.dev(),
+            fmd.ino() as i64,
+            0,
+            1024,
+        )
+        .unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn walk_skips_internal_temp_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("tank/docs")).unwrap();
+        std::fs::write(root.join("tank/docs/visible.txt"), b"visible").unwrap();
+        for prefix in crate::path::INTERNAL_TEMP_PREFIXES {
+            std::fs::write(root.join(format!("tank/docs/{prefix}123")), b"in-progress").unwrap();
+        }
+        let walk = walk_dataset(root, "tank/docs", &[]).unwrap();
+        let paths: Vec<&str> = walk.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["visible.txt"]);
     }
 }

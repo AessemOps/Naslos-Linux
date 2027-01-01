@@ -81,6 +81,12 @@ pub struct AppState {
     pub extractor: ExtractorClient,
 }
 
+/// Internal VM/app subtrees are never reachable through the file browser.
+pub(crate) fn is_reserved_dataset(dataset: &str) -> bool {
+    let parts: Vec<&str> = dataset.split('/').collect();
+    parts.len() >= 2 && matches!(parts[1], "vms" | "apps")
+}
+
 /// Whether `dataset` (or an ancestor/descendant of it) is quiesced.
 pub(crate) fn dataset_quiesced(map: &HashMap<String, String>, dataset: &str) -> bool {
     map.keys().any(|q| {

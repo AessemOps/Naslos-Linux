@@ -210,6 +210,9 @@ pub fn validate_component(name: &str) -> OpResult<()> {
     if name == "." || name == ".." || name == ".zfs" || name == ".naslos" {
         return Err(OpError::bad_request("reserved or invalid name"));
     }
+    if path::is_internal_temp_name(name) {
+        return Err(OpError::bad_request("name is reserved for internal use"));
+    }
     if name.contains('/') || name.contains('\\') || name.chars().any(char::is_control) {
         return Err(OpError::bad_request("name contains an invalid character"));
     }
@@ -536,7 +539,11 @@ pub fn list(
         let Ok(name) = std::str::from_utf8(&raw_name) else {
             continue;
         };
-        if name == ".zfs" || name == ".naslos" || name.chars().any(char::is_control) {
+        if name == ".zfs"
+            || name == ".naslos"
+            || path::is_internal_temp_name(name)
+            || name.chars().any(char::is_control)
+        {
             continue;
         }
         let st = match fstatat_nofollow(dirfd.as_raw_fd(), name) {
@@ -738,7 +745,18 @@ fn create_dir_at(parent: RawFd, name: &str) -> OpResult<()> {
 }
 
 fn openat2_child(parent: RawFd, name: &str, flags: i32, mode: u32) -> OpResult<OwnedFd> {
-    path::open_beneath_mode(parent, name, flags, mode).map_err(map_path_err)
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name == ".zfs"
+        || name == ".naslos"
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(OpError::bad_request("invalid path component"));
+    }
+    path::open_internal_beneath_mode(parent, name, flags, mode).map_err(map_path_err)
 }
 
 /// Recursively remove one entry relative to `parent`, never following
@@ -952,7 +970,7 @@ fn copy_node(
                         "a non-UTF-8 filename cannot be copied through the web file API",
                     )
                 })?;
-                if name == ".zfs" || name == ".naslos" {
+                if name == ".zfs" || name == ".naslos" || path::is_internal_temp_name(name) {
                     continue;
                 }
                 copy_node(src_dir.as_raw_fd(), name, dst_dir.as_raw_fd(), name, stats)?;
@@ -1031,6 +1049,38 @@ pub fn copy_within_dataset(
     result
 }
 
+/// Recursively verify that a source tree contains no nested mountpoint
+/// (`st_dev` different from the dataset root). A cross-dataset move must refuse
+/// up front rather than commit the destination and then partially empty the
+/// source when `remove_tree` skips a nested dataset.
+fn ensure_tree_has_no_nested_mount(parent: RawFd, name: &str, root_dev: u64) -> OpResult<()> {
+    let st = fstatat_nofollow(parent, name)?;
+    if st.st_dev != root_dev {
+        return Err(OpError::conflict(
+            "cannot move an entry that contains a nested dataset or mountpoint",
+        ));
+    }
+    if !is_dir(&st) {
+        return Ok(());
+    }
+    let dir = openat2_child(
+        parent,
+        name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )?;
+    for raw in read_dir_names(dir.as_raw_fd())? {
+        let child = std::str::from_utf8(&raw).map_err(|_| {
+            OpError::bad_request("a non-UTF-8 filename cannot be moved through the web file API")
+        })?;
+        if child == ".zfs" || child == ".naslos" || path::is_internal_temp_name(child) {
+            continue;
+        }
+        ensure_tree_has_no_nested_mount(dir.as_raw_fd(), child, root_dev)?;
+    }
+    Ok(())
+}
+
 /// Cross-dataset copy/move job body. Copies into `staging_name` in the
 /// destination folder, verifies every file, renames into `to_name` without
 /// replacing, and only then (for a move) deletes the source.
@@ -1046,9 +1096,7 @@ pub fn copy_between_datasets(
     move_source: bool,
 ) -> OpResult<CopyResult> {
     validate_component(to_name)?;
-    if !staging_name.starts_with(STAGING_PREFIX) || validate_component(staging_name).is_err() {
-        return Err(OpError::bad_request("invalid staging name"));
-    }
+    validate_staging_name(staging_name)?;
     let src_ds = open_ds(datasets_root, from_dataset)?;
     let dst_ds = open_ds(datasets_root, to_dataset)?;
     let from = normalize(raw_from)?;
@@ -1060,6 +1108,9 @@ pub fn copy_between_datasets(
     let from_fd = open_parent(&src_ds, &from_parent)?;
     let src_st = fstatat_nofollow(from_fd.as_raw_fd(), &from_name)?;
     ensure_same_device(&src_ds, &src_st)?;
+    if move_source {
+        ensure_tree_has_no_nested_mount(from_fd.as_raw_fd(), &from_name, src_ds.dev)?;
+    }
     let dst_fd = open_parent(&dst_ds, &to_dir)?;
     if fstatat_nofollow(dst_fd.as_raw_fd(), to_name).is_ok() {
         return Err(OpError::conflict("destination already exists"));
@@ -1099,9 +1150,7 @@ pub fn remove_staging(
     raw_dir: &str,
     staging_name: &str,
 ) -> OpResult<()> {
-    if !staging_name.starts_with(STAGING_PREFIX) || validate_component(staging_name).is_err() {
-        return Err(OpError::bad_request("invalid staging name"));
-    }
+    validate_staging_name(staging_name)?;
     let ds = open_ds(datasets_root, dataset)?;
     let dir = normalize(raw_dir)?;
     let dir_fd = open_parent(&ds, &dir)?;
@@ -1110,6 +1159,15 @@ pub fn remove_staging(
 
 fn getuid() -> u32 {
     unsafe { libc::geteuid() }
+}
+
+/// A `.part` file may only be resumed/written/committed by the uid that owns
+/// it, even when another user shares the same directory after a broker restart.
+fn check_part_owner(st: &libc::stat) -> OpResult<()> {
+    if st.st_uid != getuid() {
+        return Err(OpError::forbidden("upload part belongs to another user"));
+    }
+    Ok(())
 }
 
 fn open_user_trash(ds: &Ds, uid: u32) -> OpResult<Option<OwnedFd>> {
@@ -1415,6 +1473,22 @@ pub fn empty_trash(datasets_root: &Path, dataset: &str) -> OpResult<usize> {
     Ok(removed)
 }
 
+fn validate_staging_name(staging_name: &str) -> OpResult<()> {
+    if !staging_name.starts_with(STAGING_PREFIX) {
+        return Err(OpError::bad_request("invalid staging name"));
+    }
+    if staging_name.len() > 255 {
+        return Err(OpError::bad_request("staging name too long"));
+    }
+    if staging_name.contains('/')
+        || staging_name.contains('\\')
+        || staging_name.chars().any(char::is_control)
+    {
+        return Err(OpError::bad_request("invalid staging name"));
+    }
+    Ok(())
+}
+
 fn validate_part_name(part_name: &str) -> OpResult<()> {
     if !part_name.starts_with(PART_PREFIX) || !part_name.ends_with(PART_SUFFIX) {
         return Err(OpError::bad_request("invalid upload part name"));
@@ -1473,6 +1547,7 @@ pub fn upload_resume(
     if !is_regular(&st) {
         return Err(OpError::conflict("upload part is not a regular file"));
     }
+    check_part_owner(&st)?;
     let size = st.st_size.max(0) as u64;
     Ok(UploadWriteResult { offset: size, size })
 }
@@ -1505,6 +1580,7 @@ pub fn upload_write(
     if !is_regular(&st) {
         return Err(OpError::conflict("upload part is not a regular file"));
     }
+    check_part_owner(&st)?;
     let size = st.st_size.max(0) as u64;
     if offset != size {
         return Err(OpError::conflict(format!(
@@ -1579,6 +1655,7 @@ pub fn upload_commit(
     if !is_regular(&st) {
         return Err(OpError::conflict("upload part is not a regular file"));
     }
+    check_part_owner(&st)?;
     if unsafe { libc::fsync(fd.as_raw_fd()) } != 0 {
         let err = errno_error(io_errno(io::Error::last_os_error()), "syncing upload part");
         drop(fd);
@@ -1643,9 +1720,21 @@ pub fn remove_part_root(
 /// file (FR-RAG C3 live permission check). The index is built as root, so every
 /// search hit is re-opened under the requesting user's credentials before its
 /// name or passage is returned. Symlinks, nested datasets and reserved paths
-/// are refused by the same confinement rules as user downloads. A denied or
-/// vanished entry is reported as `false`; the caller must treat it as hidden.
-pub fn check_readable(datasets_root: &Path, dataset: &str, raw_path: &str) -> OpResult<bool> {
+/// are refused by the same confinement rules as user downloads. When indexed
+/// file metadata is supplied, the opened file must still match it so a
+/// replacement with a user-readable file cannot surface the old snippet. A
+/// denied, vanished or replaced entry is reported as `false`; the caller must
+/// treat it as hidden.
+#[allow(clippy::too_many_arguments)]
+pub fn check_readable(
+    datasets_root: &Path,
+    dataset: &str,
+    raw_path: &str,
+    expected_inode: Option<i64>,
+    expected_size: Option<i64>,
+    expected_mtime: Option<i64>,
+    expected_ctime: Option<i64>,
+) -> OpResult<bool> {
     let Ok(ds) = open_ds(datasets_root, dataset) else {
         return Ok(false);
     };
@@ -1663,7 +1752,36 @@ pub fn check_readable(datasets_root: &Path, dataset: &str, raw_path: &str) -> Op
         Ok(st) => st,
         Err(_) => return Ok(false),
     };
-    Ok(is_regular(&st))
+    if !is_regular(&st) {
+        return Ok(false);
+    }
+    if let Some(inode) = expected_inode {
+        if st.st_ino as i64 != inode {
+            return Ok(false);
+        }
+    }
+    if let Some(size) = expected_size {
+        if st.st_size.max(0) as i64 != size {
+            return Ok(false);
+        }
+    }
+    let mtime_ns = (st.st_mtime as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(st.st_mtime_nsec as i64);
+    if let Some(mtime) = expected_mtime {
+        if mtime_ns != mtime {
+            return Ok(false);
+        }
+    }
+    let ctime_ns = (st.st_ctime as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(st.st_ctime_nsec as i64);
+    if let Some(ctime) = expected_ctime {
+        if ctime_ns != ctime {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Open a regular file for streaming download. Returns the opened descriptor
@@ -1951,7 +2069,7 @@ fn collect_zip_tree(
             ));
             continue;
         };
-        if name == ".zfs" || name == ".naslos" {
+        if name == ".zfs" || name == ".naslos" || path::is_internal_temp_name(name) {
             continue;
         }
         let zip_path = join_path(zip_prefix, name);
@@ -2178,7 +2296,7 @@ pub fn ensure_trash_for_identity(
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
     fn setup(dataset: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -2592,5 +2710,167 @@ mod tests {
         .write(&mut zip)
         .unwrap();
         assert!(!zip.is_empty());
+    }
+
+    #[test]
+    fn check_readable_binds_indexed_metadata_and_refuses_replacement() {
+        let (_dir, root, dsroot) = setup("tank/data");
+        let path = root.join("doc.txt");
+        fs::write(&path, b"indexed content").unwrap();
+        let md = fs::symlink_metadata(&path).unwrap();
+        let mtime = md.mtime().saturating_mul(1_000_000_000) + md.mtime_nsec();
+        let ctime = md.ctime().saturating_mul(1_000_000_000) + md.ctime_nsec();
+        let inode = md.ino() as i64;
+        let size = md.size() as i64;
+        assert!(check_readable(&dsroot, "tank/data", "doc.txt", None, None, None, None).unwrap());
+        assert!(check_readable(
+            &dsroot,
+            "tank/data",
+            "doc.txt",
+            Some(inode),
+            Some(size),
+            Some(mtime),
+            Some(ctime)
+        )
+        .unwrap());
+        assert!(!check_readable(
+            &dsroot,
+            "tank/data",
+            "doc.txt",
+            Some(inode + 1),
+            Some(size),
+            Some(mtime),
+            None
+        )
+        .unwrap());
+        assert!(!check_readable(
+            &dsroot,
+            "tank/data",
+            "doc.txt",
+            Some(inode),
+            Some(size + 1),
+            Some(mtime),
+            None
+        )
+        .unwrap());
+        assert!(!check_readable(
+            &dsroot,
+            "tank/data",
+            "doc.txt",
+            Some(inode),
+            Some(size),
+            Some(mtime + 1),
+            None
+        )
+        .unwrap());
+        // Replace the path with a different user-readable file: the old
+        // indexed metadata no longer matches and the hit must be hidden.
+        let replacement = root.join("replacement.tmp");
+        fs::write(&replacement, b"different content!").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(
+            !check_readable(
+                &dsroot,
+                "tank/data",
+                "doc.txt",
+                Some(inode),
+                Some(size),
+                Some(mtime),
+                Some(ctime),
+            )
+            .unwrap(),
+            "a replaced file must not match the indexed identity"
+        );
+    }
+
+    #[test]
+    fn nested_mount_scan_refuses_a_foreign_device_before_move() {
+        let (_dir, root, _dsroot) = setup("tank/data");
+        fs::create_dir_all(root.join("tree/sub")).unwrap();
+        fs::write(root.join("tree/sub/inner"), b"inner").unwrap();
+        let tree = fs::File::open(root.join("tree")).unwrap();
+        let md = fs::metadata(root.join("tree")).unwrap();
+        let dev = md.dev();
+        assert!(ensure_tree_has_no_nested_mount(
+            std::os::fd::AsRawFd::as_raw_fd(&tree),
+            "sub",
+            dev
+        )
+        .is_ok());
+        let err = ensure_tree_has_no_nested_mount(
+            std::os::fd::AsRawFd::as_raw_fd(&tree),
+            "sub",
+            dev.wrapping_add(1),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 409, "nested mount must be refused upfront");
+    }
+
+    #[test]
+    fn hidden_internal_temp_entries_are_reserved_and_omitted() {
+        let (_dir, root, dsroot) = setup("tank/data");
+        fs::create_dir(root.join("folder")).unwrap();
+        fs::write(root.join("visible.txt"), b"visible").unwrap();
+        fs::write(root.join("folder/visible.txt"), b"visible").unwrap();
+        for prefix in path::INTERNAL_TEMP_PREFIXES {
+            let name = format!("{prefix}123");
+            assert!(
+                validate_component(&name).is_err(),
+                "{name} must be reserved"
+            );
+            assert!(stat_entry(&dsroot, "tank/data", &name).is_err());
+            assert!(mkdir(&dsroot, "tank/data", "", &name).is_err());
+            fs::write(root.join("folder").join(&name), b"temp").unwrap();
+            fs::write(root.join(&name), b"temp").unwrap();
+        }
+        let listed = list(&dsroot, "tank/data", "", 0, 100).unwrap();
+        let names: Vec<&str> = listed.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["folder", "visible.txt"]);
+        // Copying a directory must skip internal temporary entries.
+        copy_within_dataset(&dsroot, "tank/data", "folder", "copied").unwrap();
+        let copied: Vec<String> = fs::read_dir(root.join("copied"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(copied, vec!["visible.txt"]);
+        // ZIP collection must not include them either.
+        let mut zip_bytes = Vec::new();
+        stream_zip(&dsroot, "tank/data", "folder", &mut zip_bytes).unwrap();
+        for prefix in path::INTERNAL_TEMP_PREFIXES {
+            assert!(
+                !zip_bytes
+                    .windows(prefix.len())
+                    .any(|w| w == prefix.as_bytes()),
+                "{prefix} leaked into the archive"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_part_owner_check_binds_the_caller_uid() {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_uid = getuid();
+        assert!(check_part_owner(&st).is_ok());
+        st.st_uid = getuid().wrapping_add(1);
+        let err = check_part_owner(&st).unwrap_err();
+        assert_eq!(err.status, 403, "{err:?}");
+    }
+
+    #[test]
+    fn upload_resume_refuses_a_part_owned_by_another_uid() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let (_dir, root, dsroot) = setup("tank/data");
+        let part = format!("{PART_PREFIX}0123456789abcdef0123456789abcdef{PART_SUFFIX}");
+        upload_create(&dsroot, "tank/data", "", &part).unwrap();
+        let c = std::ffi::CString::new(root.join(&part).to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(c.as_ptr(), 65534, 65534) }, 0);
+        let err = upload_resume(&dsroot, "tank/data", "", &part).unwrap_err();
+        assert_eq!(err.status, 403, "{err:?}");
+        let err = upload_write(&dsroot, "tank/data", "", &part, 0, b"x").unwrap_err();
+        assert_eq!(err.status, 403, "{err:?}");
+        let err = upload_commit(&dsroot, "tank/data", "", "x.txt", &part, false).unwrap_err();
+        assert_eq!(err.status, 403, "{err:?}");
     }
 }

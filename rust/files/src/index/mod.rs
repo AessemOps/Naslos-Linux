@@ -266,6 +266,16 @@ pub struct SearchHit {
     pub kind: String,
     pub snippet: String,
     pub score: f64,
+    /// Indexed file identity used to bind the live permission check; not part
+    /// of the public search response.
+    #[serde(skip, default)]
+    pub inode: i64,
+    #[serde(skip, default)]
+    pub size: i64,
+    #[serde(skip, default)]
+    pub mtime: i64,
+    #[serde(skip, default)]
+    pub ctime: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

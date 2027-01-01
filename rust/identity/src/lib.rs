@@ -14,9 +14,13 @@ use tokio::sync::Mutex;
 
 /// Bounds a single dial+bind attempt.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds one already-connected LDAP bind/search/modify operation.
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Throttles reconnect attempts so a burst of requests does not each block on a
 /// full dial timeout while LDAP is down.
 const CONNECT_COOLDOWN: Duration = Duration::from_secs(2);
+/// Floor for every resolved POSIX gid (groups below this are system groups).
+pub const MIN_GID: u32 = 10_000;
 
 /// LDAP connection configuration.
 ///
@@ -370,6 +374,18 @@ fn resolve_bind_pass(file: Option<&str>) -> Result<String, String> {
         .map_err(|e| format!("reading LDAP_BIND_PASS_FILE {path}: {e}"))
 }
 
+/// Parse `LDAP_USE_TLS` case-insensitively; fail closed on unknown values.
+fn parse_use_tls(raw: Option<&str>) -> Result<bool, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("true") || value == "1" => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("false") || value == "0" => Ok(false),
+        Some(other) => Err(format!(
+            "LDAP_USE_TLS must be true/false or 1/0, got {other:?}"
+        )),
+    }
+}
+
 impl Client {
     /// Build a client; does not dial (lazy connection, NAS restart-race safe).
     pub fn new(cfg: &Config) -> Result<Self, String> {
@@ -418,9 +434,7 @@ impl Client {
                 .unwrap_or_else(|_| "cn=naslos-service,ou=services,dc=naslos,dc=local".into()),
             bind_pass: resolve_bind_pass(std::env::var("LDAP_BIND_PASS_FILE").ok().as_deref())?,
             ca_cert_path: std::env::var("LDAP_CA_CERT").unwrap_or_default(),
-            use_tls: std::env::var("LDAP_USE_TLS")
-                .map(|v| v == "true")
-                .unwrap_or(true),
+            use_tls: parse_use_tls(std::env::var("LDAP_USE_TLS").ok().as_deref())?,
         };
         Self::new(&cfg)
     }
@@ -489,10 +503,19 @@ impl Client {
 
     async fn connect(&self) -> Result<Ldap, String> {
         let mut ldap = self.dial().await?;
-        ldap.simple_bind(&self.bind_dn, &self.bind_pass)
-            .await
-            .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?
-            .success()
+        let bind = tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            ldap.simple_bind(&self.bind_dn, &self.bind_pass),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "binding to LDAP {} as {}: timed out",
+                self.addr, self.bind_dn
+            )
+        })?
+        .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?;
+        bind.success()
             .map_err(|e| format!("binding to LDAP {} as {}: {e}", self.addr, self.bind_dn))?;
         Ok(ldap)
     }
@@ -533,9 +556,9 @@ impl Client {
         }
         let dn = self.person_dn(&uid);
         let mut ldap = self.dial().await.map_err(VerifyError::Unavailable)?;
-        let bind = ldap
-            .simple_bind(&dn, password)
+        let bind = tokio::time::timeout(OPERATION_TIMEOUT, ldap.simple_bind(&dn, password))
             .await
+            .map_err(|_| VerifyError::Unavailable(format!("binding as {dn}: timed out")))?
             .map_err(|e| VerifyError::Unavailable(format!("binding as {dn}: {e}")))?;
         let rc = bind.rc;
         let text = bind.text;
@@ -560,59 +583,68 @@ impl Client {
     async fn exec(&self, op: &Op) -> Result<OpResult, String> {
         let mut guard = self.conn.lock().await;
         let ldap = guard.as_mut().ok_or("LDAP connection is unavailable")?;
-        match op {
-            Op::Search {
-                base,
-                filter,
-                attrs,
-            } => {
-                let attr_refs: Vec<&str> = attrs.iter().map(|s| s.as_str()).collect();
-                let (entries, _res) = ldap
-                    .search(base, Scope::Subtree, filter, attr_refs)
+        let outcome = tokio::time::timeout(OPERATION_TIMEOUT, async {
+            match op {
+                Op::Search {
+                    base,
+                    filter,
+                    attrs,
+                } => {
+                    let attr_refs: Vec<&str> = attrs.iter().map(|s| s.as_str()).collect();
+                    let (entries, _res) = ldap
+                        .search(base, Scope::Subtree, filter, attr_refs)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .success()
+                        .map_err(|e| e.to_string())?;
+                    Ok(OpResult::Search(
+                        entries.into_iter().map(SearchEntry::construct).collect(),
+                    ))
+                }
+                Op::Add { dn, attrs } => {
+                    ldap.add(dn, attrs.clone())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .success()
+                        .map_err(|e| e.to_string())?;
+                    Ok(OpResult::Done)
+                }
+                Op::Modify { dn, mods } => {
+                    ldap.modify(dn, mods.clone())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .success()
+                        .map_err(|e| e.to_string())?;
+                    Ok(OpResult::Done)
+                }
+                Op::Delete { dn } => {
+                    ldap.delete(dn)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .success()
+                        .map_err(|e| e.to_string())?;
+                    Ok(OpResult::Done)
+                }
+                Op::PasswordModify { dn, password } => {
+                    ldap.extended(PasswordModify {
+                        user_id: Some(dn),
+                        old_pass: None,
+                        new_pass: Some(password),
+                    })
                     .await
                     .map_err(|e| e.to_string())?
                     .success()
                     .map_err(|e| e.to_string())?;
-                Ok(OpResult::Search(
-                    entries.into_iter().map(SearchEntry::construct).collect(),
-                ))
+                    Ok(OpResult::Done)
+                }
             }
-            Op::Add { dn, attrs } => {
-                ldap.add(dn, attrs.clone())
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .success()
-                    .map_err(|e| e.to_string())?;
-                Ok(OpResult::Done)
-            }
-            Op::Modify { dn, mods } => {
-                ldap.modify(dn, mods.clone())
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .success()
-                    .map_err(|e| e.to_string())?;
-                Ok(OpResult::Done)
-            }
-            Op::Delete { dn } => {
-                ldap.delete(dn)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .success()
-                    .map_err(|e| e.to_string())?;
-                Ok(OpResult::Done)
-            }
-            Op::PasswordModify { dn, password } => {
-                ldap.extended(PasswordModify {
-                    user_id: Some(dn),
-                    old_pass: None,
-                    new_pass: Some(password),
-                })
-                .await
-                .map_err(|e| e.to_string())?
-                .success()
-                .map_err(|e| e.to_string())?;
-                Ok(OpResult::Done)
-            }
+        })
+        .await;
+        match outcome {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "LDAP operation timed out after {OPERATION_TIMEOUT:?}"
+            )),
         }
     }
 }
@@ -718,6 +750,7 @@ pub fn is_connection_error(msg: &str) -> bool {
         "connection closed",
         "unexpected eof",
         "eof",
+        "timed out",
     ] {
         if lower.contains(fragment) {
             return true;
@@ -993,6 +1026,24 @@ mod tests {
     }
 
     #[test]
+    fn ldap_use_tls_is_parsed_case_insensitively_and_invalid_values_fail() {
+        assert_eq!(parse_use_tls(None), Ok(true));
+        assert_eq!(parse_use_tls(Some("")), Ok(true));
+        for value in ["true", "TRUE", "True", "1"] {
+            assert_eq!(parse_use_tls(Some(value)), Ok(true), "{value:?}");
+        }
+        for value in ["false", "FALSE", "False", "0"] {
+            assert_eq!(parse_use_tls(Some(value)), Ok(false), "{value:?}");
+        }
+        for value in ["maybe", "yes", "2"] {
+            assert!(
+                parse_use_tls(Some(value)).is_err(),
+                "{value:?} must fail cleanly"
+            );
+        }
+    }
+
+    #[test]
     fn connection_error_fragments_are_retryable_in_any_case() {
         for fragment in [
             "connection reset",
@@ -1077,6 +1128,7 @@ mod shared_group_tests {
         assert_eq!(effective_primary_gid(-1), 10000);
         assert_eq!(effective_primary_gid(10000), 10000);
         assert_eq!(effective_primary_gid(10042), 10042);
+        assert_eq!(MIN_GID, 10_000);
         assert_eq!(primary_group_name(effective_primary_gid(0)), "naslos_users");
         assert_eq!(
             primary_group_name(effective_primary_gid(10042)),

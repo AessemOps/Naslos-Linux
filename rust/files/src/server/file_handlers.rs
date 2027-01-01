@@ -37,9 +37,16 @@ pub struct UploadSession {
     pub part_name: String,
     pub name: String,
     pub size: u64,
+    #[serde(default)]
+    pub size_declared: bool,
     pub overwrite: bool,
     pub created_at: i64,
 }
+
+/// Bounds on concurrent upload sessions so a client cannot pin unbounded
+/// `.part` descriptors/state.
+pub const MAX_UPLOAD_SESSIONS_PER_USER: usize = 16;
+pub const MAX_UPLOAD_SESSIONS_GLOBAL: usize = 256;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,8 +234,7 @@ fn validate_dataset(dataset: &str) -> Result<(), Response> {
         .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
     // Defense in depth: the API enforces full visibility; the broker still
     // refuses VM and app subtrees on every direct file operation.
-    let parts: Vec<&str> = dataset.split('/').collect();
-    if parts.len() >= 2 && matches!(parts[1], "vms" | "apps") {
+    if super::is_reserved_dataset(dataset) {
         return Err(json_error(StatusCode::NOT_FOUND, "dataset not found"));
     }
     Ok(())
@@ -1282,7 +1288,7 @@ struct UploadBeginBody {
     #[serde(default)]
     name: String,
     #[serde(default)]
-    size: u64,
+    size: Option<u64>,
     #[serde(default)]
     overwrite: bool,
     #[serde(default)]
@@ -1349,6 +1355,27 @@ pub async fn upload_begin(State(state): State<Arc<AppState>>, body: Body) -> Res
             );
         }
     }
+    if existing.is_none() {
+        let uploads = state.uploads.lock().await;
+        let per_user = uploads
+            .values()
+            .filter(|s| s.uid == identity.uid_number)
+            .count();
+        if uploads.len() >= MAX_UPLOAD_SESSIONS_GLOBAL || per_user >= MAX_UPLOAD_SESSIONS_PER_USER {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many active upload sessions",
+            );
+        }
+    }
+    let declared_size = match req.size {
+        Some(size) => Some(size),
+        None => existing
+            .as_ref()
+            .filter(|session| session.size_declared)
+            .map(|session| session.size),
+    };
+    let declared_size_value = declared_size.unwrap_or(0);
     // Resume an existing `.part` when it exists; otherwise create a fresh one.
     let resume_op = WorkerOp::UploadResume {
         dataset: req.dataset.clone(),
@@ -1418,12 +1445,13 @@ pub async fn upload_begin(State(state): State<Arc<AppState>>, body: Body) -> Res
         dir_path,
         part_name,
         name: req.name,
-        size: req.size,
+        size: declared_size_value,
+        size_declared: declared_size.is_some(),
         overwrite: req.overwrite,
         created_at: existing.map(|s| s.created_at).unwrap_or(now),
     };
-    // Close the quiesce race: the maintenance lock makes the final check and
-    // `uploads.insert` atomic with `quiesce_dataset_files` scanning uploads.
+    // Close the quiesce race and enforce the session caps atomically with the
+    // insert; `quiesce_dataset_files` scans uploads under the same gate.
     {
         let maintenance = state.maintenance.lock().await;
         let quiesced = {
@@ -1433,6 +1461,27 @@ pub async fn upload_begin(State(state): State<Arc<AppState>>, body: Body) -> Res
         if quiesced {
             drop(maintenance);
             return handle_quiesced_upload(&state, &session).await;
+        }
+        let cap_exceeded = {
+            let uploads = state.uploads.lock().await;
+            !uploads.contains_key(&session_id)
+                && (uploads.len() >= MAX_UPLOAD_SESSIONS_GLOBAL
+                    || uploads.values().filter(|s| s.uid == session.uid).count()
+                        >= MAX_UPLOAD_SESSIONS_PER_USER)
+        };
+        if cap_exceeded {
+            drop(maintenance);
+            let cleanup = DeferredCleanup {
+                kind: "part".into(),
+                dataset: session.dataset.clone(),
+                dir_path: session.dir_path.clone(),
+                name: session.part_name.clone(),
+            };
+            cleanup_now_or_defer(&state, &session.identity, &cleanup).await;
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many active upload sessions",
+            );
         }
         state
             .uploads
@@ -1565,6 +1614,20 @@ pub async fn upload_chunk(
             format!("upload chunks must be {UPLOAD_CHUNK_SIZE} bytes or fewer"),
         );
     }
+    if session.size_declared {
+        let end = match offset.checked_add(bytes.len() as u64) {
+            Some(end) => end,
+            None => {
+                return json_error(StatusCode::BAD_REQUEST, "upload offset overflowed");
+            }
+        };
+        if end > session.size {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("upload exceeds the declared size ({} bytes)", session.size),
+            );
+        }
+    }
     let op = WorkerOp::UploadWrite {
         dataset: session.dataset.clone(),
         dir_path: session.dir_path.clone(),
@@ -1637,6 +1700,40 @@ pub async fn upload_commit(
     }
     if ensure_not_quiesced(&state, &session.dataset).await.is_err() {
         return handle_quiesced_upload(&state, &session).await;
+    }
+    if session.size_declared {
+        let resume_op = WorkerOp::UploadResume {
+            dataset: session.dataset.clone(),
+            dir_path: session.dir_path.clone(),
+            part_name: session.part_name.clone(),
+        };
+        match exec_upload_op(&state, &identity, resume_op).await {
+            Ok(value) => match serde_json::from_value::<UploadWriteResult>(value) {
+                Ok(result) => {
+                    if result.size != session.size {
+                        return json_error(
+                            StatusCode::CONFLICT,
+                            format!(
+                                "upload is {} bytes but the declared size is {} bytes",
+                                result.size, session.size
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("decoding upload session: {e}"),
+                    );
+                }
+            },
+            Err(e) => {
+                if e.status != 409 {
+                    state.uploads.lock().await.remove(&session_id);
+                }
+                return op_error(e);
+            }
+        }
     }
     let overwrite = req.overwrite || session.overwrite;
     let op = WorkerOp::UploadCommit {
@@ -1848,15 +1945,30 @@ pub(crate) async fn resume_dataset_files(state: &Arc<AppState>, dataset: &str) -
     let mut cleaned = 0usize;
     for item in items {
         let root = state.datasets_root.clone();
+        let item_for_task = item.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<(), OpError> {
-            match item.kind.as_str() {
-                "part" => fsops::remove_part_root(&root, &item.dataset, &item.dir_path, &item.name),
-                _ => fsops::remove_staging(&root, &item.dataset, &item.dir_path, &item.name),
+            match item_for_task.kind.as_str() {
+                "part" => fsops::remove_part_root(
+                    &root,
+                    &item_for_task.dataset,
+                    &item_for_task.dir_path,
+                    &item_for_task.name,
+                ),
+                _ => fsops::remove_staging(
+                    &root,
+                    &item_for_task.dataset,
+                    &item_for_task.dir_path,
+                    &item_for_task.name,
+                ),
             }
         })
         .await;
         if matches!(res, Ok(Ok(()))) {
             cleaned += 1;
+        } else {
+            // Keep retrying on the next resume instead of silently dropping a
+            // cleanup that failed (e.g. transient I/O or concurrent quiesce).
+            defer_cleanup(state, item).await;
         }
     }
     cleaned
@@ -2337,6 +2449,119 @@ mod tests {
         assert!(
             dir.path().join("tank/a/file").exists(),
             "copy leaves source"
+        );
+    }
+
+    async fn put_chunk(
+        server: &Server,
+        session: &str,
+        offset: u64,
+        bytes: &[u8],
+    ) -> (StatusCode, Value) {
+        let uri = format!("/api/v1/files/upload/{session}/chunk?offset={offset}&uid=alice");
+        let resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(&uri)
+                    .header("authorization", "Bearer token")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(bytes.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn upload_chunk_and_commit_enforce_the_declared_size() {
+        let (_dir, server) = setup(&["tank/data"]);
+        let (status, begin) = post_json(
+            &server,
+            "/api/v1/files/upload/begin",
+            json!({"uid":"alice","dataset":"tank/data","path":"","name":"sized.bin","size":5}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{begin}");
+        let session = begin["sessionId"].as_str().unwrap().to_string();
+
+        // Writing past the declared size is rejected before touching the part.
+        let (status, _) = put_chunk(&server, &session, 0, b"toolong").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = put_chunk(&server, &session, 0, b"hi").await;
+        assert_eq!(status, StatusCode::OK);
+        // Committing a short upload against the declared size is refused.
+        let commit_uri = format!("/api/v1/files/upload/{session}/commit");
+        let (status, _) = post_json(&server, &commit_uri, json!({"uid":"alice"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _) = put_chunk(&server, &session, 2, b"llo").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post_json(&server, &commit_uri, json!({"uid":"alice"})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn upload_begin_caps_active_sessions_per_user() {
+        let (_dir, server) = setup(&["tank/data"]);
+        for index in 0..MAX_UPLOAD_SESSIONS_PER_USER {
+            let (status, body) = post_json(
+                &server,
+                "/api/v1/files/upload/begin",
+                json!({
+                    "uid": "alice",
+                    "dataset": "tank/data",
+                    "path": "",
+                    "name": format!("cap-{index}.bin"),
+                    "size": 0
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, _) = post_json(
+            &server,
+            "/api/v1/files/upload/begin",
+            json!({
+                "uid": "alice",
+                "dataset": "tank/data",
+                "path": "",
+                "name": "over-cap.bin",
+                "size": 0
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn resume_requeues_failed_deferred_cleanups() {
+        let (_dir, server) = setup(&["tank/data"]);
+        let state = server.state.clone();
+        let item = DeferredCleanup {
+            kind: "part".into(),
+            dataset: "tank/data".into(),
+            dir_path: String::new(),
+            name: "not-a-part-name".into(),
+        };
+        defer_cleanup(&state, item).await;
+        let cleaned = resume_dataset_files(&state, "tank/data").await;
+        assert_eq!(cleaned, 0);
+        let deferred = state.deferred_cleanup.lock().await;
+        assert_eq!(
+            deferred.get("tank/data").map(|v| v.len()),
+            Some(1),
+            "a failed deferred cleanup must remain queued for the next resume"
         );
     }
 
