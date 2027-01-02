@@ -1830,28 +1830,64 @@ async fn concurrent_double_delete_does_not_resurrect_schedule() {
 #[tokio::test]
 async fn folder_routes_are_admin_only() {
     let (fake, state) = setup_existing().await;
-    for groups in ["naslos_users", "naslos_operators", "naslos_readonly"] {
-        let (status, _) = call_as(state.clone(), groups, "GET", "/api/folders", None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{groups} GET");
-        let (status, _) = call_as(
-            state.clone(),
-            groups,
-            "POST",
-            "/api/folders",
-            Some(create_documents_body()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{groups} POST");
-        let (status, _) = call_as(
-            state.clone(),
-            groups,
-            "DELETE",
-            "/api/folders/Existing?confirm=Existing",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{groups} DELETE");
+    // Plain users have no folder access.
+    for (method, uri, body) in [
+        ("GET", "/api/folders", None),
+        ("POST", "/api/folders", Some(create_documents_body())),
+        ("DELETE", "/api/folders/Existing?confirm=Existing", None),
+    ] {
+        let (status, _) = call_as(state.clone(), "naslos_users", method, uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "naslos_users {method}");
     }
+    // Read-only users can list folders, but cannot create or delete them.
+    let (status, body) = call_as(
+        state.clone(),
+        "naslos_readonly",
+        "GET",
+        "/api/folders",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "naslos_readonly GET: {body}");
+    let (status, _) = call_as(
+        state.clone(),
+        "naslos_readonly",
+        "POST",
+        "/api/folders",
+        Some(create_documents_body()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "naslos_readonly POST");
+    let (status, _) = call_as(
+        state.clone(),
+        "naslos_readonly",
+        "DELETE",
+        "/api/folders/Existing?confirm=Existing",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "naslos_readonly DELETE");
+
+    // Operators can list folders, while destructive DELETE remains admin-only.
+    let (status, body) = call_as(
+        state.clone(),
+        "naslos_operators",
+        "GET",
+        "/api/folders",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "naslos_operators GET: {body}");
+    let (status, _) = call_as(
+        state.clone(),
+        "naslos_operators",
+        "DELETE",
+        "/api/folders/Existing?confirm=Existing",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "naslos_operators DELETE");
+
     assert_preexisting_intact(&fake, &state);
     assert!(!has_dataset(&fake, "tank/Documents"));
 
