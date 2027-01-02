@@ -272,7 +272,8 @@ after those gates, not with these docs.
 5. Before deploying to a node, take a backup/snapshot and get explicit
    operator/user approval. For the 0.9.0 wave also rotate `naslos-openldap-tls`
    before upgrading an older node so its SAN includes the cross-namespace
-   OpenLDAP service FQDN `naslos-openldap.<release-ns>.svc.cluster.local`.
+   OpenLDAP service FQDN `naslos-openldap.<release-ns>.svc.cluster.local`
+   (steps and required restarts: [operations.md](operations.md#090-rollout-notes)).
    After an approved deploy, verify
    `kubectl -n naslos rollout status deploy/naslos-api`, `deploy/naslos-files`
    readiness, `/api/health`, and the relevant Playwright/live drills. Share

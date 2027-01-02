@@ -338,27 +338,35 @@ UI, download-only share links (off by default), admin-only AI model
 connections with no Helm toggle, per-dataset extraction/indexing (C2, off by
 default) and permission-checked `/search` plus streamed cited Ask (C3). The
 0.9.0 wave is **tagged and released as `v0.9.0`** (2026-12-31) and was
-superseded the same day by `v0.9.1`, which is **deployed on the production
-node** (Helm revision 98, Talos v1.15.0, Kubernetes v1.37.0; the production
-live Playwright run reported 156 passed / 0 failed / 167 skipped). The
+superseded by `v0.9.1` and then `v0.9.2`, which is **deployed on the production
+node** (Helm revision 99, Talos v1.15.0, Kubernetes v1.37.0; the production
+live Playwright run reported 156 passed / 0 failed / 179 skipped). The
 0.9.0/0.9.1 live feature drills, the scratch installer N-1→N / rollback /
-fresh-install drills, the 2027-01-01 full-audit remediation PRs, the live
-OpenLDAP SAN rotation, and the 1.0.0 candidate gates are still pending and are
+fresh-install drills, and the 1.0.0 candidate gates are still pending and are
 tracked in [1.0.0-candidate.md](1.0.0-candidate.md). Release and deploy
 checklist:
 
 - the `ghcr.io/aessemops/naslos-files` GHCR package is **public** like the
   other 8 chart packages (9 chart packages total), and `INSTALLER_DISPATCH_TOKEN`
   is configured;
-- the same-version `naslos-v0.9.1` installer was published (never an
+- the same-version `naslos-v0.9.2` installer was published (never an
   installer-only patch); the release workflow attaches the pack and dispatches
   the installer rebuild, but does not deploy;
 - take an etcd snapshot and back up `/var/lib/naslos` (and the Buddy KEK) first;
 - rotate `naslos-openldap-tls` on existing nodes so its SAN includes the
   cross-namespace OpenLDAP service FQDN
-  `naslos-openldap.<release-ns>.svc.cluster.local` ([files.md](files.md)):
-  delete the Secret, run the upgrade, then delete the `naslos-authelia-0` pod so
-  Authelia loads the new CA (done on the production node with 0.9.2);
+  `naslos-openldap.<release-ns>.svc.cluster.local` ([files.md](files.md)).
+  Done on the production node with 0.9.2. Back up the Secret, delete it, then run
+  the Helm upgrade, which generates a new CA and certificate. No workload restarts
+  on the Secret change alone:
+  - OpenLDAP, the API and the broker restart only when the upgrade also changes
+    their image. Otherwise, while the upgrade waits on the bootstrap hook, run
+    `kubectl -n naslos rollout restart sts/naslos-openldap` from a second
+    terminal (the hook cannot verify the old certificate against the new CA),
+    then restart `deploy/naslos-api` and, in the workload namespace,
+    `deploy/naslos-files`;
+  - Authelia never restarts by itself: always delete the `naslos-authelia-0` pod
+    afterwards, or it keeps trusting the old CA;
 - plan the operator-supplied model connection: Naslos bundles no model runtime
   or GPU, so configure either cloud API keys (OpenAI, Mistral, Gemini,
   OpenRouter) or a local Ollama/OpenAI-compatible server reachable from the
@@ -1048,7 +1056,7 @@ media/data claim, not its persistence PVCs.
 The file broker, the `/api/files/*` API routes, the `/files` web UI,
 download-only share links, extraction/indexing and search/Ask are implemented
 and merged on `master` for the 0.9.0 release. `v0.9.0` was tagged/released and
-`v0.9.1` is deployed on the production node (Helm revision 98, Talos v1.15.0,
+`v0.9.2` is deployed on the production node (Helm revision 99, Talos v1.15.0,
 Kubernetes v1.37.0); the 0.9.0/0.9.1 live feature drills remain pending. See
 [files.md](files.md) for the full architecture, API
 and failure semantics and [search.md](search.md) for model connections and

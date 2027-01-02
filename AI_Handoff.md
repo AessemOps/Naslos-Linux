@@ -314,8 +314,12 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   `naslos-shail-ovh-tls` are present. The baseline pool has **32 provisioned
   slots with a usable limit of 20** (`GET /api/apps/namespaces`: 9 used, 11
   available); the privileged pool has 2 used of 4, `naslos-app-p3..p4` free.
-- **Latest release:** `v0.9.1` (2026-12-31), **released `v0.9.1` and
-  deployed to production** as Helm revision 98 (2026-12-31 20:40 CET). It
+- **Latest release:** `v0.9.2` (2027-01-02), deployed to production as Helm
+  revision 99; installer `naslos-v0.9.2` published. Pack digests (pinned in
+  `values-vm.yaml`): api `a349e224…`, agent `c8d56252…`, ui `1b3af828…`, samba
+  `1005b4a9…`, nfs `2cdfc31e…`, terminal `54830186…`, vmd `b67e5829…`, files
+  `fa427455…`, openldap `a6cf37ff…`.
+- **Previous release:** `v0.9.1` (2026-12-31), Helm revision 98. It
   carries the 0.9.0 wave (file browser, share links, model connections,
   per-dataset search + cited Ask) plus the **Talos v1.15.0** upgrade
   (schematic `e9b08940…0c21`, `zfs 2.4.5-v1.15.0` + `netbird 0.85.0`,
@@ -337,9 +341,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
 ### File browser, share links, model connections and search (0.9.0/0.9.1 — released and deployed)
 
 The 1.0 wave is released and deployed: `v0.9.0` was tagged and released on
-2026-12-31 and `v0.9.1` (the same wave plus Talos v1.15.0) is deployed on the
-production node as Helm revision 98 with the digest-pinned `values-vm.yaml`
-overlay (Talos v1.15.0, Kubernetes v1.37.0); `naslos-v0.9.1` was published by
+2026-12-31, `v0.9.1` added Talos v1.15.0, and `v0.9.2` (audit fixes) is
+deployed on the production node as Helm revision 99 with the digest-pinned `values-vm.yaml`
+overlay (Talos v1.15.0, Kubernetes v1.37.0); `naslos-v0.9.2` was published by
 the dispatched installer build. `rust/files/` + `rust/identity/` and the
 `naslos-files` image/chart wiring
 (9th chart image, digest maps, audit and pack updated) with LDAP identity
@@ -360,11 +364,7 @@ server, and indexing/search stay off until an admin configures them. The
 packages (9 total) and the install pack is attached to the release.
 
 Still owed before 1.0: the 0.9.0/0.9.1 live feature drills, the scratch-VM
-installer-profile N-1→N web-upgrade/rollback/fresh-install drills, the live
-`naslos-openldap-tls` rotation so the production OpenLDAP certificate SAN
-includes the OpenLDAP Service FQDN (`naslos-openldap.<release-ns>.svc.cluster.local`,
-`naslos-openldap.naslos.svc.cluster.local` on the production release), the
-2027-01-01 full-audit remediation PRs,
+installer-profile N-1→N web-upgrade/rollback/fresh-install drills,
 and the final 1.0.0 candidate 7-day soak. Those gates and the operator
 checklist are in [docs/1.0.0-candidate.md](docs/1.0.0-candidate.md). See
 [docs/files.md](docs/files.md), [docs/search.md](docs/search.md) and
@@ -397,7 +397,7 @@ checklist are in [docs/1.0.0-candidate.md](docs/1.0.0-candidate.md). See
   0.7.89. **All 10 P0 items have shipped.** The **7-day soak started with the
   0.7.89 deploy (2026-12-14 08:02Z, revision 96), restarted with the 0.7.90
   deploy (2026-12-30 00:28 CET, revision 97); the 0.9.1 deploy (2026-12-31,
-  revision 98) followed, and the soak must be restarted on the final 1.0.0
+  revision 98) and the 0.9.2 deploy (2027-01-02, revision 99) followed, and the soak must be restarted on the final 1.0.0
   candidate**.
 - **Drill results (2026-12-30, node 0.7.90, revision 97, Talos v1.14.7):**
   live Playwright **156 passed / 0 failed / 128 skipped** (mocked-only and
@@ -466,24 +466,11 @@ checklist are in [docs/1.0.0-candidate.md](docs/1.0.0-candidate.md). See
 - **1.0 exit-criteria drills still open:** an N-1→N web upgrade on an
   **installer-profile** node (the production node is `values-vm`, so this needs
   a scratch install), the 0.9.0/0.9.1 live feature drills and scratch
-  N-1→N / rollback / fresh-install drills from the 0.9.1 pack, the 2027-01-01
-  full-audit remediation PRs, the live OpenLDAP SAN rotation, and a 7-day soak
-  restarted on the final 1.0.0 candidate. `v0.9.0` and `v0.9.1` are
-  tagged/published and `v0.9.1` is deployed (Helm revision 98, Talos v1.15.0,
+  N-1→N / rollback / fresh-install drills from the 0.9.2 pack, and a 7-day soak
+  restarted on the final 1.0.0 candidate. `v0.9.0` to `v0.9.2` are
+  tagged/published and `v0.9.2` is deployed (Helm revision 99, Talos v1.15.0,
   Kubernetes v1.37.0); the remaining 0.9.0→1.0.0 candidate gates and operator
   approvals are tracked in [docs/1.0.0-candidate.md](docs/1.0.0-candidate.md).
-- **2027-01-01 full-audit remediation PRs (not yet released):**
-  `fix/files-broker-hardening`, `fix/api-core-buddy-upgrader-vmd`,
-  `fix/api-share-links-and-ai`, `fix/api-storage-ups-remote`,
-  `fix/ui-safety-and-a11y`, `fix/chart-security-and-ci`, and
-  `fix/docs-spec-and-handoff-sync`. All must land green before the 1.0.0
-  candidate cut.
-- **Live OpenLDAP SAN rotation (owed):** the production node still carries the
-  pre-`naslos-files` `naslos-openldap-tls` certificate. Rotate it before
-  relying on the files broker's pinned TLS verification: delete
-  `naslos-openldap-tls` and rerun the bootstrap Job so the new SAN includes the
-  OpenLDAP Service FQDN `naslos-openldap.naslos.svc.cluster.local` (the
-  cross-namespace FQDN the files broker dials).
 - **Scratch VM (2026-12-18):** a local QEMU/libvirt guest `naslos-scratch`
   (4 vCPU / 8 GiB, 40 GiB OS disk plus three empty 20 GiB data disks for ZFS
   drills), installed with the headless installer engine from the 0.7.89 pack
