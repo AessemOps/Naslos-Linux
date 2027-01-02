@@ -99,6 +99,8 @@ configuration after a transient failure is a no-op rather than an error.
 | `noRootSquash` | NFS: let a root client write as root instead of squashing it (default false) |
 | `shadowCopies` | SMB only: expose ZFS snapshots named in the documented format as previous versions (default false) |
 | `audit` | SMB only: log VFS operations with `full_audit` (default false) |
+| `encryptRequired` | SMB/AFP only: require SMB3 transport encryption (`smb encrypt = required`, default false) |
+| `recycleBin` | SMB only: enable `vfs_recycle` moving deleted files into `.recycle/%U` (default false) |
 | `enabled` | Export active/inactive (defaults to true when omitted) |
 
 Validation (`Manager.Create`):
@@ -123,8 +125,9 @@ Validation (`Manager.Create`):
 - the path must not contain a `.zfs` component: that is the dataset's snapshot
   directory, and exporting it directly would expose every snapshot outside the
   controlled previous-versions view;
-- `shadowCopies` and `audit` are **SMB-only**; a request that sets either on an
-  `nfs` (or `afp`) share is refused with a 400 naming the option;
+- `shadowCopies`, `audit`, and `recycleBin` are **SMB-only** (`encryptRequired`
+  is SMB/AFP-only); a request that sets any of them on an unsupported protocol
+  is refused with a 400 naming the option;
 - duplicate names rejected.
 
 An existing share can be repointed at another folder (`PUT /api/shares/{name}`
@@ -674,9 +677,10 @@ one that works, while intermediate and initial passwords are rejected.
 - One `[share]` stanza per enabled `smb` share (AFP is not served):
   `path`, `comment`, `read only`, `browseable`, `hosts allow/deny`,
   `valid users`, and `fruit:time machine` when `timeMachine` is set.
-- A share with `shadowCopies` or `audit` gets a share-level `vfs objects` that
-  repeats the global stack and adds `shadow_copy2` and/or `full_audit`, plus the
-  matching `shadow:*` or `full_audit:*` options (see the sections above).
+- A share with `shadowCopies`, `recycleBin`, or `audit` gets a share-level
+  `vfs objects` that repeats the global stack and adds `shadow_copy2`,
+  `recycle`, and/or `full_audit`, plus the matching `shadow:*`, `recycle:*`, or
+  `full_audit:*` options (see the sections above).
 - `create mask = 0660` and `directory mask = 0770`; there is no `force user`
   or `force group`, so writes keep the authenticated session user's identity.
 

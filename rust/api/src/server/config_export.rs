@@ -99,6 +99,7 @@ pub struct ShareExport {
     pub shadow_copies: bool,
     pub audit: bool,
     pub encrypt_required: bool,
+    pub recycle_bin: bool,
     pub enabled: bool,
 }
 
@@ -119,6 +120,7 @@ impl ShareExport {
             shadow_copies: share.shadow_copies,
             audit: share.audit,
             encrypt_required: share.encrypt_required,
+            recycle_bin: share.recycle_bin,
             enabled: share.enabled,
         }
     }
@@ -818,6 +820,7 @@ mod tests {
         "shadowCopies",
         "audit",
         "encryptRequired",
+        "recycleBin",
         "enabled",
     ];
     const STORAGE_SCHEDULE_KEYS: &[&str] = &[

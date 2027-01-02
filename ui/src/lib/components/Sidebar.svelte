@@ -52,6 +52,7 @@
       label: 'Overview',
       items: [
         { name: 'Dashboard', path: '/', icon: 'dashboard' },
+        { name: 'Reports', path: '/reports', icon: 'heart-pulse' },
         { name: 'Files', path: '/files', icon: 'file' },
         { name: 'Search', path: '/search', icon: 'search' },
         { name: 'Account', path: '/account', icon: 'user' },

@@ -41,6 +41,10 @@ pub const EVENT_REMOTE_ACCESS_LOST: &str = "remote_access_lost";
 pub const EVENT_REMOTE_ACCESS_RESTORED: &str = "remote_access_restored";
 /// NetBird guarded-apply cleanup exhausted its retry budget (FR-NB-04/08).
 pub const EVENT_REMOTE_ACCESS_CLEANUP_FAILED: &str = "remote_access_cleanup_failed";
+/// A managed TLS certificate is expired or nearing expiration.
+pub const EVENT_CERT_EXPIRING: &str = "cert_expiring";
+/// A managed TLS certificate failed ACME issuance or renewal.
+pub const EVENT_CERT_RENEWAL_FAILED: &str = "cert_renewal_failed";
 /// The event name used by a channel's manual test action. It is not routable.
 pub const EVENT_TEST: &str = "test";
 
@@ -111,6 +115,14 @@ pub const INTRODUCED_EVENTS: &[IntroducedEvent] = &[
     },
     IntroducedEvent {
         id: EVENT_REMOTE_ACCESS_CLEANUP_FAILED,
+        release: "1.0.0",
+    },
+    IntroducedEvent {
+        id: EVENT_CERT_EXPIRING,
+        release: "1.0.0",
+    },
+    IntroducedEvent {
+        id: EVENT_CERT_RENEWAL_FAILED,
         release: "1.0.0",
     },
 ];
@@ -205,6 +217,8 @@ impl Default for Settings {
                 EVENT_REMOTE_ACCESS_LOST.to_string(),
                 EVENT_REMOTE_ACCESS_RESTORED.to_string(),
                 EVENT_REMOTE_ACCESS_CLEANUP_FAILED.to_string(),
+                EVENT_CERT_EXPIRING.to_string(),
+                EVENT_CERT_RENEWAL_FAILED.to_string(),
             ],
             min_severity: SEVERITY_WARNING.to_string(),
             allow_insecure_http: false,
