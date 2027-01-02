@@ -261,6 +261,7 @@ async fn scale_app_workloads(state: &Arc<AppState>, name: &str, stop: bool) -> R
     let namespace = manager.record_namespace(&rec);
     let isolated = manager.record_is_isolated(&rec);
     let mut scaled = Vec::new();
+    let mut has_zero_unannotated = false;
     for kind in ["deployments", "statefulsets"] {
         let list = match kube.list_json(kind, &namespace, None).await {
             Ok(list) => list,
@@ -313,6 +314,9 @@ async fn scale_app_workloads(state: &Arc<AppState>, name: &str, stop: bool) -> R
                 })
             } else {
                 let Some(target) = saved_annotation else {
+                    if current <= 0 {
+                        has_zero_unannotated = true;
+                    }
                     // Never scale up workloads that were not stopped by us.
                     continue;
                 };
@@ -333,6 +337,14 @@ async fn scale_app_workloads(state: &Arc<AppState>, name: &str, stop: bool) -> R
             }
             scaled.push(format!("{kind}/{wname}"));
         }
+    }
+    if !stop && scaled.is_empty() && has_zero_unannotated {
+        return json(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "no workloads have a saved pre-stop replica count to restore; redeploy or upgrade the app to restore replicas"
+            }),
+        );
     }
     if let Err(e) = manager.set_stopped(&rec.name, stop) {
         return json(

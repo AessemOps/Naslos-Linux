@@ -280,14 +280,16 @@
     try {
       const res = await fetch('/api/system/shutdown?confirm=shutdown', { method: 'POST' });
       const body = await res.json().catch(() => null);
-      if (res.ok) {
+      const apiError = body && typeof body.error === 'string' && body.error ? body.error : '';
+      // A plain proxy 502 with no API JSON error means the node powered off
+      // before the response returned; an API-generated 502 carries `error`.
+      if (res.ok || (res.status === 502 && !apiError)) {
         message = 'Shutdown requested. The node is powering off.';
         messageType = 'info';
       } else {
         shuttingDown = false;
         message =
-          'Could not shut down the node: ' +
-          (body && typeof body.error === 'string' && body.error ? body.error : `HTTP ${res.status}`);
+          'Could not shut down the node: ' + (apiError || `HTTP ${res.status}`);
         messageType = 'error';
       }
     } catch {
