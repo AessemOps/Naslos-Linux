@@ -111,6 +111,10 @@ pub const TOOLS: &[ToolDef] = &[
                     "encryptRequired",
                     b("SMB: require SMB3 transport encryption on this share.")
                 ),
+                (
+                    "recycleBin",
+                    b("SMB: move deleted files to a per-user .recycle folder.")
+                ),
             ],
         )
     ),
@@ -155,6 +159,10 @@ pub const TOOLS: &[ToolDef] = &[
                 (
                     "encryptRequired",
                     b("SMB: require SMB3 transport encryption on this share.")
+                ),
+                (
+                    "recycleBin",
+                    b("SMB: move deleted files to a per-user .recycle folder.")
                 ),
             ],
         )

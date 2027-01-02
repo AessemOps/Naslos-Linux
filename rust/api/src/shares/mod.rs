@@ -65,6 +65,9 @@ pub struct Share {
     /// Require SMB3 transport encryption (`smb encrypt = required`) on this share.
     #[serde(default, rename = "encryptRequired")]
     pub encrypt_required: bool,
+    /// Enable the Samba `vfs_recycle` trash folder (`.recycle/%U`) on this share.
+    #[serde(default, rename = "recycleBin")]
+    pub recycle_bin: bool,
     #[serde(default, rename = "createdAt")]
     pub created_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -114,6 +117,8 @@ pub struct CreateShareRequest {
     pub audit: bool,
     #[serde(default, rename = "encryptRequired")]
     pub encrypt_required: bool,
+    #[serde(default, rename = "recycleBin")]
+    pub recycle_bin: bool,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -145,6 +150,8 @@ pub struct UpdateShareRequest {
     pub audit: Option<bool>,
     #[serde(default, rename = "encryptRequired")]
     pub encrypt_required: Option<bool>,
+    #[serde(default, rename = "recycleBin")]
+    pub recycle_bin: Option<bool>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -664,6 +671,7 @@ impl Manager {
             shadow_copies: req.shadow_copies,
             audit: req.audit,
             encrypt_required: req.encrypt_required,
+            recycle_bin: req.recycle_bin,
             created_at: Some(Utc::now()),
             enabled: req.enabled.unwrap_or(true),
             locked: false,
@@ -714,6 +722,9 @@ impl Manager {
         }
         if let Some(v) = req.encrypt_required {
             share.encrypt_required = v;
+        }
+        if let Some(v) = req.recycle_bin {
+            share.recycle_bin = v;
         }
         if let Some(v) = req.enabled {
             share.enabled = v;
@@ -853,7 +864,7 @@ impl Manager {
         for s in self.list() {
             h.update(
                 format!(
-                    "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\n",
+                    "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\n",
                     s.name,
                     s.path,
                     s.protocol.as_str(),
@@ -865,6 +876,7 @@ impl Manager {
                     s.shadow_copies,
                     s.audit,
                     s.encrypt_required,
+                    s.recycle_bin,
                     s.allowed_hosts.join(","),
                     s.valid_users.join(","),
                     s.valid_groups.join(","),
@@ -1020,6 +1032,12 @@ pub fn validate_share_fields(share: &Share) -> Result<(), String> {
             share.protocol.as_str()
         ));
     }
+    if share.recycle_bin && share.protocol != Protocol::Smb {
+        return Err(format!(
+            "recycleBin is only supported on smb shares (protocol is {})",
+            share.protocol.as_str()
+        ));
+    }
     for (kind, entries) in [
         ("allowed host", &share.allowed_hosts),
         ("valid user", &share.valid_users),
@@ -1105,6 +1123,7 @@ mod tests {
             shadow_copies: false,
             audit: false,
             encrypt_required: false,
+            recycle_bin: false,
             created_at: None,
             enabled: true,
             locked: false,
@@ -1251,6 +1270,7 @@ mod tests {
             shadow_copies: false,
             audit: false,
             encrypt_required: false,
+            recycle_bin: false,
             created_at: None,
             enabled: true,
             locked: false,

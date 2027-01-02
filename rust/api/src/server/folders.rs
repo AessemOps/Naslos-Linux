@@ -254,6 +254,7 @@ fn share_body(share: &Share) -> Value {
         "shadowCopies": share.shadow_copies,
         "audit": share.audit,
         "encryptRequired": share.encrypt_required,
+        "recycleBin": share.recycle_bin,
         "enabled": share.enabled,
     })
 }
