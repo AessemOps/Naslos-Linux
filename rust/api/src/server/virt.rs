@@ -1117,6 +1117,9 @@ pub async fn vm_vnc_ws(
         );
     }
     let pending = console_session_pending(&request, &name);
+    let username = crate::auth::user_from_request(&request)
+        .map(|u| u.username.clone())
+        .unwrap_or_default();
     let (mut parts, _body) = request.into_parts();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(ws) => ws,
@@ -1156,6 +1159,7 @@ pub async fn vm_vnc_ws(
                 client,
                 name,
                 vnc_port,
+                username,
                 permit,
                 state_for_task,
                 session,
@@ -1257,11 +1261,13 @@ fn console_session_pending(request: &Request, name: &str) -> crate::audit::Pendi
 /// directly: `Client::vnc_tunnel` opens a WebSocket on vmd's TLS listener and
 /// vmd proxies its bytes to 127.0.0.1:<vnc_port>. RFB is a byte stream, so
 /// the frames carry its bytes unchanged (the websockify pattern).
+#[allow(clippy::too_many_arguments)]
 async fn vnc_bridge(
     socket: WebSocket,
     client: Arc<vmd::Client>,
     vm_name: String,
     vnc_port: u16,
+    username: String,
     _slot: tokio::sync::OwnedSemaphorePermit,
     state: Arc<AppState>,
     session: crate::audit::SessionAudit,
@@ -1311,36 +1317,60 @@ async fn vnc_bridge(
     let limits = console_limits();
     let started = tokio::time::Instant::now();
     let mut last_traffic = started;
+    let mut revalidate = tokio::time::interval(super::ws::ws_revalidate_interval());
+    revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    revalidate.tick().await;
+    let mut ldap_failures: u8 = 0;
     loop {
         let deadline = (started + limits.max).min(last_traffic + limits.idle);
-        let next = tokio::select! {
+        tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
                 tracing::info!("console session ended: session limits");
                 break;
             }
-            msg = ws_receiver.next() => msg,
-        };
-        let Some(msg) = next else { break };
-        match msg {
-            Ok(Message::Binary(data)) => {
-                if data.len() > (256 << 10) {
-                    break;
-                }
-                last_traffic = tokio::time::Instant::now();
-                if tunnel_sender
-                    .send(TunnelMessage::Binary(data))
-                    .await
-                    .is_err()
-                {
-                    break;
+            _ = revalidate.tick() => {
+                match super::ws::revalidate_admin_session(&state, &username).await {
+                    super::ws::SessionCheck::Valid => {
+                        ldap_failures = 0;
+                    }
+                    super::ws::SessionCheck::Revoked(why) => {
+                        tracing::warn!("console session revoked for {username} on {vm_name}: {why}");
+                        break;
+                    }
+                    super::ws::SessionCheck::Unavailable(err) => {
+                        ldap_failures = ldap_failures.saturating_add(1);
+                        tracing::warn!("console session revalidation error ({ldap_failures}/2) for {username}: {err}");
+                        if ldap_failures >= 2 {
+                            tracing::warn!("console session closed for {username}: directory unavailable");
+                            break;
+                        }
+                    }
                 }
             }
-            Ok(Message::Close(_)) => break,
-            Err(_) => break,
-            _ => {
-                // Text frames are unused (the console speaks RFB bytes);
-                // pings are answered by axum.
-                last_traffic = tokio::time::Instant::now();
+            msg = ws_receiver.next() => {
+                let Some(msg) = msg else { break };
+                match msg {
+                    Ok(Message::Binary(data)) => {
+                        if data.len() > (256 << 10) {
+                            break;
+                        }
+                        last_traffic = tokio::time::Instant::now();
+                        if tunnel_sender
+                            .send(TunnelMessage::Binary(data))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Message::Close(_)) => break,
+                    Err(_) => break,
+                    _ => {
+                        // Text frames are unused (the console speaks RFB bytes);
+                        // pings are answered by axum.
+                        last_traffic = tokio::time::Instant::now();
+                    }
+                }
             }
         }
     }
