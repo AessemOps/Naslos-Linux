@@ -463,14 +463,24 @@ async fn evaluate_certificates(state: &AppState, unhealthy: &mut HashSet<String>
     // Naslos manages ACME Certificates in `state.apps_namespace` (where the API
     // ServiceAccount has RBAC to read cert-manager Certificate resources).
     let ns = state.apps_namespace.as_str();
-    let Ok(list) = kube.list_json("certificates.cert-manager.io", ns, None).await else {
+    let Ok(list) = kube
+        .list_json("certificates.cert-manager.io", ns, None)
+        .await
+    else {
         return;
     };
     let mut active_keys = HashSet::new();
     for alert in certificate_alerts(ns, &list, now, warn_days) {
         active_keys.insert(alert.key.clone());
         if unhealthy.insert(alert.key) {
-            send(state, alert.event, &alert.title, &alert.message, alert.severity).await;
+            send(
+                state,
+                alert.event,
+                &alert.title,
+                &alert.message,
+                alert.severity,
+            )
+            .await;
         }
     }
     let ns_prefix = format!("cert:{ns}/");
@@ -1501,17 +1511,25 @@ mod tests {
 
         let alerts = certificate_alerts("naslos-apps", &payload, now, 14);
         assert_eq!(alerts.len(), 4);
-        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/soon-cert:expiring:warning"
-            && a.event == EVENT_CERT_EXPIRING
-            && a.severity == SEVERITY_WARNING));
-        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/expired-cert:expired"
-            && a.event == EVENT_CERT_EXPIRING
-            && a.severity == SEVERITY_CRITICAL));
-        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/expired-cert:renewal"
-            && a.event == EVENT_CERT_RENEWAL_FAILED
-            && a.severity == SEVERITY_ERROR));
-        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/retrying-cert:renewal"
-            && a.event == EVENT_CERT_RENEWAL_FAILED
-            && a.severity == SEVERITY_WARNING));
+        assert!(alerts
+            .iter()
+            .any(|a| a.key == "cert:naslos-apps/soon-cert:expiring:warning"
+                && a.event == EVENT_CERT_EXPIRING
+                && a.severity == SEVERITY_WARNING));
+        assert!(alerts
+            .iter()
+            .any(|a| a.key == "cert:naslos-apps/expired-cert:expired"
+                && a.event == EVENT_CERT_EXPIRING
+                && a.severity == SEVERITY_CRITICAL));
+        assert!(alerts
+            .iter()
+            .any(|a| a.key == "cert:naslos-apps/expired-cert:renewal"
+                && a.event == EVENT_CERT_RENEWAL_FAILED
+                && a.severity == SEVERITY_ERROR));
+        assert!(alerts
+            .iter()
+            .any(|a| a.key == "cert:naslos-apps/retrying-cert:renewal"
+                && a.event == EVENT_CERT_RENEWAL_FAILED
+                && a.severity == SEVERITY_WARNING));
     }
 }
