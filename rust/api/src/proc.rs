@@ -67,6 +67,7 @@ mod tests {
     fn secrets_are_not_inherited() {
         for key in [
             "BUDDY_KEK",
+            "BUDDY_KEK_FILE",
             "BUDDY_ENROLL_TOKEN",
             "AGENT_TOKEN",
             "PROXY_SHARED_SECRET",

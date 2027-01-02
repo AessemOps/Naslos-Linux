@@ -158,14 +158,20 @@ commit = env.get("SOURCES_OFFICIAL_COMMIT", {}).get("value", "")
 # The official source may follow its channel branch (unpinned, product choice)
 # or be pinned to an audited commit; a pin must always be a full hex SHA.
 assert commit == "" or (len(commit) == 40 and all(c in "0123456789abcdef" for c in commit)), commit
-kek = env.get("BUDDY_KEK", {})
-ref = kek.get("valueFrom", {}).get("secretKeyRef", {})
-assert ref.get("name") == "naslos-buddy-kek", ref
+assert "BUDDY_KEK" not in env, "BUDDY_KEK must be mounted as a file, not injected as an env var"
+assert env.get("BUDDY_KEK_FILE", {}).get("value") == "/var/run/secrets/buddy-kek/kek", env.get("BUDDY_KEK_FILE")
 assert "LDAP_BIND_PASS_FILE" in env, "the LDAP bind password must come from a file"
 assert "LDAP_BIND_PASS" not in env, "the LDAP bind password must not be injected as env"
 mounts = {m["name"] for m in dp["spec"]["template"]["spec"]["containers"][0].get("volumeMounts", [])}
 assert "ldap-bind" in mounts, mounts
+assert "buddy-kek" in mounts, mounts
 assert "tmp" in mounts, mounts
+volumes_by_name = {v["name"]: v for v in dp["spec"]["template"]["spec"].get("volumes", [])}
+kek_vol = volumes_by_name.get("buddy-kek", {}).get("secret", {})
+assert kek_vol.get("secretName") == "naslos-buddy-kek", kek_vol
+assert kek_vol.get("optional") is True, kek_vol
+assert kek_vol.get("defaultMode") == 0o440, kek_vol
+assert dp["spec"]["template"]["spec"].get("securityContext", {}).get("fsGroup") == 65532, dp["spec"]["template"]["spec"].get("securityContext")
 assert dp["spec"]["template"]["spec"]["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
 # R-012: the production overlay must not render the shared /var/mnt PV/PVC.
 assert find("PersistentVolume", "naslos-datasets") is None, \
@@ -583,14 +589,22 @@ for required in ("ldap-bind", "tmp"):
 # (the rootfs is read-only); the chart backs AUDIT_DIR with an emptyDir.
 env = {e["name"]: e for e in spec["containers"][0].get("env", [])}
 assert "AUDIT_DIR" in env, "AUDIT_DIR env missing"
-# PF-M14 must not regress into a Helm gate: the sender KEK feeds the API even
-# with buddy.enabled=false, because the installer profile ships it false while
-# Buddy send / DR still need the key (only the Secret is feature-gated).
-kek = env.get("BUDDY_KEK", {}).get("valueFrom", {}).get("secretKeyRef", {})
-assert kek.get("name", "").endswith("naslos-buddy-kek"), (
-    "BUDDY_KEK must be wired from the KEK Secret even with buddy.enabled=false"
+# PF-M14 must not regress into a Helm gate: the sender KEK feeds the API via
+# a mounted Secret file even with buddy.enabled=false, because the installer
+# profile ships it false while Buddy send / DR still need the key (only the
+# Secret is feature-gated).
+assert "BUDDY_KEK" not in env, "BUDDY_KEK must not be injected as an env var"
+assert env.get("BUDDY_KEK_FILE", {}).get("value") == "/var/run/secrets/buddy-kek/kek", (
+    "BUDDY_KEK_FILE must be wired even with buddy.enabled=false"
 )
-assert kek.get("optional") is True, "BUDDY_KEK must be optional"
+kek_vol = next(
+    (v.get("secret", {}) for v in spec.get("volumes", []) if v.get("name") == "buddy-kek"),
+    {},
+)
+assert kek_vol.get("secretName", "").endswith("naslos-buddy-kek"), (
+    "buddy-kek volume must point at the KEK Secret even with buddy.enabled=false"
+)
+assert kek_vol.get("optional") is True, "buddy-kek Secret volume must be optional"
 audit_mounts = [
     m for c in spec.get("containers", [])
     for m in c.get("volumeMounts", []) if m["name"] == "audit"
@@ -921,10 +935,13 @@ check_authelia_ldap_secret() {
   grep -q 'name: AUTHELIA_AUTHENTICATION_BACKEND_LDAP_PASSWORD_FILE' "$f" || ok=0
   grep -q "value: '/secrets/naslos-openldap/authelia-password'" "$f" || ok=0
   grep -q 'mountPath: /secrets/naslos-openldap' "$f" || ok=0
-  # No inline bind password in the authelia-config ConfigMap. Anchor on the
-  # ConfigMap's metadata name (two-space indent): the DaemonSet also has a
-  # `name: authelia-config` volume reference at a deeper indent.
-  if sed -n '/^  name: authelia-config$/,/^---$/p' "$f" | grep -qE '^[[:space:]]+password:'; then
+  grep -q 'name: AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE' "$f" || ok=0
+  grep -q "value: '/secrets/naslos-authelia-jwt/jwt-secret'" "$f" || ok=0
+  grep -q 'mountPath: /secrets/naslos-authelia-jwt' "$f" || ok=0
+  # No inline bind password or jwt_secret in the authelia-config ConfigMap.
+  # Anchor on the ConfigMap's metadata name (two-space indent): the DaemonSet
+  # also has a `name: authelia-config` volume reference at a deeper indent.
+  if sed -n '/^  name: authelia-config$/,/^---$/p' "$f" | grep -qE '^[[:space:]]+(password|jwt_secret):'; then
     ok=0
   fi
   rm -f "$f"
@@ -1067,6 +1084,9 @@ check_talos_patch() {
   # The installer image path is the platform-specific metal-installer (1.15).
   grep -q 'factory.talos.dev/metal-installer/' "$p" || return 1
   grep -q 'factory.talos.dev/metal-installer/' "$tmpl" || return 1
+  # Fresh installs encrypt Talos STATE and EPHEMERAL partitions at rest (LUKS2).
+  grep -q 'systemDiskEncryption:' "$tmpl" || return 1
+  grep -q 'provider: luks2' "$tmpl" || return 1
   # The spliced block must be exactly current with the checked-in manifest.
   "$root/scripts/render-cilium.sh" --check >/dev/null 2>&1 || return 1
   return 0

@@ -41,6 +41,9 @@ spec:
     spec:
       serviceAccountName: naslos-api
       securityContext:
+        # Match the API container's GID so mode-0440 Secret volumes (such as
+        # buddy-kek) are readable by uid/gid 65532 without world-read access.
+        fsGroup: 65532
         # SMB accounts share GID 10000 (naslos_users). Give the API's naslos
         # user the same supplementary group so it can read/write the imported
         # Data pool with the share ownership model.
@@ -709,22 +712,20 @@ spec:
                   name: {{ .Values.buddy.enrollTokenSecret | default "naslos-buddy" }}
                   key: enrollToken
             {{- end }}
-            # PF-M14: take the key-encryption key from a Secret instead of the
-            # identity file. This is ALWAYS wired, not gated on buddy.enabled:
-            # the sender (Buddy send and the DR config backup) needs the KEK,
-            # and the installer profile ships buddy.enabled=false, so gating it
-            # here broke sending on every installer-profile node (the UI can
-            # enable Buddy receive later, which is API-owned state). `optional`
-            # keeps the pod starting when no KEK Secret exists yet: the API then
+            # PF-M14: take the key-encryption key from a mounted Secret file
+            # instead of the identity file or a container env var (so the raw
+            # key never appears in /proc/1/environ). This is ALWAYS wired, not
+            # gated on buddy.enabled: the sender (Buddy send and the DR config
+            # backup) needs the KEK, and the installer profile ships
+            # buddy.enabled=false, so gating it here broke sending on every
+            # installer-profile node (the UI can enable Buddy receive later,
+            # which is API-owned state). `optional: true` on the volume keeps
+            # the pod starting when no KEK Secret exists yet: the API then
             # falls back to the identity file's `kek` field, and a node with an
             # existing identity is never given a fresh KEK it would reject
             # (FR-BUD-18).
-            - name: BUDDY_KEK
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.buddy.kekSecret | default "naslos-buddy-kek" }}
-                  key: {{ .Values.buddy.kekSecretKey | default "kek" }}
-                  optional: true
+            - name: BUDDY_KEK_FILE
+              value: /var/run/secrets/buddy-kek/kek
             {{- if .Values.api.ldapCA.secretName }}
             - name: LDAP_CA_CERT
               value: /var/run/secrets/ldap.ca/ca.crt
@@ -761,6 +762,9 @@ spec:
             {{- end }}
             - name: ldap-bind
               mountPath: /var/run/secrets/ldap-bind
+              readOnly: true
+            - name: buddy-kek
+              mountPath: /var/run/secrets/buddy-kek
               readOnly: true
             {{- if $externalDirectory.enabled }}
             - name: external-directory-bind
@@ -921,6 +925,14 @@ spec:
               - key: {{ .Values.api.ldapCA.key | default "ca.crt" }}
                 path: ca.crt
         {{- end }}
+        - name: buddy-kek
+          secret:
+            secretName: {{ .Values.buddy.kekSecret | default "naslos-buddy-kek" }}
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.buddy.kekSecretKey | default "kek" }}
+                path: kek
         {{- if .Values.api.sharesConfig.enabled }}
         - name: shares-config
           persistentVolumeClaim:
