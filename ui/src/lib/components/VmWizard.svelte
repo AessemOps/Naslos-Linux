@@ -36,6 +36,7 @@
   let form: VmForm = blank();
   let initialMode = 'nat';
   let initialNic: string | null = null;
+  let initialForwards: { host: number; dst: number }[] = [];
   let visitedLan = false;
 
   // Normalize the server view into the form shape. The server omits an empty
@@ -83,6 +84,10 @@
     const mode = vm ? (vm.net?.mode ?? 'nat') : 'nat';
     initialMode = mode;
     initialNic = vm ? (vm.net?.nic ?? null) : null;
+    initialForwards = (vm?.net?.forwards ?? []).map((fwd) => ({
+      host: fwd.host,
+      dst: fwd.dst
+    }));
     visitedLan = mode === 'lan';
   }
 
@@ -115,15 +120,31 @@
   }
 
   $: guestMac = form.name.trim() ? stableMac(form.name.trim()) : '';
+  $: forwardsChanged = !sameForwards(form.net.forwards, initialForwards);
   $: networkChanged =
     isEdit &&
     vm?.state === 'running' &&
     (form.net.mode !== initialMode ||
-      (form.net.mode === 'lan' && form.net.nic !== initialNic));
+      (form.net.mode === 'lan' && form.net.nic !== initialNic) ||
+      forwardsChanged);
   $: switchedToNat = form.net.mode === 'nat' && (initialMode === 'lan' || visitedLan);
   $: lanMissingBridge =
     form.net.mode === 'lan' &&
     (!lanReady || !form.net.nic || !bridges.some((bridge) => bridge.name === form.net.nic));
+
+  function sameForwards(
+    a: { host: number; dst: number }[],
+    b: { host: number; dst: number }[]
+  ): boolean {
+    return (
+      a.length === b.length &&
+      a.every(
+        (fwd, index) =>
+          Number(fwd.host) === Number(b[index].host) &&
+          Number(fwd.dst) === Number(b[index].dst)
+      )
+    );
+  }
 
   function setNetMode(mode: string) {
     form.net.mode = mode;
@@ -400,7 +421,7 @@
 
       {#if networkChanged}
         <div class="callout callout-warn mb-0" role="note" data-testid="vm-mode-restart-warning">
-          Changing the network mode or bridge of a running VM recreates the QEMU process and restarts the VM.
+          Changing the network mode, bridge or port forwards of a running VM recreates the QEMU process and restarts the VM.
         </div>
       {/if}
     </div>

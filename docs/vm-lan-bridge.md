@@ -266,12 +266,14 @@ device: virtio-net-pci,netdev=net0,mac=<stable name-derived MAC>
   ([kernel TUN/TAP doc](https://docs.kernel.org/networking/tuntap.html)).
   Talos ≥1.8 changed runc's default device allow-list
   ([Talos 1.8 notes](https://docs.siderolabs.com/talos/v1.8/getting-started/what%27s-new-in-talos));
-  a **privileged** container is not affected by that change, but the host
-  `/dev/net/tun` node must exist. If it does not, the fallback is implemented:
-  when `virt.lanBridges` is non-empty the chart mounts a pod-local `emptyDir`
-  over `/dev/net` and vmd creates the node there with `mknod c 10 200`
-  (privileged has `CAP_MKNOD`), never a write into the host `/dev`. With no
-  configured bridge (the default), capabilities do not touch `/dev/net` at all.
+  a **privileged** container is not affected by that change. When
+  `virt.lanBridges` is non-empty the chart mounts a pod-local `emptyDir` over
+  `/dev/net`; that mount **shadows any host `/dev/net/tun`**, so the node is
+  absent inside the pod even when the host provides one. vmd therefore creates
+  `/dev/net/tun` there with `mknod c 10 200` (privileged has `CAP_MKNOD`), LAN
+  readiness depends on that `mknod`/open succeeding, and the host `/dev` is
+  never written. With no configured bridge (the default), capabilities do not
+  mount or touch `/dev/net` at all.
 - Costs: no vhost-net acceleration on this backend. For a NAS appliance that is
   acceptable; if a future need appears, 5.2 is the escape hatch. Flag it as an
   open question (§13) rather than pretending the backend is free.
@@ -753,11 +755,12 @@ done on a Linux-only drill.
    confirm in the drill before promising throughput.
 3. **Does Talos v1.14.7 create `/dev/net/tun` on this hardware?** `talosctl ls /dev/net`
    on the node (read-only) answers it. **Resolved in implementation:** only when
-   bridges are configured, the capabilities probe checks `/dev/net/tun` and, if
-   the node lacks the node, creates it with `mknod c 10 200` inside the
-   chart-mounted pod-local `emptyDir` at `/dev/net` (the host `/dev` is never
-   written); failure reports `lanReady: false` with a logged reason (fail
-   closed). With `virt.lanBridges: []` the probe is skipped entirely.
+   bridges are configured, the chart mounts a pod-local `emptyDir` at `/dev/net`
+   (shadowing any host `/dev/net/tun`) and the capabilities probe creates the
+   node with `mknod c 10 200` inside that private mount (the host `/dev` is
+   never written); failure reports `lanReady: false` with a logged reason (fail
+   closed). With `virt.lanBridges: []` the mount, probe and `mknod` are all
+   skipped.
 4. **Should the pack member carry VLAN support in v1,** or is option B a
    "docs + manual patch" first release? A `VLANConfig` + bridge member is more
    surface than a single `links: [eth0]`.

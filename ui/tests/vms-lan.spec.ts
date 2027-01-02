@@ -281,7 +281,8 @@ test('changing the bridge of a running LAN VM warns before restart', async ({ pa
 
   await page.locator('#vm-lan-bridge').selectOption('br1');
   await expect(page.getByTestId('vm-mode-restart-warning')).toBeVisible();
-  await expect(page.getByTestId('vm-mode-restart-warning')).toContainText('or bridge');
+  await expect(page.getByTestId('vm-mode-restart-warning')).toContainText('bridge');
+  await expect(page.getByTestId('vm-mode-restart-warning')).toContainText('port forwards');
 
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => puts.length).toBe(1);
@@ -294,6 +295,7 @@ test('NAT -> LAN -> NAT in one edit explains that the forwards were dropped', as
   const withForwards = {
     ...baseVm,
     name: 'uitest-fwd',
+    state: 'running',
     net: { mode: 'nat', forwards: [{ host: 5901, dst: 22 }] }
   };
   const puts: any[] = [];
@@ -313,11 +315,14 @@ test('NAT -> LAN -> NAT in one edit explains that the forwards were dropped', as
   await expect(page.getByText('Loading virtual machines…')).toBeHidden({ timeout: 10_000 });
   await page.locator('tr').filter({ hasText: 'uitest-fwd' }).getByRole('button', { name: 'Edit' }).click();
   await expect(page.getByTestId('vm-forward-reset-note')).toHaveCount(0);
+  await expect(page.getByTestId('vm-mode-restart-warning')).toBeHidden();
   await expect(page.getByText(/Port forwards \(node port/)).toBeVisible();
 
   await page.getByRole('radio', { name: /^LAN/ }).check();
   await page.getByRole('radio', { name: /^NAT/ }).check();
   await expect(page.getByTestId('vm-forward-reset-note')).toBeVisible();
+  await expect(page.getByTestId('vm-mode-restart-warning')).toBeVisible();
+  await expect(page.getByTestId('vm-mode-restart-warning')).toContainText('port forwards');
   await expect(page.getByText(/Port forwards \(node port/)).toBeVisible();
 
   await page.getByRole('button', { name: 'Save changes' }).click();
@@ -350,5 +355,41 @@ test('Save is disabled when the stored LAN bridge is not available on this node'
     'br-missing (not available on this node)'
   ]);
   await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+  expectNoConsoleErrors(consoleErrors);
+});
+
+test('editing port forwards of a running NAT VM warns before restart', async ({ page }) => {
+  const consoleErrors = collectConsoleErrors(page);
+  const runningNat = {
+    ...baseVm,
+    name: 'uitest-fwd',
+    state: 'running',
+    net: { mode: 'nat', forwards: [{ host: 5901, dst: 22 }] }
+  };
+  const puts: any[] = [];
+  await mockVmPage(page, {
+    capabilities: caps(false),
+    vms: [runningNat],
+    onRequest: (method, _url, body) => {
+      if (method === 'PUT' && body) {
+        puts.push(body);
+        return true;
+      }
+      return undefined;
+    }
+  });
+
+  await page.goto('/vms');
+  await expect(page.getByText('Loading virtual machines…')).toBeHidden({ timeout: 10_000 });
+  await page.locator('tr').filter({ hasText: 'uitest-fwd' }).getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByTestId('vm-mode-restart-warning')).toBeHidden();
+
+  await page.getByLabel('Guest port for forward 1').fill('2222');
+  await expect(page.getByTestId('vm-mode-restart-warning')).toBeVisible();
+  await expect(page.getByTestId('vm-mode-restart-warning')).toContainText('port forwards');
+
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => puts.length).toBe(1);
+  expect(puts[0].net).toEqual({ mode: 'nat', forwards: [{ host: 5901, dst: 2222 }] });
   expectNoConsoleErrors(consoleErrors);
 });

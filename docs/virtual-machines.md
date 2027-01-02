@@ -127,9 +127,11 @@ entire command line is pinned by unit tests.
   by the pod's deny-by-default `/etc/qemu/bridge.conf`, `qemu-bridge-helper`
   is executable and `/dev/net/tun` is usable; the chart renders `bridge.conf`
   (`allow <name>` per entry) only when `virt.lanBridges` is non-empty, passes
-  `VMD_LAN_BRIDGES` to vmd and mounts a pod-local `emptyDir` at `/dev/net` (vmd
-  `mknod`s the tun node there if the host lacks one, so host `/dev` is never
-  written; with the default empty list `/dev/net` is not probed or mounted). The supervisor starts QEMU with
+  `VMD_LAN_BRIDGES` to vmd and mounts a pod-local `emptyDir` at `/dev/net`
+  (the emptyDir hides any host `/dev/net/tun`, so vmd creates the tun node
+  there with `mknod` and LAN readiness depends on that succeeding; host `/dev`
+  is never written. With the default empty list `/dev/net` is not probed or
+  mounted). The supervisor starts QEMU with
   `-netdev bridge,id=net0,br=<bridge>,helper=/usr/lib/qemu/qemu-bridge-helper`
   plus the existing `virtio-net-pci,netdev=net0,mac=<stable MAC>` device; the
   stable name-derived MAC lives on the device (never on a tap) and is shown
