@@ -5581,6 +5581,8 @@ access through MCP, and browsing ZFS snapshots.
 | `/api/volumes/zfs/{pool}` | GET, DELETE | Pool health / destroy |
 | `/api/volumes/zfs/{pool}/raidz/expand` | POST | Attach one disk to a RAIDZ vdev (`?confirm=<disk>` in the body; `409` while a scrub/resilver/expansion runs) (FR-STO-12) |
 | `/api/volumes/zfs/{pool}/spares` | POST, DELETE | Add / remove (`?disk=`) a hot spare (FR-STO-13) |
+| `/api/volumes/zfs/{pool}/cache` | POST, DELETE | Add / remove (`?disk=`) an L2ARC read cache vdev |
+| `/api/volumes/zfs/arc` | GET, PUT | Read ZFS ARC stats and configured limit / update runtime `zfs_arc_max` (`{maxBytes}`) |
 | `/api/volumes/zfs/{pool}/spare-autoreplace` | GET, PUT | Read / set (`{enabled}`) the per-pool hot-spare auto-activation opt-in (`naslos:spare-autoreplace`); new pools default on, existing pools read off (FR-STO-13) |
 | `/api/volumes/zfs/{pool}/special` | POST | Add a mirrored special vdev (two disks; typed confirm on RAIDZ2/3) (FR-STO-14) |
 | `/api/volumes/zfs/{pool}/log` | POST, DELETE | Add (`{disk}`) / remove (`?disk=`) a separate log (SLOG/ZIL) vdev; one logs group, `409` during a RAIDZ expansion (FR-STO-15) |
@@ -5697,6 +5699,8 @@ the `/api/files/*` handlers (A2), `/api/share-links/*` (B1),
 | `/api/v1/pools/import` | GET, POST | `zpool import`; GET lists importable pools with member `disks` and `topology` parsed from the `zpool import` config tree (member aliases resolve to kernel disks or fail closed; mixed data-vdev classes fail closed as empty topology) |
 | `/api/v1/pools/{name}` | GET, DELETE | Status/iostat / destroy |
 | `/api/v1/pools/{pool}/scrub` | POST | Start `zpool scrub <validated pool>` (FR-STO-11) |
+| `/api/v1/pools/{pool}/cache` | POST, DELETE | Add / remove an L2ARC (`cache`) vdev member |
+| `/api/v1/zfs/arc` | GET, PUT | Read ARC stats & configured limit / update `/sys/module/zfs/parameters/zfs_arc_max` |
 | `/api/v1/disks/health` | GET | Per-disk SMART + ZFS health (FR-DHK) |
 | `/api/v1/datasets/{pool}` | GET, POST | List / create datasets |
 | `/api/v1/datasets/{dataset}` | PUT | Set the allow-listed editable properties (`{options}`, FR-STO-17) |
