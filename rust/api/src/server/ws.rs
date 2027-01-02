@@ -110,6 +110,241 @@ fn logs_slots() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
     })
 }
 
+/// Session revalidation cadence for long-lived privileged WebSockets (Terminal
+/// and VNC). Defaults to 60 seconds (`WS_SESSION_REVALIDATE_SECS`).
+pub(crate) fn ws_revalidate_interval() -> std::time::Duration {
+    env_secs("WS_SESSION_REVALIDATE_SECS", 60)
+}
+
+/// Outcome of re-checking an active admin WebSocket session against LDAP.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionCheck {
+    Valid,
+    Revoked(&'static str),
+    Unavailable(String),
+}
+
+/// Pure decision helper so disabled/demoted admin checks are unit-testable
+/// without an LDAP server.
+pub(crate) fn evaluate_admin_person(
+    person: &crate::identity::Person,
+    groups: &[String],
+) -> SessionCheck {
+    if !person.enabled {
+        return SessionCheck::Revoked("account disabled");
+    }
+    if crate::rbac::role_for_groups(groups) != crate::rbac::Role::Admin {
+        return SessionCheck::Revoked("admin privileges revoked");
+    }
+    SessionCheck::Valid
+}
+
+/// Revalidate that an active Terminal or VNC session's user is still enabled
+/// and still a member of `naslos_admins` in LDAP. When no identity client is
+/// wired (e.g. unit tests), returns `Valid`.
+pub(crate) async fn revalidate_admin_session(state: &AppState, username: &str) -> SessionCheck {
+    let uid = username.trim();
+    if uid.is_empty() {
+        return SessionCheck::Valid;
+    }
+    let Some(identity) = state.identity.as_ref() else {
+        return SessionCheck::Valid;
+    };
+    let person = match identity.get_person(uid).await {
+        Ok(p) => p,
+        Err(e) => {
+            if e.to_ascii_lowercase().contains("not found") {
+                return SessionCheck::Revoked("account deleted");
+            }
+            return SessionCheck::Unavailable(e);
+        }
+    };
+    let groups = match identity.get_person_groups(uid).await {
+        Ok(g) => g,
+        Err(e) => return SessionCheck::Unavailable(e),
+    };
+    evaluate_admin_person(&person, &groups)
+}
+
+/// Check whether `pod_obj` in `namespace` is an allowed `/api/ws/exec` target.
+///
+/// By default, exec is restricted to the dedicated `naslos-terminal` pod in
+/// the workload namespace so co-located privileged daemons (`naslos-agent`,
+/// `naslos-vmd`, `naslos-files`, `naslos-samba`, `naslos-nfs`) cannot be
+/// exec'd via the API. Set `TERMINAL_ALLOW_ANY_POD=1` only in local dev.
+fn exec_target_allowed(
+    pod_obj: &serde_json::Value,
+    namespace: &str,
+    expected_namespace: &str,
+    allow_any_pod: bool,
+) -> Result<(), String> {
+    if allow_any_pod {
+        return Ok(());
+    }
+    if namespace != expected_namespace {
+        return Err(format!(
+            "terminal exec is restricted to namespace {expected_namespace:?}"
+        ));
+    }
+    let app_name = pod_obj
+        .pointer("/metadata/labels/app.kubernetes.io~1name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if app_name != "naslos-terminal" {
+        return Err(
+            "terminal exec is restricted to the naslos-terminal pod (other workloads are refused)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn allow_any_exec_pod() -> bool {
+    matches!(
+        std::env::var("TERMINAL_ALLOW_ANY_POD")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+const TRANSCRIPT_MAX_COMMANDS: usize = 256;
+const TRANSCRIPT_MAX_LINE_BYTES: usize = 256;
+const TRANSCRIPT_MAX_TOTAL_BYTES: usize = 32 * 1024;
+
+/// Bounded, sanitized line-oriented command transcript recorder for interactive
+/// terminal sessions. Captures submitted input lines (stripped of ANSI escapes
+/// and redacted for obvious credential assignments/flags) for audit trail use.
+#[derive(Default)]
+struct TranscriptRecorder {
+    current: String,
+    commands: Vec<String>,
+    total_bytes: usize,
+    bytes_in: u64,
+    bytes_out: u64,
+    truncated: bool,
+    in_escape: bool,
+}
+
+impl TranscriptRecorder {
+    fn note_output(&mut self, bytes: usize) {
+        self.bytes_out = self.bytes_out.saturating_add(bytes as u64);
+    }
+
+    fn note_input(&mut self, data: &[u8]) {
+        self.bytes_in = self.bytes_in.saturating_add(data.len() as u64);
+        let text = String::from_utf8_lossy(data);
+        for ch in text.chars() {
+            if self.in_escape {
+                // Consume ANSI CSI / escape sequences until their final letter.
+                if ch.is_ascii_alphabetic() || ch == '~' || ch == '\x07' {
+                    self.in_escape = false;
+                }
+                continue;
+            }
+            match ch {
+                '\x1b' => {
+                    self.in_escape = true;
+                }
+                '\r' | '\n' => {
+                    self.flush_line();
+                }
+                '\x08' | '\x7f' => {
+                    self.current.pop();
+                }
+                '\x03' | '\x04' => {
+                    // Ctrl+C / Ctrl+D cancels the current line buffer.
+                    self.current.clear();
+                }
+                c if c.is_control() => {}
+                c => {
+                    if self.current.len() < TRANSCRIPT_MAX_LINE_BYTES {
+                        self.current.push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_line(&mut self) {
+        let trimmed = self.current.trim();
+        if trimmed.is_empty() {
+            self.current.clear();
+            return;
+        }
+        let sanitized = redact_command_secrets(trimmed);
+        self.current.clear();
+        if self.commands.len() >= TRANSCRIPT_MAX_COMMANDS
+            || self.total_bytes.saturating_add(sanitized.len()) > TRANSCRIPT_MAX_TOTAL_BYTES
+        {
+            self.truncated = true;
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(sanitized.len());
+        self.commands.push(sanitized);
+    }
+
+    fn finish(mut self, duration_ms: u64, actor: &str, reason: &str) -> serde_json::Value {
+        self.flush_line();
+        serde_json::json!({
+            "actor": actor,
+            "reason": reason,
+            "durationMs": duration_ms,
+            "bytesIn": self.bytes_in,
+            "bytesOut": self.bytes_out,
+            "commandCount": self.commands.len(),
+            "truncated": self.truncated,
+            "commands": self.commands,
+        })
+    }
+}
+
+/// Mask values of common credential flags and environment assignments so
+/// terminal audit transcripts preserve operator actions without leaking secrets.
+fn redact_command_secrets(line: &str) -> String {
+    let mut out = Vec::new();
+    let mut mask_next = false;
+    for token in line.split_whitespace() {
+        if mask_next {
+            out.push("[REDACTED]".to_string());
+            mask_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--password"
+                | "--passwd"
+                | "--pass"
+                | "--token"
+                | "--secret"
+                | "--api-key"
+                | "--apikey"
+                | "-p"
+                | "-w"
+        ) {
+            out.push(token.to_string());
+            mask_next = true;
+            continue;
+        }
+        if let Some((key, _val)) = token.split_once('=') {
+            let k = key.to_ascii_lowercase();
+            if k.contains("pass")
+                || k.contains("secret")
+                || k.contains("token")
+                || k.contains("key")
+            {
+                out.push(format!("{key}=[REDACTED]"));
+                continue;
+            }
+        }
+        out.push(token.to_string());
+    }
+    out.join(" ")
+}
+
 /// `GET /api/ws/logs?namespace&pod&container`
 pub async fn logs_ws(
     State(state): State<Arc<AppState>>,
@@ -345,6 +580,14 @@ pub async fn exec_ws(
             )
         }
     };
+    if let Err(e) = exec_target_allowed(
+        &pod_obj,
+        &namespace,
+        &default_namespace(),
+        allow_any_exec_pod(),
+    ) {
+        return json(StatusCode::FORBIDDEN, serde_json::json!({ "error": e }));
+    }
     let resolved = match resolve_container(&pod_obj, &container) {
         Ok(c) => c,
         Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
@@ -416,10 +659,31 @@ pub async fn exec_ws(
         Err(_) => return audit_refused(),
     };
 
+    let username = user.username.clone();
+    let target_for_audit = target.clone();
     ws.max_message_size(1 << 20)
         .max_frame_size(256 << 10)
         .on_upgrade(move |socket| async move {
-            exec_session(socket, namespace, pod, resolved, command, permit).await;
+            let summary = exec_session(
+                socket,
+                state.clone(),
+                username,
+                namespace,
+                pod,
+                resolved,
+                command,
+                permit,
+            )
+            .await;
+            let transcript_pending = crate::audit::Pending::system(
+                "terminal",
+                "terminal.transcript",
+                Some(target_for_audit),
+                summary,
+            );
+            if let Ok(done) = state.audit.begin_async(transcript_pending).await {
+                let _ = state.audit.finish_async(&done, 200).await;
+            }
             audit.finish(&state, 101).await;
         })
 }
@@ -514,17 +778,23 @@ fn resolve_container(pod: &serde_json::Value, requested: &str) -> Result<String,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exec_session(
     socket: WebSocket,
+    state: Arc<AppState>,
+    username: String,
     namespace: String,
     pod: String,
     container: String,
     command: Vec<&'static str>,
     _slot: tokio::sync::OwnedSemaphorePermit,
-) {
+) -> serde_json::Value {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     let (mut sender, mut receiver) = socket.split();
+    let started = tokio::time::Instant::now();
+    let mut transcript = TranscriptRecorder::default();
 
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
@@ -540,7 +810,7 @@ async fn exec_session(
                     format!("\r\n\x1b[31mCannot create a PTY: {e}\x1b[0m\r\n").into(),
                 ))
                 .await;
-            return;
+            return transcript.finish(0, &username, "pty creation failed");
         }
     };
 
@@ -575,7 +845,7 @@ async fn exec_session(
                     format!("\r\n\x1b[31mCannot create the exec session: {e}\x1b[0m\r\n").into(),
                 ))
                 .await;
-            return;
+            return transcript.finish(0, &username, "exec spawn failed");
         }
     };
     drop(pair.slave);
@@ -588,7 +858,7 @@ async fn exec_session(
                     format!("\r\n\x1b[31mCannot read the PTY: {e}\x1b[0m\r\n").into(),
                 ))
                 .await;
-            return;
+            return transcript.finish(0, &username, "pty reader failed");
         }
     };
     let mut writer = match pair.master.take_writer() {
@@ -599,7 +869,7 @@ async fn exec_session(
                     format!("\r\n\x1b[31mCannot write the PTY: {e}\x1b[0m\r\n").into(),
                 ))
                 .await;
-            return;
+            return transcript.finish(0, &username, "pty writer failed");
         }
     };
 
@@ -620,8 +890,11 @@ async fn exec_session(
         }
     });
 
+    let bytes_out = Arc::new(AtomicU64::new(0));
+    let bytes_out_task = bytes_out.clone();
     let output_task = tokio::spawn(async move {
         while let Some(chunk) = out_rx.recv().await {
+            bytes_out_task.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             if sender
                 .send(Message::Text(
                     String::from_utf8_lossy(&chunk).into_owned().into(),
@@ -637,12 +910,15 @@ async fn exec_session(
 
     let master = pair.master;
     let limits = session_limits();
-    let started = tokio::time::Instant::now();
     let mut last_input = started;
+    let mut revalidate = tokio::time::interval(ws_revalidate_interval());
+    revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    revalidate.tick().await; // skip immediate tick
+    let mut ldap_failures: u8 = 0;
     let mut reason = "client closed the socket";
     loop {
         let deadline = (started + limits.max).min(last_input + limits.idle);
-        let next = tokio::select! {
+        tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
                 reason = if last_input + limits.idle < started + limits.max {
                     "idle timeout"
@@ -651,45 +927,67 @@ async fn exec_session(
                 };
                 break;
             }
-            msg = receiver.next() => msg,
-        };
-        let Some(msg) = next else { break };
-        last_input = tokio::time::Instant::now();
-        match msg {
-            Ok(Message::Binary(data)) => {
-                use std::io::Write;
-                if data.len() > (256 << 10) {
-                    break;
-                }
-                if writer.write_all(&data).is_err() {
-                    break;
-                }
-                let _ = writer.flush();
-            }
-            Ok(Message::Text(text)) => {
-                // Control message: apply a window resize to the PTY. Cap the
-                // frame so a client cannot make the API parse megabytes of
-                // JSON per keystroke (SEC-2026-B14).
-                if text.len() > 4096 {
-                    break;
-                }
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if value.get("type").and_then(|v| v.as_str()) == Some("resize") {
-                        let cols = value.get("cols").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-                        let rows = value.get("rows").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-                        if cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000 {
-                            let _ = master.resize(PtySize {
-                                rows,
-                                cols,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
+            _ = revalidate.tick() => {
+                match revalidate_admin_session(&state, &username).await {
+                    SessionCheck::Valid => {
+                        ldap_failures = 0;
+                    }
+                    SessionCheck::Revoked(why) => {
+                        tracing::warn!("terminal session revoked for {username}: {why}");
+                        reason = why;
+                        break;
+                    }
+                    SessionCheck::Unavailable(err) => {
+                        ldap_failures = ldap_failures.saturating_add(1);
+                        tracing::warn!("terminal session revalidation error ({ldap_failures}/2) for {username}: {err}");
+                        if ldap_failures >= 2 {
+                            reason = "directory unavailable during session revalidation";
+                            break;
                         }
                     }
                 }
             }
-            Ok(Message::Close(_)) | Err(_) => break,
-            _ => {}
+            msg = receiver.next() => {
+                let Some(msg) = msg else { break };
+                last_input = tokio::time::Instant::now();
+                match msg {
+                    Ok(Message::Binary(data)) => {
+                        use std::io::Write;
+                        if data.len() > (256 << 10) {
+                            break;
+                        }
+                        transcript.note_input(&data);
+                        if writer.write_all(&data).is_err() {
+                            break;
+                        }
+                        let _ = writer.flush();
+                    }
+                    Ok(Message::Text(text)) => {
+                        // Control message: apply a window resize to the PTY. Cap the
+                        // frame so a client cannot make the API parse megabytes of
+                        // JSON per keystroke (SEC-2026-B14).
+                        if text.len() > 4096 {
+                            break;
+                        }
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if value.get("type").and_then(|v| v.as_str()) == Some("resize") {
+                                let cols = value.get("cols").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                                let rows = value.get("rows").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                                if cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000 {
+                                    let _ = master.resize(PtySize {
+                                        rows,
+                                        cols,
+                                        pixel_width: 0,
+                                        pixel_height: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
         }
     }
     tracing::info!("terminal session ended: {reason}");
@@ -708,6 +1006,8 @@ async fn exec_session(
         }),
     )
     .await;
+    transcript.note_output(bytes_out.load(Ordering::Relaxed) as usize);
+    transcript.finish(started.elapsed().as_millis() as u64, &username, reason)
 }
 
 #[cfg(test)]
@@ -933,5 +1233,88 @@ mod tests {
             Err("pod has no containers".to_string()),
             "a pod without a spec should behave like a pod with no containers"
         );
+    }
+
+    #[test]
+    fn exec_target_allows_only_naslos_terminal_in_workload_namespace() {
+        let term = serde_json::json!({
+            "metadata": { "labels": { "app.kubernetes.io/name": "naslos-terminal" } }
+        });
+        let agent = serde_json::json!({
+            "metadata": { "labels": { "app.kubernetes.io/name": "naslos-agent" } }
+        });
+        assert!(
+            super::exec_target_allowed(&term, "naslos-privileged", "naslos-privileged", false)
+                .is_ok()
+        );
+        assert!(super::exec_target_allowed(
+            &agent,
+            "naslos-privileged",
+            "naslos-privileged",
+            false
+        )
+        .is_err());
+        assert!(super::exec_target_allowed(&term, "naslos", "naslos-privileged", false).is_err());
+        assert!(
+            super::exec_target_allowed(&agent, "naslos-privileged", "naslos-privileged", true)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn transcript_recorder_sanitizes_ansi_backspaces_and_secrets() {
+        let mut rec = super::TranscriptRecorder::default();
+        rec.note_input(b"zpool status\r");
+        rec.note_input(b"\x1b[A\x1b[31mls -la\x7f\n");
+        rec.note_input(b"API_TOKEN=supersecret curl --password mypass https://example\r");
+        rec.note_input(b"aborted\x03");
+        let summary = rec.finish(420, "alice", "client closed the socket");
+        assert_eq!(summary["actor"], "alice");
+        assert_eq!(summary["commandCount"], 3);
+        assert_eq!(
+            summary["commands"],
+            serde_json::json!([
+                "zpool status",
+                "ls -l",
+                "API_TOKEN=[REDACTED] curl --password [REDACTED] https://example"
+            ])
+        );
+    }
+
+    #[test]
+    fn session_revalidator_revokes_disabled_or_demoted_admins() {
+        let active = crate::identity::Person {
+            uid: "alice".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let disabled = crate::identity::Person {
+            uid: "alice".into(),
+            enabled: false,
+            ..Default::default()
+        };
+        let admins = vec!["naslos_admins".to_string()];
+        let users = vec!["naslos_users".to_string()];
+        assert_eq!(
+            super::evaluate_admin_person(&active, &admins),
+            super::SessionCheck::Valid
+        );
+        assert_eq!(
+            super::evaluate_admin_person(&disabled, &admins),
+            super::SessionCheck::Revoked("account disabled")
+        );
+        assert_eq!(
+            super::evaluate_admin_person(&active, &users),
+            super::SessionCheck::Revoked("admin privileges revoked")
+        );
+    }
+
+    #[test]
+    fn terminal_chart_renders_pods_exec_admission_guard() {
+        let template = include_str!("../../../../charts/naslos/templates/terminal.yaml");
+        assert!(template.contains("ValidatingAdmissionPolicy"));
+        assert!(template.contains("terminal-exec-guard"));
+        assert!(template.contains("pods/exec"));
+        assert!(template.contains("naslos-terminal-"));
     }
 }
