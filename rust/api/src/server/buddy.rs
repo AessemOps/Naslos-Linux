@@ -4,11 +4,13 @@
 //! the owner/proxy auth (they are mounted on the public router).
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::buddy::auth::{body_digest, Authenticator, RequestAuth};
 use crate::buddy::envelope::{validate_manifest_shape, Manifest, ENVELOPE_VERSION};
@@ -20,6 +22,61 @@ use crate::state::AppState;
 
 const MAX_MANIFEST_BYTES: usize = 16 << 20;
 const DEFAULT_ENROLL_QUOTA_BYTES: i64 = 1i64 << 40;
+/// Maximum invalid enrollment attempts per client IP before temporary lockout.
+const ENROLL_MAX_FAILURES: usize = 5;
+/// Distributed brute-force ceiling across all clients within the window so a
+/// single attacker cannot trivially DoS legitimate peers in 5 attempts.
+const ENROLL_GLOBAL_MAX_FAILURES: usize = 50;
+/// Sliding window / lockout duration for invalid enrollment attempts.
+const ENROLL_LOCKOUT_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Cap tracked IP buckets so an attacker cannot exhaust memory with spoofed keys.
+const ENROLL_MAX_BUCKETS: usize = 1024;
+
+#[derive(Default)]
+struct EnrollRateLimiter {
+    failures: HashMap<String, Vec<Instant>>,
+}
+
+impl EnrollRateLimiter {
+    fn check(&mut self, key: &str, max_failures: usize, now: Instant) -> Option<u64> {
+        let cutoff = now.checked_sub(ENROLL_LOCKOUT_WINDOW).unwrap_or(now);
+        self.failures.retain(|_, times| {
+            times.retain(|t| *t >= cutoff);
+            !times.is_empty()
+        });
+        let entries = self.failures.get(key)?;
+        if entries.len() >= max_failures {
+            let oldest = entries[0];
+            let retry_after = ENROLL_LOCKOUT_WINDOW
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Some(retry_after);
+        }
+        None
+    }
+
+    fn record_failure(&mut self, key: &str, now: Instant) {
+        let cutoff = now.checked_sub(ENROLL_LOCKOUT_WINDOW).unwrap_or(now);
+        self.failures.retain(|_, times| {
+            times.retain(|t| *t >= cutoff);
+            !times.is_empty()
+        });
+        if !self.failures.contains_key(key) && self.failures.len() >= ENROLL_MAX_BUCKETS {
+            // Bounded table: fall back to a shared overflow bucket so memory stays bounded.
+            self.failures
+                .entry("_overflow".to_string())
+                .or_default()
+                .push(now);
+            return;
+        }
+        self.failures.entry(key.to_string()).or_default().push(now);
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.failures.remove(key);
+    }
+}
 
 /// The quota an enrolling peer gets: its request, capped by the receiver's
 /// configured default (0/negative means "use the built-in 1 TiB default").
@@ -52,6 +109,7 @@ pub struct Receiver {
     pub enroll_open: bool,
     pub default_quota_bytes: i64,
     enroll_used: Mutex<bool>,
+    enroll_limiter: Mutex<EnrollRateLimiter>,
 }
 
 impl Receiver {
@@ -72,6 +130,7 @@ impl Receiver {
             enroll_open: false,
             default_quota_bytes: 0,
             enroll_used: Mutex::new(false),
+            enroll_limiter: Mutex::new(EnrollRateLimiter::default()),
         }
     }
 }
@@ -653,7 +712,9 @@ pub async fn status(
             chains.insert(source.clone(), serde_json::Value::String(m.chain));
         }
     }
-    let peer_names: Vec<String> = receiver.peers.list().into_iter().map(|p| p.name).collect();
+    // Return only the authenticated caller's own peer name so an enrolled peer
+    // cannot enumerate every other peer registered on the receiver.
+    let peer_names = vec![peer.name.clone()];
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -675,13 +736,83 @@ pub async fn status(
     )
 }
 
+fn enroll_client_key(
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+    trusted_cidrs: &[crate::state::Cidr],
+) -> String {
+    let from_trusted_proxy = peer_ip.is_some_and(|ip| {
+        !trusted_cidrs.is_empty() && trusted_cidrs.iter().any(|cidr| cidr.contains(&ip))
+    });
+    if from_trusted_proxy || peer_ip.is_none() {
+        // When arriving through a trusted proxy (e.g. Traefik), key on the
+        // proxy-appended client IP so all callers do not share the proxy pod's
+        // single bucket. Use the last hop of X-Forwarded-For (or X-Real-Ip) so
+        // a client cannot spoof an earlier XFF entry.
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return xff.to_string();
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return real_ip.to_string();
+        }
+    }
+    if let Some(ip) = peer_ip {
+        return ip.to_string();
+    }
+    "unknown".to_string()
+}
+
 /// `POST /api/buddy/v1/enroll`
-pub async fn enroll(State(receiver): State<BuddyState>, body: Body) -> Response {
+pub async fn enroll(
+    State(receiver): State<BuddyState>,
+    headers: HeaderMap,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Body,
+) -> Response {
     if receiver.enroll_token.is_empty() {
         return json(
             StatusCode::FORBIDDEN,
             serde_json::json!({ "error": "enrollment is disabled on this receiver: authorize the key on the receiver instead" }),
         );
+    }
+    let peer_ip = connect.map(|Extension(c)| c.0.ip());
+    let trusted = receiver
+        .app
+        .as_ref()
+        .map(|app| app.trusted_cidrs.as_slice())
+        .unwrap_or(&[]);
+    let client_key = enroll_client_key(&headers, peer_ip, trusted);
+    let now = Instant::now();
+    {
+        let mut limiter = receiver.enroll_limiter.lock().unwrap();
+        if let Some(retry_after) = limiter
+            .check(&client_key, ENROLL_MAX_FAILURES, now)
+            .or_else(|| limiter.check("_global", ENROLL_GLOBAL_MAX_FAILURES, now))
+        {
+            let mut resp = json(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({
+                    "error": "too many failed enrollment attempts; try again later",
+                    "retryAfterSeconds": retry_after,
+                }),
+            );
+            if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, val);
+            }
+            return resp;
+        }
     }
     let body = match read_limited(body, 64 << 10).await {
         Ok(b) => b,
@@ -712,10 +843,18 @@ pub async fn enroll(State(receiver): State<BuddyState>, body: Body) -> Response 
         .unwrap_u8()
         != 1
     {
+        let mut limiter = receiver.enroll_limiter.lock().unwrap();
+        limiter.record_failure(&client_key, Instant::now());
+        limiter.record_failure("_global", Instant::now());
         return json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "error": "invalid enrollment token" }),
         );
+    }
+    {
+        let mut limiter = receiver.enroll_limiter.lock().unwrap();
+        limiter.clear(&client_key);
+        limiter.clear("_global");
     }
     if req.name.trim().is_empty() || req.public_key.trim().is_empty() {
         return bad_request("name and publicKey are required");
@@ -1706,5 +1845,154 @@ mod tests {
             serde_json::json!("two-guid"),
             "second toGUID"
         );
+    }
+
+    #[tokio::test]
+    async fn enroll_locks_out_after_five_invalid_tokens() {
+        use axum::http::StatusCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let peers = Arc::new(crate::buddy::peers::PeerStore::new(
+            dir.path().join("peers.json").to_str().unwrap(),
+        ));
+        let auth = Arc::new(crate::buddy::auth::Authenticator::new(peers.clone()));
+        let store = Arc::new(crate::buddy::store::Store::new(
+            dir.path().join("store").to_str().unwrap(),
+        ));
+        let mut receiver = Receiver::new(store, peers, auth, "naslos");
+        receiver.enroll_token = "correct-token".to_string();
+        let state = super::BuddyState {
+            receiver: Arc::new(receiver),
+            app: None,
+        };
+        let connect = Some(axum::extract::Extension(axum::extract::ConnectInfo(
+            std::net::SocketAddr::from(([192, 0, 2, 10], 43210u16)),
+        )));
+
+        for attempt in 0..5 {
+            let resp = super::enroll(
+                axum::extract::State(state.clone()),
+                axum::http::HeaderMap::new(),
+                connect,
+                axum::body::Body::from(r#"{"token":"wrong","name":"p","publicKey":"bad"}"#),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt} should be 401"
+            );
+        }
+
+        let locked = super::enroll(
+            axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
+            connect,
+            axum::body::Body::from(r#"{"token":"correct-token","name":"p","publicKey":"bad"}"#),
+        )
+        .await;
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            locked
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "429 must include Retry-After"
+        );
+
+        // A distinct peer IP must NOT be locked out by one client's 5 failures.
+        let other = Some(axum::extract::Extension(axum::extract::ConnectInfo(
+            std::net::SocketAddr::from(([198, 51, 100, 20], 43211u16)),
+        )));
+        let other_resp = super::enroll(
+            axum::extract::State(state),
+            axum::http::HeaderMap::new(),
+            other,
+            axum::body::Body::from(r#"{"token":"wrong","name":"p","publicKey":"bad"}"#),
+        )
+        .await;
+        assert_eq!(
+            other_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "a single client's 5 failures must not DoS other client IPs"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_returns_only_calling_peer_name() {
+        use axum::http::StatusCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let peers = Arc::new(crate::buddy::peers::PeerStore::new(
+            dir.path().join("peers.json").to_str().unwrap(),
+        ));
+        let id_a = crate::buddy::keys::new_identity("peer-alpha").unwrap();
+        let id_b = crate::buddy::keys::new_identity("peer-secret-other").unwrap();
+        peers
+            .add(crate::buddy::Peer {
+                name: "peer-alpha".into(),
+                public_key: id_a.public_key.clone(),
+                allowed_sources: vec!["tank/a".into()],
+                quota_bytes: 0,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        peers
+            .add(crate::buddy::Peer {
+                name: "peer-secret-other".into(),
+                public_key: id_b.public_key.clone(),
+                allowed_sources: vec!["tank/b".into()],
+                quota_bytes: 0,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let auth = Arc::new(crate::buddy::auth::Authenticator::new(peers.clone()));
+        let store = Arc::new(crate::buddy::store::Store::new(store_dir.to_str().unwrap()));
+        let receiver = Arc::new(Receiver::new(store, peers, auth, "naslos"));
+
+        let uri = "/api/buddy/v1/status";
+        let digest = crate::buddy::auth::body_digest(b"");
+        let signed = crate::buddy::auth::sign_request_for(
+            &id_a,
+            "GET",
+            uri,
+            &digest,
+            &receiver.audience,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            crate::buddy::auth::HEADER_KEY_ID,
+            signed.key_id.parse().unwrap(),
+        );
+        headers.insert(
+            crate::buddy::auth::HEADER_TIMESTAMP,
+            signed.timestamp.parse().unwrap(),
+        );
+        headers.insert(
+            crate::buddy::auth::HEADER_NONCE,
+            signed.nonce.parse().unwrap(),
+        );
+        headers.insert(
+            crate::buddy::auth::HEADER_SIGNATURE,
+            signed.signature.parse().unwrap(),
+        );
+
+        let state = super::BuddyState {
+            receiver,
+            app: None,
+        };
+        let resp = super::status(axum::extract::State(state), headers, uri.parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["peers"], serde_json::json!(["peer-alpha"]));
     }
 }

@@ -107,6 +107,10 @@ pub const TOOLS: &[ToolDef] = &[
                     "audit",
                     b("SMB: write share operations to the smbd audit log.")
                 ),
+                (
+                    "encryptRequired",
+                    b("SMB: require SMB3 transport encryption on this share.")
+                ),
             ],
         )
     ),
@@ -147,6 +151,10 @@ pub const TOOLS: &[ToolDef] = &[
                 (
                     "audit",
                     b("SMB: write share operations to the smbd audit log.")
+                ),
+                (
+                    "encryptRequired",
+                    b("SMB: require SMB3 transport encryption on this share.")
                 ),
             ],
         )

@@ -20,6 +20,7 @@
     noRootSquash?: boolean;
     shadowCopies?: boolean;
     audit?: boolean;
+    encryptRequired?: boolean;
     enabled: boolean;
   }
 
@@ -37,6 +38,7 @@
   let noRootSquash = false;
   let shadowCopies = false;
   let audit = false;
+  let encryptRequired = false;
   let allowedHostsStr = '';
   let validUsersStr = '';
   let validGroups: string[] = [];
@@ -192,6 +194,7 @@
       noRootSquash = share.noRootSquash ?? false;
       shadowCopies = share.shadowCopies ?? false;
       audit = share.audit ?? false;
+      encryptRequired = share.encryptRequired ?? false;
       allowedHostsStr = share.allowedHosts?.join(', ') || '';
       validUsersStr = share.validUsers?.join(', ') || '';
       validGroups = [...(share.validGroups || [])];
@@ -216,6 +219,7 @@
       // stored values (the API ignores protocol changes on update).
       shadowCopies: share || protocol === 'smb' ? shadowCopies : false,
       audit: share || protocol === 'smb' ? audit : false,
+      encryptRequired: share || protocol === 'smb' ? encryptRequired : false,
       allowedHosts: allowedHostsStr ? allowedHostsStr.split(',').map((s) => s.trim()) : [],
       validUsers: validUsersStr ? validUsersStr.split(',').map((s) => s.trim()) : [],
       validGroups
@@ -395,6 +399,15 @@
           </label>
           <p class="ml-7 mt-1 text-xs text-gray-500">
             Records successful and failed SMB operations in the Samba log.
+          </p>
+        </div>
+        <div>
+          <label class="flex min-h-10 cursor-pointer items-center gap-3">
+            <input type="checkbox" bind:checked={encryptRequired} class="h-4 w-4 rounded" />
+            <span class="text-gray-300">Require SMB3 encryption</span>
+          </label>
+          <p class="ml-7 mt-1 text-xs text-gray-500">
+            Refuses unencrypted SMB connections to this share (requires SMB3 encryption support on clients).
           </p>
         </div>
       </div>

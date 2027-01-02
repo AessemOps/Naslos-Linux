@@ -36,6 +36,7 @@ impl Manager {
         }
         sb.push_str("   map to guest = Never\n");
         sb.push_str("   server min protocol = SMB3\n");
+        sb.push_str("   server signing = mandatory\n");
         sb.push_str("   host msdfs = no\n");
         sb.push_str("   access based share enum = yes\n");
         sb.push_str("   interfaces = 0.0.0.0/0\n");
@@ -45,7 +46,11 @@ impl Manager {
         } else {
             "   server multi channel support = no\n"
         });
-        sb.push_str("   smb encrypt = desired\n");
+        sb.push_str(if smb_encrypt_required() {
+            "   smb encrypt = required\n"
+        } else {
+            "   smb encrypt = desired\n"
+        });
         sb.push_str("   log file = /var/log/samba/%m.log\n");
         sb.push_str("   max log size = 1000\n");
         // full_audit:syslog = no emits records as debug level 1 messages, and
@@ -122,6 +127,9 @@ impl Manager {
             if share.time_machine {
                 sb.push_str("   fruit:time machine = yes\n");
                 sb.push_str("   fruit:time machine max size = 1T\n");
+            }
+            if share.encrypt_required {
+                sb.push_str("   smb encrypt = required\n");
             }
 
             // A share-level VFS stack replaces the global one, so the global
@@ -227,6 +235,16 @@ pub fn smb_multichannel_enabled() -> bool {
     match std::env::var("SHARES_SMB_MULTICHANNEL") {
         Ok(value) => parse_switch(&value).unwrap_or(true),
         Err(_) => true,
+    }
+}
+
+/// Global `smb encrypt = required` switch from `SHARES_SMB_ENCRYPT_REQUIRED`.
+/// Defaults to `false` (`desired`) so legacy clients keep connecting unless
+/// the operator requires transport encryption globally or per share.
+pub fn smb_encrypt_required() -> bool {
+    match std::env::var("SHARES_SMB_ENCRYPT_REQUIRED") {
+        Ok(value) => parse_switch(&value).unwrap_or(false),
+        Err(_) => false,
     }
 }
 
@@ -617,5 +635,45 @@ mod tests {
         };
         m.update(&created.name, &update).unwrap();
         assert_ne!(before, m.render_config_bundle().revision);
+    }
+
+    #[test]
+    fn samba_config_enforces_mandatory_signing_and_optional_per_share_encryption() {
+        let plain = req("plain", "/var/mnt/tank/plain", Protocol::Smb);
+        let mut encrypted = req("secret", "/var/mnt/tank/secret", Protocol::Smb);
+        encrypted.encrypt_required = true;
+        let mut m = manager_with(vec![plain, encrypted]);
+        let conf = m.render_samba_config(true);
+
+        assert!(conf.contains("   server signing = mandatory\n"), "{conf}");
+        let plain_stanza = conf
+            .split("[plain]")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        let secret_stanza = conf
+            .split("[secret]")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        assert!(!plain_stanza.contains("smb encrypt = required"));
+        assert!(secret_stanza.contains("   smb encrypt = required\n"));
+
+        let before = m.render_config_bundle().revision;
+        let update = crate::shares::UpdateShareRequest {
+            encrypt_required: Some(true),
+            ..Default::default()
+        };
+        m.update("plain", &update).unwrap();
+        assert_ne!(before, m.render_config_bundle().revision);
+
+        let mut nfs_enc = req("nfs-secret", "/var/mnt/tank/nfs", Protocol::Nfs);
+        nfs_enc.encrypt_required = true;
+        let err = m.create(&nfs_enc).unwrap_err();
+        assert!(err.contains("encryptRequired"), "{err}");
     }
 }

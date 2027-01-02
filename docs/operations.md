@@ -412,8 +412,11 @@ error. Tokens are not recoverable — a lost URL is replaced by creating a new
 link.
 
 Node-settings schema v8 adds `shareLinks`; schema v9 adds `ai.datasets[]`
-(per-dataset indexing settings and cloud consent, FR-RAG C2). Rolling back one
-schema step requires restoring the pre-migrate `node-settings.json` backup (or
+(per-dataset indexing settings and cloud consent, FR-RAG C2). The automated
+upgrader snapshots `node-settings.json` before applying a Helm upgrade and
+restores that snapshot (or the newest `node-settings.json.pre-migrate-*` backup)
+before running `helm rollback`. A manual rollback across one schema step
+requires restoring the pre-migrate `node-settings.json` backup (or
 editing the newer section out and lowering `"version"` by one) **before** the
 older API starts; it otherwise fails closed on the newer schema. For v8→v7
 remove `shareLinks` and set `"version": 7`; for v9→v8 remove `ai.datasets` and

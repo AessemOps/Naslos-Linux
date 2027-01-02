@@ -89,6 +89,9 @@ pub struct ShareRecord {
     /// SMB `full_audit`; exported since 0.7.2, defaulted for older documents.
     #[serde(default)]
     pub audit: bool,
+    /// SMB `smb encrypt = required`; defaulted for older documents.
+    #[serde(default)]
+    pub encrypt_required: bool,
     pub enabled: bool,
 }
 
@@ -795,6 +798,7 @@ async fn plan_shares(
                         no_root_squash: record.no_root_squash,
                         shadow_copies: false,
                         audit: false,
+                        encrypt_required: false,
                         enabled: Some(record.enabled),
                     },
                     existing: None,
@@ -849,9 +853,13 @@ async fn plan_shares(
         // A new share takes the exported SMB options; an existing share keeps
         // its local values (the import must not silently toggle shadow copies
         // or audit logging on a running share).
-        let (shadow_copies, audit) = match &existing {
-            Some(existing) => (existing.shadow_copies, existing.audit),
-            None => (record.shadow_copies, record.audit),
+        let (shadow_copies, audit, encrypt_required) = match &existing {
+            Some(existing) => (
+                existing.shadow_copies,
+                existing.audit,
+                existing.encrypt_required,
+            ),
+            None => (record.shadow_copies, record.audit, record.encrypt_required),
         };
         let candidate = shares::Share {
             name: record.name.clone(),
@@ -867,6 +875,7 @@ async fn plan_shares(
             no_root_squash: record.no_root_squash,
             shadow_copies,
             audit,
+            encrypt_required,
             created_at: None,
             enabled: record.enabled,
             locked: false,
@@ -903,6 +912,7 @@ async fn plan_shares(
             no_root_squash: record.no_root_squash,
             shadow_copies,
             audit,
+            encrypt_required,
             enabled: Some(record.enabled),
         };
         let mut changes = Vec::new();
@@ -2439,6 +2449,7 @@ fn apply_shares(state: &AppState, plans: &mut [SharePlan]) {
                     // existing share: the local values the import preserves.
                     shadow_copies: Some(plan.create.shadow_copies),
                     audit: Some(plan.create.audit),
+                    encrypt_required: Some(plan.create.encrypt_required),
                     enabled: plan.create.enabled,
                 };
                 manager.update(&plan.create.name, &request).map(|_| ())

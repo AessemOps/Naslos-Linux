@@ -273,13 +273,14 @@ subjects:
 
 ---
 # Day-2 network changes (FR-NET): after an MTU change the API rolls the Cilium
-# DaemonSet so it re-detects the interface MTU. Scoped to the one named
-# DaemonSet in kube-system; nothing else is writable cluster-wide.
+# DaemonSet so it re-detects the interface MTU. Scoped with a namespaced Role
+# in kube-system to the single named DaemonSet; no cluster-wide grant.
 {{- if .Values.api.enabled }}
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: naslos-api-cilium-restart
+  namespace: kube-system
   labels:
     app.kubernetes.io/name: naslos
 rules:
@@ -289,14 +290,15 @@ rules:
     verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: naslos-api-cilium-restart
+  namespace: kube-system
   labels:
     app.kubernetes.io/name: naslos
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
+  kind: Role
   name: naslos-api-cilium-restart
 subjects:
   - kind: ServiceAccount

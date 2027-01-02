@@ -340,6 +340,38 @@ assert "default-src 'self'" in csp and "frame-ancestors 'none'" in csp, csp
 assert "object-src 'none'" in csp and "frame-ancestors 'none'" in csp, csp
 assert "media-src 'self' blob:" in csp, csp
 assert "frame-src 'self' blob:" in csp, csp
+assert "connect-src 'self' wss://" in csp, csp
+# WP-2E: API rate-limit middleware is rendered and attached to public/API IngressRoutes.
+rl = find("Middleware", "naslos-rate-limit")
+assert rl and rl["spec"].get("rateLimit", {}).get("average", 0) > 0, rl
+for route_name in ("naslos-api", "naslos-mcp"):
+    ir = find("IngressRoute", route_name)
+    assert ir, f"IngressRoute/{route_name} missing"
+    mws = [m["name"] for r in ir["spec"]["routes"] for m in r.get("middlewares", [])]
+    assert "naslos-rate-limit" in mws, (route_name, mws)
+# WP-2E: Cilium restart RBAC is a kube-system Role/RoleBinding, never a ClusterRole.
+assert not find("ClusterRole", "naslos-api-cilium-restart"), \
+    "naslos-api-cilium-restart must not be a ClusterRole"
+assert not find("ClusterRoleBinding", "naslos-api-cilium-restart"), \
+    "naslos-api-cilium-restart must not be a ClusterRoleBinding"
+cilium_role = [
+    d for d in docs
+    if d.get("kind") == "Role"
+    and d["metadata"]["name"] == "naslos-api-cilium-restart"
+    and d["metadata"].get("namespace") == "kube-system"
+]
+assert cilium_role, "namespaced naslos-api-cilium-restart Role missing in kube-system"
+# WP-2E: naslos-api-ingress narrows workload-namespace access strictly to naslos-terminal.
+api_np = find("NetworkPolicy", "naslos-api-ingress")
+assert api_np, "NetworkPolicy/naslos-api-ingress missing"
+wns_peers = [
+    p for rule in api_np["spec"]["ingress"]
+    for p in rule.get("from", [])
+    if p.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "naslos-privileged"
+]
+assert wns_peers, "naslos-api-ingress missing naslos-privileged rule"
+for peer in wns_peers:
+    assert peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/name") == "naslos-terminal", peer
 priv = find("NetworkPolicy", "naslos-apps-priv-allow")
 ipblock = [r for r in priv["spec"]["egress"] if "ipBlock" in r["to"][0]][0]["to"][0]["ipBlock"]
 assert "169.254.0.0/16" in ipblock.get("except", []), ipblock

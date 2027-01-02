@@ -253,6 +253,7 @@ fn share_body(share: &Share) -> Value {
         "noRootSquash": share.no_root_squash,
         "shadowCopies": share.shadow_copies,
         "audit": share.audit,
+        "encryptRequired": share.encrypt_required,
         "enabled": share.enabled,
     })
 }
