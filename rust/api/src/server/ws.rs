@@ -140,15 +140,16 @@ pub(crate) fn evaluate_admin_person(
 }
 
 /// Revalidate that an active Terminal or VNC session's user is still enabled
-/// and still a member of `naslos_admins` in LDAP. When no identity client is
-/// wired (e.g. unit tests), returns `Valid`.
+/// and still a member of `naslos_admins` in LDAP. Fails closed (`Unavailable`)
+/// when the identity client is unconfigured so active sessions are terminated
+/// under the two-strike rule instead of skipping revalidation silently.
 pub(crate) async fn revalidate_admin_session(state: &AppState, username: &str) -> SessionCheck {
     let uid = username.trim();
     if uid.is_empty() {
-        return SessionCheck::Valid;
+        return SessionCheck::Revoked("missing authenticated username");
     }
     let Some(identity) = state.identity.as_ref() else {
-        return SessionCheck::Valid;
+        return SessionCheck::Unavailable("identity directory is not configured".to_string());
     };
     let person = match identity.get_person(uid).await {
         Ok(p) => p,
@@ -166,15 +167,29 @@ pub(crate) async fn revalidate_admin_session(state: &AppState, username: &str) -
     evaluate_admin_person(&person, &groups)
 }
 
-/// Check whether `pod_obj` in `namespace` is an allowed `/api/ws/exec` target.
+/// The workload namespace where `naslos-terminal` runs (`NASLOS_WORKLOAD_NAMESPACE`,
+/// falling back to `default_namespace()` for single-namespace installs).
+fn workload_namespace() -> String {
+    std::env::var("NASLOS_WORKLOAD_NAMESPACE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_namespace)
+}
+
+/// Check whether `pod_obj` (`pod` / `resolved_container`) in `namespace` is an
+/// allowed `/api/ws/exec` target.
 ///
-/// By default, exec is restricted to the dedicated `naslos-terminal` pod in
-/// the workload namespace so co-located privileged daemons (`naslos-agent`,
+/// By default, exec is restricted to the `shell` container of
+/// `naslos-terminal-*` pods carrying `app.kubernetes.io/name: naslos-terminal`
+/// in the workload namespace so co-located privileged daemons (`naslos-agent`,
 /// `naslos-vmd`, `naslos-files`, `naslos-samba`, `naslos-nfs`) cannot be
 /// exec'd via the API. Set `TERMINAL_ALLOW_ANY_POD=1` only in local dev.
 fn exec_target_allowed(
     pod_obj: &serde_json::Value,
+    pod_name: &str,
     namespace: &str,
+    resolved_container: &str,
     expected_namespace: &str,
     allow_any_pod: bool,
 ) -> Result<(), String> {
@@ -186,6 +201,12 @@ fn exec_target_allowed(
             "terminal exec is restricted to namespace {expected_namespace:?}"
         ));
     }
+    if !pod_name.starts_with("naslos-terminal-") {
+        return Err(
+            "terminal exec is restricted to naslos-terminal-* pods (other workloads are refused)"
+                .to_string(),
+        );
+    }
     let app_name = pod_obj
         .pointer("/metadata/labels/app.kubernetes.io~1name")
         .and_then(|v| v.as_str())
@@ -194,6 +215,11 @@ fn exec_target_allowed(
         return Err(
             "terminal exec is restricted to the naslos-terminal pod (other workloads are refused)"
                 .to_string(),
+        );
+    }
+    if resolved_container != "shell" {
+        return Err(
+            "terminal exec is restricted to the 'shell' container of naslos-terminal".to_string(),
         );
     }
     Ok(())
@@ -210,17 +236,34 @@ fn allow_any_exec_pod() -> bool {
     )
 }
 
+fn capture_transcript_lines() -> bool {
+    matches!(
+        std::env::var("TERMINAL_TRANSCRIPT_CAPTURE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
 const TRANSCRIPT_MAX_COMMANDS: usize = 256;
 const TRANSCRIPT_MAX_LINE_BYTES: usize = 256;
 const TRANSCRIPT_MAX_TOTAL_BYTES: usize = 32 * 1024;
 
-/// Bounded, sanitized line-oriented command transcript recorder for interactive
-/// terminal sessions. Captures submitted input lines (stripped of ANSI escapes
-/// and redacted for obvious credential assignments/flags) for audit trail use.
+/// Bounded, sanitized session telemetry & optional line transcript recorder.
+///
+/// By default (`capture_lines = false`), only session metadata (`bytesIn`,
+/// `bytesOut`, `lineCount`, `durationMs`, `reason`) is recorded so interactive
+/// password prompts (`sudo`, `passwd`, `ssh`) are never persisted to the audit
+/// log. Setting `TERMINAL_TRANSCRIPT_CAPTURE=1` opts into capturing redacted
+/// input lines.
 #[derive(Default)]
 struct TranscriptRecorder {
+    capture_lines: bool,
     current: String,
     commands: Vec<String>,
+    line_count: u64,
     total_bytes: usize,
     bytes_in: u64,
     bytes_out: u64,
@@ -229,6 +272,13 @@ struct TranscriptRecorder {
 }
 
 impl TranscriptRecorder {
+    fn new(capture_lines: bool) -> Self {
+        Self {
+            capture_lines,
+            ..Default::default()
+        }
+    }
+
     fn note_output(&mut self, bytes: usize) {
         self.bytes_out = self.bytes_out.saturating_add(bytes as u64);
     }
@@ -274,6 +324,11 @@ impl TranscriptRecorder {
             self.current.clear();
             return;
         }
+        self.line_count = self.line_count.saturating_add(1);
+        if !self.capture_lines {
+            self.current.clear();
+            return;
+        }
         let sanitized = redact_command_secrets(trimmed);
         self.current.clear();
         if self.commands.len() >= TRANSCRIPT_MAX_COMMANDS
@@ -288,21 +343,26 @@ impl TranscriptRecorder {
 
     fn finish(mut self, duration_ms: u64, actor: &str, reason: &str) -> serde_json::Value {
         self.flush_line();
-        serde_json::json!({
+        let mut summary = serde_json::json!({
             "actor": actor,
             "reason": reason,
             "durationMs": duration_ms,
             "bytesIn": self.bytes_in,
             "bytesOut": self.bytes_out,
-            "commandCount": self.commands.len(),
-            "truncated": self.truncated,
-            "commands": self.commands,
-        })
+            "lineCount": self.line_count,
+        });
+        if self.capture_lines {
+            summary["commandCount"] = serde_json::json!(self.commands.len());
+            summary["truncated"] = serde_json::json!(self.truncated);
+            summary["commands"] = serde_json::json!(self.commands);
+        }
+        summary
     }
 }
 
-/// Mask values of common credential flags and environment assignments so
-/// terminal audit transcripts preserve operator actions without leaking secrets.
+/// Mask values of common credential flags (including attached short options
+/// like `-psecret` / `-wsecret`) and environment assignments so opt-in
+/// transcripts avoid leaking obvious secrets.
 fn redact_command_secrets(line: &str) -> String {
     let mut out = Vec::new();
     let mut mask_next = false;
@@ -327,6 +387,10 @@ fn redact_command_secrets(line: &str) -> String {
         ) {
             out.push(token.to_string());
             mask_next = true;
+            continue;
+        }
+        if (token.starts_with("-p") || token.starts_with("-w")) && token.len() > 2 {
+            out.push(format!("{}[REDACTED]", &token[..2]));
             continue;
         }
         if let Some((key, _val)) = token.split_once('=') {
@@ -580,18 +644,20 @@ pub async fn exec_ws(
             )
         }
     };
-    if let Err(e) = exec_target_allowed(
-        &pod_obj,
-        &namespace,
-        &default_namespace(),
-        allow_any_exec_pod(),
-    ) {
-        return json(StatusCode::FORBIDDEN, serde_json::json!({ "error": e }));
-    }
     let resolved = match resolve_container(&pod_obj, &container) {
         Ok(c) => c,
         Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
     };
+    if let Err(e) = exec_target_allowed(
+        &pod_obj,
+        &pod,
+        &namespace,
+        &resolved,
+        &workload_namespace(),
+        allow_any_exec_pod(),
+    ) {
+        return json(StatusCode::FORBIDDEN, serde_json::json!({ "error": e }));
+    }
     let phase = pod_obj
         .get("status")
         .and_then(|s| s.get("phase"))
@@ -794,7 +860,7 @@ async fn exec_session(
 
     let (mut sender, mut receiver) = socket.split();
     let started = tokio::time::Instant::now();
-    let mut transcript = TranscriptRecorder::default();
+    let mut transcript = TranscriptRecorder::new(capture_transcript_lines());
 
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
@@ -1243,30 +1309,77 @@ mod tests {
         let agent = serde_json::json!({
             "metadata": { "labels": { "app.kubernetes.io/name": "naslos-agent" } }
         });
-        assert!(
-            super::exec_target_allowed(&term, "naslos-privileged", "naslos-privileged", false)
-                .is_ok()
-        );
+        assert!(super::exec_target_allowed(
+            &term,
+            "naslos-terminal-abc12-xyz",
+            "naslos-privileged",
+            "shell",
+            "naslos-privileged",
+            false,
+        )
+        .is_ok());
         assert!(super::exec_target_allowed(
             &agent,
+            "naslos-agent-123",
             "naslos-privileged",
+            "agent",
             "naslos-privileged",
-            false
+            false,
         )
         .is_err());
-        assert!(super::exec_target_allowed(&term, "naslos", "naslos-privileged", false).is_err());
-        assert!(
-            super::exec_target_allowed(&agent, "naslos-privileged", "naslos-privileged", true)
-                .is_ok()
-        );
+        assert!(super::exec_target_allowed(
+            &term,
+            "spoofed-pod-123",
+            "naslos-privileged",
+            "shell",
+            "naslos-privileged",
+            false,
+        )
+        .is_err());
+        assert!(super::exec_target_allowed(
+            &term,
+            "naslos-terminal-abc12-xyz",
+            "naslos-privileged",
+            "sidecar",
+            "naslos-privileged",
+            false,
+        )
+        .is_err());
+        assert!(super::exec_target_allowed(
+            &term,
+            "naslos-terminal-abc12-xyz",
+            "naslos",
+            "shell",
+            "naslos-privileged",
+            false,
+        )
+        .is_err());
+        assert!(super::exec_target_allowed(
+            &agent,
+            "naslos-agent-123",
+            "naslos-privileged",
+            "agent",
+            "naslos-privileged",
+            true,
+        )
+        .is_ok());
     }
 
     #[test]
-    fn transcript_recorder_sanitizes_ansi_backspaces_and_secrets() {
-        let mut rec = super::TranscriptRecorder::default();
+    fn transcript_recorder_omits_lines_by_default_and_redacts_when_opted_in() {
+        let mut default_rec = super::TranscriptRecorder::new(false);
+        default_rec.note_input(b"super-secret-sudo-password\r");
+        let default_summary = default_rec.finish(100, "alice", "client closed the socket");
+        assert_eq!(default_summary["lineCount"], 1);
+        assert!(
+            default_summary.get("commands").is_none(),
+            "default mode must not persist raw keystroke lines"
+        );
+
+        let mut rec = super::TranscriptRecorder::new(true);
         rec.note_input(b"zpool status\r");
         rec.note_input(b"\x1b[A\x1b[31mls -la\x7f\n");
-        rec.note_input(b"API_TOKEN=supersecret curl --password mypass https://example\r");
+        rec.note_input(b"API_TOKEN=supersecret mysql -pmypass --password otherpass\r");
         rec.note_input(b"aborted\x03");
         let summary = rec.finish(420, "alice", "client closed the socket");
         assert_eq!(summary["actor"], "alice");
@@ -1276,7 +1389,7 @@ mod tests {
             serde_json::json!([
                 "zpool status",
                 "ls -l",
-                "API_TOKEN=[REDACTED] curl --password [REDACTED] https://example"
+                "API_TOKEN=[REDACTED] mysql -p[REDACTED] --password [REDACTED]"
             ])
         );
     }

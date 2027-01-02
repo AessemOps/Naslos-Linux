@@ -141,11 +141,10 @@ spec:
   validations:
     - expression: >-
         request.namespace == '{{ include "naslos.workloadNamespace" . }}' &&
-        request.name.startsWith('naslos-terminal-') &&
-        (!has(object.container) || object.container == '' || object.container == 'shell')
+        request.name.startsWith('naslos-terminal-')
       message: >-
-        naslos-api may only exec into the shell container of naslos-terminal
-        pods in {{ include "naslos.workloadNamespace" . }}
+        naslos-api may only exec into naslos-terminal pods in
+        {{ include "naslos.workloadNamespace" . }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

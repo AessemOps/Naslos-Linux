@@ -76,7 +76,9 @@ namespace, preventing exec into co-located privileged daemons (`naslos-agent`,
 to `bash`/`sh`/`ash`/`zsh` - the endpoint runs a shell, never an arbitrary
 command. Websocket upgrades are accepted only from the same HTTPS authority
 (including port). Sessions are audited with the authenticated user and a
-bounded, secret-redacted command transcript (`terminal.transcript`) on close.
+session summary (`terminal.transcript`: duration, byte counts, line count, close
+reason) on close; raw input lines are omitted by default so interactive password
+prompts are never written to the audit log (opt in via `TERMINAL_TRANSCRIPT_CAPTURE=1`).
 
 
 ### Session lifetime
