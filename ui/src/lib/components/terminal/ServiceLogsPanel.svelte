@@ -111,12 +111,15 @@
     };
   }
 
-  // Disconnect if the operator switches namespace, pod, or container while
-  // streaming so the panel never shows logs from a stale pod or mislabels exports.
+  // Disconnect and clear buffered output if the operator switches namespace,
+  // pod, or container so the panel never shows or exports logs from a stale pod.
   $: {
     const nextTarget = `${namespace}/${pod}/${container}`;
     if (activeTarget && nextTarget !== activeTarget) {
       closeSocket();
+      clearLogs();
+      paused = false;
+      streamedPod = '';
       activeTarget = '';
     }
   }
@@ -128,7 +131,11 @@
   }
 
   function downloadLogs() {
-    const allLines = trailingFragment ? [...lines, trailingFragment] : lines;
+    const allLines = [
+      ...lines,
+      ...pendingLines,
+      ...(trailingFragment ? [trailingFragment] : [])
+    ];
     if (allLines.length === 0) return;
     const blob = new Blob([allLines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
