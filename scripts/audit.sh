@@ -334,7 +334,7 @@ assert "default-src 'self'" in csp and "frame-ancestors 'none'" in csp, csp
 assert "object-src 'none'" in csp and "frame-ancestors 'none'" in csp, csp
 assert "media-src 'self' blob:" in csp, csp
 assert "frame-src 'self' blob:" in csp, csp
-assert "connect-src 'self' wss:" in csp, csp
+assert "connect-src 'self' wss://" in csp, csp
 # WP-2E: API rate-limit middleware is rendered and attached to public/API IngressRoutes.
 rl = find("Middleware", "naslos-rate-limit")
 assert rl and rl["spec"].get("rateLimit", {}).get("average", 0) > 0, rl

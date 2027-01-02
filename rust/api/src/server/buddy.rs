@@ -22,8 +22,11 @@ use crate::state::AppState;
 
 const MAX_MANIFEST_BYTES: usize = 16 << 20;
 const DEFAULT_ENROLL_QUOTA_BYTES: i64 = 1i64 << 40;
-/// Maximum invalid enrollment attempts before temporary lockout.
+/// Maximum invalid enrollment attempts per client IP before temporary lockout.
 const ENROLL_MAX_FAILURES: usize = 5;
+/// Distributed brute-force ceiling across all clients within the window so a
+/// single attacker cannot trivially DoS legitimate peers in 5 attempts.
+const ENROLL_GLOBAL_MAX_FAILURES: usize = 50;
 /// Sliding window / lockout duration for invalid enrollment attempts.
 const ENROLL_LOCKOUT_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Cap tracked IP buckets so an attacker cannot exhaust memory with spoofed keys.
@@ -35,14 +38,14 @@ struct EnrollRateLimiter {
 }
 
 impl EnrollRateLimiter {
-    fn check(&mut self, key: &str, now: Instant) -> Option<u64> {
+    fn check(&mut self, key: &str, max_failures: usize, now: Instant) -> Option<u64> {
         let cutoff = now.checked_sub(ENROLL_LOCKOUT_WINDOW).unwrap_or(now);
         self.failures.retain(|_, times| {
             times.retain(|t| *t >= cutoff);
             !times.is_empty()
         });
         let entries = self.failures.get(key)?;
-        if entries.len() >= ENROLL_MAX_FAILURES {
+        if entries.len() >= max_failures {
             let oldest = entries[0];
             let retry_after = ENROLL_LOCKOUT_WINDOW
                 .saturating_sub(now.saturating_duration_since(oldest))
@@ -733,18 +736,39 @@ pub async fn status(
     )
 }
 
-fn enroll_client_key(headers: &HeaderMap, peer_ip: Option<&str>) -> String {
-    if let Some(ip) = peer_ip.map(str::trim).filter(|s| !s.is_empty()) {
-        return ip.to_string();
+fn enroll_client_key(
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+    trusted_cidrs: &[crate::state::Cidr],
+) -> String {
+    let from_trusted_proxy = peer_ip.is_some_and(|ip| {
+        !trusted_cidrs.is_empty() && trusted_cidrs.iter().any(|cidr| cidr.contains(&ip))
+    });
+    if from_trusted_proxy || peer_ip.is_none() {
+        // When arriving through a trusted proxy (e.g. Traefik), key on the
+        // proxy-appended client IP so all callers do not share the proxy pod's
+        // single bucket. Use the last hop of X-Forwarded-For (or X-Real-Ip) so
+        // a client cannot spoof an earlier XFF entry.
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return xff.to_string();
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return real_ip.to_string();
+        }
     }
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return xff.to_string();
+    if let Some(ip) = peer_ip {
+        return ip.to_string();
     }
     "unknown".to_string()
 }
@@ -762,14 +786,19 @@ pub async fn enroll(
             serde_json::json!({ "error": "enrollment is disabled on this receiver: authorize the key on the receiver instead" }),
         );
     }
-    let peer_ip = connect.map(|Extension(c)| c.0.ip().to_string());
-    let client_key = enroll_client_key(&headers, peer_ip.as_deref());
+    let peer_ip = connect.map(|Extension(c)| c.0.ip());
+    let trusted = receiver
+        .app
+        .as_ref()
+        .map(|app| app.trusted_cidrs.as_slice())
+        .unwrap_or(&[]);
+    let client_key = enroll_client_key(&headers, peer_ip, trusted);
     let now = Instant::now();
     {
         let mut limiter = receiver.enroll_limiter.lock().unwrap();
         if let Some(retry_after) = limiter
-            .check(&client_key, now)
-            .or_else(|| limiter.check("_global", now))
+            .check(&client_key, ENROLL_MAX_FAILURES, now)
+            .or_else(|| limiter.check("_global", ENROLL_GLOBAL_MAX_FAILURES, now))
         {
             let mut resp = json(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1856,7 +1885,7 @@ mod tests {
         }
 
         let locked = super::enroll(
-            axum::extract::State(state),
+            axum::extract::State(state.clone()),
             axum::http::HeaderMap::new(),
             connect,
             axum::body::Body::from(r#"{"token":"correct-token","name":"p","publicKey":"bad"}"#),
@@ -1868,6 +1897,23 @@ mod tests {
                 .headers()
                 .contains_key(axum::http::header::RETRY_AFTER),
             "429 must include Retry-After"
+        );
+
+        // A distinct peer IP must NOT be locked out by one client's 5 failures.
+        let other = Some(axum::extract::Extension(axum::extract::ConnectInfo(
+            std::net::SocketAddr::from(([198, 51, 100, 20], 43211u16)),
+        )));
+        let other_resp = super::enroll(
+            axum::extract::State(state),
+            axum::http::HeaderMap::new(),
+            other,
+            axum::body::Body::from(r#"{"token":"wrong","name":"p","publicKey":"bad"}"#),
+        )
+        .await;
+        assert_eq!(
+            other_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "a single client's 5 failures must not DoS other client IPs"
         );
     }
 

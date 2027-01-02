@@ -822,8 +822,11 @@ async fn rollback(
     if revision == 0 {
         return Err("no previous revision to roll back to".into());
     }
-    restore_node_settings(Path::new(&cli.state_dir), pre_upgrade_settings)?;
-    run_helm(
+    // Always attempt `helm rollback` even if restoring node-settings.json fails
+    // so a broken chart revision is never left deployed; report both errors if
+    // either fails.
+    let restore_err = restore_node_settings(Path::new(&cli.state_dir), pre_upgrade_settings).err();
+    let helm_res = run_helm(
         cli,
         &[
             "rollback".into(),
@@ -838,8 +841,17 @@ async fn rollback(
         ],
         HELM_TIMEOUT,
     )
-    .await
-    .map(|_| ())
+    .await;
+    match (helm_res, restore_err) {
+        (Ok(_), None) => Ok(()),
+        (Ok(_), Some(r)) => Err(format!(
+            "helm rolled back to revision {revision}, but restoring node-settings.json failed: {r}"
+        )),
+        (Err(h), None) => Err(h),
+        (Err(h), Some(r)) => Err(format!(
+            "{h}; restoring node-settings.json also failed: {r}"
+        )),
+    }
 }
 
 fn workload_waits<'a>(
