@@ -150,9 +150,21 @@ pub async fn prometheus_metrics_get(State(state): State<Arc<AppState>>) -> Respo
     if m.cpu.load_avg1.is_finite() && m.cpu.load_avg5.is_finite() && m.cpu.load_avg15.is_finite() {
         let _ = writeln!(out, "# HELP naslos_cpu_load_average System load average.");
         let _ = writeln!(out, "# TYPE naslos_cpu_load_average gauge");
-        let _ = writeln!(out, "naslos_cpu_load_average{{period=\"1m\"}} {}", m.cpu.load_avg1);
-        let _ = writeln!(out, "naslos_cpu_load_average{{period=\"5m\"}} {}", m.cpu.load_avg5);
-        let _ = writeln!(out, "naslos_cpu_load_average{{period=\"15m\"}} {}", m.cpu.load_avg15);
+        let _ = writeln!(
+            out,
+            "naslos_cpu_load_average{{period=\"1m\"}} {}",
+            m.cpu.load_avg1
+        );
+        let _ = writeln!(
+            out,
+            "naslos_cpu_load_average{{period=\"5m\"}} {}",
+            m.cpu.load_avg5
+        );
+        let _ = writeln!(
+            out,
+            "naslos_cpu_load_average{{period=\"15m\"}} {}",
+            m.cpu.load_avg15
+        );
     }
     if let Some(temp) = m.cpu.temperature_c {
         push_gauge_f64(
@@ -227,7 +239,10 @@ pub async fn prometheus_metrics_get(State(state): State<Arc<AppState>>) -> Respo
                 out,
                 "# HELP naslos_network_interface_receive_bytes_total Received bytes per network interface."
             );
-            let _ = writeln!(out, "# TYPE naslos_network_interface_receive_bytes_total counter");
+            let _ = writeln!(
+                out,
+                "# TYPE naslos_network_interface_receive_bytes_total counter"
+            );
             for nic in ifaces {
                 let name = escape_prom_label(&nic.name);
                 let _ = writeln!(
@@ -240,7 +255,10 @@ pub async fn prometheus_metrics_get(State(state): State<Arc<AppState>>) -> Respo
                 out,
                 "# HELP naslos_network_interface_transmit_bytes_total Transmitted bytes per network interface."
             );
-            let _ = writeln!(out, "# TYPE naslos_network_interface_transmit_bytes_total counter");
+            let _ = writeln!(
+                out,
+                "# TYPE naslos_network_interface_transmit_bytes_total counter"
+            );
             for nic in ifaces {
                 let name = escape_prom_label(&nic.name);
                 let _ = writeln!(
@@ -254,25 +272,49 @@ pub async fn prometheus_metrics_get(State(state): State<Arc<AppState>>) -> Respo
 
     if let Some(pools) = m.zfs.pools.as_deref() {
         if !pools.is_empty() {
-            let _ = writeln!(out, "# HELP naslos_zfs_pool_size_bytes Total ZFS pool size in bytes.");
+            let _ = writeln!(
+                out,
+                "# HELP naslos_zfs_pool_size_bytes Total ZFS pool size in bytes."
+            );
             let _ = writeln!(out, "# TYPE naslos_zfs_pool_size_bytes gauge");
             for p in pools {
                 let name = escape_prom_label(&p.name);
-                let _ = writeln!(out, "naslos_zfs_pool_size_bytes{{pool=\"{name}\"}} {}", p.size);
+                let _ = writeln!(
+                    out,
+                    "naslos_zfs_pool_size_bytes{{pool=\"{name}\"}} {}",
+                    p.size
+                );
             }
-            let _ = writeln!(out, "# HELP naslos_zfs_pool_alloc_bytes Allocated ZFS pool bytes.");
+            let _ = writeln!(
+                out,
+                "# HELP naslos_zfs_pool_alloc_bytes Allocated ZFS pool bytes."
+            );
             let _ = writeln!(out, "# TYPE naslos_zfs_pool_alloc_bytes gauge");
             for p in pools {
                 let name = escape_prom_label(&p.name);
-                let _ = writeln!(out, "naslos_zfs_pool_alloc_bytes{{pool=\"{name}\"}} {}", p.alloc);
+                let _ = writeln!(
+                    out,
+                    "naslos_zfs_pool_alloc_bytes{{pool=\"{name}\"}} {}",
+                    p.alloc
+                );
             }
-            let _ = writeln!(out, "# HELP naslos_zfs_pool_free_bytes Free ZFS pool bytes.");
+            let _ = writeln!(
+                out,
+                "# HELP naslos_zfs_pool_free_bytes Free ZFS pool bytes."
+            );
             let _ = writeln!(out, "# TYPE naslos_zfs_pool_free_bytes gauge");
             for p in pools {
                 let name = escape_prom_label(&p.name);
-                let _ = writeln!(out, "naslos_zfs_pool_free_bytes{{pool=\"{name}\"}} {}", p.free);
+                let _ = writeln!(
+                    out,
+                    "naslos_zfs_pool_free_bytes{{pool=\"{name}\"}} {}",
+                    p.free
+                );
             }
-            let _ = writeln!(out, "# HELP naslos_zfs_pool_usage_percent ZFS pool capacity utilization percentage.");
+            let _ = writeln!(
+                out,
+                "# HELP naslos_zfs_pool_usage_percent ZFS pool capacity utilization percentage."
+            );
             let _ = writeln!(out, "# TYPE naslos_zfs_pool_usage_percent gauge");
             for p in pools {
                 if p.usage_percent.is_finite() {
@@ -284,14 +326,24 @@ pub async fn prometheus_metrics_get(State(state): State<Arc<AppState>>) -> Respo
                     );
                 }
             }
-            let _ = writeln!(out, "# HELP naslos_zfs_pool_healthy 1 if the ZFS pool health is ONLINE, 0 otherwise.");
+            let _ = writeln!(
+                out,
+                "# HELP naslos_zfs_pool_healthy 1 if the ZFS pool health is ONLINE, 0 otherwise."
+            );
             let _ = writeln!(out, "# TYPE naslos_zfs_pool_healthy gauge");
             for p in pools {
                 let name = escape_prom_label(&p.name);
-                let healthy = if p.health.eq_ignore_ascii_case("ONLINE") { 1 } else { 0 };
+                let healthy = if p.health.eq_ignore_ascii_case("ONLINE") {
+                    1
+                } else {
+                    0
+                };
                 let _ = writeln!(out, "naslos_zfs_pool_healthy{{pool=\"{name}\"}} {healthy}");
             }
-            if pools.iter().any(|p| p.fragmentation_percent.is_some_and(|v| v.is_finite())) {
+            if pools
+                .iter()
+                .any(|p| p.fragmentation_percent.is_some_and(|v| v.is_finite()))
+            {
                 let _ = writeln!(
                     out,
                     "# HELP naslos_zfs_pool_fragmentation_percent ZFS pool fragmentation percentage."
@@ -576,7 +628,9 @@ mod tests {
         assert!(text.contains("naslos_cpu_usage_percent 37.5\n"));
         assert!(text.contains("naslos_cpu_temperature_celsius 48\n"));
         assert!(text.contains("naslos_zfs_arc_size_bytes 4000000000\n"));
-        assert!(text.contains("naslos_network_interface_receive_bytes_total{interface=\"eth\\\"0\\\\a\"} 100\n"));
+        assert!(text.contains(
+            "naslos_network_interface_receive_bytes_total{interface=\"eth\\\"0\\\\a\"} 100\n"
+        ));
         assert!(text.contains("naslos_zfs_pool_healthy{pool=\"tank\"} 1\n"));
         assert!(text.contains("naslos_zfs_pool_healthy{pool=\"backup\"} 0\n"));
         assert!(text.contains("naslos_zfs_pool_fragmentation_percent{pool=\"tank\"} 12\n"));
