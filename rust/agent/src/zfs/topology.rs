@@ -128,6 +128,15 @@ pub fn spare_members(health: &PoolHealth) -> Vec<String> {
         .collect()
 }
 
+/// The `cache` (L2ARC) group's members from `zpool status`.
+pub fn cache_members(health: &PoolHealth) -> Vec<String> {
+    health
+        .caches
+        .iter()
+        .map(|member| member.name.clone())
+        .collect()
+}
+
 /// Whether a group with this name (e.g. `special`) already exists at the top
 /// level.
 pub fn has_vdev_group(health: &PoolHealth, group: &str) -> bool {
@@ -139,6 +148,9 @@ pub fn has_vdev_group(health: &PoolHealth, group: &str) -> bool {
     }
     if group.eq_ignore_ascii_case("logs") || group.eq_ignore_ascii_case("log") {
         return !health.logs.is_empty();
+    }
+    if group.eq_ignore_ascii_case("cache") || group.eq_ignore_ascii_case("caches") {
+        return !health.caches.is_empty();
     }
     false
 }
@@ -812,6 +824,131 @@ impl ZfsClient {
         }
     }
 
+    /// Add an L2ARC read cache device (`zpool add [-f] <pool> cache <disk>`).
+    pub async fn add_cache(&self, pool: &str, disk: &str, force: bool) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("disk path is required".into()));
+        }
+        if self
+            .host_exec(ZPOOL_BIN, &args2("list", pool))
+            .await
+            .is_err()
+        {
+            return Err(invalid!("pool {:?} not found", pool));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let members = self.pool_members_strict().await?;
+        let importable = self.importable_members().await?;
+        let clean =
+            self.normalize_disk_set_for_host(std::slice::from_ref(&disk.to_string()), &members)?;
+        let dev = &clean[0];
+        if let Some(owner) = importable.get(dev) {
+            return Err(invalid!(
+                "disk {} belongs to exported pool {:?}; import or destroy that pool first",
+                dev,
+                owner
+            ));
+        }
+        if let Some(reason) = disk_in_use(&self.host_root, dev) {
+            return Err(crate::conflict!(
+                "refusing to add {dev} as a cache device to pool {pool}: {reason}"
+            ));
+        }
+
+        let health = self.topology_health(pool).await?;
+        if health.expand.as_ref().is_some_and(|e| e.in_progress) {
+            return Err(crate::conflict!(
+                "a RAIDZ expansion is in progress on pool {pool}; add the cache device after it finishes"
+            ));
+        }
+
+        let mut argv: Vec<String> = vec!["add".into()];
+        if force {
+            argv.push("-f".into());
+        }
+        argv.push(pool.to_string());
+        argv.push("cache".into());
+        argv.push(dev.clone());
+
+        match self.host_exec(ZPOOL_BIN, &argv).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "adding cache device {dev} to pool {pool}: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Remove an L2ARC cache device (`zpool remove <pool> <cache>`).
+    ///
+    /// Only a member of the `cache` group may be removed so this endpoint can
+    /// never accidentally touch data, log, or special vdevs.
+    pub async fn remove_cache(&self, pool: &str, disk: &str) -> ZfsResult<()> {
+        validate_pool_name(pool)?;
+        let disk = disk.trim();
+        if disk.is_empty() {
+            return Err(ZfsError::Validation("cache disk is required".into()));
+        }
+
+        let _guard = self.mutation_lock.lock().await;
+        let health = self.topology_health(pool).await?;
+        let caches = cache_members(&health);
+        let caller_base = disk_basename(disk);
+        let caller_node = resolved_basename(&self.host_root, disk);
+        let member = caches
+            .iter()
+            .find(|cache| {
+                if cache.as_str() == disk || disk_basename(cache) == caller_base {
+                    return true;
+                }
+                match (&caller_node, resolved_basename(&self.host_root, cache)) {
+                    (Some(want), Some(got)) => *want == got,
+                    _ => false,
+                }
+            })
+            .cloned();
+        let Some(member) = member else {
+            return Err(invalid!(
+                "disk {} is not a cache device of pool {pool} (caches: {})",
+                disk,
+                if caches.is_empty() {
+                    "none".to_string()
+                } else {
+                    caches.join(", ")
+                }
+            ));
+        };
+
+        match self
+            .host_exec(ZPOOL_BIN, &args(&["remove", pool, &member]))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(ZfsError::Other(format!(
+                "removing cache device {disk} from pool {pool}: {}: {}",
+                e.output.trim(),
+                e.message
+            ))),
+        }
+    }
+
+    /// Read current ZFS ARC statistics and the configured `zfs_arc_max` limit.
+    pub fn read_arc_limits(&self) -> ZfsResult<ArcLimits> {
+        read_arc_limits_at(&self.host_root)
+    }
+
+    /// Update `/sys/module/zfs/parameters/zfs_arc_max` at runtime.
+    ///
+    /// `0` resets ZFS to its automatic default; otherwise `max_bytes` must be
+    /// at least 256 MiB and leave at least 1 GiB of RAM for the OS/cluster.
+    pub fn set_arc_max(&self, max_bytes: u64) -> ZfsResult<ArcLimits> {
+        set_arc_max_at(&self.host_root, max_bytes)
+    }
+
     /// Add a mirrored special (metadata) vdev: `zpool add <pool> special
     /// mirror <d1> <d2>` (FR-STO-14).
     ///
@@ -1366,6 +1503,107 @@ fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
+/// Current ZFS ARC usage and configured `zfs_arc_max` limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArcLimits {
+    /// Current ARC size in bytes (`size` in `arcstats`).
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
+    /// Effective ARC maximum in bytes (`c_max` in `arcstats`).
+    #[serde(rename = "effectiveMaxBytes")]
+    pub effective_max_bytes: u64,
+    /// Configured `/sys/module/zfs/parameters/zfs_arc_max` (`0` = automatic).
+    #[serde(rename = "configuredMaxBytes")]
+    pub configured_max_bytes: u64,
+    /// Total host RAM in bytes from `/proc/meminfo` (0 if unavailable).
+    #[serde(rename = "memTotalBytes")]
+    pub mem_total_bytes: u64,
+}
+
+const MIN_ARC_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const OS_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn parse_proc_memtotal_bytes(meminfo: &str) -> u64 {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                return kb.saturating_mul(1024);
+            }
+        }
+    }
+    0
+}
+
+fn parse_arcstats(raw: &str) -> (u64, u64) {
+    let mut size = 0u64;
+    let mut c_max = 0u64;
+    for line in raw.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        let _type = cols.next();
+        let Some(val) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match name {
+            "size" => size = val,
+            "c_max" => c_max = val,
+            _ => {}
+        }
+    }
+    (size, c_max)
+}
+
+pub fn read_arc_limits_at(host_root: &std::path::Path) -> ZfsResult<ArcLimits> {
+    let param_path = host_root.join("sys/module/zfs/parameters/zfs_arc_max");
+    let configured_raw = std::fs::read_to_string(&param_path)
+        .map_err(|e| ZfsError::Other(format!("reading {}: {e}", param_path.display())))?;
+    let configured_max_bytes = configured_raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| ZfsError::Other(format!("parsing {}: {e}", param_path.display())))?;
+    let (size_bytes, effective_max_bytes) =
+        std::fs::read_to_string(host_root.join("proc/spl/kstat/zfs/arcstats"))
+            .map(|raw| parse_arcstats(&raw))
+            .unwrap_or((0, 0));
+    let mem_total_bytes = std::fs::read_to_string(host_root.join("proc/meminfo"))
+        .map(|raw| parse_proc_memtotal_bytes(&raw))
+        .unwrap_or(0);
+    Ok(ArcLimits {
+        size_bytes,
+        effective_max_bytes,
+        configured_max_bytes,
+        mem_total_bytes,
+    })
+}
+
+pub fn set_arc_max_at(host_root: &std::path::Path, max_bytes: u64) -> ZfsResult<ArcLimits> {
+    let mem_total = std::fs::read_to_string(host_root.join("proc/meminfo"))
+        .map(|raw| parse_proc_memtotal_bytes(&raw))
+        .unwrap_or(0);
+    if max_bytes != 0 {
+        if max_bytes < MIN_ARC_MAX_BYTES {
+            return Err(ZfsError::Validation(format!(
+                "maxBytes must be 0 (automatic) or at least {MIN_ARC_MAX_BYTES} bytes (256 MiB)"
+            )));
+        }
+        if mem_total > OS_HEADROOM_BYTES && max_bytes > mem_total - OS_HEADROOM_BYTES {
+            return Err(ZfsError::Validation(format!(
+                "maxBytes ({max_bytes}) must leave at least 1 GiB of RAM free for the host (total: {mem_total})"
+            )));
+        }
+    }
+    let param_path = host_root.join("sys/module/zfs/parameters/zfs_arc_max");
+    std::fs::write(&param_path, format!("{max_bytes}\n"))
+        .map_err(|e| ZfsError::Other(format!("writing {}: {e}", param_path.display())))?;
+    read_arc_limits_at(host_root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1744,5 +1982,40 @@ mod tests {
             offline_blocker(&h, &healthy).is_some(),
             "the last usable leg of a dedup mirror must not go offline"
         );
+    }
+
+    #[test]
+    fn arc_limits_reads_and_validates_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("sys/module/zfs/parameters")).unwrap();
+        std::fs::create_dir_all(root.join("proc/spl/kstat/zfs")).unwrap();
+        std::fs::write(root.join("sys/module/zfs/parameters/zfs_arc_max"), "0\n").unwrap();
+        std::fs::write(
+            root.join("proc/spl/kstat/zfs/arcstats"),
+            "name type data\nsize 4 1073741824\nc_max 4 8589934592\n",
+        )
+        .unwrap();
+        // 16 GiB RAM
+        std::fs::write(root.join("proc/meminfo"), "MemTotal:       16777216 kB\n").unwrap();
+
+        let initial = read_arc_limits_at(root).unwrap();
+        assert_eq!(initial.size_bytes, 1_073_741_824);
+        assert_eq!(initial.effective_max_bytes, 8_589_934_592);
+        assert_eq!(initial.configured_max_bytes, 0);
+        assert_eq!(initial.mem_total_bytes, 16 * 1024 * 1024 * 1024);
+
+        // Too small (< 256 MiB) rejected.
+        assert!(set_arc_max_at(root, 64 * 1024 * 1024).is_err());
+        // Leaves < 1 GiB headroom rejected.
+        assert!(set_arc_max_at(root, 16 * 1024 * 1024 * 1024 - 512 * 1024 * 1024).is_err());
+
+        // Valid 4 GiB limit accepted and persisted.
+        let updated = set_arc_max_at(root, 4 * 1024 * 1024 * 1024).unwrap();
+        assert_eq!(updated.configured_max_bytes, 4 * 1024 * 1024 * 1024);
+
+        // Reset to 0 (automatic) accepted.
+        let reset = set_arc_max_at(root, 0).unwrap();
+        assert_eq!(reset.configured_max_bytes, 0);
     }
 }

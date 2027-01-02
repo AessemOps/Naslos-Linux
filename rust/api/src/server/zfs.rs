@@ -1920,6 +1920,127 @@ pub async fn pool_spares_delete(
     }
 }
 
+/// `POST /api/volumes/zfs/{pool}/cache` — add an L2ARC cache device.
+pub async fn pool_cache_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let req: SpareBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let disk = req.disk.trim().to_string();
+    if !disk.starts_with("/dev/") {
+        return bad_request(&format!(
+            "disk {disk:?} must be an absolute path under /dev"
+        ));
+    }
+    if let Err(resp) = require_pool(&state, &pool).await {
+        return resp;
+    }
+    if let Err(e) = validate_add_disks_with_labels(
+        &state,
+        "single",
+        std::slice::from_ref(&disk),
+        &req.wipe_confirmed,
+        &[],
+        &[],
+    )
+    .await
+    {
+        return guard_error(e);
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.add_pool_cache(&pool, &disk, req.force).await {
+        Ok(()) => {
+            tracing::info!(
+                "added cache device {} to pool {}",
+                logsafe::field(&disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::CREATED,
+                serde_json::json!({ "status": "cache added", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `DELETE /api/volumes/zfs/{pool}/cache?disk=/dev/...` — remove an L2ARC cache device.
+pub async fn pool_cache_delete(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_valid_pool_name(&pool) {
+        return bad_request("invalid pool name");
+    }
+    let disk = query.get("disk").map(|d| d.trim()).unwrap_or_default();
+    if !disk.starts_with("/dev/") {
+        return bad_request("a cache disk path under /dev is required");
+    }
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.remove_pool_cache(&pool, disk).await {
+        Ok(()) => {
+            tracing::info!(
+                "removed cache device {} from pool {}",
+                logsafe::field(disk),
+                logsafe::field(&pool)
+            );
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "status": "cache removed", "pool": pool, "disk": disk }),
+            )
+        }
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ArcMaxBody {
+    #[serde(rename = "maxBytes")]
+    max_bytes: u64,
+}
+
+/// `GET /api/volumes/zfs/arc` — read ZFS ARC usage and configured limit.
+pub async fn zfs_arc_get(State(state): State<Arc<AppState>>) -> Response {
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.get_zfs_arc().await {
+        Ok(limits) => json(StatusCode::OK, limits),
+        Err(e) => write_agent_error(&e),
+    }
+}
+
+/// `PUT /api/volumes/zfs/arc` — update `zfs_arc_max` at runtime.
+pub async fn zfs_arc_put(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let req: ArcMaxBody = match read_json(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let client = match agent(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.set_zfs_arc_max(req.max_bytes).await {
+        Ok(limits) => json(StatusCode::OK, limits),
+        Err(e) => write_agent_error(&e),
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct SpecialBody {
     #[serde(default)]

@@ -297,6 +297,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
             get(zfs::pools_get).post(zfs::pools_post),
         )
         .route(
+            "/api/volumes/zfs/arc",
+            get(zfs::zfs_arc_get).put(zfs::zfs_arc_put),
+        )
+        .route(
             "/api/volumes/zfs/import",
             get(zfs::import_get).post(zfs::import_post),
         )
@@ -316,6 +320,10 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/volumes/zfs/{pool}/spares",
             post(zfs::pool_spares_post).delete(zfs::pool_spares_delete),
+        )
+        .route(
+            "/api/volumes/zfs/{pool}/cache",
+            post(zfs::pool_cache_post).delete(zfs::pool_cache_delete),
         )
         .route(
             "/api/volumes/zfs/{pool}/spare-autoreplace",

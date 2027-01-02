@@ -955,6 +955,50 @@ impl Client {
         .await
     }
 
+    /// Add an L2ARC read cache device (`zpool add <pool> cache <disk>`).
+    pub async fn add_pool_cache(
+        &self,
+        pool: &str,
+        disk: &str,
+        force: bool,
+    ) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::POST,
+                &format!("/api/v1/pools/{pool}/cache"),
+            )
+            .json(&serde_json::json!({ "disk": disk, "force": force })),
+        )
+        .await
+    }
+
+    /// Remove an L2ARC read cache device (`zpool remove <pool> <disk>`).
+    pub async fn remove_pool_cache(&self, pool: &str, disk: &str) -> Result<(), AgentError> {
+        self.do_empty(
+            self.mutation_request(
+                reqwest::Method::DELETE,
+                &format!("/api/v1/pools/{pool}/cache"),
+            )
+            .json(&serde_json::json!({ "disk": disk })),
+        )
+        .await
+    }
+
+    /// Read current ZFS ARC size and `zfs_arc_max` limit.
+    pub async fn get_zfs_arc(&self) -> Result<serde_json::Value, AgentError> {
+        self.do_json(self.request(reqwest::Method::GET, "/api/v1/zfs/arc"))
+            .await
+    }
+
+    /// Update `/sys/module/zfs/parameters/zfs_arc_max` on the host.
+    pub async fn set_zfs_arc_max(&self, max_bytes: u64) -> Result<serde_json::Value, AgentError> {
+        self.do_json(
+            self.mutation_request(reqwest::Method::PUT, "/api/v1/zfs/arc")
+                .json(&serde_json::json!({ "maxBytes": max_bytes })),
+        )
+        .await
+    }
+
     /// Read a pool's `naslos:spare-autoreplace` opt-in (FR-STO-13).
     pub async fn spare_autoreplace(&self, pool: &str) -> Result<PoolAutoReplace, AgentError> {
         let value: serde_json::Value = self
