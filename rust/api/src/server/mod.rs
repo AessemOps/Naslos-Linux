@@ -167,6 +167,8 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route("/api/apps/{name}/services", get(apps::app_services_get))
         .route("/api/apps/{name}/pods", get(apps::app_pods_get))
         .route("/api/apps/{name}/quota", get(apps::app_quota_get))
+        .route("/api/apps/{name}/start", post(apps::app_start_post))
+        .route("/api/apps/{name}/stop", post(apps::app_stop_post))
         .route(
             "/api/sources",
             get(catalog::sources_get).post(catalog::sources_post),
@@ -267,6 +269,7 @@ fn owner_routes() -> Router<Arc<AppState>> {
         .route("/api/system/updates", get(system::updates_get))
         .route("/api/system/updates/check", post(system::updates_check))
         .route("/api/system/reboot", post(system::reboot_post))
+        .route("/api/system/shutdown", post(system::shutdown_post))
         .route("/api/system/operations", post(system::operation_post))
         .route(
             "/api/system/operations/current",
@@ -867,6 +870,15 @@ mod tests {
             (
                 axum::http::Method::GET,
                 "/api/ws/vm/mcp-probe/vnc".to_string(),
+            ),
+            (axum::http::Method::POST, "/api/system/shutdown".to_string()),
+            (
+                axum::http::Method::POST,
+                "/api/apps/mcp-probe/start".to_string(),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/apps/mcp-probe/stop".to_string(),
             ),
             (
                 axum::http::Method::GET,

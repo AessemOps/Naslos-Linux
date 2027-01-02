@@ -12,6 +12,7 @@
   import { get } from 'svelte/store';
   import { onMount } from 'svelte';
   import AppJobsDrawer from '$lib/components/AppJobsDrawer.svelte';
+  import CommandPalette from '$lib/components/CommandPalette.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
@@ -156,5 +157,6 @@
 </div>
 
 <AppJobsDrawer />
+<CommandPalette />
 <Toast />
 <ConfirmDialog />

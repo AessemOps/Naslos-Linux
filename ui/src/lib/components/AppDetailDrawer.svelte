@@ -23,6 +23,7 @@
   const dispatch = createEventDispatcher();
 
   let uninstalling = false;
+  let powerBusy = false;
   let actionError = '';
   let dnsBusy = false;
   let dnsMessage = '';
@@ -51,6 +52,28 @@
       dnsMessage = e?.message || String(e);
     } finally {
       dnsBusy = false;
+    }
+  }
+
+  async function toggleAppPower() {
+    const stopping = app.status !== 'stopped';
+    const action = stopping ? 'stop' : 'start';
+    powerBusy = true;
+    actionError = '';
+    try {
+      const res = await fetch(`/api/apps/${encodeURIComponent(app.name)}/${action}`, {
+        method: 'POST'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      app = { ...app, status: stopping ? 'stopped' : 'running' };
+      dispatch('refresh');
+    } catch (e: any) {
+      actionError = e?.message || String(e);
+    } finally {
+      powerBusy = false;
     }
   }
 
@@ -249,6 +272,14 @@
         Configure
       </Button>
       <Button variant="secondary" disabled={jobRunning} on:click={() => dispatch('exposure')}>Exposure</Button>
+      <Button
+        variant="secondary"
+        disabled={app.orphaned || jobRunning || powerBusy}
+        loading={powerBusy}
+        on:click={toggleAppPower}
+      >
+        {app.status === 'stopped' ? 'Start' : 'Stop'}
+      </Button>
       <span class="sm:ml-auto">
         <Button variant="danger" disabled={jobRunning} loading={uninstalling} on:click={uninstallApp}>
           {uninstalling ? 'Removing…' : 'Uninstall'}

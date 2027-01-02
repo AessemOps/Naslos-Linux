@@ -617,6 +617,9 @@ pub struct Record {
     /// The CNAME the platform maintains for the app's exposed hostname.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsState>,
+    /// True while the operator has stopped the app's workloads (FR-APP-04).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2723,7 +2726,11 @@ impl Manager {
                         view.record.env.clear();
                         let mut live_version: Option<String> = None;
                         if let Some(rel) = releases.get(&rec.name) {
-                            view.status = rel.status.clone();
+                            view.status = if rec.stopped {
+                                "stopped".to_string()
+                            } else {
+                                rel.status.clone()
+                            };
                             if !rel.chart.is_empty() {
                                 view.chart = rel.chart.clone();
                             }
@@ -4391,7 +4398,11 @@ impl Manager {
         view.values_omitted = omitted;
         let mut live_version: Option<String> = None;
         if let Ok(rel) = self.helm_for(&rec).get(name).await {
-            view.status = rel.status.clone();
+            view.status = if rec.stopped {
+                "stopped".to_string()
+            } else {
+                rel.status.clone()
+            };
             if !rel.chart.is_empty() {
                 view.chart = rel.chart;
             }
@@ -4413,6 +4424,15 @@ impl Manager {
         view.locked_datasets = status.datasets;
         view.locked_reason = status.reason;
         Ok(view)
+    }
+
+    /// Persists the stopped flag for an installed app (FR-APP-04).
+    pub fn set_stopped(&self, name: &str, stopped: bool) -> Result<(), String> {
+        self.store
+            .update(name, |r| {
+                r.stopped = stopped;
+            })
+            .map(|_| ())
     }
 
     /// The agent's dataset list, or `None` when the agent is unavailable. Used
