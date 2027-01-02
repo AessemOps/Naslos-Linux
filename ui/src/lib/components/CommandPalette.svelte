@@ -48,7 +48,7 @@
   let inputEl: HTMLInputElement | null = null;
 
   $: available = allCommands.filter((c) => {
-    if (!$identityLoaded) return !c.adminOnly && !c.privileged;
+    if (!$identityLoaded) return true;
     if (c.adminOnly) return $isAdmin;
     if (c.privileged) return $hasPrivilegedView;
     return true;

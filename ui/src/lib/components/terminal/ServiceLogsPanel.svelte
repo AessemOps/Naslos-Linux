@@ -6,7 +6,7 @@
   export let pod = '';
   export let container = '';
 
-  const MAX_CHARS = 250_000;
+  const MAX_LINES = 5000;
 
   let socket: WebSocket | null = null;
   let connected = false;
@@ -14,7 +14,11 @@
   let follow = true;
   let filter = '';
   let error = '';
-  let buffer = '';
+  let lines: string[] = [];
+  let pendingLines: string[] = [];
+  let trailingFragment = '';
+  let activeTarget = '';
+  let streamedPod = '';
   let logEl: HTMLPreElement | null = null;
 
   function stripAnsi(text: string): string {
@@ -36,23 +40,52 @@
     connected = false;
   }
 
+  function trimLines(arr: string[]): string[] {
+    return arr.length > MAX_LINES ? arr.slice(arr.length - MAX_LINES) : arr;
+  }
+
   async function append(text: string) {
-    if (paused) return;
-    buffer += stripAnsi(text);
-    if (buffer.length > MAX_CHARS) {
-      buffer = buffer.slice(buffer.length - MAX_CHARS);
+    const clean = stripAnsi(text);
+    const combined = trailingFragment + clean;
+    const parts = combined.split('\n');
+    trailingFragment = parts.pop() ?? '';
+    if (parts.length === 0) return;
+
+    if (paused) {
+      pendingLines = trimLines([...pendingLines, ...parts]);
+      return;
     }
+
+    lines = trimLines([...lines, ...parts]);
     if (follow) {
       await tick();
       if (logEl) logEl.scrollTop = logEl.scrollHeight;
     }
   }
 
+  async function togglePause() {
+    paused = !paused;
+    if (!paused && pendingLines.length > 0) {
+      lines = trimLines([...lines, ...pendingLines]);
+      pendingLines = [];
+      if (follow) {
+        await tick();
+        if (logEl) logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+  }
+
   export function connect() {
     closeSocket();
     if (!namespace || !pod) return;
-    buffer = '';
+    lines = [];
+    pendingLines = [];
+    trailingFragment = '';
+    paused = false;
     error = '';
+    activeTarget = `${namespace}/${pod}/${container}`;
+    streamedPod = pod;
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const query = new URLSearchParams({ namespace, pod });
     if (container) query.set('container', container);
@@ -78,24 +111,40 @@
     };
   }
 
+  // Disconnect if the operator switches namespace, pod, or container while
+  // streaming so the panel never shows logs from a stale pod or mislabels exports.
+  $: {
+    const nextTarget = `${namespace}/${pod}/${container}`;
+    if (activeTarget && nextTarget !== activeTarget) {
+      closeSocket();
+      activeTarget = '';
+    }
+  }
+
+  function clearLogs() {
+    lines = [];
+    pendingLines = [];
+    trailingFragment = '';
+  }
+
   function downloadLogs() {
-    if (!buffer) return;
-    const blob = new Blob([buffer], { type: 'text/plain;charset=utf-8' });
+    const allLines = trailingFragment ? [...lines, trailingFragment] : lines;
+    if (allLines.length === 0) return;
+    const blob = new Blob([allLines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${pod || 'service'}-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.log`;
+    a.download = `${streamedPod || pod || 'service'}-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.log`;
     a.click();
     URL.revokeObjectURL(url);
   }
 
+  $: hasBufferedLines = lines.length > 0 || trailingFragment.length > 0;
   $: displayText = (() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return buffer;
-    return buffer
-      .split('\n')
-      .filter((line) => line.toLowerCase().includes(q))
-      .join('\n');
+    const visible = trailingFragment ? [...lines, trailingFragment] : lines;
+    if (!q) return visible.join('\n');
+    return visible.filter((line) => line.toLowerCase().includes(q)).join('\n');
   })();
 
   onDestroy(closeSocket);
@@ -109,13 +158,17 @@
       {:else}
         <Button size="sm" disabled={!pod} on:click={connect}>Stream Logs</Button>
       {/if}
-      <Button variant="secondary" size="sm" disabled={!connected} on:click={() => (paused = !paused)}>
-        {paused ? 'Resume' : 'Pause'}
+      <Button variant="secondary" size="sm" disabled={!connected} on:click={togglePause}>
+        {paused
+          ? pendingLines.length > 0
+            ? `Resume (${pendingLines.length} buffered)`
+            : 'Resume'
+          : 'Pause'}
       </Button>
-      <Button variant="secondary" size="sm" on:click={() => (buffer = '')} disabled={!buffer}>
+      <Button variant="secondary" size="sm" on:click={clearLogs} disabled={!hasBufferedLines && pendingLines.length === 0}>
         Clear
       </Button>
-      <Button variant="secondary" size="sm" on:click={downloadLogs} disabled={!buffer}>
+      <Button variant="secondary" size="sm" on:click={downloadLogs} disabled={!hasBufferedLines}>
         Download
       </Button>
       <label class="ml-1 inline-flex items-center gap-1.5 text-xs text-gray-300">
@@ -141,5 +194,5 @@
   <pre
     bind:this={logEl}
     class="h-[56vh] overflow-auto bg-naslos-dark p-4 font-mono text-xs leading-relaxed text-gray-200 whitespace-pre-wrap break-words"
-  >{displayText || (connected ? 'Waiting for log lines…' : 'Select a pod above and click "Stream Logs" to inspect live service output.')}</pre>
+  >{displayText || (hasBufferedLines && filter.trim() ? 'No log lines match the current filter.' : connected ? 'Waiting for log lines…' : 'Select a pod above and click "Stream Logs" to inspect live service output.')}</pre>
 </div>
