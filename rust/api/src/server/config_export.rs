@@ -1362,6 +1362,7 @@ mod tests {
             "localOnly",
             "protectedPaths",
             "internet",
+            "peers",
             "service",
             "port",
             "scheme",
