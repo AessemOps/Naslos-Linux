@@ -507,14 +507,14 @@ chart assertions in `scripts/audit.sh`, and mocked UI coverage in
   `values-installer.yaml` and `values-vm.yaml`; `scripts/pin-installer-values.py`,
   the release workflow digest/stale maps, `scripts/audit.sh`, and the Makefile
   all include the image (9 chart images).
-- **Release status (2026-12-31):** `v0.9.0` and `v0.9.1` are tagged/released,
-  and `v0.9.1` is deployed on the production node (Helm revision 98, Talos
+- **Release status (2027-01-02):** `v0.9.0` to `v0.9.2` are tagged/released,
+  and `v0.9.2` is deployed on the production node (Helm revision 99, Talos
   v1.15.0, Kubernetes v1.37.0) with the
   `ghcr.io/aessemops/naslos-files` package public like the other 8 chart
   packages (the provisioned node has no imagePullSecret). The 0.9.0/0.9.1 live
-  drills remain pending; existing nodes whose `naslos-openldap-tls` predates
-  the `naslos-openldap.<release-ns>.svc.cluster.local` FQDN SAN still need the
-  live rotation below. Model
+  drills remain pending; any other node whose `naslos-openldap-tls` predates
+  the `naslos-openldap.<release-ns>.svc.cluster.local` FQDN SAN needs the
+  rotation below. Model
   connections are operator-supplied (cloud keys or a local Ollama/compatible
   server); indexing is off until enabled after a dry scan, provider+dataset
   consent and optional token cap.
@@ -526,7 +526,7 @@ chart assertions in `scripts/audit.sh`, and mocked UI coverage in
   `naslos-openldap.<release-ns>.svc.cluster.local`; the OpenLDAP certificate's
   SANs include that FQDN. Existing installations whose `naslos-openldap-tls`
   was generated before that SAN was added must rotate the OpenLDAP TLS secret
-  (delete `naslos-openldap-tls` and rerun the bootstrap Job) so the broker's
+  ([operations.md](operations.md#090-rollout-notes)) so the broker's
   pinned TLS verification succeeds.
 - Health: `curl -sk https://naslos-files.<workload-ns>.svc.cluster.local:9092/ready`
   from a trusted pod; do not expose port 9092 outside the cluster.
