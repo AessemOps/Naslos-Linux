@@ -8,6 +8,7 @@
   import Button from '$lib/components/Button.svelte';
   import FormField from '$lib/components/FormField.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
+  import ServiceLogsPanel from '$lib/components/terminal/ServiceLogsPanel.svelte';
   import { theme } from '$lib/stores/theme';
 
   // Shell names mirror the API's allowlist (api/internal/server/websocket.go):
@@ -60,6 +61,7 @@
   let connected = false;
   let error = '';
   let loadingTargets = true;
+  let activeTab: 'shell' | 'logs' = 'shell';
 
   function selectedPod(): Pod | undefined {
     return pods.find(p => p.name === pod);
@@ -300,14 +302,40 @@
 
 <div class="mx-auto max-w-6xl">
   <PageHeader
-    title="Terminal"
-    subtitle="A shell inside a container on the node. Talos itself has no shell, so node work happens from here: zpool status works directly, and chroot /host … runs the host's own tools."
+    title="Terminal & Service Logs"
+    subtitle="Interactive container shell and live Kubernetes pod log streaming for core Naslos services."
   >
-    <div slot="actions">
-      {#if connected}
-        <Button variant="danger" on:click={disconnect}>Disconnect</Button>
-      {:else}
-        <Button on:click={connect} loading={connecting} disabled={!pod}>Connect</Button>
+    <div slot="actions" class="flex flex-wrap items-center gap-2">
+      <div class="inline-flex rounded-lg border border-naslos-border bg-naslos-dark p-0.5 text-xs">
+        <button
+          type="button"
+          class={`rounded-md px-3 py-1 font-medium transition-colors ${
+            activeTab === 'shell'
+              ? 'bg-naslos-primary text-white'
+              : 'text-gray-300 hover:text-naslos-strong'
+          }`}
+          on:click={() => (activeTab = 'shell')}
+        >
+          Shell
+        </button>
+        <button
+          type="button"
+          class={`rounded-md px-3 py-1 font-medium transition-colors ${
+            activeTab === 'logs'
+              ? 'bg-naslos-primary text-white'
+              : 'text-gray-300 hover:text-naslos-strong'
+          }`}
+          on:click={() => (activeTab = 'logs')}
+        >
+          Service Logs
+        </button>
+      </div>
+      {#if activeTab === 'shell'}
+        {#if connected}
+          <Button variant="danger" on:click={disconnect}>Disconnect</Button>
+        {:else}
+          <Button on:click={connect} loading={connecting} disabled={!pod}>Connect</Button>
+        {/if}
       {/if}
     </div>
   </PageHeader>
@@ -376,9 +404,13 @@
     </div>
   </div>
 
-  <!-- Terminal -->
-  <div class="card p-0 overflow-hidden">
+  <!-- Terminal (kept mounted when switching tabs so active shell session survives) -->
+  <div class="card p-0 overflow-hidden" class:hidden={activeTab !== 'shell'}>
     <div bind:this={terminalEl} class="h-[60vh] bg-naslos-dark"></div>
   </div>
+
+  {#if activeTab === 'logs'}
+    <ServiceLogsPanel {namespace} {pod} {container} />
+  {/if}
 </div>
 
