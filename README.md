@@ -211,7 +211,12 @@ extensions). Nothing is forked.
   datasets under `<pool>/vms/<name>` with quota equal to the declared disk,
   UEFI/BIOS with optional Secure Boot and an optional TPM 2.0 (`swtpm`; the
   Windows 11 combination is UEFI + Secure Boot + TPM), NAT with editable port
-  forwards, a browser console (noVNC over an owner-gated websocket bridge),
+  forwards or opt-in **LAN mode** (attach a guest to a pre-existing Talos
+  `BridgeConfig` host bridge over a dedicated second NIC or VLAN; off by
+  default — `virt.lanBridges` empty — and a LAN guest is a peer on your
+  physical network, outside Traefik/Authelia, able to reach other LAN hosts
+  and hostNetwork listeners), a browser console (noVNC over an owner-gated
+  websocket bridge),
   cloud-init NoCloud seeds (keys only), an ISO/cloud-image library with chunked
   browser upload and SSRF-guarded URL import, disk import (qcow2/raw/vmdk/vdi/
   vhdx with a fixed allow-list) and stopped-VM disk export, and ZFS
@@ -461,7 +466,7 @@ topic:
 | [app-catalog](docs/app-catalog.md) | Catalog, schema forms, Helm lifecycle, exposure |
 | [datasets-isolation](docs/datasets-isolation.md) | Isolating installed apps from the datasets root |
 | [virtual-machines](docs/virtual-machines.md) | QEMU supervisor, networking, console, snapshots |
-| [vm-lan-bridge](docs/vm-lan-bridge.md) | VM LAN bridge design spike (FR-VMT-04) |
+| [vm-lan-bridge](docs/vm-lan-bridge.md) | VM LAN bridge (FR-VMT-04): design, allow-list, pack member, runbook, owed drill |
 | [netbird](docs/netbird.md) | NetBird remote access: spike findings, N1 Talos extension, N2 enrolment API, N3 dashboard/DNS/routes, N4 Private exposure, N5 shared Remote access UI + wizard step, policy, drill plan |
 | [buddy-backup](docs/buddy-backup.md) | Owner-to-owner encrypted backup: enrollment, verify, restore |
 | [cloud-backup](docs/cloud-backup.md) | S3-compatible encrypted ZFS backup: providers, setup, DR |

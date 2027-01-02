@@ -45,6 +45,16 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   live Playwright **156 passed / 0 failed / 179 skipped**. Backup taken first:
   `~/naslos-backups/pre-0.9.2-20270102T001650Z/` (etcd, `/var/lib/naslos`,
   LDAP LDIFs, Secrets, Helm values; sensitive).
+- **Owed live drill (FR-VMT-04e, `[OPEN]`): VM LAN bridge.** After 0.10.0 is
+  released and deployed (or on a scratch node): create a bridge on a second NIC
+  (option A) or VLAN sub-interface (option B), set `virt.lanBridges`, confirm
+  `GET /api/virt/capabilities` reports `bridges`/`lanReady: true`, start a Linux
+  guest in LAN mode, verify a router DHCP lease for the shown MAC, LAN
+  reachability, NAT VMs unaffected, node/UI reachable, missing-bridge `409` and
+  no QEMU start, and an explicit mode-switch restart; record evidence in
+  `docs/virtual-machines.md` (drill step 11) before clearing `[OPEN]`. Windows 11
+  follows once UEFI + Secure Boot + TPM are in the guest image. Never test
+  option C (primary uplink) without console access and a maintenance ISO.
 - **Open findings from the 0.9.2 deploy (none fixed yet):**
   - **Nightly LDAP backup is broken:** last success 2026-11-23, predates 0.9.2.
     The job gets `Permission denied` writing `/backups/ldap`. It runs as uid
@@ -95,6 +105,26 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
   another dataset instead of silently 503-ing.
 - **Release notes (0.7.77 onwards; older ones are in the 2026-12-06 archive
   and the GitHub releases):**
+  - `0.10.0` (2027-01-02, **not yet tagged/deployed; branch `feature/vm-lan-bridge`**) — **VM LAN bridge (FR-VMT-04a–d).**
+    Opt-in `lan` networking: a guest attaches through `qemu-bridge-helper` to a
+    pre-existing Talos `BridgeConfig` host bridge (never created by Naslos or
+    vmd), with the stable name-derived MAC on the QEMU device. `virt.lanBridges`
+    (default `[]`, empty in both node/installer overlays) is the vmd allow-list;
+    non-empty renders the deny-by-default `naslos-vmd-bridge-conf` ConfigMap and
+    `VMD_LAN_BRIDGES` (the vmd image asserts `qemu-bridge-helper`; no new pod
+    mount/privilege). `GET /api/virt/capabilities` adds additive `bridges` and
+    `lanReady`; API create/update return `422` for invalid `nic`/forwards,
+    `409` naming configured bridges when unusable and `503` when capabilities are
+    unreachable; the supervisor re-checks the allow-list + bridge link at push
+    and start and fails closed (no NAT fallback). UI adds the NAT|LAN selector
+    (disabled with the reason when `lanReady` is false), bridge picker, guest
+    MAC, port-forward hiding/clearing, mode-switch restart warning and explicit
+    isolation warning; list/detail show `LAN via <bridge>` + MAC. The pack
+    carries optional `machine-config/vm-lan-bridge.yaml` (options A/B,
+    placeholders documented in `docs/installer-contract.md` §1.1.1), never
+    applied by default; the base install template is unchanged. Lockstep
+    installer `naslos-v0.10.0` required. **Tag/release and production deploy are
+    operator-gated; live drill owed (FR-VMT-04e `[OPEN]`).**
   - `0.9.2` (2027-01-01) — **Full-audit remediation (#441–#447).** Fixes the
     findings of the 2027-01-01 audit of 0.9.1: file-broker worker
     cancellation desync and index identity checks, files quiesce/resume pairing

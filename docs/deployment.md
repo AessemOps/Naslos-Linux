@@ -106,6 +106,20 @@ For the end-user install, first-setup and recovery walkthrough, see the
   `100.64.0.0/10`) on 443 and 50000 for the dashboard/Talos API rescue
   (FR-NB-10/11); keep it off unless you have console access (see the template
   header).
+- **VM LAN bridge (FR-VMT-04, opt-in).** By default the node has no bridge,
+  `virt.lanBridges` is empty and VM networking is NAT-only; the base machine
+  config and the install pack never create a host link. To give guests their
+  own LAN addresses, create a Talos `BridgeConfig` link first (a bridge with no
+  address over a dedicated second NIC or a VLAN sub-interface; the optional
+  pack member `machine-config/vm-lan-bridge.yaml` or the day-2 runbook in
+  [vm-lan-bridge.md](vm-lan-bridge.md) §6 — the primary-uplink variant needs
+  console access, `--mode=try`, saved config and MAC pinning), then add that
+  bridge name to `virt.lanBridges`. The chart then renders the deny-by-default
+  `qemu-bridge-helper` ACL (`/etc/qemu/bridge.conf`, one `allow <name>` per
+  entry) and passes `VMD_LAN_BRIDGES`; the supervisor image ships
+  `qemu-bridge-helper` and the pod gains no new mount or privilege. Remember a
+  LAN guest is a plain peer on the physical LAN (outside Traefik/Authelia, can
+  reach other LAN hosts) and the host firewall is a separate opt-in.
 - **Datasets for apps.** `apps.datasets` publishes the host datasets root
   (default `/var/mnt`) as a static RWX `naslos-datasets` PV/PVC that baseline
   apps mount, because PSA `baseline` forbids `hostPath` in `naslos-apps`.
@@ -914,7 +928,7 @@ the stable interfaces ([installer-contract.md](installer-contract.md); spec
 `FR-INSTALL`):
 
 ```bash
-make install-pack            # dist/naslos-install-pack-0.9.2.tar.gz (+ .sha256)
+make install-pack            # dist/naslos-install-pack-0.10.0.tar.gz (+ .sha256)
 ```
 
 The pack bundles the umbrella chart (with vendored subcharts),

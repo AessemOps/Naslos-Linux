@@ -467,6 +467,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lan_config_push_needs_a_configured_existing_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path().join("sys-net");
+        std::fs::create_dir_all(sysfs.join("br0/bridge")).unwrap();
+        let mut sup = Supervisor::with_datasets_root(
+            false,
+            1,
+            16,
+            dir.path().join("run"),
+            dir.path().join("datasets"),
+        );
+        sup.set_sysfs_net_for_test(sysfs.clone());
+        let sup = Arc::new(sup.with_lan_bridges(vec!["br0".into()]));
+        let server = Server::new(
+            "127.0.0.1:0",
+            sup,
+            Options {
+                auth_token: "token".into(),
+                datasets_root: dir.path().to_path_buf(),
+                ..Options::default()
+            },
+        );
+        let lan_body = |nic: &str| {
+            format!(
+                r#"{{"revision":"r-lan","vms":[{{"name":"lan1","cpu":1,"memMiB":128,"pool":"tank","desired":"stopped","disk":{{"sizeGB":1}},"net":{{"mode":"lan","nic":"{nic}"}}}}]}}"#
+            )
+        };
+        let put = |body: String| {
+            Request::builder()
+                .uri("/api/v1/vms/config")
+                .method("PUT")
+                .header("authorization", "Bearer token")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        // Not in the configured allow-list: 409 naming the configured bridge.
+        let response = server.router().oneshot(put(lan_body("br9"))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("allow-list"), "{text}");
+        assert!(text.contains("br0"), "{text}");
+
+        // Configured but the bridge link is gone: 409, never a silent NAT start.
+        std::fs::remove_dir_all(sysfs.join("br0/bridge")).unwrap();
+        let response = server.router().oneshot(put(lan_body("br0"))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("does not exist as a bridge link"), "{text}");
+    }
+
+    #[tokio::test]
     async fn a_bad_config_is_rejected_before_applying() {
         let server = test_server();
         let response = server

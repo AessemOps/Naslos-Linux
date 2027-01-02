@@ -96,6 +96,12 @@ spec:
               value: {{ $virt.vnc.firstDisplay | default 1 | quote }}
             - name: VMD_VNC_DISPLAYS
               value: {{ $virt.vnc.displays | default 16 | quote }}
+            {{- $lanBridges := index $virt "lanBridges" | default list }}
+            {{- if $lanBridges }}
+            # FR-VMT-04: the configured bridge allow-list; empty refuses LAN.
+            - name: VMD_LAN_BRIDGES
+              value: {{ join "," $lanBridges | quote }}
+            {{- end }}
           volumeMounts:
             - name: host-dev
               mountPath: /dev
@@ -108,6 +114,13 @@ spec:
               readOnly: true
             - name: vmd-run
               mountPath: /run/vmd
+            {{- if $lanBridges }}
+            # Deny-by-default qemu-bridge-helper ACL (only when bridges are set).
+            - name: vmd-bridge-conf
+              mountPath: /etc/qemu/bridge.conf
+              subPath: bridge.conf
+              readOnly: true
+            {{- end }}
             {{- if $virt.tls.enabled }}
             - name: vmd-tls
               mountPath: /etc/naslos/vmd-tls
@@ -148,6 +161,11 @@ spec:
             path: /sys
         - name: vmd-run
           emptyDir: {}
+        {{- if $lanBridges }}
+        - name: vmd-bridge-conf
+          configMap:
+            name: naslos-vmd-bridge-conf
+        {{- end }}
         {{- if $virt.tls.enabled }}
         - name: vmd-tls
           secret:

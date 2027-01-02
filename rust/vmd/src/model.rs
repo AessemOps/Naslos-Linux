@@ -29,13 +29,15 @@ pub enum DiskBus {
     Sata,
 }
 
-/// Guest networking is NAT (slirp) only; a host-bridge LAN mode is planned
-/// for a later release (see docs/spec.md FR-VMT-04).
+/// Guest networking: `nat` (QEMU slirp + per-VM port forwards) or `lan`
+/// (the guest's NIC attached to a pre-existing host bridge; see
+/// docs/spec.md FR-VMT-04 and docs/vm-lan-bridge.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum NetMode {
     #[default]
     Nat,
+    Lan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -88,12 +90,15 @@ pub struct DiskSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct NetSpec {
-    /// NAT is the only mode; the field stays on the wire for forward
-    /// compatibility with a future host-bridge mode.
     #[serde(default)]
     pub mode: NetMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<PortForward>,
+    /// The host bridge a `lan` VM attaches to (DM-7 `net.nic`, meaning the
+    /// bridge, not its member NIC). Required in `lan` mode, forbidden in
+    /// `nat` mode, and must be in the supervisor's configured allow-list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -277,6 +282,31 @@ pub fn validate_vm(spec: &VmSpec) -> Result<(), String> {
             spec.disk.size_gb
         ));
     }
+    match spec.net.mode {
+        NetMode::Nat => {
+            if let Some(nic) = &spec.net.nic {
+                return Err(format!(
+                    "net.nic ({nic:?}) is only valid in LAN mode; remove it or switch net.mode to \"lan\""
+                ));
+            }
+        }
+        NetMode::Lan => {
+            let Some(nic) = &spec.net.nic else {
+                return Err("LAN mode requires net.nic naming a host bridge".to_string());
+            };
+            if !valid_bridge_name(nic) {
+                return Err(format!(
+                    "bridge name {nic:?} is invalid: must be 1-15 characters, start with a lowercase letter, and contain only lowercase letters, digits, '.', '_' or '-'"
+                ));
+            }
+            if !spec.net.forwards.is_empty() {
+                return Err(
+                    "port forwards are not available in LAN mode; the guest listens on its own LAN address"
+                        .to_string(),
+                );
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     for fwd in &spec.net.forwards {
         if fwd.host == 0 {
@@ -326,6 +356,27 @@ pub fn validate_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A host bridge name is a Linux interface name (IFNAMSIZ: 1-15 bytes):
+/// starts with a lowercase letter, then lowercase letters, digits, '.', '_'
+/// or '-', with no path separator and no `..`. The same grammar is enforced
+/// by the API and by vmd before the name can reach QEMU's `br=` argument
+/// (SEC-1).
+pub fn valid_bridge_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 15 {
+        return false;
+    }
+    if name.contains('/') || name.contains("..") {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// A pool name is a single dataset component (flat, no '/', and never `.` or
@@ -416,6 +467,14 @@ pub fn qemu_binary() -> String {
     std::env::var("VMD_QEMU_BIN").unwrap_or_else(|_| "qemu-system-x86_64".to_string())
 }
 
+/// `qemu-bridge-helper` resolution (overridable for tests).
+pub fn bridge_helper_binary() -> String {
+    std::env::var("VMD_BRIDGE_HELPER_BIN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/lib/qemu/qemu-bridge-helper".to_string())
+}
+
 /// `qemu-img` resolution (overridable for tests).
 pub fn qemu_img_binary() -> String {
     std::env::var("VMD_QEMU_IMG_BIN").unwrap_or_else(|_| "qemu-img".to_string())
@@ -474,6 +533,7 @@ mod tests {
                     host: 8081,
                     dst: 80,
                 }],
+                nic: None,
             },
             cloud_init: Some(CloudInitSpec {
                 hostname: "test-vm".into(),
@@ -558,6 +618,81 @@ mod tests {
         let spec: VmSpec = serde_json::from_value(legacy).unwrap();
         assert!(!spec.secure_boot);
         assert!(!spec.tpm);
+        assert_eq!(spec.net.mode, NetMode::Nat);
+        assert!(spec.net.nic.is_none());
+    }
+
+    #[test]
+    fn bridge_names_follow_the_interface_grammar() {
+        for good in ["br0", "br-lan", "br0.20", "a_b", "br"] {
+            assert!(valid_bridge_name(good), "{good:?} must be valid");
+        }
+        for bad in [
+            "",
+            "Br0",
+            "0br",
+            "-br0",
+            "br/0",
+            "br..0",
+            "br 0",
+            "br@0",
+            "aaaaaaaaaaaaaaaa",
+        ] {
+            assert!(!valid_bridge_name(bad), "{bad:?} must not be valid");
+        }
+        assert!(valid_bridge_name(&"a".repeat(15)));
+    }
+
+    #[test]
+    fn lan_mode_requires_a_bridge_and_forbids_forwards() {
+        let mut spec = vm();
+        spec.net.mode = NetMode::Lan;
+        spec.net.forwards.clear();
+        spec.net.nic = None;
+        let err = validate_vm(&spec).unwrap_err();
+        assert!(err.contains("LAN mode requires net.nic"), "{err}");
+
+        spec.net.nic = Some("br0".into());
+        assert!(validate_vm(&spec).is_ok());
+
+        spec.net.forwards = vec![PortForward {
+            host: 8081,
+            dst: 80,
+        }];
+        let err = validate_vm(&spec).unwrap_err();
+        assert!(
+            err.contains("port forwards are not available in LAN mode"),
+            "{err}"
+        );
+
+        spec.net.forwards.clear();
+        spec.net.nic = Some("../br0".into());
+        assert!(validate_vm(&spec).is_err());
+    }
+
+    #[test]
+    fn nat_mode_forbids_nic() {
+        let mut spec = vm();
+        spec.net.nic = Some("br0".into());
+        let err = validate_vm(&spec).unwrap_err();
+        assert!(err.contains("only valid in LAN mode"), "{err}");
+    }
+
+    #[test]
+    fn a_lan_record_round_trips() {
+        let mut spec = vm();
+        spec.net.mode = NetMode::Lan;
+        spec.net.forwards.clear();
+        spec.net.nic = Some("br0".into());
+        let encoded = serde_json::to_value(&spec).unwrap();
+        assert_eq!(encoded["net"]["mode"], serde_json::json!("lan"));
+        assert_eq!(encoded["net"]["nic"], serde_json::json!("br0"));
+        let decoded: VmSpec = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.net, spec.net);
+        // A NAT record never serializes nic.
+        let nat = vm();
+        let encoded = serde_json::to_value(&nat).unwrap();
+        assert!(encoded["net"].get("nic").is_none());
     }
 
     #[test]

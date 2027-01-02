@@ -1,6 +1,6 @@
 # Naslos System Specification
 
-**Version:** 0.9.2 · **Status:** Normative · **Supersedes:** none (complements the topical docs in this directory)
+**Version:** 0.10.0 · **Status:** Normative · **Supersedes:** none (complements the topical docs in this directory)
 
 This document is the complete normative specification of Naslos. It defines
 *what the system MUST do* — requirements, contracts, data models, and
@@ -3330,8 +3330,8 @@ is ~3k lines of audited Rust (see `.kilo/plans/…-qemu-hypervisor.md`).
 - **FR-VMT-02** — VM creation MUST be validated server-side before any host
   change: DNS-1123 name, pool existence, vCPU/memory/disk ranges, unique
   host ports across all VMs, firmware/disk-format/bus enums, the UEFI-only
-  `secureBoot` flag (FR-VMT-12), the NAT-only
-  network mode, library references (`isos/<file>`), and cloud-init fields
+  `secureBoot` flag (FR-VMT-12), the network mode and, for `lan`, the bridge
+  allow-list (FR-VMT-04), library references (`isos/<file>`), and cloud-init fields
   (hostname, POSIX user, ≤20 SSH public keys, no passwords). vmd MUST
   re-validate the same rules before building any QEMU command line (SEC-1: no
   unvalidated string ever reaches `exec`).
@@ -3349,16 +3349,79 @@ is ~3k lines of audited Rust (see `.kilo/plans/…-qemu-hypervisor.md`).
   through a per-VM lifecycle lock; it destroys the dataset only after the
   record is removed, restoring the record if the destroy fails. The UI MUST
   ask the operator to type the VM name before sending that request.
-- **FR-VMT-04** — Networking v1 is NAT (slirp) with per-VM editable TCP port
-  forwards exposed on the node; that is the only mode. A LAN mode that gives
-  the guest its own DHCP address is **[OPEN]**: the planned path is a Talos
-  `BridgeConfig` host bridge (the sanctioned KubeVirt-on-Talos pattern),
-  which re-addresses the node's primary interface and is therefore a separate
-  release; no Talos machine-config change is made today. A future implementer
-  MUST NOT revive the removed macvtap path unchanged: its capability probe
-  created a throwaway macvtap linked to `lo` (a false negative on kernels
-  that do have macvtap), and the device was created without the guest's
-  stable MAC, so macvtap's ingress filter dropped unicast to the guest.
+- **FR-VMT-04** — VM networking has two modes. `nat` (the default) is QEMU
+  slirp with per-VM editable TCP port forwards exposed on the node. `lan`
+  attaches the guest's NIC to a **pre-existing** host bridge and is the only
+  mode in which a guest obtains its own address on the physical network; it
+  MUST be opt-in per VM and MUST require a bridge that the node operator has
+  configured outside Naslos (a Talos `BridgeConfig` document; Naslos and the
+  supervisor MUST NOT create, modify or delete host links). In `lan` mode the
+  record MUST carry `net.nic` naming a bridge on the supervisor's configured
+  allow-list, port forwards MUST be rejected (`422`), and the supervisor MUST
+  refuse a bridge that is not in the allow-list or does not exist as a bridge
+  link (`409`). In `nat` mode the record MUST NOT carry `net.nic`: a request
+  that does is rejected (`422`), and a switch back to `nat` clears the stored
+  value, so an optional field can never be inert in one mode and meaningful in
+  the other. The guest's stable name-derived MAC MUST be preserved in both
+  modes. A `lan` VM is a peer of the physical network: the UI MUST warn that
+  it is outside Traefik/Authelia, that it can reach other LAN hosts, and that
+  any hostNetwork listener on the node is reachable from it. The default
+  install path MUST NOT create a bridge and MUST remain `nat`-only; enabling a
+  bridge is a node-level network change with its own release note, runbook
+  (console access, `--mode=try` with a widened timeout, saved config,
+  maintenance ISO) and drill. A future implementer MUST NOT revive the removed
+  macvtap path unchanged: its capability probe created a throwaway macvtap
+  linked to `lo` (a false negative on kernels that do have macvtap), and the
+  device was created without the guest's stable MAC, so macvtap's ingress
+  filter dropped unicast to the guest. *(design:
+  [`docs/vm-lan-bridge.md`](vm-lan-bridge.md))*
+- **FR-VMT-04a** — `GET /api/virt/capabilities` MUST report the usable LAN
+  bridges (`bridges: [{name, members, mtu, up}]`) and whether LAN mode is
+  available (`lanReady`). A node with no configured bridge MUST report
+  `lanReady: false`; the UI MUST disable LAN mode with the reason instead of
+  failing at save time, and the API MUST NOT accept `mode: "lan"` on such a
+  node (fail closed `503` when the supervisor is unreachable, `409` naming the
+  configured bridges when the requested bridge is not usable).
+- **FR-VMT-04b** — The supervisor MUST attach a `lan` guest through a
+  deny-by-default mechanism whose allowed bridge set is fixed at configure time
+  (not taken from the API request): QEMU's bridge backend with
+  `qemu-bridge-helper` and a root-owned `bridge.conf` naming only the configured
+  bridges, or an equivalent that creates the tap itself and passes it to QEMU by
+  fd. The guest's stable MAC MUST be presented by the QEMU device; a host-side
+  tap MAC MUST NOT be used as the guest's identity. A tap name the supervisor
+  chooses MUST be at most 15 characters, derived from the VM name by a bounded
+  function (not by concatenating it), and MUST be unique across VMs. The bridge
+  name MUST be validated (length, character set, no path separators) and MUST
+  match the allow-list before it reaches any process argument. The pod MUST
+  remain `privileged` in the privileged workload namespace; LAN mode MUST NOT add
+  host PID/IPC, a service-account token or any port/Service on the LAN.
+- **FR-VMT-04c** — When the bridge is the node's management uplink, the change
+  MUST be delivered as a machine-config patch that (a) removes the legacy
+  `machine.network.interfaces` entry for that link in the same patch, (b) pins
+  the bridge hardware address to the uplink's MAC so the DHCP lease and node
+  address are preserved, (c) runs with `--mode=try` and a timeout no shorter than
+  the verified bring-up time, (d) is applied only with console access available
+  and a saved previous config plus a maintenance ISO, and (e) is confirmed with a
+  genuinely different configuration update, never a reboot. `KubeNodeConfig.nodeIP.validSubnets`
+  MUST cover the address the kubelet picks, per FR-NET-06.
+- **FR-VMT-04d** — The installer pack MAY carry an optional machine-config
+  member (`machine-config/vm-lan-bridge.yaml`) that creates a VM bridge (a
+  bridge with no address on a dedicated second NIC or a VLAN sub-interface).
+  The default install path MUST NOT apply it and MUST NOT create a bridge: the
+  base `machine-config/naslos-installer.yaml.tmpl` and its three placeholders
+  MUST remain unchanged, and applying the optional member MUST require an
+  explicit operator opt-in recorded in the pack/installer contract (the
+  primary-uplink variant stays a day-2 runbook with FR-VMT-04c's safeguards,
+  never a pack-applied member). A routine Helm upgrade or web upgrade MUST
+  never re-render link documents.
+- **FR-VMT-04e** — Documentation: the bridge design, the option matrix (second
+  NIC / VLAN / primary uplink), the rollout and revert runbook, and the isolation
+  consequences MUST be documented and kept current
+  (`docs/vm-lan-bridge.md`, `docs/vm-parity.md`, `docs/virtual-machines.md`,
+  `docs/deployment.md`). Acceptance drill **[OPEN]**: the drill (guest receives a
+  DHCP lease from the LAN router, node and UI stay reachable, NAT unaffected,
+  revert works) MUST be recorded with evidence before the requirement leaves
+  `[OPEN]`.
 - **FR-VMT-05** — Boot media: an install ISO attaches as a CD-ROM from the
   per-pool image library (`<pool>/vms/isos`). UEFI (OVMF, with a per-VM
   writable vars copy) is the default firmware; BIOS (SeaBIOS) remains a
@@ -5581,6 +5644,8 @@ access through MCP, and browsing ZFS snapshots.
 | `/api/volumes/zfs/{pool}` | GET, DELETE | Pool health / destroy |
 | `/api/volumes/zfs/{pool}/raidz/expand` | POST | Attach one disk to a RAIDZ vdev (`?confirm=<disk>` in the body; `409` while a scrub/resilver/expansion runs) (FR-STO-12) |
 | `/api/volumes/zfs/{pool}/spares` | POST, DELETE | Add / remove (`?disk=`) a hot spare (FR-STO-13) |
+| `/api/volumes/zfs/{pool}/cache` | POST, DELETE | Add / remove (`?disk=`) an L2ARC read cache vdev |
+| `/api/volumes/zfs/arc` | GET, PUT | Read ZFS ARC stats and configured limit / update runtime `zfs_arc_max` (`{maxBytes}`) |
 | `/api/volumes/zfs/{pool}/spare-autoreplace` | GET, PUT | Read / set (`{enabled}`) the per-pool hot-spare auto-activation opt-in (`naslos:spare-autoreplace`); new pools default on, existing pools read off (FR-STO-13) |
 | `/api/volumes/zfs/{pool}/special` | POST | Add a mirrored special vdev (two disks; typed confirm on RAIDZ2/3) (FR-STO-14) |
 | `/api/volumes/zfs/{pool}/log` | POST, DELETE | Add (`{disk}`) / remove (`?disk=`) a separate log (SLOG/ZIL) vdev; one logs group, `409` during a RAIDZ expansion (FR-STO-15) |
@@ -5697,6 +5762,8 @@ the `/api/files/*` handlers (A2), `/api/share-links/*` (B1),
 | `/api/v1/pools/import` | GET, POST | `zpool import`; GET lists importable pools with member `disks` and `topology` parsed from the `zpool import` config tree (member aliases resolve to kernel disks or fail closed; mixed data-vdev classes fail closed as empty topology) |
 | `/api/v1/pools/{name}` | GET, DELETE | Status/iostat / destroy |
 | `/api/v1/pools/{pool}/scrub` | POST | Start `zpool scrub <validated pool>` (FR-STO-11) |
+| `/api/v1/pools/{pool}/cache` | POST, DELETE | Add / remove an L2ARC (`cache`) vdev member |
+| `/api/v1/zfs/arc` | GET, PUT | Read ARC stats & configured limit / update `/sys/module/zfs/parameters/zfs_arc_max` |
 | `/api/v1/disks/health` | GET | Per-disk SMART + ZFS health (FR-DHK) |
 | `/api/v1/datasets/{pool}` | GET, POST | List / create datasets |
 | `/api/v1/datasets/{dataset}` | PUT | Set the allow-listed editable properties (`{options}`, FR-STO-17) |
@@ -5724,7 +5791,7 @@ the `/api/files/*` handlers (A2), `/api/share-links/*` (B1),
 - **DM-4 Share**: `{ "name", "path", "protocol": "smb"|"nfs", "description", "readOnly": bool, "browseable": bool, "allowedHosts": [], "validUsers": [], "validGroups": [], "timeMachine": bool, "noRootSquash": bool, "shadowCopies": bool, "audit": bool, "createdAt", "enabled": bool }` — `path` MUST be inside the ZFS base and MUST NOT contain a `.zfs` component; the three list fields MUST be arrays (never `null`, including when read back from disk); `validUsers` entries render bare and `validGroups` entries render as `@group` in `smb.conf` (FR-SHR-07/12); `shadowCopies` and `audit` default to false and are valid only for `smb` (FR-SHR-14/15).
 - **DM-5 SystemMetrics**: see FR-MET-03. CPU also carries `model`, `temperatureC` (nullable), and `perCore[]` (`core`, `usagePercent`, optional `frequencyMhz`). `updatedAt` is RFC 3339; before the first successful collection it is the Go zero time and consumers MUST treat it as "no data yet".
 - **DM-6 DiskHealth**: `{ "smartctlAvailable": bool, "error": string, "temperatureWarningC": number, "wearWarningPercent": number, "disks": [{ "device", "size", "isSystemDisk", "model", "serial", "busPath", "type", "signatures": [], "inPool"?, "smart": { "available", "enabled", "health": "PASSED"|"FAILED"|"UNKNOWN", "temperatureC"?, "powerOnHours"?, "wearPercent"?, "reallocatedSectors"?, "pendingSectors"?, "uncorrectableSectors"?, "mediaErrors"?, "errorCount"?, "standby", "message" }, "zfs"?: { "pool", "vdev", "state", "readErrors", "writeErrors", "cksumErrors" }, "selfTest"?: { "device", "lastShortStarted"?, "lastLongStarted"?, "lastShort"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "lastLong"?: { "kind", "status", "passed", "hours"?, "result", "finishedAt" }, "pending"?: { "kind", "startedAt" } } }] }` — `smart.available:false` is normal for virtio/USB/RAID devices and MUST NOT fail the endpoint (FR-DHK-02/03); `selfTest` is present only after the scheduler has touched the disk (FR-DHK-07).
-- **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
+- **DM-7 Vm**: `{ "name", "pool", "cpu", "memMiB", "autostart": bool, "firmware": "uefi"|"bios", "secureBoot": bool, "tpm": bool, "desired": "running"|"stopped", "disk": { "sizeGB", "format": "qcow2"|"raw", "bus": "virtio"|"sata", "sourceImage"?: "isos/<file>" }, "net": { "mode": "nat"|"lan", "forwards": [{ "host", "dst" }], "nic"? }, "cloudInit"?: { "hostname", "user", "sshKeys": [] }, "iso"?: "isos/<file>" | null }`. `name` is a DNS-1123 label; `secureBoot` is omitted in pre-FR-VMT-12 records and defaults to `false`; `tpm` is omitted in pre-FR-VMT-13 records and defaults to `false`; `net.mode` defaults to `nat` and `net.nic` is absent in pre-FR-VMT-04 records, and `net.nic` names the **bridge** (not its member NIC) and is required in `lan`, forbidden in `nat` (FR-VMT-04); live fields (`state`: "running"|"stopped"|"unknown", `pid`, `cpuPercent`, `memUsedMiB`, `unexpectedExit`, `lastError`) are merged in responses and MUST NOT be persisted; the console credentials (`vncPort`, `vncPassword`) appear only in the `/api/ws/vm/{name}/vnc` preflight, never in list or detail payloads (FR-VMT).
 - **DM-8 StorageSchedule**: `{ "id", "kind": "snapshot"|"scrub", "target", "cadence": "hourly"|"daily"|"weekly", "runAt", "keep": number, "recursive": bool, "enabled": bool, "lastRun"?, "lastResult"?, "lastError"?, "nextRun"? }`. `target` is a dataset path for `snapshot` and a pool name for `scrub`; `keep` is always 0 for `scrub`; `lastResult` is `ok`/`failed`/`skipped`/`started` (a scrub is `started` until its scan line reports completion). Timestamps are RFC 3339 UTC (FR-STO-10/11).
 - **DM-9 ConfigExport**: `{ "kind": "naslos-config-export", "schemaVersion": 1, "generatedAt", "naslosVersion", "baseDomain", "shares": [DM-4 without createdAt], "storageSchedules": [DM-8 without lastRun/lastResult/lastError/nextRun], "buddySchedules": [{ "id", "dataset", "source", "receivers": [], "cadence", "runAt", "pruneKeep", "enabled" }], "cloudDestinations": [{ "id", "name", "endpoint", "region", "bucket", "prefix", "pathStyle", "allowInsecureHttp", "enabled" }], "cloudSchedules": [{ "id", "dataset", "destinations": [], "cadence", "runAt", "keepLineages", "enabled" }], "domains": [{ "baseDomain", "dnsProvider", "providerConfig": {}, "acmeEmail", "environment", "primary", "sso", "appRecordsDdnsEntry": string|null }], "ddnsEntries": [{ "id", "provider", "zone", "record", "recordType", "ttl", "enabled", "providerConfig": {} }], "apps": [{ "name", "source", "channel", "chartVersion", "baseDomain", "exposure": { "subdomain", "tls", "auth", "level", "localOnly", "protectedPaths": [], "internet", "peers": [], "service", "port", "scheme" }, "datasets": [], "privileged", "env": [{ "name", "secret" }], "values"?: {}, "redactedKeys": [], "valuesOmitted": bool }], "datasetRegistry": [{ "name", "hostPath", "shared", "warningAcknowledged" }], "nodeSettings": { "buddy": { "receiveEnabled": bool, "receiveDataset": string }, "ups": { "enabled": bool, "host": string, "port": number, "upsName": string, "shutdownTrigger": string, "batteryPercent": number, "onBatterySeconds": number, "gracefulVmTimeoutSeconds": number }, "smartSelfTests": { "enabled": bool, "shortRunAt": string, "longRunAt": string, "skipStandby": bool, "skipDuringScrub": bool }, "dr": { "enabled": bool, "cadence": string, "runAt": string, "keep": number, "cloudDestinations": [], "buddyReceivers": [] }, "setup": { "completed": bool, "completedAt": string|null, "steps": {}, "defaultMode": "easy"|"advanced" }, "server": { "displayName": string, "timezone": string }, "ai": { "connections": [{ "id": string, "name": string, "provider": string, "baseUrl": string, "embeddingModel": string, "embeddingDimension": number|null, "answerModel": string, "privateNetwork": bool, "enabled": bool }], "datasets": [settings without API keys] } } }`. Every list section is an array, never `null` (`nodeSettings` is the one object section). No field may carry a credential value, credential Secret name, solver body, the Buddy identity/KEK or Kubernetes Secret data; `values` excludes the catalog's secret-marked keys at any depth, is omitted entirely when `valuesOmitted` is true, and `providerConfig` contains only keys the provider schema declares non-secret (free-form credential templates such as the generic DDNS `updateUrl`/`body` are omitted). The `nodeSettings.ai` section carries secret-free connection metadata and per-dataset indexing/consent settings (no `apiKey`, no `hasApiKey`); `shareLinks`/`remoteAccess` are live node toggles and are not exported. Import consumes this exact shape (FR-CFG-04); app records and API-owned `nodeSettings` are validated/reported skipped because installing them needs the catalog or `/api/ai/*` path.
 - **DM-10 ReplicationJob**: `{ "id", "source", "destination", "snapshot"?, "recursive": bool, "pruneKeep"?: number, "state": "running"|"succeeded"|"failed"|"cancelled", "startedAt", "finishedAt"?, "progress": { "bytes", "estimatedBytes" }, "incremental": bool, "estimatedBytes"?, "result"?: { "status": "replicated"|"up-to-date", "source", "destination", "snapshot", "baseSnapshot"?, "baseGUID"?, "toGUID"?, "incremental": bool, "recursive": bool, "bytes", "estimatedBytes", "prunedSnapshots", "retentionError"?, "durationSeconds" }, "error"? }`. Jobs are in memory; `snapshot` is empty until the job creates one; timestamps are RFC 3339 UTC (FR-REP-01/06).
@@ -5988,16 +6055,17 @@ Dynamic DNS and the provider registry are verified by
 | `a_managed_secret_is_copied_verified_and_the_apps_copy_removed`, `an_operator_secret_is_copied_but_never_deleted`, `a_keys_copy_wins_and_a_managed_apps_leftover_is_removed`, `a_second_run_is_a_no_op`, `a_partial_keys_copy_keeps_the_complete_apps_copy`, `a_rotated_value_retires_the_stale_apps_copy`, `a_binary_value_is_copied_byte_for_byte`, `deleting_an_entry_still_cleans_the_apps_namespace_after_a_keys_error` (`rust/api/tests/ddns_credentials.rs`) | FR-DNS-04 (the migration's IO: create-only copy, byte-exact copy, a partial copy never retires the complete source while a newer rotated copy does, operator Secret untouched and unlabelled, both copies attempted on delete) |
 | `a_partial_keys_copy_does_not_supersede_a_complete_apps_copy`, `a_rotated_value_still_counts_as_covered`, `a_copy_preserves_non_utf8_bytes_exactly`, `raw_data_folds_string_data_the_way_the_api_server_does` (`ddns::tests`) | FR-DNS-04 (the delete guard requires a missing key, not a differing value, to block; the copy keeps raw bytes) |
 | `helm lint` + `scripts/audit.sh` DDNS assertions | FR-DNS-03/04 (env wired, egress port-scoped, no release-namespace Secret access) |
-| `naslos_vmd::model::tests::*` | FR-VMT-02/12 (name/range/enum/cloud-init/secure-boot validation, legacy-record defaults, library traversal guards) |
-| `naslos_vmd::args::tests::*` (golden argv) | FR-VMT-02/05/12 (SEC-1: the exact QEMU command line is a pinned, reviewable diff; Secure Boot pins the secboot pair, SMM and secure pflash) |
-| `naslos_vmd::capabilities::tests::*` | FR-VMT-01/12 (Secure Boot availability is reported, never inferred from a plain UEFI pair) |
-| `naslos_vmd::qmp::tests::*`, `naslos_vmd::supervisor::tests::*` | FR-VMT-10/11 (QMP round-trip incl. event skipping, reconcile invariants, force-stop guards, VNC tunnel display range) |
-| `naslos_vmd::server::tests::*` (VNC tunnel) | FR-VMT-08/11 (authenticated tunnel proxies bytes to the loopback display port, out-of-range port refused) |
+| `naslos_vmd::model::tests::*` | FR-VMT-02/04/12 (name/range/enum/cloud-init/secure-boot validation, LAN `nic`/forward validation, bridge-name grammar, legacy-record defaults, library traversal guards) |
+| `naslos_vmd::args::tests::*` (golden argv) | FR-VMT-02/04/05/12 (SEC-1: the exact QEMU command line is a pinned, reviewable diff; Secure Boot pins the secboot pair, SMM and secure pflash; LAN pins the bridge netdev, helper path, allow-list and stable MAC; NAT is regression-pinned) |
+| `naslos_vmd::capabilities::tests::*` | FR-VMT-01/04a/12 (Secure Boot availability is reported, never inferred from a plain UEFI pair; bridge allow-list ∩ sysfs ∩ `bridge.conf`, `lanReady` gating and the tun probe) |
+| `naslos_vmd::qmp::tests::*`, `naslos_vmd::supervisor::tests::*` | FR-VMT-04/10/11 (QMP round-trip incl. event skipping, reconcile invariants, force-stop guards, VNC tunnel display range; LAN config-push/start bridge guard fails closed, bridge argv + stable MAC) |
+| `naslos_vmd::server::tests::*` (VNC tunnel, LAN config push) | FR-VMT-04/08/11 (authenticated tunnel proxies bytes to the loopback display port, out-of-range port refused; LAN config push refused `409` naming configured bridges) |
 | `naslos_vmd::images::tests::*` | FR-VMT-07 (SSRF guard covers mapped/ULA addresses, scheme allowlist, upload name guards, redirect resolution) |
 | `naslos_vmd::cloudinit::tests::*` | FR-VMT-06 (no password fields, pwauth disabled, instance-id tracks the seed) |
-| `naslos_api::virt::tests::*`, `naslos_api::server::virt::tests::*` | FR-VMT-03/09/10/12 (store round-trip + revalidation, legacy records default `secureBoot` off, boot render marks autostart VMs, views survive a dead supervisor, credentials stay out of payloads; delete/restore confirm and fail-closed checks, immutable disk/pool fields, per-VM lifecycle locks, console origin/audit refusals) |
+| `naslos_api::virt::tests::*`, `naslos_api::server::virt::tests::*`, `naslos_api::vmd::tests::*` | FR-VMT-03/04/04a/09/10/12 (store round-trip + revalidation, legacy records default `secureBoot` off / `nat` with no `nic`, `nic` round-trip and switch-to-`nat` clears it, boot render marks autostart VMs, views survive a dead supervisor, credentials stay out of payloads; capabilities proxy additive parse; LAN create/update fail-closed `503` when capabilities are unreachable and `409` naming configured bridges; delete/restore confirm and fail-closed checks, immutable disk/pool fields, per-VM lifecycle locks, console origin/audit refusals) |
 | `contract.rs` virt tests (fail-closed shapes, octet-stream scoped to the upload route only, console origin/auth) | FR-VMT-08/11 |
-| `ui/tests/vms.spec.ts` (capability-skip) | FR-VMT-01 (banner on KVM-less nodes, list contract, preflight 409 on a stopped VM) |
+| `ui/tests/vms.spec.ts` (capability-skip) | FR-VMT-01/04a (banner on KVM-less nodes, list contract incl. `bridges`/`lanReady`, preflight 409 on a stopped VM) |
+| `ui/tests/vms-lan.spec.ts` (mocked) | FR-VMT-04/04a (LAN disabled with the reason when `lanReady` is false, create/edit bridge picker + guest MAC, forwards hidden/rejected in LAN, mode-switch restart warning, `LAN via <bridge>` + MAC in list/detail) |
 
 NVMe-oF TCP is not implemented (spike only); every `FR-NVME` requirement is
 **[OPEN]**. The planned validation items are defined in
@@ -6106,7 +6174,7 @@ corresponding test in the same PR.
 ## 8. Versioning & conformance
 
 - **VER-1** — The spec version matches the product version in `charts/naslos`
-  values (`0.9.2` at time of writing; the 1.0.0 bump follows the candidate
+  values (`0.10.0` at time of writing; the 1.0.0 bump follows the candidate
   drills and soak in [1.0.0-candidate.md](1.0.0-candidate.md)).
 - **VER-2** — Deployed images carry build suffixes (`naslos-api:0.1.0-r10`,
   `naslos-ui:0.1.0-r11`) because the registry reuses tags with

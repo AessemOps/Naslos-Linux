@@ -4,7 +4,7 @@
 //! string ever reaches the command line unvalidated. The golden tests pin the
 //! exact argv for the reference VMs so a render change is a reviewable diff.
 
-use crate::model::{DiskBus, DiskFormat, Firmware, VmSpec};
+use crate::model::{DiskBus, DiskFormat, Firmware, NetMode, VmSpec};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
@@ -33,6 +33,12 @@ pub struct BuildContext {
     /// Unix socket of this VM's swtpm instance. Required when `spec.tpm` is
     /// set; the supervisor spawns swtpm on that socket before QEMU.
     pub tpm_socket: Option<PathBuf>,
+    /// Configured LAN bridge allow-list (`VMD_LAN_BRIDGES`). A `lan` VM's
+    /// `net.nic` must match an entry here; the `br=` value is taken from this
+    /// list, never from the request string (SEC-1).
+    pub lan_bridges: Vec<String>,
+    /// Path to `qemu-bridge-helper` (empty selects the built-in default).
+    pub bridge_helper: String,
 }
 
 /// The firmware images shipped in the vmd image. Secure Boot is a distinct
@@ -198,14 +204,51 @@ pub fn qemu_args(spec: &VmSpec, ctx: &BuildContext) -> Result<Vec<String>, Strin
         args.push("tpm-crb,tpmdev=tpm0".into());
     }
 
-    // Networking: NAT (slirp) with the VM's TCP port forwards.
+    // Networking: NAT (slirp) with the VM's TCP port forwards, or LAN via a
+    // pre-existing host bridge (FR-VMT-04). The guest's stable name-derived
+    // MAC lives on the virtio device in both modes.
     let mac = stable_mac(&spec.name);
-    let mut netdev = String::from("user,id=net0");
-    for fwd in &spec.net.forwards {
-        netdev.push_str(&format!(",hostfwd=tcp::{}-:{}", fwd.host, fwd.dst));
+    match spec.net.mode {
+        NetMode::Nat => {
+            if let Some(nic) = &spec.net.nic {
+                return Err(format!(
+                    "net.nic ({nic:?}) is only valid in LAN mode; remove it or switch net.mode to \"lan\""
+                ));
+            }
+            let mut netdev = String::from("user,id=net0");
+            for fwd in &spec.net.forwards {
+                netdev.push_str(&format!(",hostfwd=tcp::{}-:{}", fwd.host, fwd.dst));
+            }
+            args.push("-netdev".into());
+            args.push(netdev);
+        }
+        NetMode::Lan => {
+            let Some(nic) = &spec.net.nic else {
+                return Err("LAN mode requires net.nic naming a host bridge".to_string());
+            };
+            if !crate::model::valid_bridge_name(nic) {
+                return Err(format!("bridge name {nic:?} is invalid"));
+            }
+            if !spec.net.forwards.is_empty() {
+                return Err(
+                    "port forwards are not available in LAN mode; the guest listens on its own LAN address"
+                        .to_string(),
+                );
+            }
+            let Some(bridge) = ctx.lan_bridges.iter().find(|bridge| *bridge == nic) else {
+                return Err(format!(
+                    "bridge {nic:?} is not in the configured LAN bridge allow-list"
+                ));
+            };
+            let helper = if ctx.bridge_helper.is_empty() {
+                crate::model::bridge_helper_binary()
+            } else {
+                ctx.bridge_helper.clone()
+            };
+            args.push("-netdev".into());
+            args.push(format!("bridge,id=net0,br={bridge},helper={helper}"));
+        }
     }
-    args.push("-netdev".into());
-    args.push(netdev);
     args.push("-device".into());
     args.push(format!("virtio-net-pci,netdev=net0,mac={mac}"));
 
@@ -405,6 +448,8 @@ mod tests {
             cloud_init_seed: Some(PathBuf::from("/var/mnt/tank/vms/test-vm/seed.iso")),
             iso_path: Some(PathBuf::from("/var/mnt/tank/vms/isos/debian-13.iso")),
             tpm_socket: Some(PathBuf::from("/run/vmd/test-vm.swtpm-sock")),
+            lan_bridges: Vec::new(),
+            bridge_helper: "/usr/lib/qemu/qemu-bridge-helper".into(),
         }
     }
 
@@ -484,6 +529,85 @@ mod tests {
             "none".into(),
         ];
         assert_eq!(argv, expected);
+    }
+
+    #[test]
+    fn golden_args_lan_bridge() {
+        let mut s = spec("test-vm");
+        s.net.mode = NetMode::Lan;
+        s.net.forwards.clear();
+        s.net.nic = Some("br0".into());
+        let mut c = ctx();
+        c.lan_bridges = vec!["br0".into()];
+        let argv = qemu_args(&s, &c).unwrap();
+        let mac = stable_mac("test-vm");
+        let expected: Vec<String> = vec![
+            "-name".into(),
+            "naslos-vm-test-vm".into(),
+            "-machine".into(),
+            "q35,accel=kvm".into(),
+            "-cpu".into(),
+            "host".into(),
+            "-smp".into(),
+            "2".into(),
+            "-m".into(),
+            "2048".into(),
+            "-vga".into(),
+            "std".into(),
+            "-device".into(),
+            "virtio-balloon-pci".into(),
+            "-drive".into(),
+            "file=/var/mnt/tank/vms/test-vm/disk.qcow2,if=virtio,format=qcow2,cache=writeback,discard=unmap".into(),
+            "-drive".into(),
+            "if=pflash,format=raw,readonly=on,file=/usr/share/ovmf/OVMF_CODE_4M.fd".into(),
+            "-drive".into(),
+            "if=pflash,format=raw,file=/var/mnt/tank/vms/test-vm/vars.fd".into(),
+            "-netdev".into(),
+            "bridge,id=net0,br=br0,helper=/usr/lib/qemu/qemu-bridge-helper".into(),
+            "-device".into(),
+            format!("virtio-net-pci,netdev=net0,mac={mac}"),
+            "-vnc".into(),
+            "127.0.0.1:3,password=on".into(),
+            "-qmp".into(),
+            "unix:/run/vmd/test-vm.qmp,server,nowait".into(),
+            "-drive".into(),
+            "file=/var/mnt/tank/vms/isos/debian-13.iso,media=cdrom,readonly=on".into(),
+            "-drive".into(),
+            "file=/var/mnt/tank/vms/test-vm/seed.iso,format=raw,if=virtio".into(),
+            "-display".into(),
+            "none".into(),
+            "-serial".into(),
+            "none".into(),
+        ];
+        assert_eq!(argv, expected);
+    }
+
+    #[test]
+    fn lan_bridge_comes_from_the_allow_list() {
+        let mut s = spec("lan-vm");
+        s.net.mode = NetMode::Lan;
+        s.net.forwards.clear();
+        s.net.nic = Some("br0".into());
+        let mut c = ctx();
+        // Not configured: refused before any argv is built.
+        let err = qemu_args(&s, &c).unwrap_err();
+        assert!(err.contains("allow-list"), "{err}");
+        c.lan_bridges = vec!["br0".into()];
+        c.bridge_helper = "/opt/helper".into();
+        let joined = qemu_args(&s, &c).unwrap().join(" ");
+        assert!(
+            joined.contains("-netdev bridge,id=net0,br=br0,helper=/opt/helper"),
+            "{joined}"
+        );
+        assert!(!joined.contains("user,id=net0"), "{joined}");
+        s.net.nic = Some("../br0".into());
+        assert!(qemu_args(&s, &c).is_err());
+        s.net.nic = Some("br0".into());
+        s.net.forwards = vec![PortForward {
+            host: 8081,
+            dst: 80,
+        }];
+        assert!(qemu_args(&s, &c).is_err());
     }
 
     #[test]

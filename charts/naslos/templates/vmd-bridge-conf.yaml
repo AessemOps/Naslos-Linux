@@ -1,0 +1,26 @@
+{{- /*
+FR-VMT-04: the deny-by-default ACL for qemu-bridge-helper. Rendered only when
+virt.lanBridges is non-empty; each entry becomes one `allow <name>` line in the
+root-owned /etc/qemu/bridge.conf file mount. The bridge itself is a pre-existing
+Talos BridgeConfig link — the chart never creates a host link.
+*/}}
+{{- $virt := get .Values "virt" | default dict }}
+{{- $bridges := index $virt "lanBridges" | default list }}
+{{- if and $virt.enabled (gt (len $bridges) 0) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: naslos-vmd-bridge-conf
+  namespace: {{ include "naslos.workloadNamespace" . }}
+  labels:
+    app.kubernetes.io/name: naslos-vmd
+    app.kubernetes.io/component: virt
+data:
+  bridge.conf: |
+{{- range $bridges }}
+{{- if or (not (regexMatch "^[a-z][a-z0-9._-]{0,14}$" (toString .))) (contains ".." (toString .)) }}
+{{- fail (printf "virt.lanBridges entries must be valid bridge names (1-15 chars, [a-z][a-z0-9._-]*, no '/' or '..'): %v" .) }}
+{{- end }}
+    allow {{ . }}
+{{- end }}
+{{- end }}

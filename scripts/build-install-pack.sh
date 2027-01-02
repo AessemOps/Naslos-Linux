@@ -9,6 +9,7 @@
 #   charts/naslos/                    umbrella chart, incl. charts/*.tgz subcharts
 #   charts/naslos/values-installer.yaml
 #   machine-config/naslos-installer.yaml.tmpl
+#   machine-config/vm-lan-bridge.yaml  optional VM LAN bridge (opt-in only)
 #   cilium/cilium.yaml
 #   manifests/local-path-v0.0.26.yaml
 #   manifests/cert-manager-crds.yaml   cert-manager CRDs (installed before it)
@@ -45,6 +46,7 @@ OUTPUT_DIR="${1:-${OUTPUT_DIR:-dist}}"
 CHART_DIR="charts/naslos"
 CHART_YAML="$CHART_DIR/Chart.yaml"
 TEMPLATE="bootstrap/installer/naslos-installer.yaml.tmpl"
+VM_LAN_BRIDGE="bootstrap/installer/vm-lan-bridge.yaml"
 CILIUM="bootstrap/cilium/cilium.yaml"
 LOCAL_PATH="bootstrap/local-path/local-path-storage.yaml"
 CERT_MANAGER_CRDS="bootstrap/cert-manager/crds.yaml"
@@ -60,7 +62,7 @@ SCHEMATIC_ID="e9b08940bd0f10cfa3737d241ae24887f63a018a0ec11a13319c0a806b510c21"
 KUBERNETES_VERSION="v1.37.0"
 ISO_URL="https://factory.talos.dev/image/${SCHEMATIC_ID}/${TALOS_VERSION}/metal-amd64.iso"
 
-for f in "$CHART_YAML" "$TEMPLATE" "$CILIUM" "$LOCAL_PATH" "$SCHEMATIC" \
+for f in "$CHART_YAML" "$TEMPLATE" "$VM_LAN_BRIDGE" "$CILIUM" "$LOCAL_PATH" "$SCHEMATIC" \
          "$CERT_MANAGER_CRDS" "$OVH_WEBHOOK_CHART"; do
     [ -f "$f" ] || { echo "build-install-pack: missing $f" >&2; exit 1; }
 done
@@ -107,6 +109,7 @@ mkdir -p "$pack_root/charts" "$pack_root/machine-config" "$pack_root/cilium" \
 cp -R "$CHART_DIR" "$pack_root/charts/naslos"
 rm -f "$pack_root/charts/naslos/.helmignore" 2>/dev/null || true
 cp "$TEMPLATE" "$pack_root/machine-config/naslos-installer.yaml.tmpl"
+cp "$VM_LAN_BRIDGE" "$pack_root/machine-config/vm-lan-bridge.yaml"
 cp "$CILIUM" "$pack_root/cilium/cilium.yaml"
 cp "$LOCAL_PATH" "$pack_root/manifests/local-path-v0.0.26.yaml"
 cp "$CERT_MANAGER_CRDS" "$pack_root/manifests/cert-manager-crds.yaml"

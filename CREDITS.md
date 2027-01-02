@@ -295,6 +295,7 @@ its source is compiled into the binary at that version.
 | Package | License (SPDX) | Upstream |
 | --- | --- | --- |
 | qemu-system-x86 (QEMU) | GPL-2.0 | https://www.qemu.org/ |
+| qemu-system-common (`qemu-bridge-helper`, dependency of qemu-system-x86; FR-VMT-04 LAN mode) | GPL-2.0 | https://www.qemu.org/ |
 | qemu-utils (`qemu-img`) | GPL-2.0 | https://www.qemu.org/ |
 | ovmf (OVMF/edk2 firmware, including the Secure Boot code and pre-enrolled vars images) | BSD-2-Clause-Patent | https://github.com/tianocore/edk2 |
 | seabios | LGPL-3.0 | https://www.seabios.org/ |

@@ -37,6 +37,9 @@ test('virtual machines page renders and reports the node capabilities', async ({
   const caps = await res.json();
   expect(typeof caps.kvm).toBe('boolean');
   expect(Array.isArray(caps.nics)).toBeTruthy();
+  // FR-VMT-04a: capabilities are additive (bridges/lanReady).
+  expect(Array.isArray(caps.bridges)).toBeTruthy();
+  expect(typeof caps.lanReady).toBe('boolean');
 
   await page.goto('/vms');
   await expect(pageTitle(page)).toBeVisible();
@@ -74,7 +77,13 @@ test('the VM list contract holds on the node', async ({ request }) => {
     expect(vm.cpu).toBeGreaterThan(0);
     expect(vm.memMiB).toBeGreaterThanOrEqual(16);
     expect(vm.disk.sizeGB).toBeGreaterThan(0);
-    expect(vm.net.mode).toBe('nat');
+    expect(['nat', 'lan']).toContain(vm.net.mode);
+    if (vm.net.mode === 'lan') {
+      expect(typeof vm.net.nic).toBe('string');
+      expect(vm.net.forwards ?? []).toEqual([]);
+    } else {
+      expect(vm.net.nic).toBeUndefined();
+    }
     // The console credentials never leak into the list payload (they only
     // ever travel through the preflight route).
     expect(vm.vncPassword).toBeUndefined();

@@ -21,6 +21,26 @@ export interface VmNetSpec {
   nic?: string | null;
 }
 
+/** One usable LAN bridge reported by GET /api/virt/capabilities. */
+export interface VmBridgeInfo {
+  name: string;
+  members: string[];
+  mtu: number;
+  up: boolean;
+}
+
+/** Node capabilities subset the VM page consumes. */
+export interface VmCapabilities {
+  kvm: boolean;
+  cpuModel?: string;
+  nested?: boolean;
+  nics?: string[];
+  secureBoot?: boolean;
+  tpm?: boolean;
+  bridges?: VmBridgeInfo[];
+  lanReady?: boolean;
+}
+
 export interface VmCloudInitSpec {
   hostname: string;
   user: string;
@@ -83,6 +103,7 @@ export interface VmPayload {
   net: {
     mode: string;
     forwards: VmPortForward[];
+    nic?: string | null;
   };
   iso: string | null;
   cloudInit?: VmCloudInitPayload;
@@ -108,6 +129,7 @@ export interface VmForm {
   net: {
     mode: string;
     forwards: VmPortForward[];
+    nic: string | null;
   };
   cloudInit: {
     enabled: boolean;
