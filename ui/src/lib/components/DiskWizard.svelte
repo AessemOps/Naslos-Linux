@@ -6,6 +6,7 @@
   import FormField from '$lib/components/FormField.svelte';
   import { formatBytes } from '$lib/format';
   import { parseJsonSafe } from '$lib/storage';
+  import { confirmAction } from '$lib/stores/confirm';
 
   interface Disk {
     device: string;
@@ -43,34 +44,49 @@
     (d) => !selectedDisks.includes(d.device) && !d.inPool && !isZfsMember(d)
   );
 
-  // Available topologies with descriptions for the customization UI.
+  // Available topologies with descriptions and minimum disk counts.
   const topologyOptions = [
     {
       value: 'single',
       label: 'Single',
+      minDisks: 1,
       desc: 'No redundancy. All disks combined into one pool. If any disk fails, all data is lost.'
     },
     {
       value: 'mirror',
       label: 'Mirror',
+      minDisks: 2,
       desc: 'Each disk has an exact copy. Survives one disk failure per mirror pair. Best performance for reads.'
     },
     {
       value: 'raidz1',
       label: 'RAIDZ1',
+      minDisks: 2,
       desc: 'One disk parity. Survives one disk failure. Good balance of capacity and redundancy for 3-5 disks.'
     },
     {
       value: 'raidz2',
       label: 'RAIDZ2',
+      minDisks: 3,
       desc: 'Two disk parity. Survives two disk failures. Recommended for larger pools (6+ disks).'
     },
     {
       value: 'raidz3',
       label: 'RAIDZ3',
+      minDisks: 4,
       desc: 'Three disk parity. Survives three disk failures. Maximum redundancy for large pools.'
     }
   ];
+
+  function topologyAllowed(value: string, count: number): boolean {
+    const opt = topologyOptions.find((o) => o.value === value);
+    return opt ? count >= opt.minDisks : true;
+  }
+
+  $: selectedTopologyValid = topologyAllowed(
+    customTopology || recommendation?.topology || 'single',
+    selectedDisks.length
+  );
 
   async function loadDisks() {
     loading = true;
@@ -136,14 +152,48 @@
       : [...wipeConfirmed, device];
   }
 
-  function unconfirmedSelection() {
+  function unconfirmedDataDisks() {
     return selectedDisks.filter((device) => {
       const disk = disks.find((d) => d.device === device);
       return disk ? needsWipeConfirm(disk) && !wipeConfirmed.includes(device) : false;
     });
   }
 
+  function unconfirmedCacheDisks() {
+    if (!cacheDisk) return [];
+    const disk = disks.find((d) => d.device === cacheDisk);
+    return disk && needsWipeConfirm(disk) && !wipeConfirmed.includes(cacheDisk) ? [cacheDisk] : [];
+  }
+
+  function unconfirmedSelection() {
+    return [...unconfirmedDataDisks(), ...unconfirmedCacheDisks()];
+  }
+
+  $: unconfirmedData = selectedDisks.filter((device) => {
+    const disk = disks.find((d) => d.device === device);
+    return disk ? needsWipeConfirm(disk) && !wipeConfirmed.includes(device) : false;
+  });
+  $: unconfirmedCache = Boolean(
+    cacheDisk &&
+      (() => {
+        const disk = disks.find((d) => d.device === cacheDisk);
+        return disk ? needsWipeConfirm(disk) && !wipeConfirmed.includes(cacheDisk) : false;
+      })()
+  );
+
   async function createPool() {
+    if (!poolName.trim() || unconfirmedSelection().length > 0 || !selectedTopologyValid) return;
+    const topology = customTopology || recommendation?.topology || 'single';
+    const devices = cacheDisk ? [...selectedDisks, `${cacheDisk} (L2ARC cache)`] : selectedDisks;
+    const confirmed = await confirmAction({
+      title: `Create pool ${poolName.trim()}`,
+      message: `This will format ${devices.join(', ')} as a ${topology} ZFS pool named "${poolName.trim()}". Any existing data on these disks will be permanently erased.`,
+      confirmLabel: 'Create Pool',
+      tone: 'danger',
+      typedConfirmation: poolName.trim()
+    });
+    if (!confirmed) return;
+
     creating = true;
     createResult = '';
     createFailed = false;
@@ -153,7 +203,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: poolName,
-          topology: customTopology || recommendation?.topology || 'single',
+          topology,
           disks: selectedDisks,
           cache: cacheDisk || undefined,
           options: {},
@@ -192,11 +242,11 @@
     // step 3 showing an empty card or a pool form with no topology context.
     if (loading || creating) return;
     if (step === 1) {
-      if (selectedDisks.length === 0) return;
+      if (selectedDisks.length === 0 || unconfirmedDataDisks().length > 0) return;
       step = 2;
       getRecommendation();
     } else if (step === 2) {
-      if (!recommendation) return;
+      if (!recommendation || !selectedTopologyValid || unconfirmedSelection().length > 0) return;
       step = 3;
     }
   }
@@ -339,8 +389,17 @@
         {/if}
       </AsyncState>
 
+      {#if unconfirmedData.length > 0}
+        <p role="alert" class="mt-4 text-sm text-amber-300">
+          Confirm erasure on every selected disk with existing data before continuing.
+        </p>
+      {/if}
+
       <div class="mt-6 flex justify-end">
-        <Button on:click={nextStep} disabled={selectedDisks.length === 0 || loading}>
+        <Button
+          on:click={nextStep}
+          disabled={selectedDisks.length === 0 || unconfirmedData.length > 0 || loading}
+        >
           Next →
         </Button>
       </div>
@@ -387,13 +446,15 @@
             </p>
             <div class="space-y-2">
               {#each topologyOptions as opt}
+                {@const disabled = selectedDisks.length < opt.minDisks}
                 <label
-                  class={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors ${customTopology === opt.value ? 'border-naslos-primary bg-naslos-primary/10' : 'border-naslos-border hover:border-naslos-accent'}`}
+                  class={`flex items-start gap-3 rounded-lg border p-3 transition-colors ${disabled ? 'cursor-not-allowed border-naslos-border/50 opacity-50' : customTopology === opt.value ? 'cursor-pointer border-naslos-primary bg-naslos-primary/10' : 'cursor-pointer border-naslos-border hover:border-naslos-accent'}`}
                 >
                   <input
                     type="radio"
                     name="topology"
                     value={opt.value}
+                    {disabled}
                     bind:group={customTopology}
                     class="mt-1 h-4 w-4 accent-naslos-primary"
                   />
@@ -402,6 +463,9 @@
                       <span class="font-medium">{opt.label}</span>
                       {#if opt.value === recommendation.topology}
                         <span class="badge badge-info">Recommended</span>
+                      {/if}
+                      {#if disabled}
+                        <span class="badge badge-neutral">Requires {opt.minDisks}+ disks</span>
                       {/if}
                     </span>
                     <span class="block text-sm text-gray-400">{opt.desc}</span>
@@ -447,35 +511,67 @@
                 </span>
               </label>
               {#each cacheCandidates as disk (disk.device)}
-                <label
-                  class={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 transition-colors ${cacheDisk === disk.device ? 'border-naslos-primary bg-naslos-primary/10' : 'border-naslos-border hover:border-naslos-accent'}`}
+                <div
+                  class={`rounded-lg border p-3 transition-colors ${cacheDisk === disk.device ? 'border-naslos-primary bg-naslos-primary/10' : 'border-naslos-border hover:border-naslos-accent'}`}
                 >
-                  <input
-                    type="radio"
-                    name="cache"
-                    value={disk.device}
-                    bind:group={cacheDisk}
-                    class="h-4 w-4 accent-naslos-primary"
-                  />
-                  <span class="flex-1">
-                    <span class="flex flex-wrap items-center gap-2">
-                      <span class="font-mono font-medium">{disk.device}</span>
-                      <span class="badge badge-neutral">{disk.type || 'disk'}</span>
+                  <label class="flex cursor-pointer items-center gap-3">
+                    <input
+                      type="radio"
+                      name="cache"
+                      value={disk.device}
+                      bind:group={cacheDisk}
+                      class="h-4 w-4 accent-naslos-primary"
+                    />
+                    <span class="flex-1">
+                      <span class="flex flex-wrap items-center gap-2">
+                        <span class="font-mono font-medium">{disk.device}</span>
+                        <span class="badge badge-neutral">{disk.type || 'disk'}</span>
+                        {#if needsWipeConfirm(disk)}
+                          <span
+                            class="badge badge-warn"
+                            title="Selected cache disks with existing data must be confirmed for erasure"
+                          >
+                            contains {(disk.signatures || []).join(', ')}
+                          </span>
+                        {/if}
+                      </span>
+                      <span class="block text-sm text-gray-400">
+                        {disk.model || 'Unknown'} · {formatBytes(disk.size)}
+                      </span>
                     </span>
-                    <span class="block text-sm text-gray-400">
-                      {disk.model || 'Unknown'} · {formatBytes(disk.size)}
-                    </span>
-                  </span>
-                </label>
+                  </label>
+                  {#if cacheDisk === disk.device && needsWipeConfirm(disk)}
+                    <label class="mt-3 flex items-center gap-2 text-sm text-amber-300">
+                      <input
+                        type="checkbox"
+                        checked={wipeConfirmed.includes(disk.device)}
+                        on:change={() => toggleWipeConfirm(disk.device)}
+                        class="h-4 w-4 rounded"
+                      />
+                      Erase this cache disk and everything on it
+                    </label>
+                  {/if}
+                </div>
               {/each}
             </div>
           </div>
         {/if}
       </AsyncState>
 
+      {#if unconfirmedCache}
+        <p role="alert" class="mt-4 text-sm text-amber-300">
+          Confirm erasure on the selected cache disk before continuing.
+        </p>
+      {/if}
+
       <div class="mt-6 flex justify-between">
         <Button variant="secondary" on:click={prevStep}>← Back</Button>
-        <Button on:click={nextStep} disabled={loading || !recommendation}>Next →</Button>
+        <Button
+          on:click={nextStep}
+          disabled={loading || !recommendation || !selectedTopologyValid || unconfirmedCache}
+        >
+          Next →
+        </Button>
       </div>
     </div>
   {/if}

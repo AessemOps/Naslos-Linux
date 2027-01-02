@@ -2041,6 +2041,11 @@ if have npm; then
   fi
   if [ -d node_modules ]; then
     run "svelte-check" npm run check --silent
+    if [ -x node_modules/.bin/playwright ] && [ -f scripts/run-mocked-tests.mjs ] && node -e "const fs=require('fs'),{chromium}=require('@playwright/test');process.exit(fs.existsSync(chromium.executablePath())?0:1)" >/dev/null 2>&1; then
+      run "ui mocked tests" npm run test:mocked
+    else
+      skip "ui mocked tests" "playwright chromium browser not installed (run npx playwright install chromium; CI runs ui-mocked job)"
+    fi
   else
     skip "svelte-check" "run npm ci first"
   fi

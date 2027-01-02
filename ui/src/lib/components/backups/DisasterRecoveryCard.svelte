@@ -4,6 +4,7 @@
   import Button from '$lib/components/Button.svelte';
   import FormField from '$lib/components/FormField.svelte';
   import { fmtRelative, fmtTime } from '$lib/format';
+  import { confirmAction } from '$lib/stores/confirm';
 
   interface EscrowItem {
     id: string;
@@ -214,7 +215,28 @@
     }
   }
 
+  let dryRunBackupKey = '';
+
+  function backupKey(backup: RemoteBackup): string {
+    return `${backup.target}:${backup.chain}`;
+  }
+
   async function restore(backup: RemoteBackup, apply: boolean) {
+    const key = backupKey(backup);
+    if (apply) {
+      if (dryRunBackupKey !== key || !restoreReport?.dryRun) {
+        restoreError = 'Run a dry run for this backup first to preview changes before restoring.';
+        return;
+      }
+      const confirmed = await confirmAction({
+        title: 'Restore disaster recovery backup',
+        message: `Apply the sealed config backup from ${backup.target} (${backup.chain.slice(0, 8)}) to this node? Review the dry-run report first; this overwrites live configuration.`,
+        confirmLabel: 'Restore config',
+        tone: 'danger',
+        typedConfirmation: 'apply'
+      });
+      if (!confirmed) return;
+    }
     restoring = backup.chain + (apply ? ':apply' : ':dry');
     restoreError = '';
     restoreReport = null;
@@ -230,6 +252,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
+      dryRunBackupKey = !apply && restoreReport?.dryRun ? key : '';
     } catch (e) {
       restoreError = message(e, 'Restoring the config backup failed.');
     } finally {
@@ -392,7 +415,8 @@
           {/if}
           <ul class="mt-1 space-y-2">
             {#each backups as backup (backup.target + backup.chain)}
-              <li class="rounded border border-white/10 p-2 text-xs">
+              {@const canApply = dryRunBackupKey === backupKey(backup) && restoreReport?.dryRun === true}
+              <li class="rounded border border-naslos-border p-2 text-xs">
                 <div class="flex items-center justify-between gap-2">
                   <span class="truncate">{backup.target} · {backup.chain.slice(0, 8)}</span>
                   <span class="text-gray-500">{fmtTime(backup.createdAt)}</span>
@@ -409,6 +433,10 @@
                   <Button
                     size="sm"
                     variant="danger"
+                    disabled={!canApply}
+                    title={canApply
+                      ? 'Apply this backup after typed confirmation'
+                      : 'Run Dry run first to preview changes'}
                     loading={restoring === backup.chain + ':apply'}
                     on:click={() => restore(backup, true)}
                   >
@@ -442,7 +470,7 @@
                     ? 'Config applied'
                     : 'Import did not apply'} — review the import report below.
             </p>
-            <pre class="mt-1 max-h-48 overflow-auto rounded bg-black/30 p-2 text-[11px]">{JSON.stringify(
+            <pre class="mt-1 max-h-48 overflow-auto rounded border border-naslos-border bg-naslos-dark p-2 text-[11px]">{JSON.stringify(
               restoreReport,
               null,
               2
@@ -452,7 +480,7 @@
       </div>
     </div>
 
-    <div class="mt-5 border-t border-white/10 pt-4">
+    <div class="mt-5 border-t border-naslos-border pt-4">
       <h3 class="text-sm font-semibold">Buddy identity and KEK escrow checklist</h3>
       <p class="mb-2 text-xs text-gray-400">
         The config export holds no secrets. A full restore needs these out-of-band

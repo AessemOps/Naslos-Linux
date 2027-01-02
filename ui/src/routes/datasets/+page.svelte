@@ -547,7 +547,7 @@
     {#if lifecycleSuccess}<div role="status" class="callout callout-ok mt-4">{lifecycleSuccess}</div>{/if}
 
     {#if lifecycleDataset}
-      <div class="mt-6 border-t border-white/10 pt-4">
+      <div class="mt-6 border-t border-naslos-border pt-4">
         <div class="mb-3 flex flex-wrap items-end justify-between gap-3">
           <h3 class="text-lg font-semibold">Snapshots</h3>
           <form class="flex items-end gap-2" on:submit|preventDefault={createSnapshot}>
@@ -573,7 +573,7 @@
         {:else}
           <div class="space-y-3">
             {#each snapshots as snapshot (snapshot.path)}
-              <div class="rounded border border-white/10 p-3" data-testid="dataset-snapshot">
+              <div class="rounded border border-naslos-border p-3" data-testid="dataset-snapshot">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="min-w-0">
                     <p class="truncate font-mono text-sm font-semibold">{snapshot.name}</p>

@@ -15,6 +15,8 @@ const ROUTES = [
   '/disks/health',
   '/shares',
   '/folders',
+  '/files',
+  '/search',
   '/users',
   '/groups',
   '/apps',
@@ -26,9 +28,11 @@ const ROUTES = [
   '/remote-access',
   '/notifications',
   '/settings',
+  '/settings/ai',
   '/settings/mcp',
   '/settings/network',
   '/settings/share-links',
+  '/settings/ups',
   '/account',
   '/system'
 ];
@@ -48,6 +52,8 @@ const LOADED_ROUTES = new Set([
   '/disks/health',
   '/shares',
   '/folders',
+  '/files',
+  '/search',
   '/users',
   '/groups',
   '/apps',
@@ -57,8 +63,10 @@ const LOADED_ROUTES = new Set([
   '/dns',
   '/remote-access',
   '/notifications',
+  '/settings/ai',
   '/settings/mcp',
   '/settings/network',
+  '/settings/ups',
   '/system'
 ]);
 
@@ -80,7 +88,7 @@ async function scan(
   theme: (typeof THEMES)[number]
 ) {
   await page.goto(route);
-  if (LOADED_ROUTES.has(route)) {
+  if (LOADED_ROUTES.has(route) || /^\/pools\/[^/]+$/.test(route)) {
     // 5s per route keeps the total settle budget inside the 300s test cap: a
     // stalled route fails fast with the route/theme in the message instead of
     // a generic suite timeout.
@@ -111,10 +119,23 @@ async function scan(
   expect(summary, `axe violations on ${route} in ${theme} theme`).toBe('');
 }
 
+async function firstPoolRoute(page: import('@playwright/test').Page): Promise<string | null> {
+  try {
+    const res = await page.request.get('/api/volumes/zfs');
+    if (!res.ok()) return null;
+    const pools = (await res.json()) as { name?: string }[];
+    const first = Array.isArray(pools) ? pools.find((p) => p?.name)?.name : undefined;
+    return first ? `/pools/${encodeURIComponent(first)}` : null;
+  } catch {
+    return null;
+  }
+}
+
 test('every route is axe-clean in the dark theme', async ({ page }) => {
   test.setTimeout(300_000);
   await setTheme(page, 'dark');
-  for (const route of ROUTES) {
+  const poolRoute = await firstPoolRoute(page);
+  for (const route of poolRoute ? [...ROUTES, poolRoute] : ROUTES) {
     await scan(page, route, 'dark');
   }
 });
@@ -122,7 +143,8 @@ test('every route is axe-clean in the dark theme', async ({ page }) => {
 test('every route is axe-clean in the light theme', async ({ page }) => {
   test.setTimeout(300_000);
   await setTheme(page, 'light');
-  for (const route of ROUTES) {
+  const poolRoute = await firstPoolRoute(page);
+  for (const route of poolRoute ? [...ROUTES, poolRoute] : ROUTES) {
     await scan(page, route, 'light');
   }
 });

@@ -93,7 +93,9 @@ function isGatedPath(pathname) {
     pathname === '/traefik' ||
     pathname.startsWith('/traefik/') ||
     pathname === '/mcp' ||
-    pathname.startsWith('/mcp/')
+    pathname.startsWith('/mcp/') ||
+    pathname === '/s' ||
+    pathname.startsWith('/s/')
   );
 }
 

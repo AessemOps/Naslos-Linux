@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { loadRemoteAccessStatus, type RemoteAccessRescue } from '$lib/easy/remoteAccess';
   import { isAdmin } from '$lib/stores/shell';
+  import { safeExternalHref } from '$lib/url';
   import type { Tone } from '$lib/status';
   import EasyCard from './EasyCard.svelte';
 
@@ -75,12 +76,17 @@
   linkLabel="Open remote access"
 >
   {#if rescue}
+    {@const safeDashboardUrl = safeExternalHref(rescue.dashboardUrl)}
     <ul class="mt-2 space-y-1 text-sm text-gray-400">
       <li>
         Dashboard:
-        <a class="font-mono text-naslos-link hover:underline" href={rescue.dashboardUrl}
-          >{rescue.dashboardUrl}</a
-        > (certificate warning accepted)
+        {#if safeDashboardUrl}
+          <a class="font-mono text-naslos-link hover:underline" href={safeDashboardUrl}
+            >{safeDashboardUrl}</a
+          >
+        {:else}
+          <span class="font-mono">{rescue.dashboardUrl}</span>
+        {/if} (certificate warning accepted)
       </li>
       <li>Talos API: <span class="font-mono">{rescue.talosAddress}</span></li>
     </ul>
