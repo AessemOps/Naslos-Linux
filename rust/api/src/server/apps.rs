@@ -242,6 +242,123 @@ pub async fn app_namespaces_put(State(state): State<Arc<AppState>>, body: Body) 
 /// `GET /api/apps/{name}/pods`
 ///
 /// The pods (and containers) the drawer's live log stream can attach to. An
+const PRE_STOP_REPLICAS_ANNOTATION: &str = "naslos.io/pre-stop-replicas";
+
+async fn scale_app_workloads(state: &Arc<AppState>, name: &str, stop: bool) -> Response {
+    let Some(manager) = state.app_manager.clone() else {
+        return app_unavailable();
+    };
+    let rec = match manager.get(name) {
+        Ok(rec) => rec,
+        Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
+    };
+    let Some(kube) = state.kube.clone() else {
+        return json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "cannot reach the Kubernetes API: no client configured" }),
+        );
+    };
+    let namespace = manager.record_namespace(&rec);
+    let isolated = manager.record_is_isolated(&rec);
+    let mut scaled = Vec::new();
+    for kind in ["deployments", "statefulsets"] {
+        let list = match kube.list_json(kind, &namespace, None).await {
+            Ok(list) => list,
+            Err(e) => {
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({ "error": format!("listing {kind}: {e}") }),
+                )
+            }
+        };
+        let Some(items) = list.get("items").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in items {
+            let instance = item
+                .pointer("/metadata/labels/app.kubernetes.io~1instance")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !isolated && instance != rec.name {
+                continue;
+            }
+            let Some(wname) = item.pointer("/metadata/name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let current = item
+                .pointer("/spec/replicas")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1);
+            let patch = if stop {
+                let saved = if current > 0 { current } else { 1 };
+                serde_json::json!({
+                    "metadata": {
+                        "annotations": {
+                            PRE_STOP_REPLICAS_ANNOTATION: saved.to_string(),
+                        }
+                    },
+                    "spec": { "replicas": 0 }
+                })
+            } else {
+                let target = item
+                    .pointer(&format!(
+                        "/metadata/annotations/{}",
+                        PRE_STOP_REPLICAS_ANNOTATION.replace('/', "~1")
+                    ))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(1);
+                serde_json::json!({
+                    "metadata": {
+                        "annotations": {
+                            PRE_STOP_REPLICAS_ANNOTATION: serde_json::Value::Null,
+                        }
+                    },
+                    "spec": { "replicas": target }
+                })
+            };
+            if let Err(e) = kube.patch_merge(kind, wname, &namespace, &patch).await {
+                return json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({ "error": format!("scaling {kind}/{wname}: {e}") }),
+                );
+            }
+            scaled.push(format!("{kind}/{wname}"));
+        }
+    }
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "name": rec.name,
+            "namespace": namespace,
+            "status": if stop { "stopped" } else { "running" },
+            "workloads": scaled,
+        }),
+    )
+}
+
+/// `POST /api/apps/{name}/stop` (FR-APP-04): scale an app's Deployments and
+/// StatefulSets to 0 while preserving its PVCs, Secrets, and exposure routes.
+pub async fn app_stop_post(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    scale_app_workloads(&state, &name, true).await
+}
+
+/// `POST /api/apps/{name}/start` (FR-APP-04): restore an app's Deployments and
+/// StatefulSets to their pre-stop replica counts (default 1).
+pub async fn app_start_post(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    scale_app_workloads(&state, &name, false).await
+}
+
+/// `GET /api/apps/{name}/pods`
+///
+/// Pod list for the detail drawer's Logs tab (FR-APP-14). A per-app namespace
 /// isolated app owns its whole namespace; a legacy app in the shared namespace
 /// is filtered by the chart's `app.kubernetes.io/instance` label.
 pub async fn app_pods_get(

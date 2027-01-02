@@ -25,6 +25,7 @@
   let starting = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let rebooting = false;
+  let shuttingDown = false;
   let rebootTimer: ReturnType<typeof setTimeout> | undefined;
   let destroyed = false;
 
@@ -262,6 +263,39 @@
     rebootTimer = setTimeout(poll, 5000);
   }
 
+  async function beginShutdown() {
+    if (shuttingDown || rebooting || isActive(operation?.phase)) return;
+    const confirmed = await confirmAction({
+      title: 'Shut down node?',
+      message:
+        'This gracefully powers off the Talos node. All shares, apps, and the web UI will go offline until you power the machine back on.',
+      confirmLabel: 'Shut down node',
+      typedConfirmation: 'shutdown',
+      tone: 'danger'
+    });
+    if (!confirmed) return;
+
+    shuttingDown = true;
+    message = '';
+    try {
+      const res = await fetch('/api/system/shutdown?confirm=shutdown', { method: 'POST' });
+      const body = await res.json().catch(() => null);
+      if (res.ok || res.status === 502) {
+        message = 'Shutdown requested. The node is powering off.';
+        messageType = 'info';
+      } else {
+        shuttingDown = false;
+        message =
+          'Could not shut down the node: ' +
+          (body && typeof body.error === 'string' && body.error ? body.error : `HTTP ${res.status}`);
+        messageType = 'error';
+      }
+    } catch {
+      message = 'Shutdown requested. The node is powering off.';
+      messageType = 'info';
+    }
+  }
+
   $: notesUrl = safeNotesUrl(updates?.available?.notesUrl);
   $: operationActive = isActive(operation?.phase);
 
@@ -307,8 +341,10 @@
       <VersionsCard {version} />
       <NodeCard
         {rebooting}
+        {shuttingDown}
         operationActive={operationActive}
         onReboot={beginReboot}
+        onShutdown={beginShutdown}
       />
       <UpdatesCard
         {updates}
