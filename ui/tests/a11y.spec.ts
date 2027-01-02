@@ -88,7 +88,7 @@ async function scan(
   theme: (typeof THEMES)[number]
 ) {
   await page.goto(route);
-  if (LOADED_ROUTES.has(route)) {
+  if (LOADED_ROUTES.has(route) || /^\/pools\/[^/]+$/.test(route)) {
     // 5s per route keeps the total settle budget inside the 300s test cap: a
     // stalled route fails fast with the route/theme in the message instead of
     // a generic suite timeout.

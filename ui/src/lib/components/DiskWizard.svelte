@@ -61,19 +61,19 @@
     {
       value: 'raidz1',
       label: 'RAIDZ1',
-      minDisks: 3,
+      minDisks: 2,
       desc: 'One disk parity. Survives one disk failure. Good balance of capacity and redundancy for 3-5 disks.'
     },
     {
       value: 'raidz2',
       label: 'RAIDZ2',
-      minDisks: 4,
+      minDisks: 3,
       desc: 'Two disk parity. Survives two disk failures. Recommended for larger pools (6+ disks).'
     },
     {
       value: 'raidz3',
       label: 'RAIDZ3',
-      minDisks: 5,
+      minDisks: 4,
       desc: 'Three disk parity. Survives three disk failures. Maximum redundancy for large pools.'
     }
   ];
