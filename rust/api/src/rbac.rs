@@ -140,6 +140,7 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/setup/rerun", ADMIN),
     route!("GET", "/api/reports", ADMIN),
     route!("GET", "/api/reports/series", ADMIN),
+    route!("GET", "/api/metrics/prometheus", ADMIN),
     // App catalog and installed apps. Literal routes before `{name}`.
     route!("GET", "/api/catalog", ADMIN),
     route!("GET", "/api/catalog/{name}", ADMIN),
