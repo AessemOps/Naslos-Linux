@@ -175,7 +175,7 @@
       <Button variant="secondary" size="sm" on:click={clearLogs} disabled={!hasBufferedLines && pendingLines.length === 0}>
         Clear
       </Button>
-      <Button variant="secondary" size="sm" on:click={downloadLogs} disabled={!hasBufferedLines}>
+      <Button variant="secondary" size="sm" on:click={downloadLogs} disabled={!hasBufferedLines && pendingLines.length === 0}>
         Download
       </Button>
       <label class="ml-1 inline-flex items-center gap-1.5 text-xs text-gray-300">
