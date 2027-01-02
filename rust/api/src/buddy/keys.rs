@@ -69,15 +69,21 @@ fn configured_kek() -> Result<Option<String>, String> {
     read_external_kek(file.as_deref(), env.as_deref())
 }
 
-/// Whether the environment or mounted Secret file supplies the KEK.
-fn env_kek_is_set() -> bool {
-    configured_kek().ok().flatten().is_some()
+/// Generate a fresh Ed25519 keypair and (unless an external KEK is supplied)
+/// a random KEK. Fails closed if `BUDDY_KEK_FILE` is set and unreadable.
+pub fn new_identity(name: &str) -> Result<Identity, String> {
+    let file = std::env::var(ENV_KEK_FILE).ok();
+    let env = std::env::var(ENV_KEK).ok();
+    new_identity_with_external_kek(name, file.as_deref(), env.as_deref())
 }
 
-/// Generate a fresh Ed25519 keypair and (unless the environment supplies one)
-/// a random KEK.
-pub fn new_identity(name: &str) -> Result<Identity, String> {
-    new_identity_with_env(name, env_kek_is_set())
+fn new_identity_with_external_kek(
+    name: &str,
+    file_path: Option<&str>,
+    env_val: Option<&str>,
+) -> Result<Identity, String> {
+    let external = read_external_kek(file_path, env_val)?.is_some();
+    new_identity_with_env(name, external)
 }
 
 fn new_identity_with_env(name: &str, env_kek: bool) -> Result<Identity, String> {
@@ -349,6 +355,14 @@ mod tests {
             None
         );
         // Reading a directory is not NotFound and must fail closed.
-        assert!(read_external_kek(Some(&dir.path().display().to_string()), None).is_err());
+        let dir_str = dir.path().display().to_string();
+        assert!(read_external_kek(Some(&dir_str), None).is_err());
+
+        // `new_identity` must also fail closed when BUDDY_KEK_FILE is unreadable
+        // rather than silently falling back to a generated file KEK.
+        assert!(
+            new_identity_with_external_kek("unreadable-kek-test", Some(&dir_str), None).is_err(),
+            "unreadable BUDDY_KEK_FILE must fail new_identity"
+        );
     }
 }

@@ -170,6 +170,8 @@ volumes_by_name = {v["name"]: v for v in dp["spec"]["template"]["spec"].get("vol
 kek_vol = volumes_by_name.get("buddy-kek", {}).get("secret", {})
 assert kek_vol.get("secretName") == "naslos-buddy-kek", kek_vol
 assert kek_vol.get("optional") is True, kek_vol
+assert kek_vol.get("defaultMode") == 0o440, kek_vol
+assert dp["spec"]["template"]["spec"].get("securityContext", {}).get("fsGroup") == 65532, dp["spec"]["template"]["spec"].get("securityContext")
 assert dp["spec"]["template"]["spec"]["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
 # R-012: the production overlay must not render the shared /var/mnt PV/PVC.
 assert find("PersistentVolume", "naslos-datasets") is None, \

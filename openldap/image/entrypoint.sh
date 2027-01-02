@@ -241,7 +241,7 @@ EOF
 ensure_argon2_password_hash() {
     local mods hash
     mods="$(ldapsearch -H ldapi:/// -Y EXTERNAL -o nettimeout=1 \
-        -b 'cn=module{0},cn=config' -s base olcModuleLoad 2>/dev/null || true)"
+        -b 'cn=module{0},cn=config' -s base '(objectClass=*)' olcModuleLoad 2>/dev/null || true)"
     case "$mods" in
         *pw-argon2*) ;;
         *)
@@ -255,7 +255,7 @@ EOF
             ;;
     esac
     hash="$(ldapsearch -H ldapi:/// -Y EXTERNAL -o nettimeout=1 \
-        -b 'cn=config' -s base olcPasswordHash 2>/dev/null || true)"
+        -b 'cn=config' -s base '(objectClass=*)' olcPasswordHash 2>/dev/null || true)"
     case "$hash" in
         *"{ARGON2}"*) return 0 ;;
     esac
