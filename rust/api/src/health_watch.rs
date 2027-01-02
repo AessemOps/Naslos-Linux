@@ -11,9 +11,10 @@ use crate::alert_policy::{
     Policy, CONFIG_BACKUP_FAILURE_THRESHOLD,
 };
 use crate::notifications::{
-    Notification, EVENT_BACKUP_FAILURE, EVENT_CAPACITY, EVENT_DISK_FAILURE, EVENT_QUOTA,
-    EVENT_SCRUB_ERROR, EVENT_SMART_SELFTEST_FAILED, EVENT_ZFS_HEALTH, SEVERITY_CRITICAL,
-    SEVERITY_ERROR, SEVERITY_WARNING,
+    Notification, EVENT_BACKUP_FAILURE, EVENT_CAPACITY, EVENT_CERT_EXPIRING,
+    EVENT_CERT_RENEWAL_FAILED, EVENT_DISK_FAILURE, EVENT_QUOTA, EVENT_SCRUB_ERROR,
+    EVENT_SMART_SELFTEST_FAILED, EVENT_ZFS_HEALTH, SEVERITY_CRITICAL, SEVERITY_ERROR,
+    SEVERITY_WARNING,
 };
 use crate::state::AppState;
 use std::collections::HashSet;
@@ -337,11 +338,156 @@ pub async fn run(state: Arc<AppState>) {
     }
 }
 
+/// One transition-tracked certificate alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertAlert {
+    pub key: String,
+    pub event: &'static str,
+    pub severity: &'static str,
+    pub title: String,
+    pub message: String,
+}
+
+/// Evaluate cert-manager `Certificate` objects from a list JSON payload and
+/// return active expiry or renewal-failure alerts. Pure for unit testing.
+pub fn certificate_alerts(
+    namespace: &str,
+    certs_json: &serde_json::Value,
+    now: chrono::DateTime<chrono::Utc>,
+    warn_days: i64,
+) -> Vec<CertAlert> {
+    let Some(items) = certs_json.get("items").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut alerts = Vec::new();
+    for item in items {
+        let Some(name) = item.pointer("/metadata/name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let dns_names = item
+            .pointer("/spec/dnsNames")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| name.to_string());
+
+        if let Some(not_after_str) = item.pointer("/status/notAfter").and_then(|v| v.as_str()) {
+            if let Ok(not_after) = chrono::DateTime::parse_from_rfc3339(not_after_str) {
+                let not_after_utc = not_after.with_timezone(&chrono::Utc);
+                let remaining = not_after_utc.signed_duration_since(now);
+                if remaining <= chrono::Duration::zero() {
+                    alerts.push(CertAlert {
+                        key: format!("cert:{namespace}/{name}:expired"),
+                        event: EVENT_CERT_EXPIRING,
+                        severity: SEVERITY_CRITICAL,
+                        title: format!("TLS certificate {name} has expired"),
+                        message: format!(
+                            "Certificate {name} ({dns_names}) expired at {not_after_str}. Check ACME / cert-manager renewal status."
+                        ),
+                    });
+                } else if remaining.num_days() < warn_days {
+                    let days = remaining.num_days();
+                    let severity = if days <= 3 {
+                        SEVERITY_ERROR
+                    } else {
+                        SEVERITY_WARNING
+                    };
+                    alerts.push(CertAlert {
+                        key: format!("cert:{namespace}/{name}:expiring"),
+                        event: EVENT_CERT_EXPIRING,
+                        severity,
+                        title: format!("TLS certificate {name} expires in {days} day(s)"),
+                        message: format!(
+                            "Certificate {name} ({dns_names}) expires at {not_after_str} (threshold: {warn_days} days)."
+                        ),
+                    });
+                }
+            }
+        }
+
+        let ready_false = item
+            .pointer("/status/conditions")
+            .and_then(|v| v.as_array())
+            .and_then(|conds| {
+                conds.iter().find(|c| {
+                    c.get("type").and_then(|v| v.as_str()) == Some("Ready")
+                        && c.get("status").and_then(|v| v.as_str()) == Some("False")
+                })
+            });
+        if let Some(cond) = ready_false {
+            let reason = cond
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("NotReady");
+            let msg = cond
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Certificate is not ready");
+            alerts.push(CertAlert {
+                key: format!("cert:{namespace}/{name}:renewal"),
+                event: EVENT_CERT_RENEWAL_FAILED,
+                severity: SEVERITY_ERROR,
+                title: format!("TLS certificate {name} is not ready ({reason})"),
+                message: format!("Certificate {name} ({dns_names}): {msg}"),
+            });
+        } else if let Some(attempts) = item
+            .pointer("/status/failedIssuanceAttempts")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0)
+        {
+            alerts.push(CertAlert {
+                key: format!("cert:{namespace}/{name}:renewal"),
+                event: EVENT_CERT_RENEWAL_FAILED,
+                severity: SEVERITY_WARNING,
+                title: format!("TLS certificate {name} renewal failed ({attempts} attempt(s))"),
+                message: format!(
+                    "ACME renewal for {name} ({dns_names}) has {attempts} failed issuance attempt(s)."
+                ),
+            });
+        }
+    }
+    alerts
+}
+
+async fn evaluate_certificates(state: &AppState, unhealthy: &mut HashSet<String>) {
+    let Some(kube) = &state.kube else {
+        return;
+    };
+    let warn_days = threshold_from_env("CERT_EXPIRY_WARN_DAYS", 14) as i64;
+    let now = chrono::Utc::now();
+    let mut namespaces = vec![state.apps_namespace.as_str()];
+    if state.apps_namespace != "naslos" {
+        namespaces.push("naslos");
+    }
+    let mut active_keys = HashSet::new();
+    let mut any_list_succeeded = false;
+    for ns in namespaces {
+        let Ok(list) = kube.list_json("certificates.cert-manager.io", ns, None).await else {
+            continue;
+        };
+        any_list_succeeded = true;
+        for alert in certificate_alerts(ns, &list, now, warn_days) {
+            active_keys.insert(alert.key.clone());
+            if unhealthy.insert(alert.key) {
+                send(state, alert.event, &alert.title, &alert.message, alert.severity).await;
+            }
+        }
+    }
+    if any_list_succeeded {
+        unhealthy.retain(|k| !k.starts_with("cert:") || active_keys.contains(k));
+    }
+}
+
 /// One poll. Public for the transition tests.
 pub async fn check_once(state: &AppState, unhealthy: &mut HashSet<String>) {
-    // Config-backup failure alerting is independent of the agent poll: it reads
-    // the last run recorded by the DR scheduler, so evaluate it first.
+    // Config-backup and certificate alerting are independent of the agent poll.
     evaluate_config_backup(state).await;
+    evaluate_certificates(state, unhealthy).await;
     let Some(agent) = &state.agent else {
         return;
     };
@@ -1304,5 +1450,74 @@ mod tests {
             ..Default::default()
         };
         assert!(disk_alerts(&report, 55, 80).is_empty());
+    }
+
+    #[test]
+    fn certificate_alerts_detects_expiry_and_renewal_failures() {
+        use super::certificate_alerts;
+        use crate::notifications::{
+            EVENT_CERT_EXPIRING, EVENT_CERT_RENEWAL_FAILED, SEVERITY_CRITICAL, SEVERITY_ERROR,
+            SEVERITY_WARNING,
+        };
+        let now = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let payload = serde_json::json!({
+            "items": [
+                {
+                    "metadata": { "name": "healthy-cert" },
+                    "spec": { "dnsNames": ["*.good.example"] },
+                    "status": {
+                        "notAfter": "2026-08-01T00:00:00Z",
+                        "conditions": [{ "type": "Ready", "status": "True" }]
+                    }
+                },
+                {
+                    "metadata": { "name": "soon-cert" },
+                    "spec": { "dnsNames": ["*.soon.example"] },
+                    "status": {
+                        "notAfter": "2026-06-10T00:00:00Z",
+                        "conditions": [{ "type": "Ready", "status": "True" }]
+                    }
+                },
+                {
+                    "metadata": { "name": "expired-cert" },
+                    "spec": { "dnsNames": ["*.old.example"] },
+                    "status": {
+                        "notAfter": "2026-05-30T00:00:00Z",
+                        "conditions": [{
+                            "type": "Ready",
+                            "status": "False",
+                            "reason": "Issuing",
+                            "message": "DNS-01 challenge failed"
+                        }]
+                    }
+                },
+                {
+                    "metadata": { "name": "retrying-cert" },
+                    "spec": { "dnsNames": ["*.retry.example"] },
+                    "status": {
+                        "notAfter": "2026-07-20T00:00:00Z",
+                        "failedIssuanceAttempts": 2,
+                        "conditions": [{ "type": "Ready", "status": "True" }]
+                    }
+                }
+            ]
+        });
+
+        let alerts = certificate_alerts("naslos-apps", &payload, now, 14);
+        assert_eq!(alerts.len(), 4);
+        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/soon-cert:expiring"
+            && a.event == EVENT_CERT_EXPIRING
+            && a.severity == SEVERITY_WARNING));
+        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/expired-cert:expired"
+            && a.event == EVENT_CERT_EXPIRING
+            && a.severity == SEVERITY_CRITICAL));
+        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/expired-cert:renewal"
+            && a.event == EVENT_CERT_RENEWAL_FAILED
+            && a.severity == SEVERITY_ERROR));
+        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/retrying-cert:renewal"
+            && a.event == EVENT_CERT_RENEWAL_FAILED
+            && a.severity == SEVERITY_WARNING));
     }
 }

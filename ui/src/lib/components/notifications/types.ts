@@ -78,6 +78,8 @@ export const eventTypes: EventType[] = [
   { id: 'remote_access_lost', label: 'Remote Access Lost' },
   { id: 'remote_access_restored', label: 'Remote Access Restored' },
   { id: 'remote_access_cleanup_failed', label: 'Remote Access Cleanup Failed' },
+  { id: 'cert_expiring', label: 'TLS Certificate Expiring Soon' },
+  { id: 'cert_renewal_failed', label: 'TLS Certificate Renewal Failed' },
   { id: 'vm_failed', label: 'VM Failed to Start' },
   { id: 'vm_exited_unexpected', label: 'VM Unexpected Exit' }
 ];
