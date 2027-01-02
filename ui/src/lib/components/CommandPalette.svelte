@@ -33,7 +33,6 @@
     { label: 'Groups', detail: 'LDAP groups and roles', path: '/groups', keywords: 'rbac roles groups', adminOnly: true },
     { label: 'Notifications', detail: 'ntfy, webhook, SMTP and syslog alerts', path: '/notifications', keywords: 'alerts email webhook', adminOnly: true },
     { label: 'System', detail: 'Versions, upgrades, reboot and shutdown', path: '/system', keywords: 'upgrade reboot shutdown config', adminOnly: true },
-    { label: 'Audit Log', detail: 'Hash-chained audit trail and verification', path: '/audit', keywords: 'audit verify log', adminOnly: true },
     { label: 'Terminal', detail: 'Web shell and pod logs', path: '/terminal', keywords: 'shell bash logs', adminOnly: true },
     { label: 'Settings', detail: 'All configuration areas', path: '/settings', keywords: 'network ups mcp ai', adminOnly: true }
   ];

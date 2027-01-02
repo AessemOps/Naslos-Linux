@@ -239,15 +239,15 @@ pub async fn app_namespaces_put(State(state): State<Arc<AppState>>, body: Body) 
     }
 }
 
-/// `GET /api/apps/{name}/pods`
-///
-/// The pods (and containers) the drawer's live log stream can attach to. An
 const PRE_STOP_REPLICAS_ANNOTATION: &str = "naslos.io/pre-stop-replicas";
 
 async fn scale_app_workloads(state: &Arc<AppState>, name: &str, stop: bool) -> Response {
     let Some(manager) = state.app_manager.clone() else {
         return app_unavailable();
     };
+    if let Some(conflict) = state.app_jobs.conflicting(name) {
+        return conflict_response(&conflict);
+    }
     let rec = match manager.get(name) {
         Ok(rec) => rec,
         Err(e) => return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": e })),
@@ -289,26 +289,33 @@ async fn scale_app_workloads(state: &Arc<AppState>, name: &str, stop: bool) -> R
                 .pointer("/spec/replicas")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(1);
+            let saved_annotation = item
+                .pointer(&format!(
+                    "/metadata/annotations/{}",
+                    PRE_STOP_REPLICAS_ANNOTATION.replace('/', "~1")
+                ))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|n| *n > 0);
             let patch = if stop {
-                let saved = if current > 0 { current } else { 1 };
+                if current <= 0 {
+                    // Already scaled to 0: leave any existing pre-stop replica
+                    // annotation untouched so repeated stops don't overwrite it.
+                    continue;
+                }
                 serde_json::json!({
                     "metadata": {
                         "annotations": {
-                            PRE_STOP_REPLICAS_ANNOTATION: saved.to_string(),
+                            PRE_STOP_REPLICAS_ANNOTATION: current.to_string(),
                         }
                     },
                     "spec": { "replicas": 0 }
                 })
             } else {
-                let target = item
-                    .pointer(&format!(
-                        "/metadata/annotations/{}",
-                        PRE_STOP_REPLICAS_ANNOTATION.replace('/', "~1")
-                    ))
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .filter(|n| *n > 0)
-                    .unwrap_or(1);
+                let Some(target) = saved_annotation else {
+                    // Never scale up workloads that were not stopped by us.
+                    continue;
+                };
                 serde_json::json!({
                     "metadata": {
                         "annotations": {
@@ -326,6 +333,12 @@ async fn scale_app_workloads(state: &Arc<AppState>, name: &str, stop: bool) -> R
             }
             scaled.push(format!("{kind}/{wname}"));
         }
+    }
+    if let Err(e) = manager.set_stopped(&rec.name, stop) {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": format!("persisting app state: {e}") }),
+        );
     }
     json(
         StatusCode::OK,

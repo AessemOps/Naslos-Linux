@@ -280,7 +280,7 @@
     try {
       const res = await fetch('/api/system/shutdown?confirm=shutdown', { method: 'POST' });
       const body = await res.json().catch(() => null);
-      if (res.ok || res.status === 502) {
+      if (res.ok) {
         message = 'Shutdown requested. The node is powering off.';
         messageType = 'info';
       } else {
