@@ -1,40 +1,45 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { onDestroy, onMount, tick } from 'svelte';
-  import { identityLoaded, isAdmin } from '$lib/stores/shell';
+  import { hasPrivilegedView, identityLoaded, isAdmin } from '$lib/stores/shell';
 
   interface CommandEntry {
     label: string;
     detail: string;
     path: string;
     keywords: string;
+    /** Visible to admins, operators, and read-only viewers (hidden from baseline users). */
+    privileged?: boolean;
+    /** Visible to admins only. */
     adminOnly?: boolean;
   }
 
   const allCommands: CommandEntry[] = [
     { label: 'Dashboard', detail: 'System overview and health', path: '/', keywords: 'home status overview' },
+    { label: 'Reports', detail: 'Historical metrics, CSV export & Prometheus', path: '/reports', keywords: 'metrics charts csv prometheus', privileged: true },
     { label: 'Files', detail: 'Browse, upload and manage files', path: '/files', keywords: 'browser folders download' },
     { label: 'Search', detail: 'Full-text and cited search', path: '/search', keywords: 'ask rag index' },
     { label: 'Account', detail: 'Password and preferences', path: '/account', keywords: 'profile password theme' },
-    { label: 'Pools', detail: 'ZFS storage pools and scrubs', path: '/pools', keywords: 'zfs storage raidz', adminOnly: true },
-    { label: 'Datasets', detail: 'ZFS datasets, snapshots and quotas', path: '/datasets', keywords: 'zfs snapshots encryption', adminOnly: true },
-    { label: 'Disks', detail: 'Block devices and pool creation', path: '/disks', keywords: 'drives nvme sata', adminOnly: true },
-    { label: 'Disk Health', detail: 'SMART metrics and self-tests', path: '/disks/health', keywords: 'smart temperature', adminOnly: true },
-    { label: 'Replication', detail: 'Local dataset replication jobs', path: '/replication', keywords: 'zfs send receive', adminOnly: true },
-    { label: 'Shares', detail: 'SMB and NFS shares and status', path: '/shares', keywords: 'smb nfs samba cifs', adminOnly: true },
-    { label: 'Apps', detail: 'Catalog, installed apps and exposure', path: '/apps', keywords: 'helm containers catalog', adminOnly: true },
-    { label: 'Virtual Machines', detail: 'QEMU VMs and VNC consoles', path: '/vms', keywords: 'kvm qemu vnc', adminOnly: true },
-    { label: 'Backups', detail: 'Buddy Backup peers and schedules', path: '/backups', keywords: 'buddy restore peers', adminOnly: true },
-    { label: 'Cloud Backup', detail: 'S3 / cloud destinations and jobs', path: '/backups/cloud', keywords: 's3 r2 b2 cloud', adminOnly: true },
-    { label: 'Domains & TLS', detail: 'Base domains and ACME certificates', path: '/domains', keywords: 'acme tls cert', adminOnly: true },
-    { label: 'Dynamic DNS', detail: 'DDNS providers and records', path: '/dns', keywords: 'ddns cloudflare ovh', adminOnly: true },
-    { label: 'Remote Access', detail: 'NetBird mesh VPN', path: '/remote-access', keywords: 'vpn netbird', adminOnly: true },
+    { label: 'Pools', detail: 'ZFS storage pools and scrubs', path: '/pools', keywords: 'zfs storage raidz', privileged: true },
+    { label: 'Datasets', detail: 'ZFS datasets, snapshots and quotas', path: '/datasets', keywords: 'zfs snapshots encryption', privileged: true },
+    { label: 'Disks', detail: 'Block devices and pool creation', path: '/disks', keywords: 'drives nvme sata', privileged: true },
+    { label: 'Disk Health', detail: 'SMART metrics and self-tests', path: '/disks/health', keywords: 'smart temperature', privileged: true },
+    { label: 'Replication', detail: 'Local dataset replication jobs', path: '/replication', keywords: 'zfs send receive', privileged: true },
+    { label: 'Shares', detail: 'SMB and NFS shares and status', path: '/shares', keywords: 'smb nfs samba cifs', privileged: true },
+    { label: 'Apps', detail: 'Catalog, installed apps and exposure', path: '/apps', keywords: 'helm containers catalog', privileged: true },
+    { label: 'Virtual Machines', detail: 'QEMU VMs and VNC consoles', path: '/vms', keywords: 'kvm qemu vnc', privileged: true },
+    { label: 'Backups', detail: 'Buddy Backup peers and schedules', path: '/backups', keywords: 'buddy restore peers', privileged: true },
+    { label: 'Cloud Backup', detail: 'S3 / cloud destinations and jobs', path: '/backups/cloud', keywords: 's3 r2 b2 cloud', privileged: true },
+    { label: 'Domains & TLS', detail: 'Base domains and ACME certificates', path: '/domains', keywords: 'acme tls cert', privileged: true },
+    { label: 'Dynamic DNS', detail: 'DDNS providers and records', path: '/dns', keywords: 'ddns cloudflare ovh', privileged: true },
+    { label: 'Remote Access', detail: 'NetBird mesh VPN', path: '/remote-access', keywords: 'vpn netbird', privileged: true },
     { label: 'Users', detail: 'LDAP user accounts', path: '/users', keywords: 'ldap identity accounts', adminOnly: true },
     { label: 'Groups', detail: 'LDAP groups and roles', path: '/groups', keywords: 'rbac roles groups', adminOnly: true },
     { label: 'Notifications', detail: 'ntfy, webhook, SMTP and syslog alerts', path: '/notifications', keywords: 'alerts email webhook', adminOnly: true },
-    { label: 'System', detail: 'Versions, upgrades, reboot and shutdown', path: '/system', keywords: 'upgrade reboot shutdown config', adminOnly: true },
-    { label: 'Terminal', detail: 'Web shell and pod logs', path: '/terminal', keywords: 'shell bash logs', adminOnly: true },
-    { label: 'Settings', detail: 'All configuration areas', path: '/settings', keywords: 'network ups mcp ai', adminOnly: true }
+    { label: 'System', detail: 'Versions, upgrades, reboot and shutdown', path: '/system', keywords: 'upgrade reboot shutdown config', privileged: true },
+    { label: 'Audit Log', detail: 'Hash-chained audit trail and verification', path: '/audit', keywords: 'audit verify log', adminOnly: true },
+    { label: 'Terminal & Logs', detail: 'Web shell and live service logs', path: '/terminal', keywords: 'shell bash logs pods', adminOnly: true },
+    { label: 'Settings', detail: 'All configuration areas', path: '/settings', keywords: 'network ups mcp ai', privileged: true }
   ];
 
   let open = false;
@@ -42,7 +47,12 @@
   let selectedIndex = 0;
   let inputEl: HTMLInputElement | null = null;
 
-  $: available = allCommands.filter((c) => !c.adminOnly || !$identityLoaded || $isAdmin);
+  $: available = allCommands.filter((c) => {
+    if (!$identityLoaded) return !c.adminOnly && !c.privileged;
+    if (c.adminOnly) return $isAdmin;
+    if (c.privileged) return $hasPrivilegedView;
+    return true;
+  });
   $: filtered = query.trim()
     ? available.filter((c) => {
         const q = query.trim().toLowerCase();
