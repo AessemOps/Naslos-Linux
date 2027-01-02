@@ -437,8 +437,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("DELETE", "/api/mcp/tokens/{id}", ADMIN),
     // Audit trail (FR-AUD-09). Read/verify delegated to ReadOnly; bulk export
     // stays Admin-only. Every operation is audited.
-    route!("GET", "/api/audit", READ_ONLY),
-    route!("GET", "/api/audit/verify", READ_ONLY),
+    route!("GET", "/api/audit", ADMIN),
+    route!("GET", "/api/audit/verify", ADMIN),
     route!("GET", "/api/audit/export", ADMIN),
     // NetBird remote access (FR-NB). Admin-only and audited; the PUT body
     // carries a setup key that the audit log never records.
@@ -734,11 +734,8 @@ mod tests {
             Role::ReadOnly
         );
         assert_eq!(minimum_role(&Method::POST, "/api/shares"), Role::Operator);
-        assert_eq!(minimum_role(&Method::GET, "/api/audit"), Role::ReadOnly);
-        assert_eq!(
-            minimum_role(&Method::GET, "/api/audit/verify"),
-            Role::ReadOnly
-        );
+        assert_eq!(minimum_role(&Method::GET, "/api/audit"), Role::Admin);
+        assert_eq!(minimum_role(&Method::GET, "/api/audit/verify"), Role::Admin);
         assert_eq!(minimum_role(&Method::GET, "/api/audit/export"), Role::Admin);
         assert_eq!(minimum_role(&Method::POST, "/api/users"), Role::Admin);
         assert_eq!(
