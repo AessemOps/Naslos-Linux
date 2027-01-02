@@ -124,6 +124,14 @@ impl Server {
                 post(handlers::pool_spare_post).delete(handlers::pool_spare_delete),
             )
             .route(
+                "/api/v1/pools/{pool}/cache",
+                post(handlers::pool_cache_post).delete(handlers::pool_cache_delete),
+            )
+            .route(
+                "/api/v1/zfs/arc",
+                get(handlers::zfs_arc_get).put(handlers::zfs_arc_put),
+            )
+            .route(
                 "/api/v1/pools/{pool}/spare-autoreplace",
                 get(handlers::pool_spare_autoreplace_get).put(handlers::pool_spare_autoreplace_put),
             )
@@ -372,6 +380,7 @@ pub(crate) fn is_destructive_host_mutation(method: &Method, path: &str) -> bool 
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/raidz/expand"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/special"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/spares"))
+                || (path.starts_with("/api/v1/pools/") && path.ends_with("/cache"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/log"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/replace"))
                 || (path.starts_with("/api/v1/pools/") && path.ends_with("/offline"))

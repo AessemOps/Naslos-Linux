@@ -474,6 +474,97 @@ pub async fn pool_spare_delete(
     }
 }
 
+/// `POST /api/v1/pools/{pool}/cache` — add an L2ARC cache device.
+pub async fn pool_cache_post(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: SpareRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.add_cache(&pool, &req.disk, req.force).await {
+        Ok(()) => {
+            tracing::info!("added cache device {} to pool {}", req.disk, pool);
+            json_response(
+                StatusCode::CREATED,
+                &json!({ "status": "cache added", "pool": pool, "disk": req.disk }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `DELETE /api/v1/pools/{pool}/cache` — remove an L2ARC cache device.
+pub async fn pool_cache_delete(
+    State(state): State<Arc<AppState>>,
+    Path(pool): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    if let Err(e) = validate_pool_name(&pool) {
+        return write_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let req: SpareRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.remove_cache(&pool, &req.disk).await {
+        Ok(()) => {
+            tracing::info!("removed cache device {} from pool {}", req.disk, pool);
+            json_response(
+                StatusCode::OK,
+                &json!({ "status": "cache removed", "pool": pool, "disk": req.disk }),
+            )
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ArcMaxRequest {
+    #[serde(rename = "maxBytes")]
+    max_bytes: u64,
+}
+
+/// `GET /api/v1/zfs/arc` — read ZFS ARC size, current max, and configured limit.
+pub async fn zfs_arc_get(State(state): State<Arc<AppState>>) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    match zfs.read_arc_limits() {
+        Ok(limits) => json_response(StatusCode::OK, &limits),
+        Err(e) => write_client_error(&e),
+    }
+}
+
+/// `PUT /api/v1/zfs/arc` — set `/sys/module/zfs/parameters/zfs_arc_max`.
+pub async fn zfs_arc_put(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let Some(zfs) = state.zfs.as_ref() else {
+        return zfs_unavailable();
+    };
+    let req: ArcMaxRequest = match read_json(body, MAX_JSON_BODY_BYTES).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match zfs.set_arc_max(req.max_bytes) {
+        Ok(limits) => {
+            tracing::info!("updated zfs_arc_max to {} bytes", req.max_bytes);
+            json_response(StatusCode::OK, &limits)
+        }
+        Err(e) => write_client_error(&e),
+    }
+}
+
 /// `GET /api/v1/pools/{pool}/spare-autoreplace` — read a pool's opt-in flag
 /// (FR-STO-13). A pool with no property reads as OFF.
 pub async fn pool_spare_autoreplace_get(

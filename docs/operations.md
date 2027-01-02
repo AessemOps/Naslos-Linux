@@ -930,8 +930,10 @@ metadata a single point of failure.
 
 `zpool add <pool> log <disk>` moves the ZFS Intent Log (the write cache for
 synchronous writes) onto its own fast device; `zpool remove <pool> <log>`
-removes a plain log device again. This is **not L2ARC** — a cache (L2ARC) disk is
-already supported at pool creation and is a separate `cache` vdev.
+removes a plain log device again. This is **not L2ARC** — L2ARC (`cache`) vdevs
+are managed separately via `POST`/`DELETE /api/volumes/zfs/{pool}/cache` (as
+well as at pool creation), and runtime ARC limits are controlled via
+`GET`/`PUT /api/volumes/zfs/arc`.
 
 - A pool has **exactly one** `logs` group; a second add is refused. Only a
   plain, unmirrored log disk can be removed from the page. A mirrored log is
