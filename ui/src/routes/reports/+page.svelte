@@ -61,6 +61,7 @@
   let seriesData: ReportSeriesResponse | null = null;
   let loadingSeries = false;
   let seriesError = '';
+  let seriesRequestSeq = 0;
   let copiedProm = false;
 
   const CHART_W = 640;
@@ -98,9 +99,11 @@
   }
 
   async function loadSeries() {
+    const reqSeq = ++seriesRequestSeq;
     if (selectedKeys.length === 0) {
       seriesData = null;
       seriesError = '';
+      loadingSeries = false;
       return;
     }
     loadingSeries = true;
@@ -114,14 +117,18 @@
         headers: { Accept: 'application/json' }
       });
       const data = await res.json().catch(() => ({}));
+      if (reqSeq !== seriesRequestSeq) return;
       if (!res.ok) {
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
       seriesData = data as ReportSeriesResponse;
     } catch (e) {
+      if (reqSeq !== seriesRequestSeq) return;
       seriesError = e instanceof Error ? e.message : String(e);
     } finally {
-      loadingSeries = false;
+      if (reqSeq === seriesRequestSeq) {
+        loadingSeries = false;
+      }
     }
   }
 
@@ -159,6 +166,7 @@
         return `${value.toFixed(1)}%`;
       case 'bytes':
         return formatBytes(value);
+      case 'bytes_per_s':
       case 'bytes_per_sec':
       case 'B/s':
         return `${formatBytes(value)}/s`;
@@ -332,14 +340,16 @@
             <Button
               variant="secondary"
               size="sm"
-              on:click={() => selectPreset((s) => s.key.startsWith('net.'))}
+              on:click={() =>
+                selectPreset((s) => s.key.startsWith('network.') || s.key.startsWith('net.'))}
             >
               Network
             </Button>
             <Button
               variant="secondary"
               size="sm"
-              on:click={() => selectPreset((s) => s.key.startsWith('pool.'))}
+              on:click={() =>
+                selectPreset((s) => s.key.startsWith('zfs.') || s.key.startsWith('pool.'))}
             >
               Pools
             </Button>
