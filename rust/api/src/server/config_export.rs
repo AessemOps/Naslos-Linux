@@ -98,6 +98,7 @@ pub struct ShareExport {
     pub no_root_squash: bool,
     pub shadow_copies: bool,
     pub audit: bool,
+    pub encrypt_required: bool,
     pub enabled: bool,
 }
 
@@ -117,6 +118,7 @@ impl ShareExport {
             no_root_squash: share.no_root_squash,
             shadow_copies: share.shadow_copies,
             audit: share.audit,
+            encrypt_required: share.encrypt_required,
             enabled: share.enabled,
         }
     }
@@ -813,6 +815,7 @@ mod tests {
         "noRootSquash",
         "shadowCopies",
         "audit",
+        "encryptRequired",
         "enabled",
     ];
     const STORAGE_SCHEDULE_KEYS: &[&str] = &[

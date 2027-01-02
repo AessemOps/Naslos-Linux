@@ -94,6 +94,10 @@ pub async fn naslos(cli: &Cli, writer: &mut Writer) -> Result<String, String> {
         .await
         .map_err(|e| format!("cannot determine the previous release revision: {e}"))?;
     let values = helm_current_values(cli).await?;
+    // Snapshot `node-settings.json` before seeding/upgrading so an automatic
+    // rollback can restore the exact pre-upgrade schema if the new API pod
+    // migrated the file to a newer schema version.
+    let pre_upgrade_settings = snapshot_node_settings(Path::new(&cli.state_dir))?;
     // Seed the API-owned settings before the new pack is applied. The release
     // being upgraded *still* has the legacy `buddy.*` values; the new pack
     // renders `buddy.enabled: false`, and the override rebuild below drops
@@ -107,7 +111,7 @@ pub async fn naslos(cli: &Cli, writer: &mut Writer) -> Result<String, String> {
     let chart = pack_dir.join("charts/naslos");
     let upgrade = helm_upgrade(cli, &chart, &overrides_path).await;
     if let Err(e) = upgrade {
-        let rollback = rollback(cli, previous).await;
+        let rollback = rollback(cli, previous, pre_upgrade_settings.as_deref()).await;
         return Err(match rollback {
             Ok(()) => format!("helm upgrade failed: {e}; rolled back to revision {previous}"),
             Err(r) => format!("helm upgrade failed: {e}; rollback failed: {r}"),
@@ -126,7 +130,7 @@ pub async fn naslos(cli: &Cli, writer: &mut Writer) -> Result<String, String> {
         .await;
     let waits = wait_for_workloads(cli).await;
     if let Err(e) = waits {
-        let rollback = rollback(cli, previous).await;
+        let rollback = rollback(cli, previous, pre_upgrade_settings.as_deref()).await;
         return Err(match rollback {
             Ok(()) => format!("{e}; rolled back to revision {previous}"),
             Err(r) => format!("{e}; rollback failed: {r}"),
@@ -146,11 +150,14 @@ pub async fn naslos(cli: &Cli, writer: &mut Writer) -> Result<String, String> {
     // FR-UPD-06: a digest mismatch after the Helm upgrade is a failed upgrade
     // like any other, so it must take the same rollback path.
     if let Err(e) = verify_images(cli, &meta).await {
-        let rollback = rollback(cli, previous).await;
+        let rollback = rollback(cli, previous, pre_upgrade_settings.as_deref()).await;
         return Err(match rollback {
             Ok(()) => format!("{e}; rolled back to revision {previous}"),
             Err(r) => format!("{e}; rollback failed: {r}"),
         });
+    }
+    if let Some(snapshot) = pre_upgrade_settings {
+        let _ = std::fs::remove_file(snapshot);
     }
     writer
         .step(
@@ -730,10 +737,92 @@ async fn helm_upgrade(cli: &Cli, chart: &Path, overrides: &Path) -> Result<(), S
     run_helm(cli, &args, HELM_TIMEOUT).await.map(|_| ())
 }
 
-async fn rollback(cli: &Cli, revision: u64) -> Result<(), String> {
+/// Snapshot `node-settings.json` before a Helm upgrade so rollback can restore
+/// the exact pre-upgrade schema if the newer API migrated it on startup.
+fn snapshot_node_settings(state_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let source = state_dir.join("node-settings.json");
+    let data = match std::fs::read(&source) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("reading {} before upgrade: {e}", source.display())),
+    };
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let snapshot = state_dir.join(format!("node-settings.json.pre-upgrade-{stamp}"));
+    std::fs::write(&snapshot, &data).map_err(|e| format!("writing {}: {e}", snapshot.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(Some(snapshot))
+}
+
+/// Restore `node-settings.json` from the pre-upgrade snapshot (or, failing
+/// that, the newest `node-settings.json.pre-migrate-*` backup written by the
+/// newer API) before rolling Helm back to the previous revision.
+fn restore_node_settings(state_dir: &Path, snapshot: Option<&Path>) -> Result<bool, String> {
+    let source = match snapshot.filter(|p| p.exists()) {
+        Some(path) => path.to_path_buf(),
+        None => match newest_pre_migrate_backup(state_dir)? {
+            Some(path) => path,
+            None => return Ok(false),
+        },
+    };
+    let data = std::fs::read(&source)
+        .map_err(|e| format!("reading rollback backup {}: {e}", source.display()))?;
+    let target = state_dir.join("node-settings.json");
+    let tmp = state_dir.join(".node-settings.json.rollback.tmp");
+    std::fs::write(&tmp, &data).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| format!("restoring {}: {e}", target.display()))?;
+    if snapshot.is_some_and(|p| p == source.as_path()) {
+        let _ = std::fs::remove_file(&source);
+    }
+    Ok(true)
+}
+
+fn newest_pre_migrate_backup(state_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let entries = match std::fs::read_dir(state_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("reading {}: {e}", state_dir.display())),
+    };
+    let mut matches: Vec<(u64, u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("node-settings.json.pre-migrate-") else {
+            continue;
+        };
+        let mut parts = rest.splitn(2, '-');
+        let Some(stamp) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let attempt = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        matches.push((stamp, attempt, entry.path()));
+    }
+    matches.sort_by_key(|(stamp, attempt, _)| (*stamp, *attempt));
+    Ok(matches.pop().map(|(_, _, path)| path))
+}
+
+async fn rollback(
+    cli: &Cli,
+    revision: u64,
+    pre_upgrade_settings: Option<&Path>,
+) -> Result<(), String> {
     if revision == 0 {
         return Err("no previous revision to roll back to".into());
     }
+    restore_node_settings(Path::new(&cli.state_dir), pre_upgrade_settings)?;
     run_helm(
         cli,
         &[
@@ -1292,5 +1381,57 @@ mod tests {
         assert!(buddy.receive_enabled);
         assert_eq!(buddy.receive_host_path, "/var/mnt/tank/naslos-buddy");
         assert_eq!(buddy.receive_path, "/pools/tank/naslos-buddy");
+    }
+
+    #[test]
+    fn rollback_restores_pre_upgrade_node_settings_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("node-settings.json");
+        let original = r#"{"version":8,"buddy":{"receiveEnabled":false}}"#;
+        std::fs::write(&settings, original).unwrap();
+
+        let snapshot = snapshot_node_settings(dir.path()).unwrap().unwrap();
+        assert!(snapshot.exists());
+
+        // Simulate the newer API migrating the schema on startup.
+        std::fs::write(&settings, r#"{"version":99,"future":true}"#).unwrap();
+
+        let restored = restore_node_settings(dir.path(), Some(&snapshot)).unwrap();
+        assert!(restored);
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+        assert!(!snapshot.exists(), "consumed snapshot should be cleaned up");
+    }
+
+    #[test]
+    fn rollback_falls_back_to_newest_pre_migrate_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("node-settings.json");
+        std::fs::write(&settings, r#"{"version":99}"#).unwrap();
+        std::fs::write(
+            dir.path().join("node-settings.json.pre-migrate-1700000000"),
+            r#"{"version":7}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("node-settings.json.pre-migrate-1700000050"),
+            r#"{"version":8}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path()
+                .join("node-settings.json.pre-migrate-1700000050-2"),
+            r#"{"version":8,"attempt":2}"#,
+        )
+        .unwrap();
+
+        let restored = restore_node_settings(dir.path(), None).unwrap();
+        assert!(restored);
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            r#"{"version":8,"attempt":2}"#
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!restore_node_settings(empty.path(), None).unwrap());
     }
 }

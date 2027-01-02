@@ -62,6 +62,9 @@ pub struct Share {
     pub shadow_copies: bool,
     #[serde(default)]
     pub audit: bool,
+    /// Require SMB3 transport encryption (`smb encrypt = required`) on this share.
+    #[serde(default, rename = "encryptRequired")]
+    pub encrypt_required: bool,
     #[serde(default, rename = "createdAt")]
     pub created_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -109,6 +112,8 @@ pub struct CreateShareRequest {
     pub shadow_copies: bool,
     #[serde(default)]
     pub audit: bool,
+    #[serde(default, rename = "encryptRequired")]
+    pub encrypt_required: bool,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -138,6 +143,8 @@ pub struct UpdateShareRequest {
     pub shadow_copies: Option<bool>,
     #[serde(default)]
     pub audit: Option<bool>,
+    #[serde(default, rename = "encryptRequired")]
+    pub encrypt_required: Option<bool>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -656,6 +663,7 @@ impl Manager {
             no_root_squash: req.no_root_squash,
             shadow_copies: req.shadow_copies,
             audit: req.audit,
+            encrypt_required: req.encrypt_required,
             created_at: Some(Utc::now()),
             enabled: req.enabled.unwrap_or(true),
             locked: false,
@@ -703,6 +711,9 @@ impl Manager {
         }
         if let Some(v) = req.audit {
             share.audit = v;
+        }
+        if let Some(v) = req.encrypt_required {
+            share.encrypt_required = v;
         }
         if let Some(v) = req.enabled {
             share.enabled = v;
@@ -842,7 +853,7 @@ impl Manager {
         for s in self.list() {
             h.update(
                 format!(
-                    "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\n",
+                    "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\n",
                     s.name,
                     s.path,
                     s.protocol.as_str(),
@@ -853,6 +864,7 @@ impl Manager {
                     s.no_root_squash,
                     s.shadow_copies,
                     s.audit,
+                    s.encrypt_required,
                     s.allowed_hosts.join(","),
                     s.valid_users.join(","),
                     s.valid_groups.join(","),
@@ -1001,6 +1013,13 @@ pub fn validate_share_fields(share: &Share) -> Result<(), String> {
             share.protocol.as_str()
         ));
     }
+    if share.encrypt_required && share.protocol != Protocol::Smb && share.protocol != Protocol::Afp
+    {
+        return Err(format!(
+            "encryptRequired is only supported on smb/afp shares (protocol is {})",
+            share.protocol.as_str()
+        ));
+    }
     for (kind, entries) in [
         ("allowed host", &share.allowed_hosts),
         ("valid user", &share.valid_users),
@@ -1085,6 +1104,7 @@ mod tests {
             no_root_squash: false,
             shadow_copies: false,
             audit: false,
+            encrypt_required: false,
             created_at: None,
             enabled: true,
             locked: false,
@@ -1230,6 +1250,7 @@ mod tests {
             no_root_squash: false,
             shadow_copies: false,
             audit: false,
+            encrypt_required: false,
             created_at: None,
             enabled: true,
             locked: false,

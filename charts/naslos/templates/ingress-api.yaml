@@ -20,6 +20,7 @@ spec:
     - match: Host(`{{ .Values.domain }}`) && PathPrefix(`/api`)
       kind: Rule
       middlewares:
+        - name: naslos-rate-limit
         - name: strip-client-identity
         - name: forwardauth-authelia
         - name: proxy-identity
@@ -58,6 +59,7 @@ spec:
     - match: Host(`{{ .Values.domain }}`) && (Path(`/mcp`) || PathPrefix(`/mcp/`))
       kind: Rule
       middlewares:
+        - name: naslos-rate-limit
         - name: strip-client-identity
         - name: proxy-identity
         - name: security-headers
@@ -118,6 +120,7 @@ spec:
       kind: Rule
       priority: 30
       middlewares:
+        - name: naslos-rate-limit
         - name: naslos-share-lan-ipallowlist
         - name: strip-client-identity
         - name: naslos-share-security-headers

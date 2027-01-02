@@ -330,9 +330,10 @@ fn request_authority(req: &Request) -> Option<String> {
 
 fn origin_authority(origin: &str) -> Option<String> {
     let uri: Uri = origin.parse().ok()?;
-    match uri.scheme_str()? {
-        "http" | "https" => {}
-        _ => return None,
+    // SEC-16: the platform UI is served exclusively over HTTPS, so a plaintext
+    // `http://` Origin header must never satisfy the same-origin CSRF check.
+    if !uri.scheme_str()?.eq_ignore_ascii_case("https") {
+        return None;
     }
     uri.authority().map(|a| a.to_string())
 }
@@ -540,5 +541,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn origin_authority_requires_https_scheme() {
+        assert_eq!(
+            origin_authority("https://nas.example.test").as_deref(),
+            Some("nas.example.test")
+        );
+        assert_eq!(
+            origin_authority("HTTPS://nas.example.test:8443").as_deref(),
+            Some("nas.example.test:8443")
+        );
+        assert_eq!(origin_authority("http://nas.example.test"), None);
+        assert_eq!(origin_authority("null"), None);
+        assert_eq!(origin_authority("javascript:alert(1)"), None);
     }
 }
