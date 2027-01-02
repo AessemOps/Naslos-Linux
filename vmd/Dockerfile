@@ -48,6 +48,10 @@ RUN touch vmd/src/main.rs vmd/src/lib.rs \
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # qemu-system-x86: the hypervisor (QMP, VNC, slirp NAT with port forwards).
+# qemu-system-common is a dependency of qemu-system-x86 on Debian bookworm and
+# ships qemu-bridge-helper (FR-VMT-04 LAN mode); the build-time `test -x` below
+# fails the image build rather than shipping a supervisor that cannot attach a
+# bridge.
 # qemu-utils: qemu-img for blank/cloud-image disks and disk import/export.
 # ovmf/seabios: UEFI (default) and BIOS firmware blobs.
 # genisoimage: the cloud-init NoCloud `cidata` seed.
@@ -69,6 +73,8 @@ RUN apt-get update \
         swtpm-tools \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/lib/qemu/qemu-bridge-helper \
+    && mkdir -p /etc/qemu \
     && qemu-system-x86_64 --version \
     && swtpm --version \
     && genisoimage --version

@@ -10,11 +10,12 @@
   import VmDetail from '$lib/components/VmDetail.svelte';
   import VmImages from '$lib/components/VmImages.svelte';
   import { confirmAction } from '$lib/stores/confirm';
-  import type { VmImage, VmPayload, VmView } from '$lib/vmTypes';
+  import { stableMac } from '$lib/vmMac';
+  import type { VmCapabilities, VmImage, VmPayload, VmView } from '$lib/vmTypes';
 
   let vms: VmView[] = [];
   let pools: string[] = [];
-  let capabilities: any = null;
+  let capabilities: VmCapabilities | null = null;
   let featureError = '';
   let loading = true;
 
@@ -175,7 +176,10 @@
         bus: vm.disk.bus,
         sourceImage: vm.disk.sourceImage ?? null
       },
-      net: { mode: vm.net.mode, forwards: vm.net.forwards ?? [] },
+      net:
+        vm.net.mode === 'lan'
+          ? { mode: 'lan', forwards: [], nic: vm.net.nic ?? null }
+          : { mode: 'nat', forwards: vm.net.forwards ?? [] },
       iso: vm.iso ?? null
     };
     if (vm.cloudInit) {
@@ -374,7 +378,8 @@
                 {#if vm.net.mode === 'nat'}
                   NAT{#if vm.net.forwards?.length} · {vm.net.forwards.length} forward(s){/if}
                 {:else}
-                  LAN on {vm.net.nic}
+                  LAN via {vm.net.nic}
+                  <span class="font-mono text-xs text-gray-400"> · {stableMac(vm.name)}</span>
                 {/if}
               </td>
               <td>{vm.autostart ? 'yes' : 'no'}</td>
@@ -405,6 +410,7 @@
         {capabilities.nested ? ' (nested)' : ''} ·
         Secure Boot {capabilities.secureBoot ? 'available' : 'unavailable'} ·
         TPM {capabilities.tpm ? 'available' : 'unavailable'} ·
+        LAN {capabilities.lanReady ? 'ready' : 'unavailable'} ·
         VNC range 5901+{#if capabilities.nics} · NICs {capabilities.nics.join(', ')}{/if}
       </p>
     {/if}
@@ -414,6 +420,8 @@
 <VmWizard open={wizardOpen} vm={editing} pools={pools} images={wizardImages}
   secureBootAvailable={!!capabilities?.secureBoot}
   tpmAvailable={!!capabilities?.tpm}
+  lanReady={!!capabilities?.lanReady}
+  bridges={capabilities?.bridges ?? []}
   on:poolchange={(event) => loadWizardImages(event.detail)}
   close={() => (wizardOpen = false)} submit={createOrUpdate} />
 

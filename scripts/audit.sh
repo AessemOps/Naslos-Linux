@@ -1510,6 +1510,148 @@ PY
   [ "$rc" -eq 0 ]
 }
 
+# FR-VMT-04: the LAN bridge contract is declarative and opt-in. The default
+# overlays keep virt.lanBridges empty and render no bridge ConfigMap, env var or
+# file mount; enabling it renders the deny-by-default qemu-bridge-helper ACL and
+# VMD_LAN_BRIDGES with no new hostPath, port or privilege; invalid names fail
+# the render. The base provisioning/template build no bridge and the optional
+# pack member carries both option blocks (no addresses) with its placeholders.
+check_vmd_lan_bridge() {
+  empty_vm=$(mktemp) || return 1
+  full_vm=$(mktemp) || { rm -f "$empty_vm"; return 1; }
+  empty_inst=$(mktemp) || { rm -f "$empty_vm" "$full_vm"; return 1; }
+  bad_render=$(mktemp) || { rm -f "$empty_vm" "$full_vm" "$empty_inst"; return 1; }
+  ok=1
+  helm template naslos "$root/charts/naslos" -n naslos \
+    -f "$root/charts/naslos/values.yaml" -f "$root/charts/naslos/values-vm.yaml" \
+    --set openldap.bindPassword=lint-only >"$empty_vm" 2>/dev/null || ok=0
+  helm template naslos "$root/charts/naslos" -n naslos \
+    -f "$root/charts/naslos/values.yaml" -f "$root/charts/naslos/values-vm.yaml" \
+    --set openldap.bindPassword=lint-only \
+    --set 'virt.lanBridges[0]=br0' --set 'virt.lanBridges[1]=br-vlan.20' >"$full_vm" 2>/dev/null || ok=0
+  helm template naslos "$root/charts/naslos" -n naslos \
+    -f "$root/charts/naslos/values.yaml" -f "$root/charts/naslos/values-installer.yaml" \
+    --set openldap.bindPassword=lint-only >"$empty_inst" 2>/dev/null || ok=0
+  if helm template naslos "$root/charts/naslos" -n naslos \
+    -f "$root/charts/naslos/values.yaml" -f "$root/charts/naslos/values-vm.yaml" \
+    --set openldap.bindPassword=lint-only \
+    --set 'virt.lanBridges[0]=../bad' >"$bad_render" 2>/dev/null; then
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ]; then
+    python3 - "$empty_vm" "$full_vm" "$empty_inst" "$root" <<'PYCODE' || ok=0
+import os, sys
+sys.path.insert(0, os.environ.get("NASLOS_AUDIT_SCRIPTS", os.path.join(sys.argv[4], "scripts")))
+from audit_yaml import load_render
+
+empty = load_render(sys.argv[1])
+full = load_render(sys.argv[2])
+inst = load_render(sys.argv[3])
+root = sys.argv[4]
+
+
+def find(docs, kind, name):
+    found = [d for d in docs if d.get("kind") == kind and d["metadata"]["name"] == name]
+    assert len(found) == 1, f"expected one {kind}/{name}, got {len(found)}"
+    return found[0]
+
+
+def vmd_deployment(docs, label):
+    d = find(docs, "Deployment", "naslos-vmd")
+    pod = d["spec"]["template"]["spec"]
+    assert pod.get("hostNetwork") is True, label
+    assert pod.get("hostPID") is False and pod.get("hostIPC") is False, label
+    assert pod.get("automountServiceAccountToken") is False, label
+    return d, pod, pod["containers"][0]
+
+
+def env_map(container):
+    return {e["name"]: e.get("value") for e in container.get("env", [])}
+
+
+# Empty defaults (node and installer profiles): no bridge material at all.
+for docs, label in ((empty, "values-vm"), (inst, "values-installer")):
+    assert not [
+        d for d in docs
+        if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "naslos-vmd-bridge-conf"
+    ], f"{label} must not render naslos-vmd-bridge-conf"
+    _, pod, ctr = vmd_deployment(docs, label)
+    assert "VMD_LAN_BRIDGES" not in env_map(ctr), f"{label} must not set VMD_LAN_BRIDGES"
+    assert not any(v.get("name") == "vmd-bridge-conf" for v in pod.get("volumes", [])), label
+    assert not any(m.get("name") == "vmd-bridge-conf" for m in ctr.get("volumeMounts", [])), label
+    assert not any(v.get("name") == "vmd-dev-net" for v in pod.get("volumes", [])), label
+    assert not any(m.get("name") == "vmd-dev-net" for m in ctr.get("volumeMounts", [])), label
+    assert "bridge.conf" not in str(docs), f"{label} must not mention bridge.conf"
+
+# Enabling lanBridges adds exactly the ConfigMap and nothing else in kind/count.
+assert len(full) == len(empty) + 1, "enabling virt.lanBridges must add only the ConfigMap"
+cm = find(full, "ConfigMap", "naslos-vmd-bridge-conf")
+assert cm["metadata"]["namespace"] == "naslos-privileged", cm["metadata"]
+conf = cm["data"]["bridge.conf"]
+assert "allow br0" in conf and "allow br-vlan.20" in conf, conf
+assert "deny" not in conf and "allow *" not in conf, conf
+
+e_dep, e_pod, e_ctr = vmd_deployment(empty, "empty")
+f_dep, f_pod, f_ctr = vmd_deployment(full, "with-bridge")
+assert f_ctr["securityContext"].get("privileged") is True
+assert e_ctr["securityContext"] == f_ctr["securityContext"], "LAN must not change pod privileges"
+assert e_pod.get("automountServiceAccountToken") == f_pod.get("automountServiceAccountToken")
+assert e_ctr.get("ports") == f_ctr.get("ports"), "LAN must not add a container port"
+assert env_map(e_ctr).get("VMD_LAN_BRIDGES") is None
+assert env_map(f_ctr).get("VMD_LAN_BRIDGES") == "br0,br-vlan.20", env_map(f_ctr)
+
+
+def hostpaths(pod):
+    return sorted(v["hostPath"]["path"] for v in pod.get("volumes", []) if "hostPath" in v)
+
+
+assert hostpaths(e_pod) == hostpaths(f_pod), "LAN must not add hostPath mounts"
+vols = [v for v in f_pod["volumes"] if v["name"] == "vmd-bridge-conf"]
+assert len(vols) == 1 and vols[0]["configMap"]["name"] == "naslos-vmd-bridge-conf", vols
+mounts = [m for m in f_ctr["volumeMounts"] if m["name"] == "vmd-bridge-conf"]
+assert len(mounts) == 1, mounts
+mnt = mounts[0]
+assert mnt["mountPath"] == "/etc/qemu/bridge.conf", mnt
+assert mnt.get("subPath") == "bridge.conf" and mnt.get("readOnly") is True, mnt
+assert not any(m["name"] == "vmd-bridge-conf" for m in e_ctr["volumeMounts"])
+# /dev/net must be a pod-local emptyDir (never write the host /dev bind).
+dev_vols = [v for v in f_pod["volumes"] if v["name"] == "vmd-dev-net"]
+assert len(dev_vols) == 1 and "emptyDir" in dev_vols[0] and "hostPath" not in dev_vols[0], dev_vols
+dev_mounts = [m for m in f_ctr["volumeMounts"] if m["name"] == "vmd-dev-net"]
+assert len(dev_mounts) == 1 and dev_mounts[0]["mountPath"] == "/dev/net", dev_mounts
+assert not any("hostPath" in v for v in dev_vols)
+
+# No Service exposes anything new for LAN.
+e_svc = sorted((d["metadata"]["name"], d["spec"].get("ports")) for d in empty if d.get("kind") == "Service")
+f_svc = sorted((d["metadata"]["name"], d["spec"].get("ports")) for d in full if d.get("kind") == "Service")
+assert e_svc == f_svc, "LAN must not add a Service or port"
+
+# Base install paths create no bridge; the optional member is opt-in only.
+for rel in ("bootstrap/vm/naslos-vm.yaml", "bootstrap/installer/naslos-installer.yaml.tmpl"):
+    text = open(os.path.join(root, rel), encoding="utf-8").read()
+    assert "BridgeConfig" not in text and "VLANConfig" not in text, f"{rel} must not create a bridge"
+tpl = open(os.path.join(root, "bootstrap/installer/naslos-installer.yaml.tmpl"), encoding="utf-8").read()
+for ph in ("{{NODE_SUBNET}}", "{{INSTALL_DISK}}", "{{INTERFACE}}"):
+    assert ph in tpl, f"base template lost placeholder {ph}"
+assert "{{BRIDGE" not in tpl and "{{VLAN" not in tpl, "bridge placeholders leaked into base template"
+member = open(os.path.join(root, "bootstrap/installer/vm-lan-bridge.yaml"), encoding="utf-8").read()
+for needle in (
+    "# BEGIN OPTION A", "# END OPTION A", "# BEGIN OPTION B", "# END OPTION B",
+    "{{BRIDGE_NAME}}", "{{BRIDGE_MEMBER}}", "{{VLAN_ID}}",
+    "kind: BridgeConfig", "kind: VLANConfig", "stp:", "enabled: false",
+):
+    assert needle in member, f"optional pack member missing {needle!r}"
+assert "addresses:" not in member, "optional bridge member must carry no addresses"
+assert "kind: BridgeConfig" in member and "links:" in member
+dockerfile = open(os.path.join(root, "vmd/Dockerfile"), encoding="utf-8").read()
+assert "test -x /usr/lib/qemu/qemu-bridge-helper" in dockerfile, "vmd image must assert qemu-bridge-helper"
+print("vmd lan bridge render ok")
+PYCODE
+  fi
+  rm -f "$empty_vm" "$full_vm" "$empty_inst" "$bad_render"
+  [ "$ok" -eq 1 ]
+}
+
 # FR-INSTALL: the install pack must build and its metadata.json checksums must
 # match every packaged member. Built into a temp dir so the working tree stays
 # clean, and the Cilium block must be current with bootstrap/cilium/cilium.yaml.
@@ -1534,6 +1676,7 @@ assert m.get("kubernetesVersion"), "metadata must pin kubernetesVersion"
 assert "metal-amd64" in m["isoUrls"], "metadata must carry the metal-amd64 ISO URL"
 for rel in ["charts/naslos/values-installer.yaml",
             "machine-config/naslos-installer.yaml.tmpl",
+            "machine-config/vm-lan-bridge.yaml",
             "manifests/local-path-v0.0.26.yaml",
             "manifests/cert-manager-crds.yaml",
             "charts/cert-manager-webhook-ovh-0.9.17.tgz",
@@ -2123,6 +2266,7 @@ if have helm; then
   # must not reference the private VM registry.
   run "helm lint (installer profile, FR-INSTALL)" helm lint charts/naslos \
     -f charts/naslos/values.yaml -f charts/naslos/values-installer.yaml
+  run "vmd LAN bridge chart contract (FR-VMT-04)" check_vmd_lan_bridge
   run "install pack builds + checksums (FR-INSTALL)" check_install_pack
   run "talos/kubectl pins match the pack (FR-UPD)" scripts/check-system-pins.sh
   run "pack cert-manager material matches the pinned charts" check_cert_manager_vendor

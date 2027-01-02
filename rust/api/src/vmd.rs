@@ -65,6 +65,19 @@ impl std::fmt::Display for VmdError {
 
 impl std::error::Error for VmdError {}
 
+/// One usable LAN bridge from the supervisor (FR-VMT-04a).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BridgeInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub mtu: u32,
+    #[serde(default)]
+    pub up: bool,
+}
+
 /// The node's hardware report (FR-VMT preflight).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -82,6 +95,13 @@ pub struct Capabilities {
     /// The supervisor image ships `swtpm` for a per-VM TPM 2.0.
     #[serde(default, rename = "tpm")]
     pub tpm: bool,
+    /// Usable LAN bridges (allow-list intersect bridge link intersect
+    /// `bridge.conf`). Additive: older supervisors omit the field.
+    #[serde(default)]
+    pub bridges: Vec<BridgeInfo>,
+    /// Whether LAN mode can start a VM on this node.
+    #[serde(default, rename = "lanReady")]
+    pub lan_ready: bool,
 }
 
 /// One VM's live state as vmd reports it. `vnc_port`/`vnc_password` are set
@@ -682,6 +702,28 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "kvm": true })).unwrap();
         assert!(!legacy.secure_boot);
         assert!(!legacy.tpm);
+        assert!(legacy.bridges.is_empty());
+        assert!(!legacy.lan_ready);
+    }
+
+    #[test]
+    fn capabilities_parse_bridges_and_lan_ready() {
+        let caps: Capabilities = serde_json::from_value(serde_json::json!({
+            "kvm": true,
+            "bridges": [{ "name": "br0", "members": ["eth0.20"], "mtu": 1500, "up": true }],
+            "lanReady": true
+        }))
+        .unwrap();
+        assert!(caps.lan_ready);
+        assert_eq!(
+            caps.bridges,
+            vec![BridgeInfo {
+                name: "br0".into(),
+                members: vec!["eth0.20".into()],
+                mtu: 1500,
+                up: true,
+            }]
+        );
     }
 
     #[test]

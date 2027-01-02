@@ -48,6 +48,7 @@ naslos-install-pack-<version>/
   charts/naslos/values-installer.yaml
   charts/cert-manager-webhook-ovh-<ver>.tgz   OVH DNS-01 solver (standalone chart)
   machine-config/naslos-installer.yaml.tmpl
+  machine-config/vm-lan-bridge.yaml   optional VM LAN bridge patch (opt-in only)
   cilium/cilium.yaml
   manifests/local-path-v0.0.26.yaml
   manifests/cert-manager-crds.yaml     cert-manager CRDs (apply before it)
@@ -112,6 +113,48 @@ explicitly (1.15 defaults to 1.38.0). The template carries an
 `EtcdMemberConfig` document for the LAN subnet pins; Talos 1.15 rejects a
 legacy `cluster.etcd` block alongside its generated `EtcdCAConfig` +
 `EtcdMemberConfig` documents.
+
+#### 1.1.1 Optional VM LAN bridge member (`FR-VMT-04d`)
+
+`machine-config/vm-lan-bridge.yaml` is an **optional** pack member (checksummed
+in `metadata.json` like every member). It is **never applied by default and
+never silently**: the engine MUST apply it only after an explicit operator
+opt-in in the installer wizard. The default install path — the base template
+above with its exactly three placeholders, the provisioning bootstrap and the
+chart — remains unchanged and creates no bridge. `formatVersion` stays `1`:
+the member is additive, so an older engine that ignores unknown members still
+installs a pack carrying it.
+
+The member carries **two alternative patch blocks** delimited by the literal
+lines `# BEGIN OPTION A` / `# END OPTION A` and `# BEGIN OPTION B` /
+`# END OPTION B`. The engine MUST select the block for the operator's chosen
+option, discard the other block, substitute the placeholders below, and apply
+the selected documents **after** the base template:
+
+| Placeholder | Value |
+| --- | --- |
+| `{{BRIDGE_NAME}}` | the bridge link to create (1–15 chars, `[a-z][a-z0-9._-]*`; no `/`, no `..`, no leading `-`) — the same name the operator later sets in `virt.lanBridges` |
+| `{{BRIDGE_MEMBER}}` | option A: the dedicated second NIC (e.g. `eth1`); option B: the parent uplink NIC (e.g. `eth0`) |
+| `{{VLAN_ID}}` | option B: the VLAN id (`1`–`4094`); unused for option A |
+
+- **Option A** — a pure L2 bridge with no `addresses` over a dedicated second
+  NIC (`BridgeConfig` with `stp.enabled: false`, no address). The node's
+  management uplink is untouched.
+- **Option B** — a `VLANConfig` sub-interface (`<member>.<vlanID>`, parent
+  `<member>`) plus a `BridgeConfig` over that sub-interface, again with no
+  `addresses` and `stp.enabled: false`. The management uplink stays where it
+  is.
+- **Option C (primary uplink)** is deliberately NOT in the member: it stays a
+  day-2 runbook with console access, `--mode=try`/widened timeout, saved config
+  and MAC pinning (`docs/vm-lan-bridge.md` §6). The engine MUST NOT apply it
+  from the pack and MUST NOT substitute a block that moves the management
+  address.
+- Applying the member creates only the Talos link documents above. It changes
+  no chart value: the operator still enables LAN mode in vmd by setting
+  `virt.lanBridges` to the bridge name (for a fresh install the engine MAY offer
+  to include that value, but it is an explicit opt-in, not a default).
+- A routine Helm or web upgrade MUST never apply or re-render this member. It
+  is an install-time, operator-opted node-network change.
 
 ### 1.2 Values the engine must set
 

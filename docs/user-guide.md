@@ -464,6 +464,34 @@ datasets are listed read-only under **Other datasets (advanced)** with a link to
 the Datasets page. Full detail: [`easy-mode.md`](easy-mode.md#folders) and
 [`shares.md`](shares.md).
 
+### Virtual machines
+
+Open **Virtual Machines** to create, start, console into, snapshot and back up
+a QEMU/KVM guest; disks live on the chosen ZFS pool and the browser console
+works through the authenticated UI. Networking defaults to **NAT**: the guest
+shares the node's network and you expose services with editable port forwards
+(`node:port → guest:port`).
+
+**LAN mode (opt-in)** gives a guest its own DHCP address on your physical
+network. It is only offered when the node administrator has enabled it for
+this node: a host bridge must already exist (a Talos `BridgeConfig`, for
+example over a dedicated second NIC or a VLAN interface — the installer does
+not create one by default), and the chart must set `virt.lanBridges` to that
+bridge name. When enabled, the create/edit wizard shows a **LAN** choice, a
+host-bridge picker, the guest's stable MAC (use it for a DHCP reservation on
+your router) and the isolation warning below. Port forwards are unavailable in
+LAN mode; switching back to NAT clears the bridge and starts with no forwards.
+Changing the network mode of a running VM restarts it.
+
+> **Warning:** a LAN VM is a peer on your physical network. It is outside
+> Traefik and Authelia (no node domain, route or certificate), it can reach
+> other LAN hosts, and any hostNetwork listener on this node (including the
+> node API/UI management ports) is reachable from it. Only enable LAN mode for
+> guests and networks you trust; see
+> [docs/vm-lan-bridge.md](vm-lan-bridge.md) for the firewall/isolation notes
+> and the safe bridge rollout. Note that the UI does not stop a LAN guest from
+> reaching the NAS's own LAN-facing services — the bridge is a normal L2 link.
+
 ### Shares
 
 Advanced mode's **Shares** page (`/shares`) manages SMB, NFS and Time Machine

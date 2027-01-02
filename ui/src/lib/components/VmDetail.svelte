@@ -8,6 +8,7 @@
   import StatusBadge from './StatusBadge.svelte';
   import VmConsole from './VmConsole.svelte';
   import { confirmAction } from '$lib/stores/confirm';
+  import { stableMac } from '$lib/vmMac';
 
   export let vm: any | null = null; // the live VmView
   export let close: () => void = () => {};
@@ -250,8 +251,13 @@
           <div class="card p-3">
             <p class="text-xs text-gray-500">Network</p>
             <p class="text-lg font-semibold">
-              {#if vm.net.mode === 'nat'}NAT{:else}LAN on {vm.net.nic}{/if}
+              {#if vm.net.mode === 'nat'}NAT{:else}LAN via {vm.net.nic}{/if}
             </p>
+            {#if vm.net.mode === 'lan'}
+              <p class="font-mono text-xs text-gray-400" data-testid="vm-detail-mac">
+                MAC {stableMac(vm.name)}
+              </p>
+            {/if}
           </div>
         </div>
 

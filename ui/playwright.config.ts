@@ -40,7 +40,7 @@ export default defineConfig({
     {
       name: 'chromium',
       dependencies: ['setup'],
-      testIgnore: /(cloud-backup|files|folders|session|easy-home|easy-apps|setup-wizard|remote-access|ai-settings|ai-indexing|search|backups-mocked|settings-mocked)\.spec\.ts/,
+      testIgnore: /(cloud-backup|files|folders|session|easy-home|easy-apps|setup-wizard|remote-access|ai-settings|ai-indexing|search|backups-mocked|settings-mocked|vms-lan)\.spec\.ts/,
       use: { ...devices['Desktop Chrome'], storageState: 'tests/.auth/admin.json' },
     },
     // Fully mocked specs against a local production build (`npm run test:mocked`
@@ -48,7 +48,7 @@ export default defineConfig({
     // every /api/ path is answered by page.route in the spec.
     {
       name: 'mocked',
-      testMatch: /(cloud-backup|files|folders|pwa|session|easy-home|easy-apps|setup-wizard|remote-access|ai-settings|ai-indexing|search|backups-mocked|settings-mocked)\.spec\.ts/,
+      testMatch: /(cloud-backup|files|folders|pwa|session|easy-home|easy-apps|setup-wizard|remote-access|ai-settings|ai-indexing|search|backups-mocked|settings-mocked|vms-lan)\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         baseURL: process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:4173',

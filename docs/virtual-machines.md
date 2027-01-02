@@ -21,7 +21,7 @@ naslos-api ── zfs create/destroy/rollback ──> naslos-agent ──> ZFS d
   revision is a no-op). State is always derived live from vmd and never
   persisted. |
 | `naslos-agent` | Still the only ZFS writer: VM datasets are created/destroyed/snapshotted/rolled-back through the existing dataset APIs. |
-| QEMU (`qemu-system-x86_64`, Debian package) | The hypervisor, unmodified distro binaries; q35 machine, virtio defaults, OVMF (UEFI) firmware by default with a per-VM writable vars copy, optional OVMF Secure Boot (`secureBoot`), optional `swtpm` TPM 2.0 (`tpm`), SeaBIOS selectable for legacy guests. |
+| QEMU (`qemu-system-x86_64`, Debian package) | The hypervisor, unmodified distro binaries; q35 machine, virtio defaults, OVMF (UEFI) firmware by default with a per-VM writable vars copy, optional OVMF Secure Boot (`secureBoot`), optional `swtpm` TPM 2.0 (`tpm`), SeaBIOS selectable for legacy guests, and `qemu-bridge-helper` (from `qemu-system-common`) for LAN mode. |
 
 Why not KubeVirt: the node runs Kubernetes 1.37, ahead of KubeVirt's
 supported skew, and KubeVirt demands bare-metal K8s features that add
@@ -112,22 +112,51 @@ entire command line is pinned by unit tests.
 
 ## Networking
 
-- **NAT only (v1)**: QEMU slirp. The VM reaches the LAN/Internet through
+- **NAT (default)**: QEMU slirp. The VM reaches the LAN/Internet through
   the node; inbound access is via editable TCP port forwards
   (`node:port → guest:port`) in the create/edit wizard. The ports listen
   on the node itself — same reachability as an SMB share.
-- Every VM gets a stable MAC derived from its name, so the slirp-side
-  addressing survives restarts.
-- **LAN attachment is [OPEN]** (a guest with its own DHCP address on your
-  LAN). The planned path is a Talos `BridgeConfig` host bridge — the
-  sanctioned KubeVirt-on-Talos pattern — which moves the node's primary
-  address onto the bridge, so it is a separate release; 0.5.2 makes no
-  machine-config change. The earlier macvtap draft was removed rather than
-  shipped: its probe could false-negative on kernels that do have macvtap,
-  and the device was created without the guest's stable MAC, so its ingress
-  filter would have dropped unicast traffic to the guest.
-  See [vm-lan-bridge.md](vm-lan-bridge.md) for the full design (second-NIC /
-  VLAN / flat-LAN options, tap attach, lockout-safe rollout).
+- **LAN mode (FR-VMT-04, opt-in per VM)**: the guest's NIC attaches to a
+  **pre-existing host bridge** and obtains its own DHCP address on the
+  physical network. The bridge is a Talos machine-config artefact
+  (`BridgeConfig`, never created or modified by Naslos or vmd); the operator
+  declares which bridges vmd may use with `virt.lanBridges` (a list of
+  bridge-name strings; the chart default is empty, which refuses LAN mode
+  and disables it in the UI). `lanReady` in `GET /api/virt/capabilities`
+  is true only when a configured bridge exists as a bridge link, is allowed
+  by the pod's deny-by-default `/etc/qemu/bridge.conf`, `qemu-bridge-helper`
+  is executable and `/dev/net/tun` is usable; the chart renders `bridge.conf`
+  (`allow <name>` per entry) only when `virt.lanBridges` is non-empty, passes
+  `VMD_LAN_BRIDGES` to vmd and mounts a pod-local `emptyDir` at `/dev/net` (vmd
+  `mknod`s the tun node there if the host lacks one, so host `/dev` is never
+  written; with the default empty list `/dev/net` is not probed or mounted). The supervisor starts QEMU with
+  `-netdev bridge,id=net0,br=<bridge>,helper=/usr/lib/qemu/qemu-bridge-helper`
+  plus the existing `virtio-net-pci,netdev=net0,mac=<stable MAC>` device; the
+  stable name-derived MAC lives on the device (never on a tap) and is shown
+  in the wizard/list/detail so the operator can add a DHCP reservation.
+- **Mode rules**: `net.nic` names the **bridge** (not its member NIC).
+  `lan` requires `nic` and rejects port forwards (`422`); `nat` forbids
+  `nic` (`422`), and switching a VM back to `nat` clears the stored value.
+  The API refuses `mode: "lan"` when `lanReady` is false (`409` naming the
+  configured bridges) or when capabilities are unreachable (`503`, fail
+  closed); vmd re-checks the allow-list and bridge link at config push and
+  start time and fails closed (no silent NAT fallback). Changing the mode on
+  a running VM recreates the QEMU process (the VM restarts). See
+  [vm-lan-bridge.md](vm-lan-bridge.md) for the full design, the option matrix
+  (second NIC / VLAN / primary uplink), and the rollout/revert runbook.
+- **Isolation warning**: a LAN VM is a peer on your physical network. It is
+  outside Traefik and Authelia (no route, domain or certificate), it can
+  reach other LAN hosts, and any hostNetwork listener on the node (agent
+  `:9090`, vmd `:9091`, Talos `:50000`, kube `:6443`/`:10250`) is reachable
+  from it as a normal LAN peer. The UI shows this warning in the wizard.
+  Prefer a dedicated second NIC or a VLAN bridge over the primary uplink
+  (option C, day-2 runbook only); consider enabling the optional Cilium host
+  firewall and keep the firewall guidance in
+  [vm-lan-bridge.md §9](vm-lan-bridge.md#9-firewall-and-isolation).
+- The earlier macvtap draft was removed rather than shipped: its probe could
+  false-negative on kernels that do have macvtap, and the device was created
+  without the guest's stable MAC, so its ingress filter would have dropped
+  unicast traffic to the guest. Do not revive it.
 
 ## Provisioning (cloud-init)
 
@@ -358,6 +387,7 @@ boots straight to SSH.
 | `virt.tls.enabled` | `true` | Chart-generated vmd TLS + API CA pin. |
 | `virt.tokenSecret` | `""` | Bring-your-own Secret (needs a `token` key). |
 | `virt.vnc.firstDisplay` / `displays` | `1` / `16` | VNC display range (ports 5901..5916); bounds concurrent consoles. |
+| `virt.lanBridges` | `[]` | LAN bridge allow-list (FR-VMT-04): bridge-name strings (1-15 chars, `[a-z][a-z0-9._-]*`). Non-empty renders the `naslos-vmd-bridge-conf` ConfigMap (`/etc/qemu/bridge.conf`, `allow <name>`) and `VMD_LAN_BRIDGES`; empty refuses LAN mode. The bridge must already exist as a Talos `BridgeConfig` link. The production/installer overlays keep this empty. |
 | `api.virtConsole.*` | 4 h / 10 min / 4 | Console bridge session caps. |
 | `api.vmsFile` | `/var/lib/naslos/vms.json` | Records on the state PVC, next to shares/apps. |
 
@@ -397,6 +427,21 @@ The full gate from the plan, for the record:
    re-pushes the desired state, so desired-running VMs restart — an
    explicitly stopped VM stays stopped. A killed QEMU raises
    `vm_exited_unexpected`.
+11. **LAN mode (FR-VMT-04e — owed, operator/hardware-gated)**: create a
+   pre-existing bridge on a second NIC (option A) or a VLAN sub-interface
+   (option B) — the optional pack member `machine-config/vm-lan-bridge.yaml`
+   or the day-2 runbook in [vm-lan-bridge.md §6](vm-lan-bridge.md#6-safe-rollout-on-a-remote-single-nic-node) —
+   then set `virt.lanBridges` to the bridge name. `GET
+   /api/virt/capabilities` must report the bridge under `bridges` with
+   `lanReady: true`. Create a Linux guest in LAN mode; confirm it gets a
+   DHCP lease from the LAN router (the shown stable MAC matches the lease),
+   the guest is reachable from another LAN host, port forwards are rejected
+   (`422`) and the UI hides them, NAT VMs still work, the node/UI stay
+   reachable, and the bridge/mode change on a running VM restarts it. Point
+   `virt.lanBridges` at a missing bridge to confirm the legible `409` and
+   that no QEMU process starts. Repeat on Windows 11 only with UEFI + Secure
+   Boot + TPM (`tpm`); record the evidence and then FR-VMT-04e leaves
+   `[OPEN]`.
 
 ## VNC console exposure
 

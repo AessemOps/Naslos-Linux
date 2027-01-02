@@ -1,18 +1,24 @@
-# VM LAN bridge (`FR-VMT-04`) — design spike
+# VM LAN bridge (`FR-VMT-04`) — design, implementation and runbook
 
-**Status:** design spike, 2026-11-29. **Nothing in this document is implemented.**
-There is no machine-config change, no chart object, no vmd argv change and no API
-route in this tree; this branch adds this file plus pointers to it from the two
-doc indexes, `vm-parity.md` and `virtual-machines.md`. `docs/spec.md` is
-deliberately untouched: the requirement stays `[OPEN]` there (FR-VMT-04,
-~line 2241); the proposed replacement text lives in §14 here, and the capability
-gap stays listed in [`vm-parity.md`](vm-parity.md#lan-bridge-fr-vmt-04).
+**Status:** phases 1–3 implemented in **0.10.0** — attach plumbing (chart
+`virt.lanBridges` allow-list + `naslos-vmd-bridge-conf` ConfigMap, vmd
+`qemu-bridge-helper` bridge netdev + stable MAC, `bridges`/`lanReady`
+capabilities, `/dev/net/tun` probe with a pod-local `emptyDir` `/dev/net` + `mknod` fallback only when bridges are configured), model/API/UI
+(`NetMode::Lan`, `NetSpec.nic` naming the bridge, `422`/`409`/`503` validation,
+wizard selector/bridge picker/MAC/isolation and restart warnings, list/detail
+`LAN via <bridge>`) and the optional installer pack member +
+`docs/installer-contract.md` §1.1.1. Phase 4 (option C) is docs-only in §6;
+phase 5 hardening and §5.2 vhost-net are out of scope. The **live drill is
+owed** (operator/hardware-gated per §11): `docs/spec.md` now carries the
+accepted FR-VMT-04/04a–d text and keeps FR-VMT-04e's acceptance drill `[OPEN]`.
+The design document below is kept current; the initial "nothing implemented"
+spike notes are historical.
 
 This document answers one question: **how does a Naslos VM get its own address
 on the physical LAN without bricking a single-NIC node that is managed remotely?**
 It records the platform evidence, the topology options, the safe rollout, the
 supervisor attach mechanism, the installer/UI surface, the security consequences
-and the drill that has to pass before FR-VMT-04 can leave `[OPEN]`.
+and the drill that has to pass before FR-VMT-04e can leave `[OPEN]`.
 
 Production node facts used below (no identifiers): one bare-metal Talos v1.14.7
 node, a single uplink NIC carrying the node's only management address, installed
@@ -27,15 +33,15 @@ entry with `dhcp: true`.
 
 | Piece | State | Reference |
 | --- | --- | --- |
-| VM networking | NAT (QEMU slirp) only, with per-VM TCP port forwards bound on the node | `rust/vmd/src/args.rs:171-180` |
-| Wire model | `NetSpec { mode, forwards }`, `NetMode::Nat` only, `nic` not in the Rust model | `rust/vmd/src/model.rs:32-38`, `:90-97` |
-| API/UI | `net.mode === 'nat'` everywhere; the non-NAT branch renders `LAN on {nic}` but nothing produces it | `ui/src/lib/components/VmDetail.svelte:192`, `ui/src/routes/vms/+page.svelte:357` |
-| Wire schema for a LAN mode | already reserved: `net.mode` accepts `nat` or `lan`, plus an optional `net.nic` | `docs/spec.md` DM-7 (~2933) |
-| vmd pod | privileged, `hostNetwork`, `/dev` + `/var/mnt` + `/sys` mounts, no RBAC | `charts/naslos/templates/virt-deployment.yaml` |
+| VM networking | NAT (QEMU slirp) + port forwards, or LAN via a pre-existing host bridge (implemented 0.10.0) | `rust/vmd/src/args.rs`, `docs/virtual-machines.md#networking` |
+| Wire model | `NetSpec { mode: Nat\|Lan, forwards, nic?: String }`; `nic` names the bridge | `rust/vmd/src/model.rs` |
+| API/UI | LAN validation (`422`/`409`/`503`), `bridges`/`lanReady` capabilities, wizard selector/bridge picker/MAC/warnings, `LAN via <bridge>` list/detail | `rust/api/src/server/virt.rs`, `ui/src/lib/components/VmWizard.svelte`, `VmDetail.svelte` |
+| Wire schema for a LAN mode | DM-7 `net.mode` accepts `nat` or `lan`, plus optional `net.nic` (the bridge name) | `docs/spec.md` DM-7 |
+| vmd pod | privileged, `hostNetwork`, `/dev` + `/var/mnt` + `/sys` mounts, no RBAC; no new host mount/privilege for LAN (non-empty `virt.lanBridges` adds a pod-local `emptyDir` mounted at `/dev/net`) | `charts/naslos/templates/virt-deployment.yaml` |
 | vmd run namespace | PSA `privileged` | `charts/naslos/templates/namespace.yaml:30-44` |
-| MAC | stable per VM name, `52:54:00:xx:xx:xx` (locally administered) | `rust/vmd/src/args.rs:55-58` |
-| Bridge in machine config | **none.** The install path is a bare DHCP interface | `bootstrap/vm/naslos-vm.yaml:25-28`, `bootstrap/installer/naslos-installer.yaml.tmpl:42-45` |
-| Host firewall | off by default; hostNetwork pods are exempt from pod NetworkPolicy | `charts/naslos/values.yaml:1102`, `docs/iscsi.md:63-70` |
+| MAC | stable per VM name, `52:54:00:xx:xx:xx` (locally administered), on the QEMU device in both modes | `rust/vmd/src/args.rs`, `ui/src/lib/vmMac.ts` |
+| Bridge in machine config | default install path has none (opt-in only); optional pack member `machine-config/vm-lan-bridge.yaml` (option A/B) + §6 runbook (option C) | `bootstrap/installer/vm-lan-bridge.yaml`, `bootstrap/vm/naslos-vm.yaml:25-28` |
+| Host firewall | off by default; hostNetwork pods are exempt from pod NetworkPolicy | `charts/naslos/values.yaml`, `docs/iscsi.md:63-70` |
 
 So the product already carries the *shape* of LAN mode (DM-7 has `mode: "lan"`
 and `nic`) and deliberately carries none of the machinery.
@@ -201,7 +207,7 @@ option is not the safest one**, and the spec should not force the risky path.
   eth0 (no address) --> br0 (node IP + VM taps)
 ```
 
-- This is what FR-VMT-04's current `[OPEN]` text describes ("re-addresses the
+- This is what the pre-0.10.0 FR-VMT-04 text described ("re-addresses the
   node's primary interface") and what the KubeVirt guide does.
 - It is the only option that works with **no** second NIC and **no** VLAN, i.e.
   a plain flat home LAN. It is also the only one with a hard lockout failure mode.
@@ -261,9 +267,11 @@ device: virtio-net-pci,netdev=net0,mac=<stable name-derived MAC>
   Talos ≥1.8 changed runc's default device allow-list
   ([Talos 1.8 notes](https://docs.siderolabs.com/talos/v1.8/getting-started/what%27s-new-in-talos));
   a **privileged** container is not affected by that change, but the host
-  `/dev/net/tun` node must exist. If it does not, the fallback is an `emptyDir`
-  mounted over `/dev/net` with `mknod c 10 200` in the pod (privileged has
-  `CAP_MKNOD`), never a write into the host `/dev`.
+  `/dev/net/tun` node must exist. If it does not, the fallback is implemented:
+  when `virt.lanBridges` is non-empty the chart mounts a pod-local `emptyDir`
+  over `/dev/net` and vmd creates the node there with `mknod c 10 200`
+  (privileged has `CAP_MKNOD`), never a write into the host `/dev`. With no
+  configured bridge (the default), capabilities do not touch `/dev/net` at all.
 - Costs: no vhost-net acceleration on this backend. For a NAS appliance that is
   acceptable; if a future need appears, 5.2 is the escape hatch. Flag it as an
   open question (§13) rather than pretending the backend is free.
@@ -471,8 +479,14 @@ Revert if any step fails: `talosctl apply-config --mode=no-reboot -f previous.ya
 NAT-only VMs"; a bridge is a node-level network decision. Concretely:
 
 - `virt.lanBridges: []` in `charts/naslos/values.yaml` (chart default empty), a
-  list of `{name, mtu?}` the supervisor is allowed to use. Empty means LAN mode
-  is refused with a clear `409`/`422` and the UI disables the option.
+  list of bridge-name **strings** the supervisor is allowed to use. Empty means
+  LAN mode is refused with a clear `409`/`422` and the UI disables the option.
+  (The `{name, mtu?}` sketch was dropped: capabilities report the live bridge
+  MTU from sysfs and no code path would consume a declared value.)
+  A non-empty list renders the `naslos-vmd-bridge-conf` ConfigMap
+  (`/etc/qemu/bridge.conf`, one `allow <name>` per entry) and passes
+  `VMD_LAN_BRIDGES` to vmd; the empty default renders neither. The production
+  and installer overlays keep `lanBridges: []`.
 - The bridge itself is **not** created by the chart or by vmd. Talos owns links
   (FR-VMT-04: "the bridge is created by a Talos `BridgeConfig` … not by vmd"),
   and FR-NET-01 already says bridge links are not editable from Settings →
@@ -561,11 +575,13 @@ Add, backward-compatibly:
   "lanReady": true }
 ```
 
-`bridges` is the intersection of "configured in `virt.lanBridges`" and "exists as
-a bridge in `/sys/class/net`". `lanReady` is `!bridges.is_empty()` and the helper
-is present. The UI uses it to enable the LAN option instead of failing at save
-time. (The field is additive, so an older UI ignores it; the API proxy in
-`rust/api/src/vmd.rs:64-76` needs the same struct fields.)
+`bridges` is the intersection of "configured in `virt.lanBridges`", "exists as
+a bridge in `/sys/class/net`", and "allowed by `/etc/qemu/bridge.conf`".
+`lanReady` is `!bridges.is_empty()`, `qemu-bridge-helper` executable and
+`/dev/net/tun` usable (with the pod-local `/dev/net` `mknod` fallback only when bridges are configured). The UI uses it to
+enable the LAN option instead of failing at save time. (The field is additive,
+so an older UI ignores it; the API proxy in `rust/api/src/vmd.rs` carries the
+same struct fields with `serde(default)`.)
 
 ### 8.3 UI (`ui/`)
 
@@ -736,19 +752,24 @@ done on a Linux-only drill.
 2. **Is `-netdev bridge` really vhost-less in the pinned QEMU?** §5.1 assumes it;
    confirm in the drill before promising throughput.
 3. **Does Talos v1.14.7 create `/dev/net/tun` on this hardware?** `talosctl ls /dev/net`
-   on the node (read-only) answers it.
+   on the node (read-only) answers it. **Resolved in implementation:** only when
+   bridges are configured, the capabilities probe checks `/dev/net/tun` and, if
+   the node lacks the node, creates it with `mknod c 10 200` inside the
+   chart-mounted pod-local `emptyDir` at `/dev/net` (the host `/dev` is never
+   written); failure reports `lanReady: false` with a logged reason (fail
+   closed). With `virt.lanBridges: []` the probe is skipped entirely.
 4. **Should the pack member carry VLAN support in v1,** or is option B a
    "docs + manual patch" first release? A `VLANConfig` + bridge member is more
    surface than a single `links: [eth0]`.
 5. **Should `net.nic` name the bridge or the member NIC?** DM-7 says `nic`, and
-   the removed macvtap draft used the physical NIC. This doc proposes the
-   **bridge** (the thing the tap attaches to), with the members reported in
-   capabilities. Changing the meaning of an existing reserved field needs a spec
-   note either way.
+   the removed macvtap draft used the physical NIC. **Resolved:** `net.nic`
+   names the **bridge** (the thing the tap attaches to), with the members
+   reported in capabilities; the spec DM-7 note states this.
 6. **Does LAN mode need a way to read the guest's lease?** Today Naslos cannot
    see it. Reading the router's leases is out of scope; a guest reporting its own
-   address through the guest agent is not something vmd has. "Show the MAC, let
-   the operator reserve" is the v1 answer.
+   address through the guest agent is not something vmd has. **Resolved
+   (confirmed):** "show the MAC, let the operator reserve" is the v1 answer —
+   the stable MAC is shown in the wizard, list and detail.
 7. **Host firewall: part of LAN mode's release or a separate hardening release?**
    §9 argues it should be recommended, not coupled.
 8. **What happens to an existing NAT VM switched to LAN and back?** Forwards are

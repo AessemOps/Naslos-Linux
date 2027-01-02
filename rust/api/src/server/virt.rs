@@ -16,7 +16,7 @@ use futures::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use naslos_vmd::model::{validate_snapshot_name, DesiredState, VmSpec};
+use naslos_vmd::model::{validate_snapshot_name, DesiredState, NetMode, VmSpec};
 
 /// Largest single upload chunk the API relays (the UI sends 8 MiB chunks).
 const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -132,6 +132,45 @@ async fn push_config(state: &AppState, boot: bool) -> Result<(), String> {
         .map_err(|e| format!("applying the VM configuration: {e}"))
 }
 
+/// FR-VMT-04a: the API MUST NOT accept `net.mode: "lan"` on a node without a
+/// usable bridge. Consults vmd's capabilities after the static validation;
+/// fails closed (503) when the supervisor is absent or unreachable, and answers
+/// 409 naming the configured bridges when the requested bridge is not usable.
+#[allow(clippy::result_large_err)]
+async fn validate_lan_network(state: &AppState, spec: &VmSpec) -> Result<(), Response> {
+    if spec.net.mode != NetMode::Lan {
+        return Ok(());
+    }
+    let client = vmd_client(state)?;
+    let caps = client.capabilities().await.map_err(|e| {
+        json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": format!("cannot verify LAN bridge availability: {e}")
+            }),
+        )
+    })?;
+    let nic = spec.net.nic.as_deref().unwrap_or_default();
+    if caps.lan_ready && caps.bridges.iter().any(|bridge| bridge.name == nic) {
+        return Ok(());
+    }
+    let configured: Vec<&str> = caps.bridges.iter().map(|b| b.name.as_str()).collect();
+    let listed = if configured.is_empty() {
+        "none".to_string()
+    } else {
+        configured.join(", ")
+    };
+    Err(json(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "error": format!(
+                "LAN bridge {nic:?} is not usable on this node (configured bridges: {listed}; lanReady: {}); see docs/vm-lan-bridge.md",
+                caps.lan_ready
+            )
+        }),
+    ))
+}
+
 // ---- Capabilities --------------------------------------------------------
 
 pub async fn capabilities_get(State(state): State<Arc<AppState>>) -> Response {
@@ -181,10 +220,13 @@ pub async fn vms_post(State(state): State<Arc<AppState>>, body: Body) -> Respons
     };
     // Validation before any host IO: a bad record never creates a dataset.
     if let Err(e) = naslos_vmd::model::validate_vm(&spec) {
-        return bad_request(&e);
+        return vm_validation_error(&e);
     }
     if let Err(e) = state.vms.validate_cross_vm_ports(&spec.name, &spec) {
         return bad_request(&e);
+    }
+    if let Err(resp) = validate_lan_network(&state, &spec).await {
+        return resp;
     }
     let agent = match agent_client(&state) {
         Ok(c) => c,
@@ -282,7 +324,7 @@ pub async fn vm_detail_put(
         Err(resp) => return resp,
     };
     if let Err(e) = naslos_vmd::model::validate_vm(&spec) {
-        return bad_request(&e);
+        return vm_validation_error(&e);
     }
     if let Err(e) = state.vms.validate_cross_vm_ports(&name, &spec) {
         return bad_request(&e);
@@ -317,6 +359,9 @@ pub async fn vm_detail_put(
         return conflict(
             "disk.sizeGB is immutable after creation: growing the image needs qemu-img resize plus a dataset quota change, which the supervisor API does not expose yet; recreate the VM with the new size instead",
         );
+    }
+    if let Err(resp) = validate_lan_network(&state, &spec).await {
+        return resp;
     }
     // The record only sticks if the supervisor accepts the whole config;
     // otherwise restore the previous spec so vms.json is never left with a
@@ -1506,6 +1551,23 @@ fn bad_request(msg: &str) -> Response {
     json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": msg }))
 }
 
+/// FR-VMT-04 network-mode validation errors are `422` (an unprocessable VM
+/// record); other record-validation failures keep the existing `400`.
+fn vm_validation_error(msg: &str) -> Response {
+    let is_network = msg.contains("LAN mode")
+        || msg.contains("only valid in LAN mode")
+        || msg.contains("port forwards are not available in LAN mode")
+        || msg.contains("bridge name");
+    if is_network {
+        json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({ "error": msg }),
+        )
+    } else {
+        bad_request(msg)
+    }
+}
+
 fn conflict(msg: &str) -> Response {
     json(StatusCode::CONFLICT, serde_json::json!({ "error": msg }))
 }
@@ -1814,6 +1876,171 @@ mod tests {
         assert!(naslos_vmd::model::validate_vm(&vm).is_err());
         vm.firmware = naslos_vmd::model::Firmware::Uefi;
         assert!(naslos_vmd::model::validate_vm(&vm).is_ok());
+    }
+
+    async fn vmd_with_capabilities(caps: serde_json::Value) -> Arc<AppState> {
+        use axum::routing::{get, put};
+        use axum::Router;
+        let app = Router::new()
+            .route(
+                "/api/v1/capabilities",
+                get(move || {
+                    let caps = caps.clone();
+                    async move { axum::Json(caps) }
+                }),
+            )
+            .route(
+                "/api/v1/vms",
+                get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v1/vms/config",
+                put(|| async { axum::Json(serde_json::json!({ "status": "applied" })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut state = AppState::for_test("test-secret");
+        state.vmd = Some(Arc::new(
+            vmd::Client::new(&format!("http://{addr}"), "token", "").expect("vmd client"),
+        ));
+        Arc::new(state)
+    }
+
+    fn lan_spec(name: &str) -> VmSpec {
+        let mut vm = spec(name);
+        vm.net.mode = NetMode::Lan;
+        vm.net.forwards.clear();
+        vm.net.nic = Some("br0".into());
+        vm
+    }
+
+    #[tokio::test]
+    async fn lan_update_requires_a_usable_bridge_from_capabilities() {
+        let state = vmd_with_capabilities(serde_json::json!({
+            "kvm": true,
+            "bridges": [{ "name": "br0", "members": ["eth0.20"], "mtu": 1500, "up": true }],
+            "lanReady": true
+        }))
+        .await;
+        state.vms.create(spec("vm1")).unwrap();
+
+        // Configured-but-missing bridge: 409 naming the configured bridges.
+        let mut missing = lan_spec("vm1");
+        missing.net.nic = Some("br1".into());
+        let response = vm_detail_put(
+            State(state.clone()),
+            Path("vm1".into()),
+            Body::from(serde_json::to_vec(&missing).unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("br1"), "{text}");
+        assert!(text.contains("br0"), "{text}");
+        assert!(text.contains("configured bridges"), "{text}");
+
+        // Valid LAN update.
+        assert_eq!(put(&state, &lan_spec("vm1")).await, StatusCode::OK);
+        let stored = state.vms.get("vm1").unwrap();
+        assert_eq!(stored.net.mode, NetMode::Lan);
+        assert_eq!(stored.net.nic.as_deref(), Some("br0"));
+
+        // NAT forbids nic: rejected before any supervisor call.
+        let mut nat_with_nic = spec("vm1");
+        nat_with_nic.net.nic = Some("br0".into());
+        assert_eq!(
+            put(&state, &nat_with_nic).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // Switching back to NAT (no nic) clears the stored bridge.
+        assert_eq!(put(&state, &spec("vm1")).await, StatusCode::OK);
+        let stored = state.vms.get("vm1").unwrap();
+        assert_eq!(stored.net.mode, NetMode::Nat);
+        assert!(stored.net.nic.is_none());
+    }
+
+    #[tokio::test]
+    async fn lan_update_fails_closed_when_capabilities_are_unavailable() {
+        // No supervisor client at all.
+        let state = state();
+        state.vms.create(spec("vm1")).unwrap();
+        let response = vm_detail_put(
+            State(state.clone()),
+            Path("vm1".into()),
+            Body::from(serde_json::to_vec(&lan_spec("vm1")).unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // A supervisor client whose capabilities call fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let mut state = AppState::for_test("test-secret");
+        state.vmd = Some(Arc::new(
+            vmd::Client::new(&format!("http://{addr}"), "token", "").expect("vmd client"),
+        ));
+        state.vms.create(spec("vm1")).unwrap();
+        let state = Arc::new(state);
+        let response = vm_detail_put(
+            State(state.clone()),
+            Path("vm1".into()),
+            Body::from(serde_json::to_vec(&lan_spec("vm1")).unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.vms.get("vm1").unwrap().net.mode, NetMode::Nat);
+    }
+
+    #[tokio::test]
+    async fn lan_create_fails_closed_without_a_usable_bridge() {
+        // No supervisor: 503 before any host IO.
+        let state = state();
+        let response = vms_post(
+            State(state.clone()),
+            Body::from(serde_json::to_vec(&lan_spec("lan1")).unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.vms.get("lan1").is_none());
+
+        // lanReady false (no configured bridge): 409, record not stored.
+        let state = vmd_with_capabilities(serde_json::json!({
+            "kvm": true,
+            "bridges": [],
+            "lanReady": false
+        }))
+        .await;
+        let response = vms_post(
+            State(state.clone()),
+            Body::from(serde_json::to_vec(&lan_spec("lan1")).unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("configured bridges: none"), "{text}");
+        assert!(state.vms.get("lan1").is_none());
+    }
+
+    #[tokio::test]
+    async fn lan_nic_grammar_is_validated_before_any_supervisor_call() {
+        let state = state();
+        let mut bad = lan_spec("lan1");
+        bad.net.nic = Some("../br0".into());
+        let response = vms_post(
+            State(state.clone()),
+            Body::from(serde_json::to_vec(&bad).unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]

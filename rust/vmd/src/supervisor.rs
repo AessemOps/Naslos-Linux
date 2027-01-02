@@ -10,7 +10,9 @@
 
 use crate::args::{detect_firmware, qemu_args, BuildContext, FirmwareImages};
 use crate::cloudinit;
-use crate::model::{validate_vm, vm_dir, DesiredConfig, Firmware, VmLive, VmSpec, DATASETS_ROOT};
+use crate::model::{
+    validate_vm, vm_dir, DesiredConfig, Firmware, NetMode, VmLive, VmSpec, DATASETS_ROOT,
+};
 use crate::qmp::Qmp;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -112,6 +114,13 @@ pub struct Supervisor {
     /// Whether `swtpm_bin` resolved at startup; a TPM start on an image
     /// without the binary fails closed even if a fake was injected in tests.
     swtpm_ready: bool,
+    /// Restrictive LAN bridge allow-list (`VMD_LAN_BRIDGES`): an empty list
+    /// refuses every `lan` VM (FR-VMT-04).
+    lan_bridges: Vec<String>,
+    /// `qemu-bridge-helper` path passed to QEMU's bridge netdev.
+    bridge_helper: String,
+    /// `/sys/class/net` root used to confirm a bridge link exists at start.
+    sysfs_net: PathBuf,
     /// How long a start waits for QMP before warning (tests shorten it).
     qmp_wait: Duration,
     /// How long a start waits for swtpm's control socket (tests shorten it).
@@ -157,6 +166,9 @@ impl Supervisor {
             qemu_bin: crate::model::qemu_binary(),
             swtpm_bin: crate::model::swtpm_binary(),
             swtpm_ready: crate::model::swtpm_available(),
+            lan_bridges: Vec::new(),
+            bridge_helper: crate::model::bridge_helper_binary(),
+            sysfs_net: PathBuf::from("/sys/class/net"),
             qmp_wait: QMP_WAIT,
             swtpm_ready_wait: SWTPM_READY_WAIT,
             state: Mutex::new(State {
@@ -169,6 +181,12 @@ impl Supervisor {
             }),
             reconcile_lock: Mutex::new(()),
         }
+    }
+
+    /// Configure the LAN bridge allow-list (from `VMD_LAN_BRIDGES`).
+    pub fn with_lan_bridges(mut self, bridges: Vec<String>) -> Self {
+        self.lan_bridges = bridges;
+        self
     }
 
     /// Test constructor: fake QEMU binary, a bounded QMP wait and a temp
@@ -201,6 +219,50 @@ impl Supervisor {
         self.firmware = firmware;
     }
 
+    /// Test hook: point the bridge-link probe at a fixture `/sys/class/net`.
+    #[cfg(test)]
+    pub fn set_sysfs_net_for_test(&mut self, path: PathBuf) {
+        self.sysfs_net = path;
+    }
+
+    /// Test hook: inject the bridge helper path.
+    #[cfg(test)]
+    pub fn set_bridge_helper_for_test(&mut self, bin: String) {
+        self.bridge_helper = bin;
+    }
+
+    /// The LAN config-push and start guard (FR-VMT-04): a `lan` VM's bridge
+    /// must be in the configured allow-list and present as a bridge link,
+    /// otherwise the push/start fails closed with a legible error — never a
+    /// silent NAT fallback.
+    fn validate_lan_network(&self, vm: &VmSpec) -> Result<(), String> {
+        if vm.net.mode != NetMode::Lan {
+            return Ok(());
+        }
+        let Some(nic) = &vm.net.nic else {
+            return Err("LAN mode requires net.nic naming a host bridge".to_string());
+        };
+        if !crate::model::valid_bridge_name(nic) {
+            return Err(format!("bridge name {nic:?} is invalid"));
+        }
+        let configured = if self.lan_bridges.is_empty() {
+            "none".to_string()
+        } else {
+            self.lan_bridges.join(", ")
+        };
+        if !self.lan_bridges.iter().any(|bridge| bridge == nic) {
+            return Err(format!(
+                "bridge {nic:?} is not in the configured LAN bridge allow-list (VMD_LAN_BRIDGES: {configured}); see docs/vm-lan-bridge.md"
+            ));
+        }
+        if !self.sysfs_net.join(nic).join("bridge").is_dir() {
+            return Err(format!(
+                "bridge {nic:?} does not exist as a bridge link on this node (configured bridges: {configured}); create it with a Talos BridgeConfig before starting a LAN VM"
+            ));
+        }
+        Ok(())
+    }
+
     /// Accept a new desired config, validate every VM, install it, and kick
     /// off a detached reconcile. Taking `Arc<Self>` is what allows the
     /// reconcile to outlive this request: axum drops the handler future when
@@ -215,6 +277,7 @@ impl Supervisor {
         let mut host_ports = std::collections::HashSet::new();
         for vm in &config.vms {
             validate_vm(vm)?;
+            self.validate_lan_network(vm)?;
             if !seen.insert(vm.name.clone()) {
                 return Err(format!("duplicate VM name {:?}", vm.name));
             }
@@ -612,6 +675,10 @@ impl Supervisor {
         token: u64,
         vnc_display_num: u16,
     ) -> Result<(), String> {
+        // Re-check the bridge at start time: it may have vanished after the
+        // config push. Fail closed with a legible lastError; QEMU never starts
+        // with a missing bridge and there is no NAT fallback.
+        self.validate_lan_network(spec)?;
         let dir = vm_dir(&self.datasets_root, &spec.pool, &spec.name);
         wait_for_dir(&dir).await?;
 
@@ -795,6 +862,8 @@ impl Supervisor {
             cloud_init_seed: seed,
             iso_path,
             tpm_socket: tpm_socket.clone(),
+            lan_bridges: self.lan_bridges.clone(),
+            bridge_helper: self.bridge_helper.clone(),
         };
         let argv = qemu_args(spec, &ctx)?;
 
@@ -1549,6 +1618,121 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    fn lan_spec(name: &str) -> VmSpec {
+        let mut vm = running_spec(name);
+        vm.net = NetSpec {
+            mode: NetMode::Lan,
+            forwards: Vec::new(),
+            nic: Some("br0".into()),
+        };
+        vm
+    }
+
+    fn bridge_fixture(root: &Path) -> PathBuf {
+        let sysfs = root.join("sys-net");
+        std::fs::create_dir_all(sysfs.join("br0/bridge")).unwrap();
+        std::fs::create_dir_all(sysfs.join("br0/brif/eth1")).unwrap();
+        sysfs
+    }
+
+    #[tokio::test]
+    async fn lan_config_push_requires_a_configured_existing_bridge() {
+        let env = test_env("lan-guard", "exec sleep 5");
+        let vm = lan_spec("lan-guard");
+        let config = DesiredConfig {
+            revision: "lan-1".into(),
+            vms: vec![vm],
+        };
+        // Nothing configured: LAN is refused, naming the allow-list.
+        let sup = Arc::new(Supervisor::for_test(
+            env.run_dir.clone(),
+            env.datasets.clone(),
+            env.qemu.clone(),
+            Duration::from_millis(50),
+        ));
+        let err = sup.clone().apply(config.clone()).await.unwrap_err();
+        assert!(err.contains("allow-list"), "{err}");
+        assert!(err.contains("VMD_LAN_BRIDGES: none"), "{err}");
+
+        // Configured, but the bridge link does not exist.
+        let mut sup = Supervisor::for_test(
+            env.run_dir.clone(),
+            env.datasets.clone(),
+            env.qemu.clone(),
+            Duration::from_millis(50),
+        );
+        sup.set_sysfs_net_for_test(env._root.path().join("empty-sys-net"));
+        let sup = Arc::new(sup.with_lan_bridges(vec!["br0".into()]));
+        let err = sup.clone().apply(config).await.unwrap_err();
+        assert!(err.contains("does not exist as a bridge link"), "{err}");
+        assert!(err.contains("br0"), "{err}");
+        assert_eq!(started_count(&env.starts_log), 0, "QEMU must not start");
+    }
+
+    #[tokio::test]
+    async fn a_lan_start_fails_closed_when_the_bridge_vanishes() {
+        let env = test_env("lan-vanish", "exec sleep 5");
+        let sysfs = bridge_fixture(env._root.path());
+        let mut sup = Supervisor::for_test(
+            env.run_dir.clone(),
+            env.datasets.clone(),
+            env.qemu.clone(),
+            Duration::from_millis(50),
+        );
+        sup.set_sysfs_net_for_test(sysfs.clone());
+        let sup = sup.with_lan_bridges(vec!["br0".into()]);
+        // The bridge disappears between the config push and the start.
+        std::fs::remove_dir_all(sysfs.join("br0/bridge")).unwrap();
+        let vm = lan_spec("lan-vanish");
+        let err = sup.start(&vm).await.unwrap_err();
+        assert!(err.contains("does not exist as a bridge link"), "{err}");
+        assert!(err.contains("br0"), "{err}");
+        assert_eq!(started_count(&env.starts_log), 0, "QEMU must not start");
+    }
+
+    #[tokio::test]
+    async fn a_lan_vm_starts_with_the_bridge_netdev_and_stable_mac() {
+        let env = test_env("lan-ok", "sleep 5");
+        let sysfs = bridge_fixture(env._root.path());
+        let mut sup = Supervisor::for_test(
+            env.run_dir.clone(),
+            env.datasets.clone(),
+            env.qemu.clone(),
+            Duration::from_millis(50),
+        );
+        sup.set_sysfs_net_for_test(sysfs);
+        sup.set_bridge_helper_for_test("/usr/lib/qemu/qemu-bridge-helper".into());
+        let sup = Arc::new(sup.with_lan_bridges(vec!["br0".into()]));
+        let vm = lan_spec("lan-ok");
+        let config = DesiredConfig {
+            revision: "lan-ok-1".into(),
+            vms: vec![vm],
+        };
+        sup.clone().apply(config).await.unwrap();
+        wait_for_attempts(&sup, &env.starts_log, 1).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Some(vm) = sup
+                .live()
+                .await
+                .into_iter()
+                .find(|vm| vm.state == "running")
+            {
+                break vm.pid.expect("running VM has a pid");
+            }
+            assert!(Instant::now() < deadline, "LAN VM never reached running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let cmdline = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let mac = crate::args::stable_mac("lan-ok");
+        assert!(
+            cmdline.contains("bridge,id=net0,br=br0,helper=/usr/lib/qemu/qemu-bridge-helper"),
+            "{cmdline}"
+        );
+        assert!(cmdline.contains(&format!("mac={mac}")), "{cmdline}");
+        assert!(!cmdline.contains("user,id=net0"), "{cmdline}");
     }
 
     #[tokio::test]

@@ -55,11 +55,18 @@ async fn main() {
         tracing::warn!("vmd is serving plaintext (VMD_ALLOW_PLAINTEXT=1)");
     }
 
+    let lan_bridges = capabilities::configured_lan_bridges();
     let caps = capabilities::detect();
     tracing::info!(
-        "naslos-vmd starting (kvm={}, nics={})",
+        "naslos-vmd starting (kvm={}, nics={}, lan_bridges={}, lan_ready={})",
         caps.kvm,
-        caps.nics.join(",")
+        caps.nics.join(","),
+        if lan_bridges.is_empty() {
+            "none".to_string()
+        } else {
+            lan_bridges.join(",")
+        },
+        caps.lan_ready
     );
 
     let vnc_first: u16 = std::env::var("VMD_VNC_FIRST_DISPLAY")
@@ -75,7 +82,9 @@ async fn main() {
         PathBuf::from(std::env::var("VMD_RUN_DIR").unwrap_or_else(|_| "/run/vmd".to_string()));
     let _ = std::fs::create_dir_all(&run_dir);
 
-    let supervisor = Arc::new(Supervisor::new(caps.kvm, vnc_first, vnc_count, run_dir));
+    let supervisor = Arc::new(
+        Supervisor::new(caps.kvm, vnc_first, vnc_count, run_dir).with_lan_bridges(lan_bridges),
+    );
     tokio::spawn(supervisor::run_watchdog(supervisor.clone()));
 
     let server = Server::new(

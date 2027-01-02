@@ -330,7 +330,7 @@ pub fn isos_dataset(pool: &str) -> String {
 mod tests {
     use super::*;
     use naslos_vmd::model::{
-        CloudInitSpec, DiskBus, DiskFormat, DiskSpec, Firmware, NetSpec, PortForward,
+        CloudInitSpec, DiskBus, DiskFormat, DiskSpec, Firmware, NetMode, NetSpec, PortForward,
     };
 
     fn spec(name: &str) -> VmSpec {
@@ -390,6 +390,35 @@ mod tests {
         let loaded = legacy_store.get("legacy").expect("legacy record loads");
         assert!(!loaded.secure_boot);
         assert!(!loaded.tpm);
+        assert_eq!(loaded.net.mode, NetMode::Nat);
+        assert!(loaded.net.nic.is_none());
+    }
+
+    #[test]
+    fn lan_nic_round_trips_and_switching_to_nat_clears_it() {
+        let (_dir, store) = store();
+        let mut lan = spec("lan-vm");
+        lan.net.mode = NetMode::Lan;
+        lan.net.forwards.clear();
+        lan.net.nic = Some("br0".into());
+        store.create(lan).unwrap();
+        assert_eq!(store.get("lan-vm").unwrap().net.nic.as_deref(), Some("br0"));
+        assert_eq!(
+            store.render_config(false).vms[0].net.nic.as_deref(),
+            Some("br0")
+        );
+
+        // A NAT edit replaces the whole record, so the stored bridge is gone.
+        let mut nat = spec("lan-vm");
+        nat.net.mode = NetMode::Nat;
+        nat.net.nic = None;
+        store.update("lan-vm", nat).unwrap();
+        let stored = store.get("lan-vm").unwrap();
+        assert_eq!(stored.net.mode, NetMode::Nat);
+        assert!(stored.net.nic.is_none());
+        assert!(!serde_json::to_string(&store.render_config(false))
+            .unwrap()
+            .contains("\"nic\""));
     }
 
     #[test]

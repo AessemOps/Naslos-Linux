@@ -1,0 +1,63 @@
+# Naslos optional VM LAN bridge machine-config member (FR-VMT-04d)
+#
+# This is the install-pack member `machine-config/vm-lan-bridge.yaml`. It is
+# NEVER applied by default: the installer engine must apply it only when the
+# operator explicitly opts in to a VM bridge in the wizard, and only for a node
+# the operator is prepared to manage (see docs/vm-lan-bridge.md and
+# docs/installer-contract.md §1.1.1).
+#
+# It carries two ALTERNATIVE patch blocks delimited by the markers below. The
+# engine selects exactly one option, drops the other block, substitutes the
+# placeholders, and applies the selected documents on top of the base
+# machine-config template (machine-config/naslos-installer.yaml.tmpl), which
+# keeps its three placeholders unchanged:
+#
+#   Option A — a pure L2 bridge with no address over a dedicated second NIC:
+#     {{BRIDGE_NAME}}   the bridge link to create (e.g. br1)
+#     {{BRIDGE_MEMBER}} the dedicated second NIC (e.g. eth1)
+#     {{VLAN_ID}}       unused for option A (leave unset)
+#
+#   Option B — a VLAN sub-interface of the existing uplink as the bridge member:
+#     {{BRIDGE_NAME}}   the bridge link to create (e.g. br0)
+#     {{BRIDGE_MEMBER}} the parent uplink NIC (e.g. eth0)
+#     {{VLAN_ID}}       the VLAN id, 1-4094 (e.g. 20)
+#
+# Neither option moves the node's management address: the bridge has no
+# `addresses` and the management interface stays as the base template configures
+# it. The primary-uplink option (C) is deliberately NOT in this member — it is
+# a day-2 runbook with console/try/MAC-pinning safeguards (docs/vm-lan-bridge.md
+# §6) and must never be applied by the installer.
+#
+# After the bridge exists, the operator still has to allow it in vmd by setting
+# `virt.lanBridges` in the chart values; this member creates no Kubernetes
+# object and changes no chart value.
+
+# BEGIN OPTION A
+---
+apiVersion: v1alpha1
+kind: BridgeConfig
+name: {{BRIDGE_NAME}}
+links:
+  - {{BRIDGE_MEMBER}}
+stp:
+  enabled: false
+up: true
+# END OPTION A
+
+# BEGIN OPTION B
+---
+apiVersion: v1alpha1
+kind: VLANConfig
+name: {{BRIDGE_MEMBER}}.{{VLAN_ID}}
+parent: {{BRIDGE_MEMBER}}
+vlanID: {{VLAN_ID}}
+---
+apiVersion: v1alpha1
+kind: BridgeConfig
+name: {{BRIDGE_NAME}}
+links:
+  - {{BRIDGE_MEMBER}}.{{VLAN_ID}}
+stp:
+  enabled: false
+up: true
+# END OPTION B
