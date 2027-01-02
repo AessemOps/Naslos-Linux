@@ -1592,7 +1592,13 @@ pub fn set_arc_max_at(host_root: &std::path::Path, max_bytes: u64) -> ZfsResult<
                 "maxBytes must be 0 (automatic) or at least {MIN_ARC_MAX_BYTES} bytes (256 MiB)"
             )));
         }
-        if mem_total > OS_HEADROOM_BYTES && max_bytes > mem_total - OS_HEADROOM_BYTES {
+        if mem_total <= OS_HEADROOM_BYTES {
+            return Err(ZfsError::Other(
+                "cannot determine sufficient host RAM from /proc/meminfo to set a custom ARC maximum"
+                    .into(),
+            ));
+        }
+        if max_bytes > mem_total - OS_HEADROOM_BYTES {
             return Err(ZfsError::Validation(format!(
                 "maxBytes ({max_bytes}) must leave at least 1 GiB of RAM free for the host (total: {mem_total})"
             )));
@@ -2017,5 +2023,10 @@ mod tests {
         // Reset to 0 (automatic) accepted.
         let reset = set_arc_max_at(root, 0).unwrap();
         assert_eq!(reset.configured_max_bytes, 0);
+
+        // Missing /proc/meminfo fails closed for custom limits, but still allows reset to 0.
+        std::fs::remove_file(root.join("proc/meminfo")).unwrap();
+        assert!(set_arc_max_at(root, 4 * 1024 * 1024 * 1024).is_err());
+        assert!(set_arc_max_at(root, 0).is_ok());
     }
 }
