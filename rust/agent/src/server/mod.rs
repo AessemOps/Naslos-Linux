@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod error;
 mod handlers;
+pub mod mtls;
 
 use crate::shares::SharesClient;
 use crate::zfs::{SmartClient, ZfsClient};
@@ -22,6 +23,7 @@ pub struct Options {
     pub auth_token: String,
     pub tls_cert_file: String,
     pub tls_key_file: String,
+    pub tls_client_ca_file: String,
 }
 
 /// Shared state for every handler.
@@ -30,6 +32,7 @@ pub struct AppState {
     pub shares: Option<Arc<SharesClient>>,
     pub smart: Option<Arc<SmartClient>>,
     pub auth_token: String,
+    pub mtls_required: bool,
     /// Caps concurrent `zfs send`/`receive` streams. Each pins host processes
     /// and file descriptors, and an authenticated caller could otherwise start
     /// unbounded ones.
@@ -63,6 +66,7 @@ pub struct Server {
     state: Arc<AppState>,
     tls_cert_file: String,
     tls_key_file: String,
+    tls_client_ca_file: String,
 }
 
 impl Server {
@@ -73,6 +77,7 @@ impl Server {
         smart: Option<Arc<SmartClient>>,
         opts: Options,
     ) -> Self {
+        let mtls_required = !opts.tls_client_ca_file.trim().is_empty();
         Self {
             addr: addr.into(),
             state: Arc::new(AppState {
@@ -80,10 +85,12 @@ impl Server {
                 shares,
                 smart,
                 auth_token: opts.auth_token,
+                mtls_required,
                 stream_slots: Arc::new(tokio::sync::Semaphore::new(max_streams())),
             }),
             tls_cert_file: opts.tls_cert_file,
             tls_key_file: opts.tls_key_file,
+            tls_client_ca_file: opts.tls_client_ca_file,
         }
     }
 
@@ -329,12 +336,12 @@ impl Server {
         // so we install one and set a header-read timeout; the send/receive
         // handlers are long-lived streams and keep no body/write deadline.
         if tls {
-            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+            let config = mtls::build_rustls_config(
                 &self.tls_cert_file,
                 &self.tls_key_file,
-            )
-            .await?;
-            let mut server = axum_server::bind_rustls(addr, config);
+                &self.tls_client_ca_file,
+            )?;
+            let mut server = axum_server::bind(addr).acceptor(mtls::MtlsAcceptor::new(config));
             configure_http(server.http_builder());
             server.serve(self.router().into_make_service()).await?;
         } else {
@@ -476,5 +483,62 @@ mod tests {
                 "{method} {path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mtls_allows_health_without_cert_and_rejects_api_without_verified_cert() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let server = Server::new(
+            "127.0.0.1:0",
+            None,
+            None,
+            None,
+            Options {
+                auth_token: "secret-token".into(),
+                tls_cert_file: String::new(),
+                tls_key_file: String::new(),
+                tls_client_ca_file: "/etc/naslos/agent-tls/ca.crt".into(),
+            },
+        );
+        let router = server.router();
+
+        // /health must remain accessible to kubelet HTTPS probes without a client cert.
+        let health = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // /api/* must reject requests without a verified client cert even with the valid bearer token.
+        let unverified = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/pools")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unverified.status(), StatusCode::UNAUTHORIZED);
+
+        // With ClientCertVerified(true) + valid bearer token, auth succeeds (handler returns 503 because zfs=None).
+        let mut req = axum::http::Request::builder()
+            .uri("/api/v1/pools")
+            .header("authorization", "Bearer secret-token")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(mtls::ClientCertVerified(true));
+        let verified = router.oneshot(req).await.unwrap();
+        assert_ne!(verified.status(), StatusCode::UNAUTHORIZED);
     }
 }

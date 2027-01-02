@@ -58,12 +58,15 @@ spec:
                   name: {{ include "naslos.agentTokenSecret" . | default "naslos-agent" }}
                   key: token
             {{- if .Values.agent.tls.enabled }}
-            # PF-M5: serve HTTPS with the chart-generated agent certificate. The
-            # API pins the same CA via AGENT_CA_FILE.
+            # PF-M5 / WP-2D2: serve HTTPS with the chart-generated agent
+            # certificate and require a CA-signed client certificate (mTLS) on
+            # all /api/* routes while keeping kubelet /health probes working.
             - name: AGENT_TLS_CERT
               value: /etc/naslos/agent-tls/tls.crt
             - name: AGENT_TLS_KEY
               value: /etc/naslos/agent-tls/tls.key
+            - name: AGENT_TLS_CLIENT_CA
+              value: /etc/naslos/agent-tls/ca.crt
             {{- else }}
             # The agent refuses to serve its root-equivalent token in cleartext
             # unless this is explicit. Turning TLS off here is that choice.

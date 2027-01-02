@@ -116,6 +116,48 @@ subjects:
     name: naslos-api
     namespace: {{ .Release.Namespace }}
 ---
+# Restrict naslos-api pods/exec to naslos-terminal-* pods in the workload
+# namespace (the API-side guard in ws.rs additionally enforces the
+# app.kubernetes.io/name=naslos-terminal label and `shell` container) so a
+# compromised API cannot exec into co-located privileged daemons (naslos-agent,
+# naslos-vmd, naslos-files, naslos-samba, naslos-nfs).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-terminal-exec-guard
+  labels:
+    app.kubernetes.io/name: naslos-terminal
+    app.kubernetes.io/component: terminal
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec"]
+  matchConditions:
+    - name: api-service-account
+      expression: "request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:naslos-api'"
+  validations:
+    - expression: >-
+        request.namespace == '{{ include "naslos.workloadNamespace" . }}' &&
+        request.name.startsWith('naslos-terminal-')
+      message: >-
+        naslos-api may only exec into naslos-terminal pods in
+        {{ include "naslos.workloadNamespace" . }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-terminal-exec-guard
+  labels:
+    app.kubernetes.io/name: naslos-terminal
+    app.kubernetes.io/component: terminal
+spec:
+  policyName: {{ .Release.Name }}-terminal-exec-guard
+  validationActions: ["Deny"]
+---
 # Namespaces are cluster-scoped, so the picker needs one narrow ClusterRole (a
 # Role cannot grant them). Read-only, nothing else.
 apiVersion: rbac.authorization.k8s.io/v1

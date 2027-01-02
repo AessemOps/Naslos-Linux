@@ -67,19 +67,32 @@ the API never reads the identity header without it.
 
 The API's exec permission is a namespaced `Role` (pods, pods/log, pods/exec)
 **in `naslos-privileged`**, where the terminal runs, plus a `ClusterRole` for
-namespace listing only, so it cannot exec into anything outside Naslos. Shells are limited to `bash`/`sh`/`ash`/`zsh` - the endpoint runs a shell,
-never an arbitrary command. Websocket upgrades are accepted only from the same
-host (ports ignored). Sessions are logged with the authenticated user.
+namespace listing only, so it cannot exec into anything outside Naslos. In
+addition, the `naslos-terminal-exec-guard` `ValidatingAdmissionPolicy` (on
+`CONNECT pods/exec`) restricts `naslos-api` to `naslos-terminal-*` pods in the
+workload namespace, while `naslos-api` (`ws.rs`) additionally enforces the
+`app.kubernetes.io/name: naslos-terminal` label and `shell` container,
+preventing exec into co-located privileged daemons (`naslos-agent`,
+`naslos-vmd`, `naslos-files`, `naslos-samba`, `naslos-nfs`). Shells are limited
+to `bash`/`sh`/`ash`/`zsh` - the endpoint runs a shell, never an arbitrary
+command. Websocket upgrades are accepted only from the same HTTPS authority
+(including port). Sessions are audited with the authenticated user and a
+session summary (`terminal.transcript`: duration, byte counts, line count, close
+reason) on close; raw input lines are omitted by default so interactive password
+prompts are never written to the audit log (opt in via `TERMINAL_TRANSCRIPT_CAPTURE=1`).
 
 
 ### Session lifetime
 
-The `kubectl exec` websocket is authenticated once, at the handshake. It is not
-revalidated against Authelia, so the following bounds are the only thing that
-stops a session outliving a logout, a group change or a stolen laptop:
+Active Terminal and VM VNC WebSockets are periodically revalidated against LDAP
+every `WS_SESSION_REVALIDATE_SECS` (default 60 s): if the user is disabled,
+deleted, or removed from `naslos_admins` (or if LDAP stays unavailable across
+two consecutive ticks), the API terminates the WebSocket immediately. In
+addition, the following bounds cap session lifetime:
 
 | Bound | Default | Setting |
 | --- | --- | --- |
+| Periodic admin revalidation | 60 s | `WS_SESSION_REVALIDATE_SECS` |
 | Hard maximum | 8 h | `TERMINAL_MAX_SESSION_SECS` / `api.terminal.maxSessionSecs` |
 | Idle (no client input) | 30 min | `TERMINAL_IDLE_TIMEOUT_SECS` / `api.terminal.idleTimeoutSecs` |
 | Concurrent exec sessions | 8 (HTTP 429 above) | `TERMINAL_MAX_SESSIONS` / `api.terminal.maxSessions` |

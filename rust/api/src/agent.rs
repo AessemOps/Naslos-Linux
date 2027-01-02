@@ -663,7 +663,8 @@ impl Client {
     }
 
     /// Shared TLS setup: a pinned CA, never the system roots when a CA is
-    /// supplied, and no system roots at all for the agent identity.
+    /// supplied, and optional mTLS client certificate (`AGENT_TLS_CLIENT_CERT`
+    /// + `AGENT_TLS_CLIENT_KEY`).
     fn builder(ca_file: &str) -> Result<reqwest::ClientBuilder, String> {
         let mut builder = reqwest::Client::builder();
         if !ca_file.is_empty() {
@@ -676,6 +677,24 @@ impl Client {
             builder = builder
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(cert);
+        }
+        let client_cert = std::env::var("AGENT_TLS_CLIENT_CERT").unwrap_or_default();
+        let client_key = std::env::var("AGENT_TLS_CLIENT_KEY").unwrap_or_default();
+        if client_cert.trim().is_empty() != client_key.trim().is_empty() {
+            return Err(
+                "AGENT_TLS_CLIENT_CERT and AGENT_TLS_CLIENT_KEY must be set together".to_string(),
+            );
+        }
+        if !client_cert.trim().is_empty() {
+            let mut combined = std::fs::read(client_cert.trim())
+                .map_err(|e| format!("reading agent client cert {client_cert}: {e}"))?;
+            combined.push(b'\n');
+            let key = std::fs::read(client_key.trim())
+                .map_err(|e| format!("reading agent client key {client_key}: {e}"))?;
+            combined.extend_from_slice(&key);
+            let identity = reqwest::Identity::from_pem(&combined)
+                .map_err(|e| format!("parsing agent mTLS client identity: {e}"))?;
+            builder = builder.identity(identity);
         }
         Ok(builder)
     }

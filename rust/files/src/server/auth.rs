@@ -3,6 +3,7 @@
 //! public probes.
 
 use super::error::write_error;
+use super::mtls::ClientCertVerified;
 use super::AppState;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -16,6 +17,15 @@ pub async fn require_auth(
     req: Request,
     next: Next,
 ) -> Response {
+    if state.mtls_required
+        && req.extensions().get::<ClientCertVerified>().copied() != Some(ClientCertVerified(true))
+    {
+        return write_error(
+            StatusCode::UNAUTHORIZED,
+            "verified mTLS client certificate required",
+        );
+    }
+
     const PREFIX: &str = "Bearer ";
     let token = state.auth_token.as_str();
     let provided = req

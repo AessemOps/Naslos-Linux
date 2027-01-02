@@ -92,6 +92,7 @@ async fn main() {
     // cleartext. Both TLS vars must be set together or we refuse to start.
     let tls_cert = std::env::var("AGENT_TLS_CERT").unwrap_or_default();
     let tls_key = std::env::var("AGENT_TLS_KEY").unwrap_or_default();
+    let tls_client_ca = std::env::var("AGENT_TLS_CLIENT_CA").unwrap_or_default();
     if (tls_cert.is_empty()) != (tls_key.is_empty()) {
         eprintln!("AGENT_TLS_CERT and AGENT_TLS_KEY must be set together");
         std::process::exit(1);
@@ -122,6 +123,7 @@ async fn main() {
             auth_token,
             tls_cert_file: tls_cert,
             tls_key_file: tls_key,
+            tls_client_ca_file: tls_client_ca,
         },
     );
 

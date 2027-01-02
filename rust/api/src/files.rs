@@ -135,6 +135,27 @@ impl Client {
         } else {
             None
         };
+        let client_cert = std::env::var("FILES_TLS_CLIENT_CERT").unwrap_or_default();
+        let client_key = std::env::var("FILES_TLS_CLIENT_KEY").unwrap_or_default();
+        if client_cert.trim().is_empty() != client_key.trim().is_empty() {
+            return Err(
+                "FILES_TLS_CLIENT_CERT and FILES_TLS_CLIENT_KEY must be set together".to_string(),
+            );
+        }
+        let identity_pem = if !client_cert.trim().is_empty() {
+            let mut combined = std::fs::read(client_cert.trim())
+                .map_err(|e| format!("reading files client cert {client_cert}: {e}"))?;
+            combined.push(b'\n');
+            let key = std::fs::read(client_key.trim())
+                .map_err(|e| format!("reading files client key {client_key}: {e}"))?;
+            combined.extend_from_slice(&key);
+            // Validate once upfront so errors surface immediately.
+            let _ = reqwest::Identity::from_pem(&combined)
+                .map_err(|e| format!("parsing files mTLS client identity: {e}"))?;
+            Some(combined)
+        } else {
+            None
+        };
         let build = |total_timeout: Option<Duration>| -> Result<reqwest::Client, String> {
             let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
             if let Some(t) = total_timeout {
@@ -148,6 +169,11 @@ impl Client {
                 builder = builder
                     .tls_built_in_root_certs(false)
                     .add_root_certificate(cert.clone());
+            }
+            if let Some(pem) = &identity_pem {
+                let id = reqwest::Identity::from_pem(pem)
+                    .map_err(|e| format!("parsing files mTLS client identity: {e}"))?;
+                builder = builder.identity(id);
             }
             builder
                 .build()
