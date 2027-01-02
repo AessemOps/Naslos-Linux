@@ -306,4 +306,34 @@ data:
         require_lowercase: true
         require_number: true
         require_special: false
+{{- if .Values.oidc.enabled }}
+{{- $autheliaSecret := get .Values.authelia "secret" | default dict }}
+{{- $additionalSecrets := get $autheliaSecret "additionalSecrets" | default dict }}
+{{- if not (hasKey $additionalSecrets "naslos-authelia-oidc") }}
+{{- fail "oidc.enabled=true requires mounting Secret/naslos-authelia-oidc under authelia.secret.additionalSecrets.naslos-authelia-oidc (see docs/oidc.md)" }}
+{{- end }}
+
+    identity_providers:
+      oidc:
+        hmac_secret: {{ `{{ secret "/secrets/naslos-authelia-oidc/hmac-secret" }}` }}
+        jwks:
+          - key_id: naslos-rsa-main
+            algorithm: RS256
+            use: sig
+            key: {{ `{{ secret "/secrets/naslos-authelia-oidc/jwk-rsa.pem" | mindent 12 "|" | msquote }}` }}
+        cors:
+          endpoints:
+            - authorization
+            - token
+            - revocation
+            - introspection
+            - userinfo
+          allowed_origins_from_client_redirect_uris: true
+        clients:
+{{- if .Values.oidc.clients }}
+{{ toYaml .Values.oidc.clients | indent 10 }}
+{{- else }}
+          []
+{{- end }}
+{{- end }}
 {{- end }}

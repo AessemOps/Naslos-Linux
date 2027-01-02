@@ -959,6 +959,21 @@ authelia:
   # database file: no such file or directory".
   persistence:
     enabled: true
+
+# Native Authelia OpenID Connect 1.0 provider (opt-in).
+# When enabled, templates/authelia-oidc.yaml generates and persists the OIDC
+# HMAC secret and RS256 signing key in Secret/naslos-authelia-oidc, and
+# templates/authelia-config.yaml renders `identity_providers.oidc` reading those
+# secrets via Authelia's `secret` template function (never inline in ConfigMap).
+# Mount Secret/naslos-authelia-oidc under `authelia.secret.additionalSecrets`
+# when enabling OIDC. See docs/oidc.md.
+oidc:
+  enabled: false
+  # Optional overrides; generated once and persisted via Helm lookup when empty.
+  hmacSecret: ""
+  issuerPrivateKey: ""
+  # List of OIDC client definitions (see docs/oidc.md for examples).
+  clients: []
   # SMTP not required - password resets handled by LDAP/UI
   # Session storage uses local SQLite for single-node
   # LDAP backend configured in templates/authelia-config.yaml
