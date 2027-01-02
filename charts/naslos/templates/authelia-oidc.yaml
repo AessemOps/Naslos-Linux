@@ -1,0 +1,34 @@
+{{- if and .Values.authelia.enabled .Values.oidc.enabled }}
+{{- /*
+Persist the Authelia OIDC HMAC secret and RS256 JWK private key across upgrades
+using the same lookup pattern as naslos-authelia-jwt so existing OIDC sessions
+and JWKS keys are never rotated unexpectedly on helm upgrade.
+*/}}
+{{- $secretName := "naslos-authelia-oidc" }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
+{{- $hmac := .Values.oidc.hmacSecret | default "" }}
+{{- if and (not $hmac) $existing (index $existing.data "hmac-secret") }}
+{{- $hmac = index $existing.data "hmac-secret" | b64dec }}
+{{- else if not $hmac }}
+{{- $hmac = randAlphaNum 64 }}
+{{- end }}
+{{- $key := .Values.oidc.issuerPrivateKey | default "" }}
+{{- if and (not $key) $existing (index $existing.data "jwk-rsa.pem") }}
+{{- $key = index $existing.data "jwk-rsa.pem" | b64dec }}
+{{- else if not $key }}
+{{- $key = genPrivateKey "rsa" }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: naslos
+    app.kubernetes.io/component: authelia
+type: Opaque
+stringData:
+  hmac-secret: {{ $hmac | quote }}
+  jwk-rsa.pem: |
+{{ $key | indent 4 }}
+{{- end }}
