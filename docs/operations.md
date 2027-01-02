@@ -356,8 +356,9 @@ checklist:
 - take an etcd snapshot and back up `/var/lib/naslos` (and the Buddy KEK) first;
 - rotate `naslos-openldap-tls` on existing nodes so its SAN includes the
   cross-namespace OpenLDAP service FQDN
-  `naslos-openldap.<release-ns>.svc.cluster.local` ([files.md](files.md)); this
-  rotation is still owed on the production node;
+  `naslos-openldap.<release-ns>.svc.cluster.local` ([files.md](files.md)):
+  delete the Secret, run the upgrade, then delete the `naslos-authelia-0` pod so
+  Authelia loads the new CA (done on the production node with 0.9.2);
 - plan the operator-supplied model connection: Naslos bundles no model runtime
   or GPU, so configure either cloud API keys (OpenAI, Mistral, Gemini,
   OpenRouter) or a local Ollama/OpenAI-compatible server reachable from the
