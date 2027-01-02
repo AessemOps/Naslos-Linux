@@ -11,7 +11,14 @@
     toggleSidebar
   } from '$lib/stores/sidebar';
   import { refreshSystemUpdates, systemUpdates } from '$lib/stores/systemUpdates';
-  import { identityLoaded, interfaceMode, isAdmin, loadShell, username } from '$lib/stores/shell';
+  import {
+    hasPrivilegedView,
+    identityLoaded,
+    interfaceMode,
+    isAdmin,
+    loadShell,
+    username
+  } from '$lib/stores/shell';
   import Icon from './Icon.svelte';
   import InstallApp from './InstallApp.svelte';
   import ModeToggle from './ModeToggle.svelte';
@@ -90,6 +97,7 @@
       items: [
         { name: 'Backups', path: '/backups', icon: 'cloud' },
         { name: 'Cloud backup', path: '/backups/cloud', icon: 'cloud' },
+        { name: 'Audit Log', path: '/audit', icon: 'lock' },
         { name: 'Terminal', path: '/terminal', icon: 'terminal' },
         { name: 'Settings', path: '/settings', icon: 'settings' }
       ]
@@ -117,12 +125,22 @@
 
   let navGroups: NavGroup[] = [];
   let navItems: NavItem[] = [];
+  const adminOnlyPaths = new Set(['/users', '/groups', '/terminal', '/notifications', '/audit']);
+  function filterAdminOnly(groups: NavGroup[]): NavGroup[] {
+    return groups
+      .map((g) => ({
+        ...g,
+        items: g.items.filter((item) => !adminOnlyPaths.has(item.path))
+      }))
+      .filter((g) => g.items.length > 0);
+  }
+  $: baseGroups = $interfaceMode === 'easy' ? easyNavGroups : advancedNavGroups;
   $: navGroups =
-    $identityLoaded && !$isAdmin
+    $identityLoaded && !$hasPrivilegedView
       ? nonAdminNavGroups
-      : $interfaceMode === 'easy'
-        ? easyNavGroups
-        : advancedNavGroups;
+      : $identityLoaded && !$isAdmin
+        ? filterAdminOnly(baseGroups)
+        : baseGroups;
   $: navItems = navGroups.flatMap((g) => g.items);
 
   // Longest-prefix match so detail routes highlight their parent: /pools/tank

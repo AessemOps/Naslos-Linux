@@ -7,6 +7,7 @@
   import PageHeader from '$lib/components/PageHeader.svelte';
   import ShareAclEditor from '$lib/components/ShareAclEditor.svelte';
   import ShareForm from '$lib/components/ShareForm.svelte';
+  import ShareDaemonStatusCard from '$lib/components/shares/ShareDaemonStatusCard.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
   import { confirmAction } from '$lib/stores/confirm';
 
@@ -169,6 +170,8 @@
   {#if actionError}
     <div role="alert" class="callout callout-bad">{actionError}</div>
   {/if}
+
+  <ShareDaemonStatusCard />
 
   <AsyncState
     {loading}

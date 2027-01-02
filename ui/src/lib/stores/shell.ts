@@ -2,6 +2,7 @@ import { get, writable } from 'svelte/store';
 import { api } from '$lib/api';
 
 export type InterfaceMode = 'easy' | 'advanced';
+export type UserRole = 'admin' | 'operator' | 'read-only' | 'baseline';
 
 export interface SetupState {
   completed: boolean;
@@ -16,6 +17,8 @@ export const shellLoaded = writable(false);
  * is neither admin nor non-admin and must not trigger the non-admin gate. */
 export const identityLoaded = writable(false);
 export const isAdmin = writable(false);
+export const userRole = writable<UserRole>('baseline');
+export const hasPrivilegedView = writable(false);
 export const username = writable('');
 export const setupState = writable<SetupState | null>(null);
 /** The effective interface mode: the user's server-side preference, or the
@@ -54,8 +57,14 @@ function applyIdentity(me: any): boolean {
   if (!me || typeof me !== 'object') return false;
   username.set(typeof me.username === 'string' ? me.username : '');
   const rawGroups = Array.isArray(me.groups) ? me.groups.join(',') : String(me.groups ?? '');
-  const groups = rawGroups.split(',').map((group: string) => group.trim());
-  isAdmin.set(groups.includes('naslos_admins'));
+  const groups = rawGroups.split(',').map((group: string) => group.trim().toLowerCase());
+  const admin = groups.includes('naslos_admins');
+  const operator = groups.includes('naslos_operators');
+  const readOnly = groups.includes('naslos_readonly');
+  const role: UserRole = admin ? 'admin' : operator ? 'operator' : readOnly ? 'read-only' : 'baseline';
+  isAdmin.set(admin);
+  userRole.set(role);
+  hasPrivilegedView.set(admin || operator || readOnly);
   identityLoaded.set(true);
   return true;
 }

@@ -2783,11 +2783,16 @@ mod tests {
     async fn operator_and_readonly_groups_are_denied_on_owner_routes() {
         let state = Arc::new(AppState::for_test("test-secret"));
         let app = build_router(state);
-        for groups in ["naslos_operators", "naslos_readonly"] {
+        for (groups, role) in [
+            ("naslos_operators", crate::rbac::Role::Operator),
+            ("naslos_readonly", crate::rbac::Role::ReadOnly),
+        ] {
             for (method, uri) in route_inventory() {
                 if is_baseline_route(&uri) {
                     continue;
                 }
+                let path = uri.split('?').next().unwrap_or(&uri);
+                let min_role = crate::rbac::minimum_role(&method, path);
                 let response = app
                     .clone()
                     .oneshot(signed(
@@ -2800,11 +2805,19 @@ mod tests {
                     ))
                     .await
                     .unwrap();
-                assert_eq!(
-                    response.status(),
-                    StatusCode::FORBIDDEN,
-                    "{groups} must not reach {method} {uri} in phase 2"
-                );
+                if role.allows(min_role) {
+                    assert_ne!(
+                        response.status(),
+                        StatusCode::FORBIDDEN,
+                        "{groups} should be allowed on {method} {uri} (minimum {min_role:?})"
+                    );
+                } else {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::FORBIDDEN,
+                        "{groups} must not reach {method} {uri} (minimum {min_role:?})"
+                    );
+                }
             }
         }
     }
@@ -2900,7 +2913,7 @@ mod tests {
             .oneshot(mutation_request(
                 "worker",
                 "naslos_operators",
-                "/api/shares",
+                "/api/users",
                 "{}",
                 Some("audit-denied-1"),
                 None,

@@ -57,6 +57,7 @@
     { href: '/settings/mcp', title: 'MCP', detail: 'AI assistant access and tokens', icon: 'bot' },
     { href: '/settings/share-links', title: 'Share links', detail: 'Download-only links and public reach', icon: 'link' },
     { href: '/settings/ai', title: 'Model connections', detail: 'OpenAI-compatible providers for search and answers', icon: 'bot' },
+    { href: '/audit', title: 'Audit Log', detail: 'Hash-chained activity log and integrity verification', icon: 'lock' },
     { href: '/terminal', title: 'Terminal', detail: 'Pod logs and shells', icon: 'keyboard' }
   ];
 </script>
