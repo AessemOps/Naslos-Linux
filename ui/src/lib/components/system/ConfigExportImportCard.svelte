@@ -12,6 +12,15 @@
     failed?: number;
   }
 
+  interface FailedEntry {
+    entry: string;
+    reason: string;
+  }
+
+  interface SectionReport {
+    failed?: FailedEntry[];
+  }
+
   interface ImportReport {
     schemaVersion?: number;
     dryRun?: boolean;
@@ -20,7 +29,22 @@
     totals?: ImportTotals;
     warnings?: string[];
     errors?: string[];
-    sections?: Record<string, unknown>;
+    sections?: Record<string, SectionReport>;
+  }
+
+  function extractFailures(rep: ImportReport): string[] {
+    const out: string[] = [];
+    if (Array.isArray(rep.errors)) {
+      out.push(...rep.errors);
+    }
+    for (const [section, sec] of Object.entries(rep.sections ?? {})) {
+      if (!Array.isArray(sec?.failed)) continue;
+      for (const item of sec.failed) {
+        const label = item.entry ? `${section} (${item.entry})` : section;
+        out.push(`${label}: ${item.reason}`);
+      }
+    }
+    return out;
   }
 
   let exporting = false;
@@ -181,15 +205,22 @@
       {@const updated = report.totals?.updated ?? report.totals?.update ?? 0}
       {@const unchanged = report.totals?.unchanged ?? 0}
       {@const failed = report.totals?.failed ?? 0}
+      {@const failureDetails = extractFailures(report)}
       <div class="mt-3 rounded-lg border border-naslos-border bg-naslos-dark/70 p-3 text-xs">
         <p class="font-semibold text-gray-200">
-          {report.dryRun ? 'Dry-run plan' : report.partial ? 'Partially applied import' : 'Applied import'}
+          {report.dryRun
+            ? 'Dry-run plan'
+            : report.partial
+              ? 'Partially applied import'
+              : report.applied === false
+                ? 'Import failed (not applied)'
+                : 'Applied import'}
           (schema v{report.schemaVersion ?? '?'}) —
           created: {created}, updated: {updated}, unchanged: {unchanged}{failed > 0 ? `, failed: ${failed}` : ''}
         </p>
-        {#if report.errors?.length}
+        {#if failureDetails.length}
           <ul class="mt-2 list-disc pl-5 text-red-300">
-            {#each report.errors as errMsg}
+            {#each failureDetails as errMsg}
               <li>{errMsg}</li>
             {/each}
           </ul>
