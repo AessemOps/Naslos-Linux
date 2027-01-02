@@ -3,13 +3,23 @@
   import { confirmAction } from '$lib/stores/confirm';
   import { isAdmin } from '$lib/stores/shell';
 
+  interface ImportTotals {
+    create?: number;
+    created?: number;
+    update?: number;
+    updated?: number;
+    unchanged?: number;
+    failed?: number;
+  }
+
   interface ImportReport {
     schemaVersion?: number;
     dryRun?: boolean;
-    created?: number;
-    updated?: number;
-    unchanged?: number;
+    applied?: boolean;
+    partial?: boolean;
+    totals?: ImportTotals;
     warnings?: string[];
+    errors?: string[];
     sections?: Record<string, unknown>;
   }
 
@@ -91,9 +101,15 @@
         throw new Error((data?.error || `Import failed (HTTP ${res.status})`) + details);
       }
       report = data as ImportReport;
-      statusMessage = apply
-        ? 'Configuration import applied.'
-        : 'Dry-run plan validated. Review the summary below before applying.';
+      if (!apply) {
+        statusMessage = 'Dry-run plan validated. Review the summary below before applying.';
+      } else if (report.applied === false || report.partial || (report.totals?.failed ?? 0) > 0) {
+        error = report.partial
+          ? `Configuration import partially applied (${report.totals?.failed ?? 0} failure(s)). Review warnings/errors below.`
+          : 'Configuration import was not applied. Review the report below.';
+      } else {
+        statusMessage = 'Configuration import applied.';
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -161,12 +177,23 @@
     </div>
 
     {#if report}
+      {@const created = report.totals?.created ?? report.totals?.create ?? 0}
+      {@const updated = report.totals?.updated ?? report.totals?.update ?? 0}
+      {@const unchanged = report.totals?.unchanged ?? 0}
+      {@const failed = report.totals?.failed ?? 0}
       <div class="mt-3 rounded-lg border border-naslos-border bg-naslos-dark/70 p-3 text-xs">
         <p class="font-semibold text-gray-200">
-          {report.dryRun ? 'Dry-run plan' : 'Applied import'}
+          {report.dryRun ? 'Dry-run plan' : report.partial ? 'Partially applied import' : 'Applied import'}
           (schema v{report.schemaVersion ?? '?'}) —
-          created: {report.created ?? 0}, updated: {report.updated ?? 0}, unchanged: {report.unchanged ?? 0}
+          created: {created}, updated: {updated}, unchanged: {unchanged}{failed > 0 ? `, failed: ${failed}` : ''}
         </p>
+        {#if report.errors?.length}
+          <ul class="mt-2 list-disc pl-5 text-red-300">
+            {#each report.errors as errMsg}
+              <li>{errMsg}</li>
+            {/each}
+          </ul>
+        {/if}
         {#if report.warnings?.length}
           <ul class="mt-2 list-disc pl-5 text-amber-300">
             {#each report.warnings as warning}

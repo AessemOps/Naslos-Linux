@@ -12,9 +12,8 @@
     seq?: number;
     ts?: string;
     actor?: { name?: string; role?: string };
-    action?: { name?: string; method?: string; path?: string };
-    outcome?: { state?: string; status?: number; reason?: string };
-    target?: string;
+    action?: { name?: string; method?: string; path?: string; target?: string };
+    outcome?: { state?: string; httpStatus?: number; error?: string };
   }
 
   interface AuditResponse {
@@ -27,10 +26,10 @@
 
   interface VerifyReport {
     ok: boolean;
-    first_seq?: number | null;
-    last_seq?: number | null;
-    first_hash?: string | null;
-    last_hash?: string | null;
+    firstSeq?: number | null;
+    lastSeq?: number | null;
+    firstHash?: string | null;
+    lastHash?: string | null;
     records: number;
     errors: string[];
   }
@@ -51,12 +50,12 @@
   let exporting = false;
   let exportError = '';
 
-  function buildParams(): URLSearchParams {
+  function buildParams(includeLimit = true): URLSearchParams {
     const params = new URLSearchParams();
     if (actorFilter.trim()) params.set('actor', actorFilter.trim());
     if (actionFilter.trim()) params.set('action', actionFilter.trim());
     if (outcomeFilter) params.set('outcome', outcomeFilter);
-    if (limitFilter) params.set('limit', limitFilter);
+    if (includeLimit && limitFilter) params.set('limit', limitFilter);
     return params;
   }
 
@@ -93,7 +92,7 @@
     exporting = true;
     exportError = '';
     try {
-      const qs = buildParams().toString();
+      const qs = buildParams(false).toString();
       const res = await fetch(`/api/audit/export${qs ? `?${qs}` : ''}`, {
         headers: { Accept: 'application/x-ndjson' }
       });
@@ -115,9 +114,9 @@
   }
 
   function outcomeTone(state?: string): 'ok' | 'bad' | 'warn' | '' {
-    if (state === 'ok' || state === 'success') return 'ok';
-    if (state === 'denied' || state === 'error' || state === 'failed') return 'bad';
-    if (state === 'begin') return 'warn';
+    if (state === 'succeeded') return 'ok';
+    if (state === 'denied' || state === 'failed') return 'bad';
+    if (state === 'attempted') return 'warn';
     return '';
   }
 
@@ -152,12 +151,12 @@
     >
       <p class="text-sm font-semibold">
         {verifyReport.ok
-          ? `Audit chain verified (${verifyReport.records} records, seq ${verifyReport.first_seq ?? '—'}–${verifyReport.last_seq ?? '—'}).`
+          ? `Audit chain verified (${verifyReport.records} records, seq ${verifyReport.firstSeq ?? '—'}–${verifyReport.lastSeq ?? '—'}).`
           : `Audit chain integrity error (${verifyReport.errors.length} issue(s)).`}
       </p>
-      {#if verifyReport.last_hash}
+      {#if verifyReport.lastHash}
         <p class="mt-1 break-all font-mono text-xs text-gray-300">
-          Head hash: {verifyReport.last_hash}
+          Head hash: {verifyReport.lastHash}
         </p>
       {/if}
       {#if verifyReport.errors?.length}
@@ -204,9 +203,10 @@
       <label class="label" for="audit-outcome">Outcome</label>
       <select id="audit-outcome" class="input w-full" bind:value={outcomeFilter}>
         <option value="">All outcomes</option>
-        <option value="ok">ok</option>
+        <option value="succeeded">succeeded</option>
         <option value="denied">denied</option>
-        <option value="error">error</option>
+        <option value="failed">failed</option>
+        <option value="attempted">attempted</option>
       </select>
     </div>
     <div>
@@ -257,8 +257,13 @@
                       label={rec.outcome?.state ?? 'unknown'}
                     />
                   </td>
-                  <td class="max-w-xs truncate text-xs text-gray-400" title={rec.outcome?.reason ?? rec.target ?? ''}>
-                    {rec.outcome?.reason || rec.target || (rec.outcome?.status ? `HTTP ${rec.outcome.status}` : '—')}
+                  <td
+                    class="max-w-xs truncate text-xs text-gray-400"
+                    title={rec.outcome?.error ?? rec.action?.target ?? ''}
+                  >
+                    {rec.outcome?.error ||
+                      rec.action?.target ||
+                      (rec.outcome?.httpStatus ? `HTTP ${rec.outcome.httpStatus}` : '—')}
                   </td>
                 </tr>
               {/each}
@@ -267,7 +272,7 @@
         </DataTable>
         {#if truncated}
           <p class="mt-3 text-xs text-gray-400">
-            Showing the newest {records.length} matching records (results truncated; narrow filters or raise the limit).
+            Showing the first {records.length} matching records (results truncated; narrow filters or raise the limit).
           </p>
         {/if}
       {/if}

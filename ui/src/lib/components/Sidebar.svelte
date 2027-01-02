@@ -125,19 +125,21 @@
   let navGroups: NavGroup[] = [];
   let navItems: NavItem[] = [];
   const adminOnlyPaths = new Set(['/users', '/groups', '/terminal', '/notifications']);
+  function filterAdminOnly(groups: NavGroup[]): NavGroup[] {
+    return groups
+      .map((g) => ({
+        ...g,
+        items: g.items.filter((item) => !adminOnlyPaths.has(item.path))
+      }))
+      .filter((g) => g.items.length > 0);
+  }
+  $: baseGroups = $interfaceMode === 'easy' ? easyNavGroups : advancedNavGroups;
   $: navGroups =
     $identityLoaded && !$hasPrivilegedView
       ? nonAdminNavGroups
-      : $interfaceMode === 'easy'
-        ? easyNavGroups
-        : $identityLoaded && !$isAdmin
-          ? advancedNavGroups
-              .map((g) => ({
-                ...g,
-                items: g.items.filter((item) => !adminOnlyPaths.has(item.path))
-              }))
-              .filter((g) => g.items.length > 0)
-          : advancedNavGroups;
+      : $identityLoaded && !$isAdmin
+        ? filterAdminOnly(baseGroups)
+        : baseGroups;
   $: navItems = navGroups.flatMap((g) => g.items);
 
   // Longest-prefix match so detail routes highlight their parent: /pools/tank
