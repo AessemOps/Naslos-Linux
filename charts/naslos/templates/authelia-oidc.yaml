@@ -23,6 +23,10 @@ kind: Secret
 metadata:
   name: {{ $secretName }}
   namespace: {{ .Release.Namespace }}
+  annotations:
+    # Keep the generated OIDC HMAC secret and RS256 JWK key even if OIDC is
+    # toggled off or upgraded so re-enabling does not rotate JWKS unexpectedly.
+    "helm.sh/resource-policy": keep
   labels:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/component: authelia

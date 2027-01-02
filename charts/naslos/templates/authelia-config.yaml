@@ -307,6 +307,11 @@ data:
         require_number: true
         require_special: false
 {{- if .Values.oidc.enabled }}
+{{- $autheliaSecret := get .Values.authelia "secret" | default dict }}
+{{- $additionalSecrets := get $autheliaSecret "additionalSecrets" | default dict }}
+{{- if not (hasKey $additionalSecrets "naslos-authelia-oidc") }}
+{{- fail "oidc.enabled=true requires mounting Secret/naslos-authelia-oidc under authelia.secret.additionalSecrets.naslos-authelia-oidc (see docs/oidc.md)" }}
+{{- end }}
 
     identity_providers:
       oidc:
