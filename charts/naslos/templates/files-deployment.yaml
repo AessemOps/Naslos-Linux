@@ -90,6 +90,8 @@ spec:
               value: /etc/naslos/files-tls/tls.crt
             - name: FILES_TLS_KEY
               value: /etc/naslos/files-tls/tls.key
+            - name: FILES_TLS_CLIENT_CA
+              value: /etc/naslos/files-tls/ca.crt
             {{- else }}
             - name: FILES_ALLOW_PLAINTEXT
               value: "1"

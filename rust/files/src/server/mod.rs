@@ -6,6 +6,7 @@ pub mod error;
 pub mod file_handlers;
 mod handlers;
 pub mod index_handlers;
+pub mod mtls;
 
 use crate::extract::ExtractorClient;
 use crate::identity::IdentityResolver;
@@ -47,6 +48,7 @@ pub(crate) type ReadableOverride =
 
 pub struct AppState {
     pub auth_token: String,
+    pub mtls_required: bool,
     pub datasets_root: PathBuf,
     pub identity: Arc<IdentityResolver>,
     pub root_probe: Arc<dyn RootProbe>,
@@ -103,6 +105,7 @@ pub struct Options {
     pub auth_token: String,
     pub tls_cert_file: String,
     pub tls_key_file: String,
+    pub tls_client_ca_file: String,
     pub datasets_root: PathBuf,
     pub identity: Arc<IdentityResolver>,
     pub workers: Option<Arc<WorkerManager>>,
@@ -122,6 +125,7 @@ impl Default for Options {
             auth_token: String::new(),
             tls_cert_file: String::new(),
             tls_key_file: String::new(),
+            tls_client_ca_file: String::new(),
             datasets_root: PathBuf::new(),
             identity: Arc::new(test_resolver()),
             workers: None,
@@ -152,6 +156,7 @@ pub struct Server {
     state: Arc<AppState>,
     tls_cert_file: String,
     tls_key_file: String,
+    tls_client_ca_file: String,
 }
 
 impl Server {
@@ -179,10 +184,12 @@ impl Server {
             Some(socket) => ExtractorClient::new(socket, std::time::Duration::from_secs(90)),
             None => ExtractorClient::from_env(),
         };
+        let mtls_required = !opts.tls_client_ca_file.trim().is_empty();
         Self {
             addr: addr.into(),
             state: Arc::new(AppState {
                 auth_token: opts.auth_token,
+                mtls_required,
                 datasets_root,
                 identity: opts.identity,
                 root_probe,
@@ -202,6 +209,7 @@ impl Server {
             }),
             tls_cert_file: opts.tls_cert_file,
             tls_key_file: opts.tls_key_file,
+            tls_client_ca_file: opts.tls_client_ca_file,
         }
     }
 
@@ -299,8 +307,12 @@ impl Server {
         validate_tls_configuration(&self.tls_cert_file, &self.tls_key_file)?;
         let tls = !self.tls_cert_file.is_empty();
         if tls {
-            let config = tls_config(&self.tls_cert_file, &self.tls_key_file).await?;
-            let mut server = axum_server::bind_rustls(addr, config);
+            let config = mtls::build_rustls_config(
+                &self.tls_cert_file,
+                &self.tls_key_file,
+                &self.tls_client_ca_file,
+            )?;
+            let mut server = axum_server::bind(addr).acceptor(mtls::MtlsAcceptor::new(config));
             configure_http(server.http_builder());
             server.serve(self.router().into_make_service()).await?;
         } else {
@@ -316,14 +328,6 @@ impl Server {
 pub fn ensure_crypto_provider() {
     #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
     let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-async fn tls_config(
-    cert_file: &str,
-    key_file: &str,
-) -> anyhow::Result<axum_server::tls_rustls::RustlsConfig> {
-    ensure_crypto_provider();
-    Ok(axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_file, key_file).await?)
 }
 
 fn configure_http(

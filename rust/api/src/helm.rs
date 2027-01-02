@@ -10,6 +10,7 @@
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Matches the Go client's `5 * time.Minute`.
@@ -79,14 +80,198 @@ pub struct Client {
     namespace: String,
     binary: String,
     kubeconfig: Option<PathBuf>,
+    token_request: Option<Arc<HelmTokenRequester>>,
+}
+
+/// Short-lived bound ServiceAccount token cache minted via Kubernetes
+/// `TokenRequest` (`POST /api/v1/namespaces/<ns>/serviceaccounts/<sa>/token`).
+struct HelmTokenRequester {
+    sa_name: String,
+    sa_namespace: String,
+    token_path: PathBuf,
+    kubeconfig_path: PathBuf,
+    cache: tokio::sync::Mutex<Option<DateTime<Utc>>>,
+}
+
+const HELM_TOKEN_EXPIRATION_SECS: i64 = 3600;
+/// Strictly exceeds `WRITE_TIMEOUT` (20 min) so a reused token cannot expire
+/// mid-install/upgrade.
+const HELM_TOKEN_REFRESH_MARGIN_SECS: i64 = 1500;
+
+impl HelmTokenRequester {
+    fn from_env() -> Option<Arc<Self>> {
+        if let Ok(path) = std::env::var("HELM_KUBECONFIG") {
+            if !path.is_empty() {
+                return None;
+            }
+        }
+        if let (Ok(tok), Ok(ca)) = (
+            std::env::var("HELM_SA_TOKEN_FILE"),
+            std::env::var("HELM_SA_CA_FILE"),
+        ) {
+            if !tok.is_empty() && !ca.is_empty() {
+                return None;
+            }
+        }
+        let sa_name = std::env::var("HELM_SA_NAME").ok()?;
+        let sa_name = sa_name.trim().to_string();
+        if sa_name.is_empty() {
+            return None;
+        }
+        let sa_namespace = std::env::var("NASLOS_NAMESPACE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|| "naslos".to_string());
+        let pid = std::process::id();
+        let token_path = std::env::temp_dir().join(format!("naslos-helm-sa-token-{pid}"));
+        let kubeconfig_path =
+            std::env::temp_dir().join(format!("naslos-helm-sa-kubeconfig-{pid}.yaml"));
+        Some(Arc::new(Self {
+            sa_name,
+            sa_namespace,
+            token_path,
+            kubeconfig_path,
+            cache: tokio::sync::Mutex::new(None),
+        }))
+    }
+
+    async fn ensure_fresh(&self) -> Result<PathBuf, String> {
+        let mut guard = self.cache.lock().await;
+        let now = Utc::now();
+        if let Some(exp) = *guard {
+            if !token_needs_refresh(now, exp)
+                && self.token_path.exists()
+                && self.kubeconfig_path.exists()
+            {
+                return Ok(self.kubeconfig_path.clone());
+            }
+        }
+        let host = std::env::var("KUBERNETES_SERVICE_HOST")
+            .map_err(|_| "KUBERNETES_SERVICE_HOST is unset".to_string())?;
+        let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".to_string());
+        let apps_ns = std::env::var("APPS_NAMESPACE").unwrap_or_else(|_| "naslos-apps".to_string());
+        let ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+        let yaml = build_sa_kubeconfig(
+            &host,
+            &port,
+            &apps_ns,
+            &self.token_path.display().to_string(),
+            ca_file,
+        );
+        crate::chartsrepo::write_atomic(
+            &self.kubeconfig_path.display().to_string(),
+            yaml.as_bytes(),
+            0o600,
+            0o700,
+        )
+        .map_err(|e| format!("writing helm SA kubeconfig: {e}"))?;
+        let (token, expires_at) = self.request_token().await?;
+        crate::chartsrepo::write_atomic(
+            &self.token_path.display().to_string(),
+            token.as_bytes(),
+            0o600,
+            0o700,
+        )
+        .map_err(|e| format!("writing refreshed helm SA token: {e}"))?;
+        *guard = Some(expires_at);
+        Ok(self.kubeconfig_path.clone())
+    }
+
+    async fn request_token(&self) -> Result<(String, DateTime<Utc>), String> {
+        let host = std::env::var("KUBERNETES_SERVICE_HOST")
+            .map_err(|_| "KUBERNETES_SERVICE_HOST is unset".to_string())?;
+        let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".to_string());
+        let sa_dir = Path::new("/var/run/secrets/kubernetes.io/serviceaccount");
+        let api_token = std::fs::read_to_string(sa_dir.join("token"))
+            .map_err(|e| format!("reading API serviceaccount token: {e}"))?;
+        let ca_pem =
+            std::fs::read(sa_dir.join("ca.crt")).map_err(|e| format!("reading cluster CA: {e}"))?;
+        let ca_cert = reqwest::Certificate::from_pem(&ca_pem)
+            .map_err(|e| format!("parsing cluster CA: {e}"))?;
+        let http = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca_cert)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("building k8s TokenRequest client: {e}"))?;
+        let url = format!(
+            "https://{host}:{port}/api/v1/namespaces/{}/serviceaccounts/{}/token",
+            self.sa_namespace, self.sa_name
+        );
+        let body = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenRequest",
+            "spec": {
+                "expirationSeconds": HELM_TOKEN_EXPIRATION_SECS
+            }
+        });
+        let resp = http
+            .post(&url)
+            .bearer_auth(api_token.trim())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("requesting helm SA token: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "TokenRequest for {} failed ({status}): {text}",
+                self.sa_name
+            ));
+        }
+        let payload: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("decoding TokenRequest response: {e}"))?;
+        parse_token_request_response(&payload)
+    }
+}
+
+fn token_needs_refresh(now: DateTime<Utc>, expires_at: DateTime<Utc>) -> bool {
+    expires_at - now <= chrono::Duration::seconds(HELM_TOKEN_REFRESH_MARGIN_SECS)
+}
+
+fn parse_token_request_response(
+    payload: &serde_json::Value,
+) -> Result<(String, DateTime<Utc>), String> {
+    let status = payload
+        .get("status")
+        .ok_or_else(|| "TokenRequest response missing status".to_string())?;
+    let token = status
+        .get("token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "TokenRequest response missing status.token".to_string())?
+        .to_string();
+    let exp_str = status
+        .get("expirationTimestamp")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "TokenRequest response missing status.expirationTimestamp".to_string())?;
+    let expires_at = DateTime::parse_from_rfc3339(exp_str)
+        .map_err(|e| format!("invalid TokenRequest expirationTimestamp: {e}"))?
+        .with_timezone(&Utc);
+    Ok((token, expires_at))
 }
 
 impl Client {
     pub fn new(namespace: &str) -> Self {
+        let token_request = HelmTokenRequester::from_env();
+        let kubeconfig = if token_request.is_some() {
+            None
+        } else {
+            resolve_kubeconfig()
+        };
         Self {
             namespace: namespace.to_string(),
             binary: std::env::var("HELM_BIN").unwrap_or_else(|_| "helm".to_string()),
-            kubeconfig: resolve_kubeconfig(),
+            kubeconfig,
+            token_request,
         }
     }
 
@@ -100,17 +285,22 @@ impl Client {
         Self {
             binary: self.binary.clone(),
             kubeconfig: self.kubeconfig.clone(),
+            token_request: self.token_request.clone(),
             namespace: namespace.to_string(),
         }
     }
 
-    fn base_args(&self) -> Vec<String> {
+    async fn base_args(&self) -> Result<Vec<String>, String> {
         let mut args = Vec::new();
-        if let Some(kc) = &self.kubeconfig {
+        if let Some(tr) = &self.token_request {
+            let kc = tr.ensure_fresh().await?;
+            args.push("--kubeconfig".into());
+            args.push(kc.display().to_string());
+        } else if let Some(kc) = &self.kubeconfig {
             args.push("--kubeconfig".into());
             args.push(kc.display().to_string());
         }
-        args
+        Ok(args)
     }
 
     async fn run(&self, args: &[String]) -> Result<String, String> {
@@ -124,7 +314,7 @@ impl Client {
     }
 
     async fn run_with_timeout(&self, args: &[String], timeout: Duration) -> Result<String, String> {
-        let mut full = self.base_args();
+        let mut full = self.base_args().await?;
         full.extend(args.iter().cloned());
 
         let mut cmd = tokio::process::Command::new(&self.binary);
@@ -667,6 +857,27 @@ mod tests {
         assert!(yaml.contains("tokenFile: /var/run/secrets/naslos-helm/token"));
         assert!(yaml.contains("namespace: naslos-apps"));
         assert!(yaml.contains("server: https://10.96.0.1:443"));
+    }
+
+    #[test]
+    fn token_request_response_parsing_and_refresh_margin() {
+        let payload = serde_json::json!({
+            "status": {
+                "token": "eyJhbGciOiJSUzI1NiJ9.payload.sig",
+                "expirationTimestamp": "2027-01-02T05:00:00Z"
+            }
+        });
+        let (tok, exp) = parse_token_request_response(&payload).expect("valid response");
+        assert_eq!(tok, "eyJhbGciOiJSUzI1NiJ9.payload.sig");
+        assert!(!token_needs_refresh(
+            exp - chrono::Duration::seconds(1800),
+            exp
+        ));
+        assert!(token_needs_refresh(
+            exp - chrono::Duration::seconds(1200),
+            exp
+        ));
+        assert!(parse_token_request_response(&serde_json::json!({"status": {}})).is_err());
     }
 
     #[test]

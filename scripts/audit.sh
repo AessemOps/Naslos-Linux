@@ -62,8 +62,13 @@ def find(kind, name):
             return d
     return None
 assert find("ServiceAccount", "naslos-helm"), "Helm service account missing"
-helm_secret = find("Secret", "naslos-helm-token")
-assert helm_secret, "Helm token Secret missing"
+assert not find("Secret", "naslos-helm-token"), "static Helm token Secret must not be rendered (use TokenRequest)"
+tr_role = find("Role", "naslos-api-helm-tokenrequest")
+assert tr_role, "Helm TokenRequest Role missing"
+assert any(
+    "serviceaccounts/token" in r.get("resources", []) and "naslos-helm" in r.get("resourceNames", [])
+    for r in tr_role["rules"]
+), tr_role["rules"]
 helm_role = find("Role", "naslos-helm-apps")
 assert helm_role, "Helm apps Role missing"
 groups = {g for r in helm_role["rules"] for g in r["apiGroups"]}
@@ -83,7 +88,7 @@ assert tlsopt["spec"].get("sniStrict") is True
 dp = find("Deployment", "naslos-api")
 env = {e["name"]: e for e in dp["spec"]["template"]["spec"]["containers"][0]["env"]}
 assert env.get("TRAEFIK_CIDR", {}).get("value") == "10.244.0.0/16", env.get("TRAEFIK_CIDR")
-assert "HELM_SA_TOKEN_FILE" in env, env.get("HELM_SA_TOKEN_FILE")
+assert env.get("HELM_SA_NAME", {}).get("value") == "naslos-helm", env.get("HELM_SA_NAME")
 assert "naslos-app-1" in env.get("APPS_NAMESPACE_POOL", {}).get("value", ""), env.get("APPS_NAMESPACE_POOL")
 for ns_name in ("naslos", "naslos-privileged"):
     # find() returns the first match; loop the docs for the namespace variant.

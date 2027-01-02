@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod error;
 mod handlers;
+pub mod mtls;
 
 use crate::model::DATASETS_ROOT;
 use crate::supervisor::Supervisor;
@@ -25,6 +26,7 @@ pub struct ImportRegistry {
 /// Shared state for every handler.
 pub struct AppState {
     pub auth_token: String,
+    pub mtls_required: bool,
     pub supervisor: Arc<Supervisor>,
     pub imports: Arc<Mutex<ImportRegistry>>,
     /// Root the pool datasets are mounted under (`/var/mnt`).
@@ -37,6 +39,7 @@ pub struct Options {
     pub auth_token: String,
     pub tls_cert_file: String,
     pub tls_key_file: String,
+    pub tls_client_ca_file: String,
     /// Datasets root; empty means `/var/mnt`. Tests set a temp directory and
     /// pass the same root to the supervisor.
     pub datasets_root: PathBuf,
@@ -47,6 +50,7 @@ pub struct Server {
     state: Arc<AppState>,
     tls_cert_file: String,
     tls_key_file: String,
+    tls_client_ca_file: String,
 }
 
 impl Server {
@@ -56,16 +60,19 @@ impl Server {
         } else {
             opts.datasets_root
         };
+        let mtls_required = !opts.tls_client_ca_file.trim().is_empty();
         Self {
             addr: addr.into(),
             state: Arc::new(AppState {
                 auth_token: opts.auth_token,
+                mtls_required,
                 supervisor,
                 imports: Arc::new(Mutex::new(ImportRegistry::default())),
                 datasets_root,
             }),
             tls_cert_file: opts.tls_cert_file,
             tls_key_file: opts.tls_key_file,
+            tls_client_ca_file: opts.tls_client_ca_file,
         }
     }
 
@@ -114,8 +121,12 @@ impl Server {
         let addr = parse_addr(&self.addr)?;
         let tls = !self.tls_cert_file.is_empty() && !self.tls_key_file.is_empty();
         if tls {
-            let config = tls_config(&self.tls_cert_file, &self.tls_key_file).await?;
-            let mut server = axum_server::bind_rustls(addr, config);
+            let config = mtls::build_rustls_config(
+                &self.tls_cert_file,
+                &self.tls_key_file,
+                &self.tls_client_ca_file,
+            )?;
+            let mut server = axum_server::bind(addr).acceptor(mtls::MtlsAcceptor::new(config));
             configure_http(server.http_builder());
             server.serve(self.router().into_make_service()).await?;
         } else {
@@ -135,17 +146,6 @@ impl Server {
 pub fn ensure_crypto_provider() {
     #[allow(deprecated)] // ring has no post-quantum kx; see CREDITS/AI_Handoff
     let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-/// Build the TLS server config exactly as `start` does. Split out so the
-/// provider install is part of the tested TLS path, not an easy-to-drop
-/// line in `main`.
-async fn tls_config(
-    cert_file: &str,
-    key_file: &str,
-) -> anyhow::Result<axum_server::tls_rustls::RustlsConfig> {
-    ensure_crypto_provider();
-    Ok(axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_file, key_file).await?)
 }
 
 /// Install a timer (axum-server sets none) and a header-read timeout, the
@@ -210,6 +210,7 @@ mod tests {
                 auth_token: "token".into(),
                 tls_cert_file: String::new(),
                 tls_key_file: String::new(),
+                tls_client_ca_file: String::new(),
                 datasets_root: PathBuf::new(),
             },
         )
@@ -325,6 +326,7 @@ mod tests {
                 auth_token: "token".into(),
                 tls_cert_file: String::new(),
                 tls_key_file: String::new(),
+                tls_client_ca_file: String::new(),
                 datasets_root: PathBuf::new(),
             },
         );
@@ -403,6 +405,7 @@ mod tests {
                 auth_token: "token".into(),
                 tls_cert_file: String::new(),
                 tls_key_file: String::new(),
+                tls_client_ca_file: String::new(),
                 datasets_root: dir.path().to_path_buf(),
             },
         );

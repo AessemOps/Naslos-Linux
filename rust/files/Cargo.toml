@@ -19,6 +19,7 @@ anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
+tower = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
@@ -29,6 +30,7 @@ naslos-identity = { path = "../identity", version = "0.1.0" }
 quick-xml = "0.42"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

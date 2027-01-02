@@ -9,9 +9,11 @@ NOT Ingress/NetworkPolicy, traefik.io routes/middlewares, cert-manager objects
 or RBAC (the admission policy in app-admission.yaml enforces the same boundary).
 The API keeps those rights and creates the app route/certificate itself.
 
-The token Secret is a long-lived, controller-populated
-`kubernetes.io/service-account-token` in the release namespace (so the API pod
-can mount it); the RoleBinding is in the apps namespace.
+The API mints short-lived bound tokens (15 min) for `naslos-helm` via the
+Kubernetes `TokenRequest` API (`serviceaccounts/token` scoped to
+`resourceNames: ["naslos-helm"]`) instead of mounting a long-lived static
+`kubernetes.io/service-account-token` Secret. The workload RoleBinding lives
+in the apps namespace.
 */}}
 {{- $ans := .Values.apps.namespace | default "naslos-apps" }}
 {{- if and .Values.ui.enabled (ne $ans .Release.Namespace) (ne $ans (include "naslos.workloadNamespace" .)) }}
@@ -24,17 +26,36 @@ metadata:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/component: helm
 ---
-apiVersion: v1
-kind: Secret
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
 metadata:
-  name: naslos-helm-token
+  name: naslos-api-helm-tokenrequest
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: naslos
     app.kubernetes.io/component: helm
-  annotations:
-    kubernetes.io/service-account.name: naslos-helm
-type: kubernetes.io/service-account-token
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    resourceNames: ["naslos-helm"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: naslos-api-helm-tokenrequest
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: naslos
+    app.kubernetes.io/component: helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: naslos-api-helm-tokenrequest
+subjects:
+  - kind: ServiceAccount
+    name: naslos-api
+    namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

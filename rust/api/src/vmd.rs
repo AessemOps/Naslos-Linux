@@ -206,6 +206,24 @@ impl Client {
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(cert);
         }
+        let client_cert = std::env::var("VMD_TLS_CLIENT_CERT").unwrap_or_default();
+        let client_key = std::env::var("VMD_TLS_CLIENT_KEY").unwrap_or_default();
+        if client_cert.trim().is_empty() != client_key.trim().is_empty() {
+            return Err(
+                "VMD_TLS_CLIENT_CERT and VMD_TLS_CLIENT_KEY must be set together".to_string(),
+            );
+        }
+        if !client_cert.trim().is_empty() {
+            let mut combined = std::fs::read(client_cert.trim())
+                .map_err(|e| format!("reading vmd client cert {client_cert}: {e}"))?;
+            combined.push(b'\n');
+            let key = std::fs::read(client_key.trim())
+                .map_err(|e| format!("reading vmd client key {client_key}: {e}"))?;
+            combined.extend_from_slice(&key);
+            let identity = reqwest::Identity::from_pem(&combined)
+                .map_err(|e| format!("parsing vmd mTLS client identity: {e}"))?;
+            builder = builder.identity(identity);
+        }
         Ok(builder)
     }
 
@@ -337,13 +355,36 @@ impl Client {
         if roots.is_empty() {
             return Err("the vmd CA file contains no usable certificate".to_string());
         }
-        Ok(std::sync::Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("building the vmd TLS configuration: {e}"))?
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        ))
+        let tls_builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("building the vmd TLS configuration: {e}"))?
+            .with_root_certificates(roots);
+        let client_cert = std::env::var("VMD_TLS_CLIENT_CERT").unwrap_or_default();
+        let client_key = std::env::var("VMD_TLS_CLIENT_KEY").unwrap_or_default();
+        if client_cert.trim().is_empty() != client_key.trim().is_empty() {
+            return Err(
+                "VMD_TLS_CLIENT_CERT and VMD_TLS_CLIENT_KEY must be set together".to_string(),
+            );
+        }
+        let cfg = if !client_cert.trim().is_empty() {
+            let cert_pem = std::fs::read(client_cert.trim())
+                .map_err(|e| format!("reading vmd client cert {client_cert}: {e}"))?;
+            let key_pem = std::fs::read(client_key.trim())
+                .map_err(|e| format!("reading vmd client key {client_key}: {e}"))?;
+            let certs: Vec<_> =
+                rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem.as_slice()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("parsing vmd client cert: {e}"))?;
+            let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_pem.as_slice()))
+                .map_err(|e| format!("parsing vmd client key: {e}"))?
+                .ok_or_else(|| "vmd client key file contains no private key".to_string())?;
+            tls_builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("configuring vmd tunnel client auth cert: {e}"))?
+        } else {
+            tls_builder.with_no_client_auth()
+        };
+        Ok(std::sync::Arc::new(cfg))
     }
 
     // ---- Capabilities ----------------------------------------------------

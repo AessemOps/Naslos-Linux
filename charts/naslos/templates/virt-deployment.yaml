@@ -76,12 +76,15 @@ spec:
                   name: {{ $virt.tokenSecret | default "naslos-vmd" }}
                   key: token
             {{- if $virt.tls.enabled }}
-            # PF-M5: serve HTTPS with the chart-generated vmd certificate. The
-            # API pins the same CA via VMD_CA_FILE.
+            # PF-M5 / WP-2D2: serve HTTPS with the chart-generated vmd
+            # certificate and require a CA-signed client certificate (mTLS) on
+            # all /api/* routes while keeping kubelet /health probes working.
             - name: VMD_TLS_CERT
               value: /etc/naslos/vmd-tls/tls.crt
             - name: VMD_TLS_KEY
               value: /etc/naslos/vmd-tls/tls.key
+            - name: VMD_TLS_CLIENT_CA
+              value: /etc/naslos/vmd-tls/ca.crt
             {{- else }}
             # vmd refuses to serve its token in cleartext unless this is
             # explicit. Turning TLS off here is that choice.

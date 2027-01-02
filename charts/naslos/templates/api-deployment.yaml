@@ -171,12 +171,11 @@ spec:
             - name: HELM_DATA_HOME
               value: /tmp/helm/data
             {{- if and .Values.ui.enabled (ne .Values.apps.namespace .Release.Namespace) (ne .Values.apps.namespace (include "naslos.workloadNamespace" .)) }}
-            # SEC-2026-D1/D4: Helm must not run as the API identity. This token
-            # can create workloads but not Traefik routes or certificates.
-            - name: HELM_SA_TOKEN_FILE
-              value: /var/run/secrets/naslos-helm/token
-            - name: HELM_SA_CA_FILE
-              value: /var/run/secrets/naslos-helm/ca.crt
+            # SEC-2026-D1/D4: Helm must not run as the API identity. The API
+            # mints short-lived bound tokens for this ServiceAccount via the
+            # Kubernetes TokenRequest API (serviceaccounts/token).
+            - name: HELM_SA_NAME
+              value: naslos-helm
             {{- end }}
             # Base URL of the naslos-agent Service (headless, one endpoint per
             # node) used for ZFS pool operations. Overridable for local dev
@@ -197,11 +196,14 @@ spec:
             - name: NASLOS_API_PORT
               value: "8080"
             {{- if .Values.agent.tls.enabled }}
-            # PF-M5: pin the chart-generated agent CA so the TLS channel is
-            # verified rather than opportunistic; the bearer token no longer
-            # crosses the LAN in cleartext.
+            # PF-M5 / WP-2D2: pin the chart-generated agent CA and present the
+            # CA-signed mTLS client certificate.
             - name: AGENT_CA_FILE
               value: /etc/naslos/agent-tls/ca.crt
+            - name: AGENT_TLS_CLIENT_CERT
+              value: /etc/naslos/agent-tls/client.crt
+            - name: AGENT_TLS_CLIENT_KEY
+              value: /etc/naslos/agent-tls/client.key
             {{- end }}
             # Owner-route authentication (NAS-001). The API serves /api/* only to
             # requests carrying the shared secret that Traefik's proxy-identity
@@ -232,10 +234,14 @@ spec:
                   name: {{ $virt.tokenSecret | default "naslos-vmd" }}
                   key: token
             {{- if $virt.tls.enabled }}
-            # PF-M5: pin the chart-generated vmd CA so the TLS channel is
-            # verified rather than opportunistic.
+            # PF-M5 / WP-2D2: pin the chart-generated vmd CA and present the
+            # CA-signed mTLS client certificate.
             - name: VMD_CA_FILE
               value: /etc/naslos/vmd-tls/ca.crt
+            - name: VMD_TLS_CLIENT_CERT
+              value: /etc/naslos/vmd-tls/client.crt
+            - name: VMD_TLS_CLIENT_KEY
+              value: /etc/naslos/vmd-tls/client.key
             {{- end }}
             - name: VMS_CONFIG
               value: {{ .Values.api.vmsFile | default "/var/lib/naslos/vms.json" | quote }}
@@ -259,6 +265,10 @@ spec:
             {{- if $files.tls.enabled }}
             - name: FILES_CA_FILE
               value: /etc/naslos/files-tls/ca.crt
+            - name: FILES_TLS_CLIENT_CERT
+              value: /etc/naslos/files-tls/client.crt
+            - name: FILES_TLS_CLIENT_KEY
+              value: /etc/naslos/files-tls/client.key
             {{- end }}
             {{- end }}
             # Per-disk SMART/ZFS alert thresholds (health_watch.rs).
@@ -694,13 +704,18 @@ spec:
               value: "naslos-api"
             - name: SHARE_LINKS_CONFIG
               value: {{ .Values.api.shareLinksFile | default "/var/lib/naslos/share-links.json" | quote }}
+            {{- if .Values.buddy.poolsHostPath }}
             # Host path of the pools root and the fixed read-write mount the API
             # sees it at. The API maps a validated dataset's mountpoint through
-            # these two values and refuses anything outside the root.
+            # these two values and refuses anything outside the root. Setting
+            # `buddy.poolsHostPath: ""` disables the read-write hostPath mount
+            # on naslos-api entirely, or it may be scoped to a dedicated receive
+            # dataset path (e.g. `/var/mnt/tank/naslos-buddy`).
             - name: NASLOS_BUDDY_POOL_HOST_ROOT
-              value: {{ .Values.buddy.poolsHostPath | default "/var/mnt" | quote }}
+              value: {{ .Values.buddy.poolsHostPath | quote }}
             - name: NASLOS_BUDDY_MOUNT_ROOT
               value: {{ .Values.buddy.poolsMountPath | default "/pools" | quote }}
+            {{- end }}
             - name: NASLOS_BUDDY_SEED_ENABLED
               value: {{ .Values.buddy.enabled | default false | quote }}
             - name: NASLOS_BUDDY_SEED_RECEIVE_HOST_PATH
@@ -778,11 +793,6 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
-            {{- if and .Values.ui.enabled (ne .Values.apps.namespace .Release.Namespace) (ne .Values.apps.namespace (include "naslos.workloadNamespace" .)) }}
-            - name: helm-sa
-              mountPath: /var/run/secrets/naslos-helm
-              readOnly: true
-            {{- end }}
             {{- if .Values.api.sharesConfig.enabled }}
             # Persists share definitions across restarts.
             - name: shares-config
@@ -842,33 +852,47 @@ spec:
         {{- if .Values.agent.tls.enabled }}
         - name: agent-tls
           secret:
-            # CA-only copy in the API namespace (the agent's Secret, with the
-            # server key, lives in the privileged namespace and cannot be
-            # mounted across namespaces).
+            # CA + mTLS client identity in the API namespace (the agent server
+            # key stays in the privileged namespace).
             secretName: {{ .Values.agent.tls.secretName | default "naslos-agent-tls" }}-ca
+            defaultMode: 0440
             items:
               - key: ca.crt
                 path: ca.crt
+              - key: client.crt
+                path: client.crt
+              - key: client.key
+                path: client.key
         {{- end }}
         {{- if and $virt.enabled $virt.tls.enabled }}
         - name: vmd-tls
           secret:
-            # CA-only copy in the API namespace (the vmd server key stays in
-            # the privileged namespace).
+            # CA + mTLS client identity in the API namespace (the vmd server
+            # key stays in the privileged namespace).
             secretName: {{ .Values.virt.tls.secretName | default "naslos-vmd-tls" }}-ca
+            defaultMode: 0440
             items:
               - key: ca.crt
                 path: ca.crt
+              - key: client.crt
+                path: client.crt
+              - key: client.key
+                path: client.key
         {{- end }}
         {{- if and $files.enabled $files.tls.enabled }}
         - name: files-tls
           secret:
-            # CA-only copy in the API namespace (the broker server key stays in
-            # the privileged namespace).
+            # CA + mTLS client identity in the API namespace (the broker server
+            # key stays in the privileged namespace).
             secretName: {{ $files.tls.secretName | default "naslos-files-tls" }}-ca
+            defaultMode: 0440
             items:
               - key: ca.crt
                 path: ca.crt
+              - key: client.crt
+                path: client.crt
+              - key: client.key
+                path: client.key
         {{- end }}
         {{- if .Values.api.talosConfigSecret }}
         - name: talosconfig
@@ -880,16 +904,6 @@ spec:
         {{- end }}
         - name: tmp
           emptyDir: {}
-        {{- if and .Values.ui.enabled (ne .Values.apps.namespace .Release.Namespace) (ne .Values.apps.namespace (include "naslos.workloadNamespace" .)) }}
-        - name: helm-sa
-          secret:
-            secretName: naslos-helm-token
-            items:
-              - key: token
-                path: token
-              - key: ca.crt
-                path: ca.crt
-        {{- end }}
         - name: ldap-bind
           secret:
             secretName: naslos-openldap

@@ -22,6 +22,7 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }
 # and makes rustls refuse to guess at startup. Declaring ring here mirrors the
 # API crate and keeps the provider choice deliberate.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
