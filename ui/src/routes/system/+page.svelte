@@ -5,6 +5,7 @@
   import PageHeader from '$lib/components/PageHeader.svelte';
   import NodeCard from '$lib/components/system/NodeCard.svelte';
   import OperationsCard from '$lib/components/system/OperationsCard.svelte';
+  import ConfigExportImportCard from '$lib/components/system/ConfigExportImportCard.svelte';
   import UpdatesCard from '$lib/components/system/UpdatesCard.svelte';
   import VersionsCard from '$lib/components/system/VersionsCard.svelte';
   import type { Op, Operation, Updates, VersionInfo } from '$lib/components/system/system';
@@ -324,6 +325,7 @@
         {reconnecting}
         onBegin={begin}
       />
+      <ConfigExportImportCard />
       {#if starting}
         <p class="sr-only" role="status">Starting the operation…</p>
       {/if}

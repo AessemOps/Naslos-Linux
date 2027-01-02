@@ -71,6 +71,8 @@ pub struct RouteRule {
 }
 
 const BASELINE: Role = Role::Baseline;
+const READ_ONLY: Role = Role::ReadOnly;
+const OPERATOR: Role = Role::Operator;
 const ADMIN: Role = Role::Admin;
 
 macro_rules! route {
@@ -138,52 +140,52 @@ pub static ROUTES: &[RouteRule] = &[
     route!("PUT", "/api/setup/steps/{step}", ADMIN),
     route!("POST", "/api/setup/complete", ADMIN),
     route!("POST", "/api/setup/rerun", ADMIN),
-    route!("GET", "/api/reports", ADMIN),
-    route!("GET", "/api/reports/series", ADMIN),
+    route!("GET", "/api/reports", READ_ONLY),
+    route!("GET", "/api/reports/series", READ_ONLY),
     // App catalog and installed apps. Literal routes before `{name}`.
-    route!("GET", "/api/catalog", ADMIN),
-    route!("GET", "/api/catalog/{name}", ADMIN),
-    route!("GET", "/api/apps", ADMIN),
-    route!("POST", "/api/apps", ADMIN),
-    route!("GET", "/api/apps/jobs", ADMIN),
-    route!("GET", "/api/apps/jobs/{id}", ADMIN),
-    route!("GET", "/api/apps/updates", ADMIN),
-    route!("GET", "/api/apps/usage", ADMIN),
-    route!("GET", "/api/apps/namespaces", ADMIN),
+    route!("GET", "/api/catalog", READ_ONLY),
+    route!("GET", "/api/catalog/{name}", READ_ONLY),
+    route!("GET", "/api/apps", READ_ONLY),
+    route!("POST", "/api/apps", OPERATOR),
+    route!("GET", "/api/apps/jobs", READ_ONLY),
+    route!("GET", "/api/apps/jobs/{id}", READ_ONLY),
+    route!("GET", "/api/apps/updates", READ_ONLY),
+    route!("GET", "/api/apps/usage", READ_ONLY),
+    route!("GET", "/api/apps/namespaces", READ_ONLY),
     route!("PUT", "/api/apps/namespaces", ADMIN),
-    route!("GET", "/api/apps/{name}", ADMIN),
-    route!("PUT", "/api/apps/{name}", ADMIN),
-    route!("DELETE", "/api/apps/{name}", ADMIN),
-    route!("GET", "/api/apps/{name}/exposure", ADMIN),
-    route!("PUT", "/api/apps/{name}/exposure", ADMIN),
-    route!("POST", "/api/apps/{name}/dns/reconcile", ADMIN),
-    route!("GET", "/api/apps/{name}/services", ADMIN),
-    route!("GET", "/api/apps/{name}/pods", ADMIN),
-    route!("GET", "/api/apps/{name}/quota", ADMIN),
+    route!("GET", "/api/apps/{name}", READ_ONLY),
+    route!("PUT", "/api/apps/{name}", OPERATOR),
+    route!("DELETE", "/api/apps/{name}", OPERATOR),
+    route!("GET", "/api/apps/{name}/exposure", READ_ONLY),
+    route!("PUT", "/api/apps/{name}/exposure", OPERATOR),
+    route!("POST", "/api/apps/{name}/dns/reconcile", OPERATOR),
+    route!("GET", "/api/apps/{name}/services", READ_ONLY),
+    route!("GET", "/api/apps/{name}/pods", READ_ONLY),
+    route!("GET", "/api/apps/{name}/quota", READ_ONLY),
     // Chart sources.
-    route!("GET", "/api/sources", ADMIN),
+    route!("GET", "/api/sources", READ_ONLY),
     route!("POST", "/api/sources", ADMIN),
-    route!("POST", "/api/sources/refresh", ADMIN),
-    route!("GET", "/api/sources/{name}", ADMIN),
+    route!("POST", "/api/sources/refresh", OPERATOR),
+    route!("GET", "/api/sources/{name}", READ_ONLY),
     route!("DELETE", "/api/sources/{name}", ADMIN),
     // Domains and certificates.
-    route!("GET", "/api/domains", ADMIN),
+    route!("GET", "/api/domains", READ_ONLY),
     route!("POST", "/api/domains", ADMIN),
-    route!("GET", "/api/domains/{name}/certificate", ADMIN),
+    route!("GET", "/api/domains/{name}/certificate", READ_ONLY),
     route!("POST", "/api/domains/{name}/sso", ADMIN),
-    route!("GET", "/api/domains/{name}", ADMIN),
+    route!("GET", "/api/domains/{name}", READ_ONLY),
     route!("PUT", "/api/domains/{name}", ADMIN),
     route!("DELETE", "/api/domains/{name}", ADMIN),
     // DNS providers and dynamic DNS.
-    route!("GET", "/api/providers", ADMIN),
-    route!("GET", "/api/ddns", ADMIN),
+    route!("GET", "/api/providers", READ_ONLY),
+    route!("GET", "/api/ddns", READ_ONLY),
     route!("POST", "/api/ddns", ADMIN),
-    route!("POST", "/api/ddns/{id}/run", ADMIN),
-    route!("GET", "/api/ddns/{id}", ADMIN),
+    route!("POST", "/api/ddns/{id}/run", OPERATOR),
+    route!("GET", "/api/ddns/{id}", READ_ONLY),
     route!("PUT", "/api/ddns/{id}", ADMIN),
     route!("DELETE", "/api/ddns/{id}", ADMIN),
     // System.
-    route!("GET", "/api/system/version", ADMIN),
+    route!("GET", "/api/system/version", READ_ONLY),
     // AI model connections (FR-RAG): admin-only; also refused for MCP tokens.
     route!("GET", "/api/ai/connections", ADMIN),
     route!("POST", "/api/ai/connections", ADMIN),
@@ -211,16 +213,16 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/system/dr/backups", ADMIN),
     route!("POST", "/api/system/dr/restore", ADMIN),
     route!("PUT", "/api/system/dr/ack", ADMIN),
-    route!("GET", "/api/system/updates", ADMIN),
-    route!("POST", "/api/system/updates/check", ADMIN),
+    route!("GET", "/api/system/updates", READ_ONLY),
+    route!("POST", "/api/system/updates/check", OPERATOR),
     route!("POST", "/api/system/reboot", ADMIN),
     route!("POST", "/api/system/operations", ADMIN),
-    route!("GET", "/api/system/operations/current", ADMIN),
+    route!("GET", "/api/system/operations/current", READ_ONLY),
     // Disks and pools.
-    route!("GET", "/api/disks", ADMIN),
-    route!("GET", "/api/disks/health", ADMIN),
-    route!("POST", "/api/disks/selftest", ADMIN),
-    route!("POST", "/api/disks/recommend", ADMIN),
+    route!("GET", "/api/disks", READ_ONLY),
+    route!("GET", "/api/disks/health", READ_ONLY),
+    route!("POST", "/api/disks/selftest", OPERATOR),
+    route!("POST", "/api/disks/recommend", READ_ONLY),
     // Guided storage setup (FR-SETUP): planner, consent-bound apply job and
     // job polling. Admin-only; D10 (Easy mode composes the UI only) keeps the
     // API and RBAC unchanged.
@@ -228,12 +230,12 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/setup/apply", ADMIN),
     route!("GET", "/api/setup/jobs", ADMIN),
     route!("GET", "/api/setup/jobs/{id}", ADMIN),
-    route!("GET", "/api/volumes/zfs", ADMIN),
+    route!("GET", "/api/volumes/zfs", READ_ONLY),
     route!("POST", "/api/volumes/zfs", ADMIN),
-    route!("GET", "/api/volumes/zfs/import", ADMIN),
+    route!("GET", "/api/volumes/zfs/import", READ_ONLY),
     route!("POST", "/api/volumes/zfs/import", ADMIN),
-    route!("GET", "/api/volumes/zfs/{pool}/health", ADMIN),
-    route!("POST", "/api/volumes/zfs/{pool}/scrub", ADMIN),
+    route!("GET", "/api/volumes/zfs/{pool}/health", READ_ONLY),
+    route!("POST", "/api/volumes/zfs/{pool}/scrub", OPERATOR),
     route!("POST", "/api/volumes/zfs/{pool}/devices", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/raidz/expand", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/spares", ADMIN),
@@ -248,75 +250,79 @@ pub static ROUTES: &[RouteRule] = &[
     route!("POST", "/api/volumes/zfs/{pool}/online", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/attach", ADMIN),
     route!("POST", "/api/volumes/zfs/{pool}/detach", ADMIN),
-    route!("GET", "/api/volumes/zfs/{pool}", ADMIN),
+    route!("GET", "/api/volumes/zfs/{pool}", READ_ONLY),
     route!("DELETE", "/api/volumes/zfs/{pool}", ADMIN),
     // Storage schedules, replication, datasets and zvols.
-    route!("GET", "/api/storage/schedules", ADMIN),
-    route!("POST", "/api/storage/schedules", ADMIN),
-    route!("DELETE", "/api/storage/schedules", ADMIN),
-    route!("POST", "/api/replication/send", ADMIN),
-    route!("GET", "/api/replication/jobs", ADMIN),
-    route!("GET", "/api/replication/jobs/{id}", ADMIN),
-    route!("DELETE", "/api/replication/jobs/{id}", ADMIN),
-    route!("GET", "/api/datasets", ADMIN),
+    route!("GET", "/api/storage/schedules", READ_ONLY),
+    route!("POST", "/api/storage/schedules", OPERATOR),
+    route!("DELETE", "/api/storage/schedules", OPERATOR),
+    route!("POST", "/api/replication/send", OPERATOR),
+    route!("GET", "/api/replication/jobs", READ_ONLY),
+    route!("GET", "/api/replication/jobs/{id}", READ_ONLY),
+    route!("DELETE", "/api/replication/jobs/{id}", OPERATOR),
+    route!("GET", "/api/datasets", READ_ONLY),
     route!("POST", "/api/datasets", ADMIN),
     route!("DELETE", "/api/datasets", ADMIN),
-    route!("GET", "/api/datasets/keystatus", ADMIN),
+    route!("GET", "/api/datasets/keystatus", READ_ONLY),
     route!("POST", "/api/datasets/unlock", ADMIN),
     route!("POST", "/api/datasets/lock", ADMIN),
     route!("POST", "/api/datasets/change-key", ADMIN),
-    // Dataset lifecycle (FR-STO-17…20). Admin-only like every other owner
-    // mutation. The `PUT /api/datasets/{name}` entry is added after the static
-    // quota routes so it can never shadow them.
-    route!("GET", "/api/datasets/{name}/snapshots", ADMIN),
-    route!("POST", "/api/datasets/{name}/snapshots", ADMIN),
-    route!("DELETE", "/api/datasets/{name}/snapshots/{snapshot}", ADMIN),
+    // Dataset lifecycle (FR-STO-17…20). Snapshot create/delete/hold/release
+    // are delegated to Operator; destructive rollback/clone/promote/PUT stay
+    // Admin-only.
+    route!("GET", "/api/datasets/{name}/snapshots", READ_ONLY),
+    route!("POST", "/api/datasets/{name}/snapshots", OPERATOR),
+    route!(
+        "DELETE",
+        "/api/datasets/{name}/snapshots/{snapshot}",
+        OPERATOR
+    ),
     route!(
         "POST",
         "/api/datasets/{name}/snapshots/{snapshot}/hold",
-        ADMIN
+        OPERATOR
     ),
     route!(
         "POST",
         "/api/datasets/{name}/snapshots/{snapshot}/release",
-        ADMIN
+        OPERATOR
     ),
     route!("POST", "/api/datasets/{name}/rollback", ADMIN),
     route!("POST", "/api/datasets/{name}/clone", ADMIN),
     route!("POST", "/api/datasets/{name}/promote", ADMIN),
     // Per-user / per-group quotas (FR-QUO).
-    route!("GET", "/api/datasets/quotas", ADMIN),
+    route!("GET", "/api/datasets/quotas", READ_ONLY),
     route!("PUT", "/api/datasets/quotas", ADMIN),
     route!("DELETE", "/api/datasets/quotas", ADMIN),
     route!("PUT", "/api/datasets/{name}", ADMIN),
-    route!("GET", "/api/zvols", ADMIN),
+    route!("GET", "/api/zvols", READ_ONLY),
     route!("POST", "/api/zvols", ADMIN),
     route!("PUT", "/api/zvols", ADMIN),
     route!("DELETE", "/api/zvols", ADMIN),
-    route!("GET", "/api/datasets/registry", ADMIN),
+    route!("GET", "/api/datasets/registry", READ_ONLY),
     route!("POST", "/api/datasets/registry", ADMIN),
     route!("DELETE", "/api/datasets/registry/{name}", ADMIN),
     // Virtual machines and the image library.
-    route!("GET", "/api/virt/capabilities", ADMIN),
-    route!("GET", "/api/virt/vms", ADMIN),
+    route!("GET", "/api/virt/capabilities", READ_ONLY),
+    route!("GET", "/api/virt/vms", READ_ONLY),
     route!("POST", "/api/virt/vms", ADMIN),
-    route!("GET", "/api/virt/vms/{name}", ADMIN),
+    route!("GET", "/api/virt/vms/{name}", READ_ONLY),
     route!("PUT", "/api/virt/vms/{name}", ADMIN),
     route!("DELETE", "/api/virt/vms/{name}", ADMIN),
-    route!("POST", "/api/virt/vms/{name}/start", ADMIN),
-    route!("POST", "/api/virt/vms/{name}/stop", ADMIN),
+    route!("POST", "/api/virt/vms/{name}/start", OPERATOR),
+    route!("POST", "/api/virt/vms/{name}/stop", OPERATOR),
     route!("POST", "/api/virt/vms/{name}/force-stop", ADMIN),
-    route!("POST", "/api/virt/vms/{name}/restart", ADMIN),
+    route!("POST", "/api/virt/vms/{name}/restart", OPERATOR),
     route!("POST", "/api/virt/vms/{name}/disk/import", ADMIN),
     route!("GET", "/api/virt/vms/{name}/disk/export", ADMIN),
-    route!("GET", "/api/virt/vms/{name}/snapshots", ADMIN),
-    route!("POST", "/api/virt/vms/{name}/snapshots", ADMIN),
+    route!("GET", "/api/virt/vms/{name}/snapshots", READ_ONLY),
+    route!("POST", "/api/virt/vms/{name}/snapshots", OPERATOR),
     route!(
         "POST",
         "/api/virt/vms/{name}/snapshots/{snap}/restore",
         ADMIN
     ),
-    route!("GET", "/api/virt/images", ADMIN),
+    route!("GET", "/api/virt/images", READ_ONLY),
     route!("POST", "/api/virt/images/upload", ADMIN),
     route!("DELETE", "/api/virt/images/upload", ADMIN),
     route!("POST", "/api/virt/images/import", ADMIN),
@@ -328,33 +334,32 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/pods", ADMIN),
     route!("GET", "/api/namespaces", ADMIN),
     // Shares. Literal routes before `{name}`.
-    route!("GET", "/api/shares", ADMIN),
-    route!("POST", "/api/shares", ADMIN),
-    // Easy-mode Folders compose dataset/share/ACL/schedule operations, so they
-    // keep the same Admin-only scope as their underlying routes (FR-EASY-05/07).
-    route!("GET", "/api/folders", ADMIN),
-    route!("POST", "/api/folders", ADMIN),
-    route!("DELETE", "/api/folders/{name}", ADMIN),
-    route!("GET", "/api/shares/paths", ADMIN),
-    route!("GET", "/api/shares/folders", ADMIN),
-    route!("POST", "/api/shares/folders", ADMIN),
-    route!("DELETE", "/api/shares/folders", ADMIN),
-    route!("GET", "/api/shares/status", ADMIN),
-    route!("GET", "/api/shares/acl", ADMIN),
+    route!("GET", "/api/shares", READ_ONLY),
+    route!("POST", "/api/shares", OPERATOR),
+    // Easy-mode Folders compose dataset/share/ACL/schedule operations.
+    route!("GET", "/api/folders", READ_ONLY),
+    route!("POST", "/api/folders", OPERATOR),
+    route!("DELETE", "/api/folders/{name}", OPERATOR),
+    route!("GET", "/api/shares/paths", READ_ONLY),
+    route!("GET", "/api/shares/folders", READ_ONLY),
+    route!("POST", "/api/shares/folders", OPERATOR),
+    route!("DELETE", "/api/shares/folders", OPERATOR),
+    route!("GET", "/api/shares/status", READ_ONLY),
+    route!("GET", "/api/shares/acl", READ_ONLY),
     route!("PUT", "/api/shares/acl", ADMIN),
-    route!("GET", "/api/shares/acl/presets", ADMIN),
-    route!("GET", "/api/shares/acl/type", ADMIN),
+    route!("GET", "/api/shares/acl/presets", READ_ONLY),
+    route!("GET", "/api/shares/acl/type", READ_ONLY),
     route!("POST", "/api/shares/acl/type", ADMIN),
-    route!("POST", "/api/shares/apply", ADMIN),
-    route!("PUT", "/api/shares/apply", ADMIN),
-    route!("GET", "/api/shares/config/samba", ADMIN),
-    route!("GET", "/api/shares/config/nfs", ADMIN),
-    route!("GET", "/api/shares/{name}", ADMIN),
-    route!("PUT", "/api/shares/{name}", ADMIN),
-    route!("DELETE", "/api/shares/{name}", ADMIN),
-    route!("GET", "/api/shares/{name}/acl", ADMIN),
+    route!("POST", "/api/shares/apply", OPERATOR),
+    route!("PUT", "/api/shares/apply", OPERATOR),
+    route!("GET", "/api/shares/config/samba", READ_ONLY),
+    route!("GET", "/api/shares/config/nfs", READ_ONLY),
+    route!("GET", "/api/shares/{name}", READ_ONLY),
+    route!("PUT", "/api/shares/{name}", OPERATOR),
+    route!("DELETE", "/api/shares/{name}", OPERATOR),
+    route!("GET", "/api/shares/{name}/acl", READ_ONLY),
     route!("PUT", "/api/shares/{name}/acl", ADMIN),
-    route!("POST", "/api/shares/{name}/acl/preview", ADMIN),
+    route!("POST", "/api/shares/{name}/acl/preview", READ_ONLY),
     // Notifications and alerts.
     route!("GET", "/api/notifications", ADMIN),
     route!("PUT", "/api/notifications", ADMIN),
@@ -374,43 +379,42 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/notifications/policy", ADMIN),
     route!("PUT", "/api/notifications/policy", ADMIN),
     // Host network.
-    route!("GET", "/api/network", ADMIN),
+    route!("GET", "/api/network", READ_ONLY),
     route!("POST", "/api/network/changes", ADMIN),
     route!("POST", "/api/network/changes/{id}/revert", ADMIN),
-    route!("GET", "/api/network/changes/{id}", ADMIN),
+    route!("GET", "/api/network/changes/{id}", READ_ONLY),
     // Buddy owner surfaces.
-    route!("GET", "/api/buddy/status", ADMIN),
-    route!("GET", "/api/buddy/peers", ADMIN),
+    route!("GET", "/api/buddy/status", READ_ONLY),
+    route!("GET", "/api/buddy/peers", READ_ONLY),
     route!("POST", "/api/buddy/peers", ADMIN),
     route!("DELETE", "/api/buddy/peers", ADMIN),
     route!("GET", "/api/buddy/identity", ADMIN),
     route!("POST", "/api/buddy/identity", ADMIN),
-    route!("POST", "/api/buddy/send", ADMIN),
+    route!("POST", "/api/buddy/send", OPERATOR),
     route!("POST", "/api/buddy/restore", ADMIN),
-    route!("GET", "/api/buddy/jobs", ADMIN),
-    route!("GET", "/api/buddy/jobs/{id}", ADMIN),
-    route!("DELETE", "/api/buddy/jobs/{id}", ADMIN),
-    route!("GET", "/api/buddy/schedules", ADMIN),
-    route!("POST", "/api/buddy/schedules", ADMIN),
-    route!("DELETE", "/api/buddy/schedules", ADMIN),
-    // Cloud backup (FR-REP-11/12/13): owner-only like every Buddy route. The
-    // literal `/test` suffix is listed before the `{id}` wildcard.
-    route!("GET", "/api/cloud/destinations", ADMIN),
+    route!("GET", "/api/buddy/jobs", READ_ONLY),
+    route!("GET", "/api/buddy/jobs/{id}", READ_ONLY),
+    route!("DELETE", "/api/buddy/jobs/{id}", OPERATOR),
+    route!("GET", "/api/buddy/schedules", READ_ONLY),
+    route!("POST", "/api/buddy/schedules", OPERATOR),
+    route!("DELETE", "/api/buddy/schedules", OPERATOR),
+    // Cloud backup (FR-REP-11/12/13): literal `/test` before `{id}`.
+    route!("GET", "/api/cloud/destinations", READ_ONLY),
     route!("POST", "/api/cloud/destinations", ADMIN),
-    route!("POST", "/api/cloud/destinations/{id}/test", ADMIN),
-    route!("GET", "/api/cloud/destinations/{id}", ADMIN),
+    route!("POST", "/api/cloud/destinations/{id}/test", OPERATOR),
+    route!("GET", "/api/cloud/destinations/{id}", READ_ONLY),
     route!("PUT", "/api/cloud/destinations/{id}", ADMIN),
     route!("DELETE", "/api/cloud/destinations/{id}", ADMIN),
-    route!("POST", "/api/cloud/send", ADMIN),
+    route!("POST", "/api/cloud/send", OPERATOR),
     route!("POST", "/api/cloud/restore", ADMIN),
-    route!("POST", "/api/cloud/verify", ADMIN),
-    route!("GET", "/api/cloud/jobs", ADMIN),
-    route!("GET", "/api/cloud/jobs/{id}", ADMIN),
-    route!("DELETE", "/api/cloud/jobs/{id}", ADMIN),
-    route!("GET", "/api/cloud/chains", ADMIN),
-    route!("GET", "/api/cloud/schedules", ADMIN),
-    route!("POST", "/api/cloud/schedules", ADMIN),
-    route!("DELETE", "/api/cloud/schedules", ADMIN),
+    route!("POST", "/api/cloud/verify", OPERATOR),
+    route!("GET", "/api/cloud/jobs", READ_ONLY),
+    route!("GET", "/api/cloud/jobs/{id}", READ_ONLY),
+    route!("DELETE", "/api/cloud/jobs/{id}", OPERATOR),
+    route!("GET", "/api/cloud/chains", READ_ONLY),
+    route!("GET", "/api/cloud/schedules", READ_ONLY),
+    route!("POST", "/api/cloud/schedules", OPERATOR),
+    route!("DELETE", "/api/cloud/schedules", OPERATOR),
     // Identity. Listings stay admin in Phase 2; every mutation is owner-only.
     route!("GET", "/api/users", ADMIN),
     route!("POST", "/api/users", ADMIN),
@@ -431,9 +435,10 @@ pub static ROUTES: &[RouteRule] = &[
     route!("PUT", "/api/mcp", ADMIN),
     route!("POST", "/api/mcp/tokens", ADMIN),
     route!("DELETE", "/api/mcp/tokens/{id}", ADMIN),
-    // Audit trail (FR-AUD-09). Read-only surface; every operation is audited.
-    route!("GET", "/api/audit", ADMIN),
-    route!("GET", "/api/audit/verify", ADMIN),
+    // Audit trail (FR-AUD-09). Read/verify delegated to ReadOnly; bulk export
+    // stays Admin-only. Every operation is audited.
+    route!("GET", "/api/audit", READ_ONLY),
+    route!("GET", "/api/audit/verify", READ_ONLY),
     route!("GET", "/api/audit/export", ADMIN),
     // NetBird remote access (FR-NB). Admin-only and audited; the PUT body
     // carries a setup key that the audit log never records.
@@ -714,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn user_routes_are_baseline_and_owner_routes_are_admin() {
+    fn user_routes_are_baseline_and_delegated_roles_enforce_least_privilege() {
         assert_eq!(minimum_role(&Method::GET, "/api/auth/me"), Role::Baseline);
         assert_eq!(minimum_role(&Method::GET, "/api/dashboard"), Role::Baseline);
         assert_eq!(
@@ -722,8 +727,25 @@ mod tests {
             Role::Baseline,
             "every naslos_users member must reach their own account password route"
         );
-        assert_eq!(minimum_role(&Method::GET, "/api/shares/team"), Role::Admin);
-        assert_eq!(minimum_role(&Method::POST, "/api/shares"), Role::Admin);
+        // Inspection is ReadOnly, day-to-day share mutations are Operator, and
+        // destructive/security routes remain strictly Admin.
+        assert_eq!(
+            minimum_role(&Method::GET, "/api/shares/team"),
+            Role::ReadOnly
+        );
+        assert_eq!(minimum_role(&Method::POST, "/api/shares"), Role::Operator);
+        assert_eq!(minimum_role(&Method::GET, "/api/audit"), Role::ReadOnly);
+        assert_eq!(
+            minimum_role(&Method::GET, "/api/audit/verify"),
+            Role::ReadOnly
+        );
+        assert_eq!(minimum_role(&Method::GET, "/api/audit/export"), Role::Admin);
+        assert_eq!(minimum_role(&Method::POST, "/api/users"), Role::Admin);
+        assert_eq!(
+            minimum_role(&Method::POST, "/api/system/reboot"),
+            Role::Admin
+        );
+        assert_eq!(minimum_role(&Method::GET, "/api/ws/exec"), Role::Admin);
     }
 
     #[test]
@@ -832,10 +854,12 @@ mod tests {
     }
 
     #[test]
-    fn dataset_lifecycle_routes_are_admin_only() {
+    fn dataset_lifecycle_routes_have_expected_delegated_roles() {
+        assert_eq!(
+            minimum_role(&Method::GET, "/api/datasets/tank%2Fdata/snapshots"),
+            Role::ReadOnly
+        );
         for (method, path) in [
-            (Method::PUT, "/api/datasets/tank%2Fdata"),
-            (Method::GET, "/api/datasets/tank%2Fdata/snapshots"),
             (Method::POST, "/api/datasets/tank%2Fdata/snapshots"),
             (Method::DELETE, "/api/datasets/tank%2Fdata/snapshots/s1"),
             (Method::POST, "/api/datasets/tank%2Fdata/snapshots/s1/hold"),
@@ -843,6 +867,16 @@ mod tests {
                 Method::POST,
                 "/api/datasets/tank%2Fdata/snapshots/s1/release",
             ),
+        ] {
+            assert_eq!(
+                minimum_role(&method, path),
+                Role::Operator,
+                "{method} {path}"
+            );
+            assert!(is_explicitly_classified(&method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::PUT, "/api/datasets/tank%2Fdata"),
             (Method::POST, "/api/datasets/tank%2Fdata/rollback"),
             (Method::POST, "/api/datasets/tank%2Fdata/clone"),
             (Method::POST, "/api/datasets/tank%2Fdata/promote"),
