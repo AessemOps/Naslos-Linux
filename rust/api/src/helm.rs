@@ -93,8 +93,10 @@ struct HelmTokenRequester {
     cache: tokio::sync::Mutex<Option<DateTime<Utc>>>,
 }
 
-const HELM_TOKEN_EXPIRATION_SECS: i64 = 900;
-const HELM_TOKEN_REFRESH_MARGIN_SECS: i64 = 120;
+const HELM_TOKEN_EXPIRATION_SECS: i64 = 3600;
+/// Strictly exceeds `WRITE_TIMEOUT` (20 min) so a reused token cannot expire
+/// mid-install/upgrade.
+const HELM_TOKEN_REFRESH_MARGIN_SECS: i64 = 1500;
 
 impl HelmTokenRequester {
     fn from_env() -> Option<Arc<Self>> {
@@ -116,8 +118,6 @@ impl HelmTokenRequester {
         if sa_name.is_empty() {
             return None;
         }
-        let host = std::env::var("KUBERNETES_SERVICE_HOST").ok()?;
-        let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".to_string());
         let sa_namespace = std::env::var("NASLOS_NAMESPACE")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -127,26 +127,10 @@ impl HelmTokenRequester {
                     .map(|s| s.trim().to_string())
             })
             .unwrap_or_else(|| "naslos".to_string());
-        let apps_ns = std::env::var("APPS_NAMESPACE").unwrap_or_else(|_| "naslos-apps".to_string());
         let pid = std::process::id();
         let token_path = std::env::temp_dir().join(format!("naslos-helm-sa-token-{pid}"));
         let kubeconfig_path =
             std::env::temp_dir().join(format!("naslos-helm-sa-kubeconfig-{pid}.yaml"));
-        let ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
-        let yaml = build_sa_kubeconfig(
-            &host,
-            &port,
-            &apps_ns,
-            &token_path.display().to_string(),
-            ca_file,
-        );
-        crate::chartsrepo::write_atomic(
-            &kubeconfig_path.display().to_string(),
-            yaml.as_bytes(),
-            0o600,
-            0o700,
-        )
-        .ok()?;
         Some(Arc::new(Self {
             sa_name,
             sa_namespace,
@@ -160,10 +144,32 @@ impl HelmTokenRequester {
         let mut guard = self.cache.lock().await;
         let now = Utc::now();
         if let Some(exp) = *guard {
-            if !token_needs_refresh(now, exp) && self.token_path.exists() {
+            if !token_needs_refresh(now, exp)
+                && self.token_path.exists()
+                && self.kubeconfig_path.exists()
+            {
                 return Ok(self.kubeconfig_path.clone());
             }
         }
+        let host = std::env::var("KUBERNETES_SERVICE_HOST")
+            .map_err(|_| "KUBERNETES_SERVICE_HOST is unset".to_string())?;
+        let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".to_string());
+        let apps_ns = std::env::var("APPS_NAMESPACE").unwrap_or_else(|_| "naslos-apps".to_string());
+        let ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+        let yaml = build_sa_kubeconfig(
+            &host,
+            &port,
+            &apps_ns,
+            &self.token_path.display().to_string(),
+            ca_file,
+        );
+        crate::chartsrepo::write_atomic(
+            &self.kubeconfig_path.display().to_string(),
+            yaml.as_bytes(),
+            0o600,
+            0o700,
+        )
+        .map_err(|e| format!("writing helm SA kubeconfig: {e}"))?;
         let (token, expires_at) = self.request_token().await?;
         crate::chartsrepo::write_atomic(
             &self.token_path.display().to_string(),
@@ -864,11 +870,11 @@ mod tests {
         let (tok, exp) = parse_token_request_response(&payload).expect("valid response");
         assert_eq!(tok, "eyJhbGciOiJSUzI1NiJ9.payload.sig");
         assert!(!token_needs_refresh(
-            exp - chrono::Duration::seconds(300),
+            exp - chrono::Duration::seconds(1800),
             exp
         ));
         assert!(token_needs_refresh(
-            exp - chrono::Duration::seconds(60),
+            exp - chrono::Duration::seconds(1200),
             exp
         ));
         assert!(parse_token_request_response(&serde_json::json!({"status": {}})).is_err());
