@@ -77,6 +77,60 @@ pub struct RebootQuery {
     confirm: String,
 }
 
+/// Shared pre-flight conflict check for node-level power operations (reboot /
+/// shutdown): never interrupt an upgrade, app job, Buddy/cloud backup, or
+/// active transfer.
+async fn node_power_conflict(state: &Arc<AppState>) -> Option<Response> {
+    if state.app_jobs.has_running() {
+        return Some(json(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "an app install/upgrade is running" }),
+        ));
+    }
+    if state.buddy_jobs.has_running() {
+        return Some(json(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "a Buddy backup job is running" }),
+        ));
+    }
+    if let Some(conflict) = transfer_conflict(state) {
+        return Some(conflict);
+    }
+    if state
+        .cloud
+        .as_ref()
+        .is_some_and(|cloud| cloud.jobs.has_running())
+    {
+        return Some(json(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "a cloud backup job is running" }),
+        ));
+    }
+    if let Some(current) = read_status(state).await {
+        if active_phase(&current.phase) {
+            return Some(json(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "another system operation is running",
+                    "operationId": current.id,
+                }),
+            ));
+        }
+    }
+    if let Some(job) = read_job_status(state).await {
+        if job.get("phase").and_then(serde_json::Value::as_str) == Some("pending") {
+            return Some(json(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "another system operation is starting",
+                    "operationId": job.get("id").and_then(serde_json::Value::as_str).unwrap_or(""),
+                }),
+            ));
+        }
+    }
+    None
+}
+
 /// `POST /api/system/reboot?confirm=reboot`
 ///
 /// A plain node reboot, deliberately independent of the release/upgrade
@@ -92,54 +146,8 @@ pub async fn reboot_post(
             serde_json::json!({ "error": "rebooting requires confirm=reboot" }),
         );
     }
-    // A reboot is a node-level action: never interrupt an upgrade, an app
-    // install/upgrade or a Buddy transfer, and never race the operation lock.
-    if state.app_jobs.has_running() {
-        return json(
-            StatusCode::CONFLICT,
-            serde_json::json!({ "error": "an app install/upgrade is running" }),
-        );
-    }
-    if state.buddy_jobs.has_running() {
-        return json(
-            StatusCode::CONFLICT,
-            serde_json::json!({ "error": "a Buddy backup job is running" }),
-        );
-    }
-    if let Some(conflict) = transfer_conflict(&state) {
+    if let Some(conflict) = node_power_conflict(&state).await {
         return conflict;
-    }
-    if state
-        .cloud
-        .as_ref()
-        .is_some_and(|cloud| cloud.jobs.has_running())
-    {
-        return json(
-            StatusCode::CONFLICT,
-            serde_json::json!({ "error": "a cloud backup job is running" }),
-        );
-    }
-    if let Some(current) = read_status(&state).await {
-        if active_phase(&current.phase) {
-            return json(
-                StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": "another system operation is running",
-                    "operationId": current.id,
-                }),
-            );
-        }
-    }
-    if let Some(job) = read_job_status(&state).await {
-        if job.get("phase").and_then(serde_json::Value::as_str) == Some("pending") {
-            return json(
-                StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": "another system operation is starting",
-                    "operationId": job.get("id").and_then(serde_json::Value::as_str).unwrap_or(""),
-                }),
-            );
-        }
     }
     let Some(talos) = state.talos.clone() else {
         return unavailable("Talos is not configured for this API");
@@ -148,6 +156,35 @@ pub async fn reboot_post(
         Ok(()) => json(
             StatusCode::ACCEPTED,
             serde_json::json!({ "status": "rebooting" }),
+        ),
+        Err(e) => json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e })),
+    }
+}
+
+/// `POST /api/system/shutdown?confirm=shutdown`
+///
+/// Graceful node power-off via Talos. Guarded by the same in-flight job checks
+/// as `reboot_post` so no backup, upgrade, or transfer is cut mid-flight.
+pub async fn shutdown_post(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<RebootQuery>,
+) -> Response {
+    if query.confirm != "shutdown" {
+        return json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "shutting down requires confirm=shutdown" }),
+        );
+    }
+    if let Some(conflict) = node_power_conflict(&state).await {
+        return conflict;
+    }
+    let Some(talos) = state.talos.clone() else {
+        return unavailable("Talos is not configured for this API");
+    };
+    match talos.shutdown().await {
+        Ok(()) => json(
+            StatusCode::ACCEPTED,
+            serde_json::json!({ "status": "shutting-down" }),
         ),
         Err(e) => json(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e })),
     }

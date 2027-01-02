@@ -162,6 +162,8 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/apps/{name}/services", READ_ONLY),
     route!("GET", "/api/apps/{name}/pods", READ_ONLY),
     route!("GET", "/api/apps/{name}/quota", READ_ONLY),
+    route!("POST", "/api/apps/{name}/start", OPERATOR),
+    route!("POST", "/api/apps/{name}/stop", OPERATOR),
     // Chart sources.
     route!("GET", "/api/sources", READ_ONLY),
     route!("POST", "/api/sources", ADMIN),
@@ -216,6 +218,7 @@ pub static ROUTES: &[RouteRule] = &[
     route!("GET", "/api/system/updates", READ_ONLY),
     route!("POST", "/api/system/updates/check", OPERATOR),
     route!("POST", "/api/system/reboot", ADMIN),
+    route!("POST", "/api/system/shutdown", ADMIN),
     route!("POST", "/api/system/operations", ADMIN),
     route!("GET", "/api/system/operations/current", READ_ONLY),
     // Disks and pools.

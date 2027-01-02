@@ -489,6 +489,7 @@
     history={historyByName[selected.name]}
     jobRunning={runningJobApps.has(selected.name)}
     on:close={() => (selected = null)}
+    on:refresh={() => loadApps(false)}
     on:update={openUpdateFromDrawer}
     on:configure={() => openFromDrawer('config')}
     on:exposure={() => openFromDrawer('exposure')}
