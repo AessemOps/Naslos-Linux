@@ -252,3 +252,6 @@ jobs:
 
       - name: Verify the pack checksum
         run: cd dist && sha256sum -c naslos-install-pack-*.tar.gz.sha256
+
+      - name: Test Ed25519 pack signing and verification
+        run: bash scripts/test-pack-signing.sh

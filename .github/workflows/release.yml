@@ -176,6 +176,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -230,6 +231,19 @@ jobs:
             exit 1
           fi
 
+      - name: Install Cosign (checksum-verified)
+        run: |
+          set -euo pipefail
+          cosign_version="v3.1.7"
+          cosign_sha256="51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"
+          curl -fsSL -o "$RUNNER_TEMP/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/${cosign_version}/cosign-linux-amd64"
+          printf '%s  %s\n' "$cosign_sha256" "$RUNNER_TEMP/cosign" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/cosign" "$RUNNER_TEMP/bin/cosign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/cosign" version
+
       - name: Build and push ${{ matrix.name }}
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -251,6 +265,13 @@ jobs:
             "ghcr.io/aessemops/naslos-${{ matrix.name }}" \
             "${{ steps.build.outputs.digest }}" > "digest-${{ matrix.name }}.txt"
           cat "digest-${{ matrix.name }}.txt"
+
+      - name: Sign ${{ matrix.name }} image keyless (Sigstore/Cosign)
+        env:
+          IMAGE_REF: ghcr.io/aessemops/naslos-${{ matrix.name }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$IMAGE_REF"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -400,6 +421,38 @@ jobs:
             PACK_VERSION="${{ needs.guard.outputs.version }}" \
             IMAGE_DIGESTS_FILE=dist/image-digests.json
 
+      - name: Sign the install pack (Ed25519)
+        env:
+          PACK_SIGNING_KEY: ${{ secrets.PACK_SIGNING_KEY }}
+          PUBLISH: ${{ needs.guard.outputs.publish }}
+          PACK_FILE: dist/naslos-install-pack-${{ needs.guard.outputs.version }}.tar.gz
+        run: |
+          set -euo pipefail
+          pack_pubkey=$(python3 -c '
+          import yaml
+          v = yaml.safe_load(open("charts/naslos/values.yaml", encoding="utf-8"))
+          print(((v.get("system") or {}).get("updates") or {}).get("packPubkey") or "")
+          ' | tr -d '[:space:]')
+          if [ -n "$pack_pubkey" ]; then
+            if [ -z "${PACK_SIGNING_KEY:-}" ]; then
+              echo "release: system.updates.packPubkey is configured but PACK_SIGNING_KEY secret is missing" >&2
+              exit 1
+            fi
+            scripts/sign-install-pack.py sign \
+              --key-env PACK_SIGNING_KEY \
+              --expected-pubkey "$pack_pubkey" \
+              "$PACK_FILE"
+          elif [ -n "${PACK_SIGNING_KEY:-}" ] && [ "$PUBLISH" != "true" ]; then
+            # Dry-run exercise of signing before packPubkey is pinned in values.yaml.
+            scripts/sign-install-pack.py sign \
+              --key-env PACK_SIGNING_KEY \
+              "$PACK_FILE"
+          elif [ -n "${PACK_SIGNING_KEY:-}" ] && [ "$PUBLISH" = "true" ]; then
+            echo "release: PACK_SIGNING_KEY is set while system.updates.packPubkey is empty; skipping .sig attachment so existing nodes without packPubkey can still upgrade (commit matching packPubkey in values.yaml to enable signed releases)"
+          else
+            echo "release: pack signing not yet enabled (set PACK_SIGNING_KEY and system.updates.packPubkey)"
+          fi
+
       - name: Render the packed chart with digests
         run: |
           set -euo pipefail
@@ -419,6 +472,7 @@ jobs:
           path: |
             dist/naslos-install-pack-*.tar.gz
             dist/naslos-install-pack-*.tar.gz.sha256
+            dist/naslos-install-pack-*.tar.gz.sig
           if-no-files-found: error
 
       - name: Require green CI for this commit
@@ -493,10 +547,16 @@ jobs:
               # Asset-less release (e.g. auto-created by the tag push): drop it.
               gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag=false
             fi
+            release_assets=(
+              dist/naslos-install-pack-*.tar.gz
+              dist/naslos-install-pack-*.tar.gz.sha256
+            )
+            if [ -f "dist/${PACK}.sig" ]; then
+              release_assets+=("dist/${PACK}.sig")
+            fi
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "$TAG" --generate-notes \
-              dist/naslos-install-pack-*.tar.gz \
-              dist/naslos-install-pack-*.tar.gz.sha256
+              "${release_assets[@]}"
           fi
 
       # Rebuild the installer against this pack. The PAT is scoped to this step
