@@ -398,7 +398,7 @@ pub fn certificate_alerts(
                         SEVERITY_WARNING
                     };
                     alerts.push(CertAlert {
-                        key: format!("cert:{namespace}/{name}:expiring"),
+                        key: format!("cert:{namespace}/{name}:expiring:{severity}"),
                         event: EVENT_CERT_EXPIRING,
                         severity,
                         title: format!("TLS certificate {name} expires in {days} day(s)"),
@@ -460,27 +460,21 @@ async fn evaluate_certificates(state: &AppState, unhealthy: &mut HashSet<String>
     };
     let warn_days = threshold_from_env("CERT_EXPIRY_WARN_DAYS", 14) as i64;
     let now = chrono::Utc::now();
-    let mut namespaces = vec![state.apps_namespace.as_str()];
-    if state.apps_namespace != "naslos" {
-        namespaces.push("naslos");
-    }
+    // Naslos manages ACME Certificates in `state.apps_namespace` (where the API
+    // ServiceAccount has RBAC to read cert-manager Certificate resources).
+    let ns = state.apps_namespace.as_str();
+    let Ok(list) = kube.list_json("certificates.cert-manager.io", ns, None).await else {
+        return;
+    };
     let mut active_keys = HashSet::new();
-    let mut any_list_succeeded = false;
-    for ns in namespaces {
-        let Ok(list) = kube.list_json("certificates.cert-manager.io", ns, None).await else {
-            continue;
-        };
-        any_list_succeeded = true;
-        for alert in certificate_alerts(ns, &list, now, warn_days) {
-            active_keys.insert(alert.key.clone());
-            if unhealthy.insert(alert.key) {
-                send(state, alert.event, &alert.title, &alert.message, alert.severity).await;
-            }
+    for alert in certificate_alerts(ns, &list, now, warn_days) {
+        active_keys.insert(alert.key.clone());
+        if unhealthy.insert(alert.key) {
+            send(state, alert.event, &alert.title, &alert.message, alert.severity).await;
         }
     }
-    if any_list_succeeded {
-        unhealthy.retain(|k| !k.starts_with("cert:") || active_keys.contains(k));
-    }
+    let ns_prefix = format!("cert:{ns}/");
+    unhealthy.retain(|k| !k.starts_with(&ns_prefix) || active_keys.contains(k));
 }
 
 /// One poll. Public for the transition tests.
@@ -1507,7 +1501,7 @@ mod tests {
 
         let alerts = certificate_alerts("naslos-apps", &payload, now, 14);
         assert_eq!(alerts.len(), 4);
-        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/soon-cert:expiring"
+        assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/soon-cert:expiring:warning"
             && a.event == EVENT_CERT_EXPIRING
             && a.severity == SEVERITY_WARNING));
         assert!(alerts.iter().any(|a| a.key == "cert:naslos-apps/expired-cert:expired"
