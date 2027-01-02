@@ -711,7 +711,10 @@ mod tests {
             .split("\n[")
             .next()
             .unwrap();
-        assert!(media_stanza.contains("vfs objects = fruit streams_xattr recycle\n"), "{media_stanza}");
+        assert!(
+            media_stanza.contains("vfs objects = fruit streams_xattr recycle\n"),
+            "{media_stanza}"
+        );
         assert!(media_stanza.contains("   recycle:repository = .recycle/%U\n"));
         assert!(media_stanza.contains("   recycle:keeptree = yes\n"));
         assert!(!scratch_stanza.contains("recycle:repository"));
