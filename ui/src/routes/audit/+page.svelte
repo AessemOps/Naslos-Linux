@@ -129,10 +129,10 @@
     subtitle="Tamper-evident hash-chained activity log across storage, shares, apps and identity."
   >
     <div slot="actions" class="flex flex-wrap gap-2">
-      <Button variant="secondary" size="sm" on:click={runVerify} disabled={verifying}>
-        {verifying ? 'Verifying…' : 'Verify Chain'}
-      </Button>
       {#if $isAdmin}
+        <Button variant="secondary" size="sm" on:click={runVerify} disabled={verifying}>
+          {verifying ? 'Verifying…' : 'Verify Chain'}
+        </Button>
         <Button variant="secondary" size="sm" on:click={exportJsonl} disabled={exporting}>
           {exporting ? 'Exporting…' : 'Export JSONL'}
         </Button>

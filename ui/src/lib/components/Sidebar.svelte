@@ -124,7 +124,7 @@
 
   let navGroups: NavGroup[] = [];
   let navItems: NavItem[] = [];
-  const adminOnlyPaths = new Set(['/users', '/groups', '/terminal', '/notifications']);
+  const adminOnlyPaths = new Set(['/users', '/groups', '/terminal', '/notifications', '/audit']);
   function filterAdminOnly(groups: NavGroup[]): NavGroup[] {
     return groups
       .map((g) => ({

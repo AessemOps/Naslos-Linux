@@ -435,8 +435,7 @@ pub static ROUTES: &[RouteRule] = &[
     route!("PUT", "/api/mcp", ADMIN),
     route!("POST", "/api/mcp/tokens", ADMIN),
     route!("DELETE", "/api/mcp/tokens/{id}", ADMIN),
-    // Audit trail (FR-AUD-09). Read/verify delegated to ReadOnly; bulk export
-    // stays Admin-only. Every operation is audited.
+    // Audit trail (FR-AUD-09). Admin-only; every operation is audited.
     route!("GET", "/api/audit", ADMIN),
     route!("GET", "/api/audit/verify", ADMIN),
     route!("GET", "/api/audit/export", ADMIN),
