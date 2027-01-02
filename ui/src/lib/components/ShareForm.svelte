@@ -21,6 +21,7 @@
     shadowCopies?: boolean;
     audit?: boolean;
     encryptRequired?: boolean;
+    recycleBin?: boolean;
     enabled: boolean;
   }
 
@@ -39,6 +40,7 @@
   let shadowCopies = false;
   let audit = false;
   let encryptRequired = false;
+  let recycleBin = false;
   let allowedHostsStr = '';
   let validUsersStr = '';
   let validGroups: string[] = [];
@@ -195,6 +197,7 @@
       shadowCopies = share.shadowCopies ?? false;
       audit = share.audit ?? false;
       encryptRequired = share.encryptRequired ?? false;
+      recycleBin = share.recycleBin ?? false;
       allowedHostsStr = share.allowedHosts?.join(', ') || '';
       validUsersStr = share.validUsers?.join(', ') || '';
       validGroups = [...(share.validGroups || [])];
@@ -220,6 +223,7 @@
       shadowCopies: share || protocol === 'smb' ? shadowCopies : false,
       audit: share || protocol === 'smb' ? audit : false,
       encryptRequired: share || protocol === 'smb' ? encryptRequired : false,
+      recycleBin: share || protocol === 'smb' ? recycleBin : false,
       allowedHosts: allowedHostsStr ? allowedHostsStr.split(',').map((s) => s.trim()) : [],
       validUsers: validUsersStr ? validUsersStr.split(',').map((s) => s.trim()) : [],
       validGroups
@@ -408,6 +412,16 @@
           </label>
           <p class="ml-7 mt-1 text-xs text-gray-500">
             Refuses unencrypted SMB connections to this share (requires SMB3 encryption support on clients).
+          </p>
+        </div>
+        <div>
+          <label class="flex min-h-10 cursor-pointer items-center gap-3">
+            <input type="checkbox" bind:checked={recycleBin} class="h-4 w-4 rounded" />
+            <span class="text-gray-300">Enable Recycle Bin</span>
+          </label>
+          <p class="ml-7 mt-1 text-xs text-gray-500">
+            Moves deleted SMB files into <code class="text-xs">.recycle/&lt;user&gt;</code> with
+            directory structure and versions preserved.
           </p>
         </div>
       </div>

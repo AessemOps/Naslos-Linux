@@ -134,16 +134,28 @@ impl Manager {
 
             // A share-level VFS stack replaces the global one, so the global
             // modules are always repeated here.
-            if share.shadow_copies || share.audit {
+            if share.shadow_copies || share.recycle_bin || share.audit {
                 let mut objects: Vec<&str> = Vec::new();
                 if share.shadow_copies {
                     objects.push("shadow_copy2");
                 }
                 objects.extend(GLOBAL_SMB_VFS_OBJECTS);
+                if share.recycle_bin {
+                    objects.push("recycle");
+                }
                 if share.audit {
                     objects.push("full_audit");
                 }
                 sb.push_str(&format!("   vfs objects = {}\n", objects.join(" ")));
+            }
+
+            if share.recycle_bin {
+                sb.push_str("   recycle:repository = .recycle/%U\n");
+                sb.push_str("   recycle:keeptree = yes\n");
+                sb.push_str("   recycle:versions = yes\n");
+                sb.push_str("   recycle:touch = yes\n");
+                sb.push_str("   recycle:directory_mode = 0770\n");
+                sb.push_str("   recycle:exclude = *.tmp,*.temp,~$*\n");
             }
 
             if share.shadow_copies {
@@ -675,5 +687,46 @@ mod tests {
         nfs_enc.encrypt_required = true;
         let err = m.create(&nfs_enc).unwrap_err();
         assert!(err.contains("encryptRequired"), "{err}");
+    }
+
+    #[test]
+    fn samba_recycle_bin_renders_vfs_recycle_and_is_rejected_on_nfs() {
+        let mut with_bin = req("media", "/var/mnt/tank/media", Protocol::Smb);
+        with_bin.recycle_bin = true;
+        let plain = req("scratch", "/var/mnt/tank/scratch", Protocol::Smb);
+        let mut m = manager_with(vec![with_bin, plain]);
+        let conf = m.render_samba_config(false);
+
+        let media_stanza = conf
+            .split("[media]")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        let scratch_stanza = conf
+            .split("[scratch]")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        assert!(media_stanza.contains("vfs objects = fruit streams_xattr recycle\n"), "{media_stanza}");
+        assert!(media_stanza.contains("   recycle:repository = .recycle/%U\n"));
+        assert!(media_stanza.contains("   recycle:keeptree = yes\n"));
+        assert!(!scratch_stanza.contains("recycle:repository"));
+
+        let before = m.render_config_bundle().revision;
+        let update = crate::shares::UpdateShareRequest {
+            recycle_bin: Some(true),
+            ..Default::default()
+        };
+        m.update("scratch", &update).unwrap();
+        assert_ne!(before, m.render_config_bundle().revision);
+
+        let mut nfs_bin = req("nfs-bin", "/var/mnt/tank/nfs", Protocol::Nfs);
+        nfs_bin.recycle_bin = true;
+        let err = m.create(&nfs_bin).unwrap_err();
+        assert!(err.contains("recycleBin"), "{err}");
     }
 }

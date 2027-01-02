@@ -92,6 +92,9 @@ pub struct ShareRecord {
     /// SMB `smb encrypt = required`; defaulted for older documents.
     #[serde(default)]
     pub encrypt_required: bool,
+    /// SMB `vfs_recycle` trash folder; defaulted for older documents.
+    #[serde(default)]
+    pub recycle_bin: bool,
     pub enabled: bool,
 }
 
@@ -799,6 +802,7 @@ async fn plan_shares(
                         shadow_copies: false,
                         audit: false,
                         encrypt_required: false,
+                        recycle_bin: false,
                         enabled: Some(record.enabled),
                     },
                     existing: None,
@@ -853,13 +857,19 @@ async fn plan_shares(
         // A new share takes the exported SMB options; an existing share keeps
         // its local values (the import must not silently toggle shadow copies
         // or audit logging on a running share).
-        let (shadow_copies, audit, encrypt_required) = match &existing {
+        let (shadow_copies, audit, encrypt_required, recycle_bin) = match &existing {
             Some(existing) => (
                 existing.shadow_copies,
                 existing.audit,
                 existing.encrypt_required,
+                existing.recycle_bin,
             ),
-            None => (record.shadow_copies, record.audit, record.encrypt_required),
+            None => (
+                record.shadow_copies,
+                record.audit,
+                record.encrypt_required,
+                record.recycle_bin,
+            ),
         };
         let candidate = shares::Share {
             name: record.name.clone(),
@@ -876,6 +886,7 @@ async fn plan_shares(
             shadow_copies,
             audit,
             encrypt_required,
+            recycle_bin,
             created_at: None,
             enabled: record.enabled,
             locked: false,
@@ -913,6 +924,7 @@ async fn plan_shares(
             shadow_copies,
             audit,
             encrypt_required,
+            recycle_bin,
             enabled: Some(record.enabled),
         };
         let mut changes = Vec::new();
@@ -2450,6 +2462,7 @@ fn apply_shares(state: &AppState, plans: &mut [SharePlan]) {
                     shadow_copies: Some(plan.create.shadow_copies),
                     audit: Some(plan.create.audit),
                     encrypt_required: Some(plan.create.encrypt_required),
+                    recycle_bin: Some(plan.create.recycle_bin),
                     enabled: plan.create.enabled,
                 };
                 manager.update(&plan.create.name, &request).map(|_| ())
