@@ -116,10 +116,11 @@ subjects:
     name: naslos-api
     namespace: {{ .Release.Namespace }}
 ---
-# Restrict naslos-api pods/exec strictly to the naslos-terminal pod's `shell`
-# container in the workload namespace so a compromised API cannot exec into
-# co-located privileged daemons (naslos-agent, naslos-vmd, naslos-files,
-# naslos-samba, naslos-nfs).
+# Restrict naslos-api pods/exec to naslos-terminal-* pods in the workload
+# namespace (the API-side guard in ws.rs additionally enforces the
+# app.kubernetes.io/name=naslos-terminal label and `shell` container) so a
+# compromised API cannot exec into co-located privileged daemons (naslos-agent,
+# naslos-vmd, naslos-files, naslos-samba, naslos-nfs).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

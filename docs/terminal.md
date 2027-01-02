@@ -68,10 +68,11 @@ the API never reads the identity header without it.
 The API's exec permission is a namespaced `Role` (pods, pods/log, pods/exec)
 **in `naslos-privileged`**, where the terminal runs, plus a `ClusterRole` for
 namespace listing only, so it cannot exec into anything outside Naslos. In
-addition, both `naslos-api` (`ws.rs`) and the `naslos-terminal-exec-guard`
-`ValidatingAdmissionPolicy` (on `CONNECT pods/exec`) restrict `naslos-api`
-strictly to the `shell` container of `naslos-terminal-*` pods in the workload
-namespace, preventing exec into co-located privileged daemons (`naslos-agent`,
+addition, the `naslos-terminal-exec-guard` `ValidatingAdmissionPolicy` (on
+`CONNECT pods/exec`) restricts `naslos-api` to `naslos-terminal-*` pods in the
+workload namespace, while `naslos-api` (`ws.rs`) additionally enforces the
+`app.kubernetes.io/name: naslos-terminal` label and `shell` container,
+preventing exec into co-located privileged daemons (`naslos-agent`,
 `naslos-vmd`, `naslos-files`, `naslos-samba`, `naslos-nfs`). Shells are limited
 to `bash`/`sh`/`ash`/`zsh` - the endpoint runs a shell, never an arbitrary
 command. Websocket upgrades are accepted only from the same HTTPS authority
