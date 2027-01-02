@@ -120,9 +120,9 @@ spec:
               mountPath: /etc/qemu/bridge.conf
               subPath: bridge.conf
               readOnly: true
-            # Pod-local /dev/net (never the host bind): vmd creates /dev/net/tun
-            # here with mknod if the node does not expose it, so the host /dev
-            # is never written (FR-VMT-04).
+            # Pod-local /dev/net (never the host bind): the emptyDir shadows
+            # any host /dev/net/tun, so vmd creates the tun node here with mknod
+            # (CAP_MKNOD) and the host /dev is never written (FR-VMT-04).
             - name: vmd-dev-net
               mountPath: /dev/net
             {{- end }}

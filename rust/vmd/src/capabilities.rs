@@ -121,12 +121,14 @@ pub fn helper_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// `/dev/net/tun` must be usable before a LAN VM can start. If the device node
-/// is missing, create it with `mknod c 10 200`. The chart mounts a pod-local
-/// `emptyDir` at `/dev/net` whenever `virt.lanBridges` is non-empty, so this
-/// creates the node inside that private mount and never writes the host `/dev`
-/// (the privileged pod has `CAP_MKNOD`). Any failure is reported as an error;
-/// the caller fails closed. Only called when a bridge and helper are present.
+/// `/dev/net/tun` must be usable before a LAN VM can start. The chart mounts a
+/// pod-local `emptyDir` at `/dev/net` whenever `virt.lanBridges` is non-empty,
+/// which shadows any host `/dev/net/tun`, so the device node is normally absent
+/// inside the pod and is created here with `mknod c 10 200` in that private
+/// mount (the privileged pod has `CAP_MKNOD`; host `/dev` is never written). An
+/// existing node in the pod-local mount is reused and only opened. Any failure
+/// is reported as an error; the caller fails closed. Only called when a bridge
+/// and helper are configured.
 pub fn tun_usable(device: &Path) -> Result<(), String> {
     if !device.exists() {
         if let Some(parent) = device.parent() {
