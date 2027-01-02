@@ -3,7 +3,7 @@
 **Status:** phases 1–3 implemented in **0.10.0** — attach plumbing (chart
 `virt.lanBridges` allow-list + `naslos-vmd-bridge-conf` ConfigMap, vmd
 `qemu-bridge-helper` bridge netdev + stable MAC, `bridges`/`lanReady`
-capabilities, `/dev/net/tun` probe with in-pod `mknod` fallback), model/API/UI
+capabilities, `/dev/net/tun` probe with a pod-local `emptyDir` `/dev/net` + `mknod` fallback only when bridges are configured), model/API/UI
 (`NetMode::Lan`, `NetSpec.nic` naming the bridge, `422`/`409`/`503` validation,
 wizard selector/bridge picker/MAC/isolation and restart warnings, list/detail
 `LAN via <bridge>`) and the optional installer pack member +
@@ -37,7 +37,7 @@ entry with `dhcp: true`.
 | Wire model | `NetSpec { mode: Nat\|Lan, forwards, nic?: String }`; `nic` names the bridge | `rust/vmd/src/model.rs` |
 | API/UI | LAN validation (`422`/`409`/`503`), `bridges`/`lanReady` capabilities, wizard selector/bridge picker/MAC/warnings, `LAN via <bridge>` list/detail | `rust/api/src/server/virt.rs`, `ui/src/lib/components/VmWizard.svelte`, `VmDetail.svelte` |
 | Wire schema for a LAN mode | DM-7 `net.mode` accepts `nat` or `lan`, plus optional `net.nic` (the bridge name) | `docs/spec.md` DM-7 |
-| vmd pod | privileged, `hostNetwork`, `/dev` + `/var/mnt` + `/sys` mounts, no RBAC; no new mount or privilege for LAN | `charts/naslos/templates/virt-deployment.yaml` |
+| vmd pod | privileged, `hostNetwork`, `/dev` + `/var/mnt` + `/sys` mounts, no RBAC; no new host mount/privilege for LAN (non-empty `virt.lanBridges` adds a pod-local `emptyDir` mounted at `/dev/net`) | `charts/naslos/templates/virt-deployment.yaml` |
 | vmd run namespace | PSA `privileged` | `charts/naslos/templates/namespace.yaml:30-44` |
 | MAC | stable per VM name, `52:54:00:xx:xx:xx` (locally administered), on the QEMU device in both modes | `rust/vmd/src/args.rs`, `ui/src/lib/vmMac.ts` |
 | Bridge in machine config | default install path has none (opt-in only); optional pack member `machine-config/vm-lan-bridge.yaml` (option A/B) + §6 runbook (option C) | `bootstrap/installer/vm-lan-bridge.yaml`, `bootstrap/vm/naslos-vm.yaml:25-28` |
@@ -267,9 +267,11 @@ device: virtio-net-pci,netdev=net0,mac=<stable name-derived MAC>
   Talos ≥1.8 changed runc's default device allow-list
   ([Talos 1.8 notes](https://docs.siderolabs.com/talos/v1.8/getting-started/what%27s-new-in-talos));
   a **privileged** container is not affected by that change, but the host
-  `/dev/net/tun` node must exist. If it does not, the fallback is an `emptyDir`
-  mounted over `/dev/net` with `mknod c 10 200` in the pod (privileged has
-  `CAP_MKNOD`), never a write into the host `/dev`.
+  `/dev/net/tun` node must exist. If it does not, the fallback is implemented:
+  when `virt.lanBridges` is non-empty the chart mounts a pod-local `emptyDir`
+  over `/dev/net` and vmd creates the node there with `mknod c 10 200`
+  (privileged has `CAP_MKNOD`), never a write into the host `/dev`. With no
+  configured bridge (the default), capabilities do not touch `/dev/net` at all.
 - Costs: no vhost-net acceleration on this backend. For a NAS appliance that is
   acceptable; if a future need appears, 5.2 is the escape hatch. Flag it as an
   open question (§13) rather than pretending the backend is free.
@@ -576,7 +578,7 @@ Add, backward-compatibly:
 `bridges` is the intersection of "configured in `virt.lanBridges`", "exists as
 a bridge in `/sys/class/net`", and "allowed by `/etc/qemu/bridge.conf`".
 `lanReady` is `!bridges.is_empty()`, `qemu-bridge-helper` executable and
-`/dev/net/tun` usable (with the in-pod `mknod` fallback). The UI uses it to
+`/dev/net/tun` usable (with the pod-local `/dev/net` `mknod` fallback only when bridges are configured). The UI uses it to
 enable the LAN option instead of failing at save time. (The field is additive,
 so an older UI ignores it; the API proxy in `rust/api/src/vmd.rs` carries the
 same struct fields with `serde(default)`.)
@@ -750,10 +752,12 @@ done on a Linux-only drill.
 2. **Is `-netdev bridge` really vhost-less in the pinned QEMU?** §5.1 assumes it;
    confirm in the drill before promising throughput.
 3. **Does Talos v1.14.7 create `/dev/net/tun` on this hardware?** `talosctl ls /dev/net`
-   on the node (read-only) answers it. **Resolved in implementation:** the
-   capabilities probe checks `/dev/net/tun` and, if the node lacks the node,
-   creates it with `mknod c 10 200` inside the pod's HostToContainer `/dev`
-   copy; failure reports `lanReady: false` with a logged reason (fail closed).
+   on the node (read-only) answers it. **Resolved in implementation:** only when
+   bridges are configured, the capabilities probe checks `/dev/net/tun` and, if
+   the node lacks the node, creates it with `mknod c 10 200` inside the
+   chart-mounted pod-local `emptyDir` at `/dev/net` (the host `/dev` is never
+   written); failure reports `lanReady: false` with a logged reason (fail
+   closed). With `virt.lanBridges: []` the probe is skipped entirely.
 4. **Should the pack member carry VLAN support in v1,** or is option B a
    "docs + manual patch" first release? A `VLANConfig` + bridge member is more
    surface than a single `links: [eth0]`.

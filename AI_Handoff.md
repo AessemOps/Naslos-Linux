@@ -111,8 +111,9 @@ A single-node NAS appliance on Talos Linux (Kubernetes) with a web UI.
     vmd), with the stable name-derived MAC on the QEMU device. `virt.lanBridges`
     (default `[]`, empty in both node/installer overlays) is the vmd allow-list;
     non-empty renders the deny-by-default `naslos-vmd-bridge-conf` ConfigMap and
-    `VMD_LAN_BRIDGES` (the vmd image asserts `qemu-bridge-helper`; no new pod
-    mount/privilege). `GET /api/virt/capabilities` adds additive `bridges` and
+    `VMD_LAN_BRIDGES` plus a pod-local `/dev/net` `emptyDir` for tun `mknod`
+    when non-empty (the vmd image asserts `qemu-bridge-helper`; no new host
+    mount/privilege, and the empty default probes/mounts neither). `GET /api/virt/capabilities` adds additive `bridges` and
     `lanReady`; API create/update return `422` for invalid `nic`/forwards,
     `409` naming configured bridges when unusable and `503` when capabilities are
     unreachable; the supervisor re-checks the allow-list + bridge link at push

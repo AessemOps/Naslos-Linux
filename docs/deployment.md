@@ -117,7 +117,9 @@ For the end-user install, first-setup and recovery walkthrough, see the
   bridge name to `virt.lanBridges`. The chart then renders the deny-by-default
   `qemu-bridge-helper` ACL (`/etc/qemu/bridge.conf`, one `allow <name>` per
   entry) and passes `VMD_LAN_BRIDGES`; the supervisor image ships
-  `qemu-bridge-helper` and the pod gains no new mount or privilege. Remember a
+  `qemu-bridge-helper`; the pod gains no new host mount or privilege (only a
+  pod-local `emptyDir` at `/dev/net` is added so vmd can `mknod` a missing tun
+  node without writing the host `/dev`). Remember a
   LAN guest is a plain peer on the physical LAN (outside Traefik/Authelia, can
   reach other LAN hosts) and the host firewall is a separate opt-in.
 - **Datasets for apps.** `apps.datasets` publishes the host datasets root

@@ -120,6 +120,11 @@ spec:
               mountPath: /etc/qemu/bridge.conf
               subPath: bridge.conf
               readOnly: true
+            # Pod-local /dev/net (never the host bind): vmd creates /dev/net/tun
+            # here with mknod if the node does not expose it, so the host /dev
+            # is never written (FR-VMT-04).
+            - name: vmd-dev-net
+              mountPath: /dev/net
             {{- end }}
             {{- if $virt.tls.enabled }}
             - name: vmd-tls
@@ -165,6 +170,8 @@ spec:
         - name: vmd-bridge-conf
           configMap:
             name: naslos-vmd-bridge-conf
+        - name: vmd-dev-net
+          emptyDir: {}
         {{- end }}
         {{- if $virt.tls.enabled }}
         - name: vmd-tls

@@ -251,3 +251,104 @@ test('list and detail render LAN via <bridge> and the guest MAC', async ({ page 
   await expect(page.locator('aside').getByText('LAN via br0')).toBeVisible();
   expectNoConsoleErrors(consoleErrors);
 });
+
+test('changing the bridge of a running LAN VM warns before restart', async ({ page }) => {
+  const consoleErrors = collectConsoleErrors(page);
+  const br1 = { name: 'br1', members: ['eth1'], mtu: 1500, up: true };
+  const runningLan = {
+    ...baseVm,
+    name: 'uitest-lan',
+    state: 'running',
+    net: { mode: 'lan', forwards: [], nic: 'br0' }
+  };
+  const puts: any[] = [];
+  await mockVmPage(page, {
+    capabilities: caps(true, [br0, br1]),
+    vms: [runningLan],
+    onRequest: (method, _url, body) => {
+      if (method === 'PUT' && body) {
+        puts.push(body);
+        return true;
+      }
+      return undefined;
+    }
+  });
+
+  await page.goto('/vms');
+  await expect(page.getByText('Loading virtual machines…')).toBeHidden({ timeout: 10_000 });
+  await page.locator('tr').filter({ hasText: 'uitest-lan' }).getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByTestId('vm-mode-restart-warning')).toBeHidden();
+
+  await page.locator('#vm-lan-bridge').selectOption('br1');
+  await expect(page.getByTestId('vm-mode-restart-warning')).toBeVisible();
+  await expect(page.getByTestId('vm-mode-restart-warning')).toContainText('or bridge');
+
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => puts.length).toBe(1);
+  expect(puts[0].net).toEqual({ mode: 'lan', forwards: [], nic: 'br1' });
+  expectNoConsoleErrors(consoleErrors);
+});
+
+test('NAT -> LAN -> NAT in one edit explains that the forwards were dropped', async ({ page }) => {
+  const consoleErrors = collectConsoleErrors(page);
+  const withForwards = {
+    ...baseVm,
+    name: 'uitest-fwd',
+    net: { mode: 'nat', forwards: [{ host: 5901, dst: 22 }] }
+  };
+  const puts: any[] = [];
+  await mockVmPage(page, {
+    capabilities: caps(true, [br0]),
+    vms: [withForwards],
+    onRequest: (method, _url, body) => {
+      if (method === 'PUT' && body) {
+        puts.push(body);
+        return true;
+      }
+      return undefined;
+    }
+  });
+
+  await page.goto('/vms');
+  await expect(page.getByText('Loading virtual machines…')).toBeHidden({ timeout: 10_000 });
+  await page.locator('tr').filter({ hasText: 'uitest-fwd' }).getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByTestId('vm-forward-reset-note')).toHaveCount(0);
+  await expect(page.getByText(/Port forwards \(node port/)).toBeVisible();
+
+  await page.getByRole('radio', { name: /^LAN/ }).check();
+  await page.getByRole('radio', { name: /^NAT/ }).check();
+  await expect(page.getByTestId('vm-forward-reset-note')).toBeVisible();
+  await expect(page.getByText(/Port forwards \(node port/)).toBeVisible();
+
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => puts.length).toBe(1);
+  expect(puts[0].net).toEqual({ mode: 'nat', forwards: [] });
+  expect(puts[0].net).not.toHaveProperty('nic');
+  expectNoConsoleErrors(consoleErrors);
+});
+
+test('Save is disabled when the stored LAN bridge is not available on this node', async ({
+  page
+}) => {
+  const consoleErrors = collectConsoleErrors(page);
+  const missingBridgeVm = {
+    ...baseVm,
+    name: 'uitest-missing',
+    net: { mode: 'lan', forwards: [], nic: 'br-missing' }
+  };
+  await mockVmPage(page, {
+    capabilities: caps(true, [br0]),
+    vms: [missingBridgeVm]
+  });
+
+  await page.goto('/vms');
+  await expect(page.getByText('Loading virtual machines…')).toBeHidden({ timeout: 10_000 });
+  await page.locator('tr').filter({ hasText: 'uitest-missing' }).getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByRole('heading', { name: 'Edit uitest-missing' })).toBeVisible();
+  await expect(page.locator('#vm-lan-bridge')).toHaveValue('br-missing');
+  await expect(page.locator('#vm-lan-bridge option')).toContainText([
+    'br-missing (not available on this node)'
+  ]);
+  await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+  expectNoConsoleErrors(consoleErrors);
+});

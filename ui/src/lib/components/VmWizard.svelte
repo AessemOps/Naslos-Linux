@@ -35,6 +35,8 @@
   let error = '';
   let form: VmForm = blank();
   let initialMode = 'nat';
+  let initialNic: string | null = null;
+  let visitedLan = false;
 
   // Normalize the server view into the form shape. The server omits an empty
   // forwards list and has no cloud-init "enabled" flag, so a raw clone made the
@@ -78,7 +80,10 @@
   $: if (open) {
     error = '';
     form = vm ? fromVm(vm) : blank();
-    initialMode = vm ? (vm.net?.mode ?? 'nat') : 'nat';
+    const mode = vm ? (vm.net?.mode ?? 'nat') : 'nat';
+    initialMode = mode;
+    initialNic = vm ? (vm.net?.nic ?? null) : null;
+    visitedLan = mode === 'lan';
   }
 
   function blank(): VmForm {
@@ -110,15 +115,22 @@
   }
 
   $: guestMac = form.name.trim() ? stableMac(form.name.trim()) : '';
-  $: modeChanged = isEdit && vm?.state === 'running' && form.net.mode !== initialMode;
-  $: switchedToNat = isEdit && initialMode === 'lan' && form.net.mode === 'nat';
-  $: lanMissingBridge = form.net.mode === 'lan' && (!form.net.nic || !lanReady);
+  $: networkChanged =
+    isEdit &&
+    vm?.state === 'running' &&
+    (form.net.mode !== initialMode ||
+      (form.net.mode === 'lan' && form.net.nic !== initialNic));
+  $: switchedToNat = form.net.mode === 'nat' && (initialMode === 'lan' || visitedLan);
+  $: lanMissingBridge =
+    form.net.mode === 'lan' &&
+    (!lanReady || !form.net.nic || !bridges.some((bridge) => bridge.name === form.net.nic));
 
   function setNetMode(mode: string) {
     form.net.mode = mode;
     if (mode === 'lan') {
       // LAN mode forbids port forwards: drop them so the payload stays valid.
       form.net.forwards = [];
+      visitedLan = true;
       if (!form.net.nic || !bridges.some((bridge) => bridge.name === form.net.nic)) {
         form.net.nic = bridges[0]?.name ?? null;
       }
@@ -386,9 +398,9 @@
         </div>
       {/if}
 
-      {#if modeChanged}
+      {#if networkChanged}
         <div class="callout callout-warn mb-0" role="note" data-testid="vm-mode-restart-warning">
-          Changing the network mode of a running VM recreates the QEMU process and restarts the VM.
+          Changing the network mode or bridge of a running VM recreates the QEMU process and restarts the VM.
         </div>
       {/if}
     </div>

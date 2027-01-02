@@ -121,11 +121,12 @@ pub fn helper_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// `/dev/net/tun` must be usable before a LAN VM can start. If the node lacks
-/// the device node, create it with `mknod c 10 200` inside the pod's
-/// HostToContainer `/dev` copy (the privileged pod has `CAP_MKNOD`; the
-/// propagation is one-way host→container, so the host `/dev` is never
-/// written). Any failure is reported as an error; the caller fails closed.
+/// `/dev/net/tun` must be usable before a LAN VM can start. If the device node
+/// is missing, create it with `mknod c 10 200`. The chart mounts a pod-local
+/// `emptyDir` at `/dev/net` whenever `virt.lanBridges` is non-empty, so this
+/// creates the node inside that private mount and never writes the host `/dev`
+/// (the privileged pod has `CAP_MKNOD`). Any failure is reported as an error;
+/// the caller fails closed. Only called when a bridge and helper are present.
 pub fn tun_usable(device: &Path) -> Result<(), String> {
     if !device.exists() {
         if let Some(parent) = device.parent() {
@@ -170,24 +171,26 @@ pub fn lan_status(
     tun_device: &Path,
 ) -> (Vec<BridgeInfo>, bool) {
     let bridges = probe_bridges(allow, sysfs_net, bridge_conf);
-    let helper_ok = helper_executable(helper);
-    if !helper_ok && !bridges.is_empty() {
+    // With no configured bridge (the chart default), do not touch /dev/net at
+    // all: capabilities are polled by the UI and checked at startup.
+    if bridges.is_empty() {
+        return (bridges, false);
+    }
+    if !helper_executable(helper) {
         tracing::warn!(
             "LAN mode unavailable: bridge helper {} is missing or not executable",
             helper.display()
         );
+        return (bridges, false);
     }
     let tun_ok = match tun_usable(tun_device) {
         Ok(()) => true,
         Err(reason) => {
-            if !bridges.is_empty() {
-                tracing::warn!("LAN mode unavailable: {reason}");
-            }
+            tracing::warn!("LAN mode unavailable: {reason}");
             false
         }
     };
-    let lan_ready = !bridges.is_empty() && helper_ok && tun_ok;
-    (bridges, lan_ready)
+    (bridges, tun_ok)
 }
 
 /// Detect the node's virtualization capabilities.
@@ -369,10 +372,18 @@ mod tests {
         assert_eq!(bridges.len(), 1);
         assert!(ready);
 
-        // No configured bridge: LAN refused even with helper and tun present.
-        let (bridges, ready) = lan_status(&[], &f.sysfs, &f.conf, &f.helper, &f.tun);
+        // No configured bridge: LAN refused even with helper and tun present,
+        // and the unusable tun path is not touched when there is nothing to do.
+        let blocker = f.sysfs.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad_tun = blocker.join("net/tun");
+        let (bridges, ready) = lan_status(&[], &f.sysfs, &f.conf, &f.helper, &bad_tun);
         assert!(bridges.is_empty());
         assert!(!ready);
+        assert!(
+            !bad_tun.exists(),
+            "lan_status must not probe tun without bridges"
+        );
 
         // Configured bridge absent from bridge.conf: refused.
         let allow_denied = vec!["br1".to_string()];
@@ -380,17 +391,19 @@ mod tests {
         assert!(bridges.is_empty());
         assert!(!ready);
 
-        // Missing helper executable: fail closed even with a usable bridge.
+        // Missing helper executable: fail closed even with a usable bridge, and
+        // without probing tun.
         let missing_helper = f.sysfs.join("no-helper");
-        let (bridges, ready) = lan_status(&allow, &f.sysfs, &f.conf, &missing_helper, &f.tun);
+        let (bridges, ready) = lan_status(&allow, &f.sysfs, &f.conf, &missing_helper, &bad_tun);
         assert_eq!(bridges.len(), 1);
         assert!(!ready);
+        assert!(
+            !bad_tun.exists(),
+            "lan_status must not probe tun without a helper"
+        );
 
         // Unusable tun (a path under a regular file cannot be created, so
         // both the mknod fallback and the open fail): fail closed.
-        let blocker = f.sysfs.join("not-a-dir");
-        std::fs::write(&blocker, b"x").unwrap();
-        let bad_tun = blocker.join("net/tun");
         let (bridges, ready) = lan_status(&allow, &f.sysfs, &f.conf, &f.helper, &bad_tun);
         assert_eq!(bridges.len(), 1);
         assert!(!ready);

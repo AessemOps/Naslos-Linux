@@ -1579,6 +1579,8 @@ for docs, label in ((empty, "values-vm"), (inst, "values-installer")):
     assert "VMD_LAN_BRIDGES" not in env_map(ctr), f"{label} must not set VMD_LAN_BRIDGES"
     assert not any(v.get("name") == "vmd-bridge-conf" for v in pod.get("volumes", [])), label
     assert not any(m.get("name") == "vmd-bridge-conf" for m in ctr.get("volumeMounts", [])), label
+    assert not any(v.get("name") == "vmd-dev-net" for v in pod.get("volumes", [])), label
+    assert not any(m.get("name") == "vmd-dev-net" for m in ctr.get("volumeMounts", [])), label
     assert "bridge.conf" not in str(docs), f"{label} must not mention bridge.conf"
 
 # Enabling lanBridges adds exactly the ConfigMap and nothing else in kind/count.
@@ -1612,6 +1614,12 @@ mnt = mounts[0]
 assert mnt["mountPath"] == "/etc/qemu/bridge.conf", mnt
 assert mnt.get("subPath") == "bridge.conf" and mnt.get("readOnly") is True, mnt
 assert not any(m["name"] == "vmd-bridge-conf" for m in e_ctr["volumeMounts"])
+# /dev/net must be a pod-local emptyDir (never write the host /dev bind).
+dev_vols = [v for v in f_pod["volumes"] if v["name"] == "vmd-dev-net"]
+assert len(dev_vols) == 1 and "emptyDir" in dev_vols[0] and "hostPath" not in dev_vols[0], dev_vols
+dev_mounts = [m for m in f_ctr["volumeMounts"] if m["name"] == "vmd-dev-net"]
+assert len(dev_mounts) == 1 and dev_mounts[0]["mountPath"] == "/dev/net", dev_mounts
+assert not any("hostPath" in v for v in dev_vols)
 
 # No Service exposes anything new for LAN.
 e_svc = sorted((d["metadata"]["name"], d["spec"].get("ports")) for d in empty if d.get("kind") == "Service")
