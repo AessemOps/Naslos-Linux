@@ -716,13 +716,13 @@ mod tests {
         assert!(media_stanza.contains("   recycle:keeptree = yes\n"));
         assert!(!scratch_stanza.contains("recycle:repository"));
 
-        let before = m.render_config_bundle().revision;
+        let before = m.content_fingerprint();
         let update = crate::shares::UpdateShareRequest {
             recycle_bin: Some(true),
             ..Default::default()
         };
         m.update("scratch", &update).unwrap();
-        assert_ne!(before, m.render_config_bundle().revision);
+        assert_ne!(before, m.content_fingerprint());
 
         let mut nfs_bin = req("nfs-bin", "/var/mnt/tank/nfs", Protocol::Nfs);
         nfs_bin.recycle_bin = true;

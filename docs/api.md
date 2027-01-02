@@ -531,9 +531,11 @@ skipped, link?, links?}, result?}`).
 | GET | `/api/shares/config/samba` | Generated `smb.conf` (text/plain) |
 | GET | `/api/shares/config/nfs` | Generated NFS-Ganesha config (text/plain), not `/etc/exports` |
 
-Share create/update accept the SMB-only booleans `shadowCopies` and `audit`
-(both default false; either on an `nfs` share is a 400), exposed as **Previous
-Versions** and **Audit file operations** toggles in the share form. The rendered
+Share create/update accept the SMB-only booleans `shadowCopies`, `audit`, and
+`recycleBin` (plus `encryptRequired` for SMB/AFP; all default false and setting
+an unsupported option on an `nfs` share returns 400), exposed as **Previous
+Versions**, **Audit file operations**, **Require SMB3 encryption**, and
+**Enable Recycle Bin** toggles in the share form. The rendered
 `/api/shares/config/samba` shows the resulting `vfs objects`, `shadow:*` and
 `full_audit:*` directives. See [shares.md](shares.md#shadow-copies-previous-versions)
 and [nfsv3.md](nfsv3.md) for NFSv3 (not served).
@@ -1089,7 +1091,8 @@ curl -sk -X POST "https://<naslos-host>/api/system/config/import?apply=true&conf
   -H "Content-Type: application/json" --data-binary @naslos-config-export.json
 ```
 
-Share records include the SMB options `shadowCopies` and `audit` (DM-4/DM-9).
+Share records include the SMB options `shadowCopies`, `audit`, `encryptRequired`,
+and `recycleBin`.
 A newly created share takes the exported values; an existing share keeps its
 local SMB options because the import never toggles them. Documents produced
 before 0.7.2 omit both keys (they default to `false`). A share record that
