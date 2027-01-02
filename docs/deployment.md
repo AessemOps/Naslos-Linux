@@ -466,15 +466,13 @@ broader. Any other Job using that ServiceAccount is denied. Changing
 `SYSTEM_UPDATES_SOURCE` outside the chart value makes the policy deny the Job,
 so override the value instead of only the environment.
 
-**Pack trust anchor.** The release pipeline supports opt-in detached Ed25519
-pack signing (`scripts/sign-install-pack.py`) once the operator configures
-`PACK_SIGNING_KEY` in GitHub Actions Secrets and commits the matching base64
-public key into `values.yaml` `system.updates.packPubkey`. Until that cutover
-is enabled, releases publish only `naslos-install-pack-<version>.tar.gz` and
-`.sha256` (no `.sig` asset). The state volume is also mounted read-write by the
-API pod that builds the Job, so a cached `pack-<version>.tar.gz` at the pinned
-path is only trusted as far as the API pod is trusted. The policy therefore
-does **not** hand the Job the cached pack unless a signature key is configured:
+**Pack trust anchor.** The release pipeline publishes only
+`naslos-install-pack-<version>.tar.gz` and `.sha256` today; there is no pack
+signing step and no `.sig` asset, so the chart cannot default to a published
+key. The state volume is also mounted read-write by the API pod that builds the
+Job, so a cached `pack-<version>.tar.gz` at the pinned path is only trusted as
+far as the API pod is trusted. The policy therefore does **not** hand the Job
+the cached pack unless a signature key is configured:
 
 - **Default (no `system.updates.packPubkey`):** the Job runs the 20-argument
   URL layout with empty `--pack-sig-url`/`--pack-pubkey` (regardless of
