@@ -62,7 +62,9 @@ anything yet.
 With `apps.isolation.enabled=true` the chart creates a fixed pool of
 namespaces (`apps.isolation.namespaces` baseline + `privilegedNamespaces`
 privileged). Each has PSA labels, a quota/limit range, a default-deny
-NetworkPolicy (DNS, Traefik, and `naslos.local/apps=true` peers only) and
+NetworkPolicy (DNS, Traefik, and same-namespace pods only; cross-app traffic is
+denied by default and opened solely via explicit API-managed `exposure.peers`
+policies; privileged egress also excludes NetBird CGNAT `100.64.0.0/10`) and
 RoleBindings to two ClusterRoles:
 
 - `naslos-helm-workloads` — the reduced Helm identity (no routes, certificates

@@ -337,6 +337,7 @@ assert "frame-src 'self' blob:" in csp, csp
 priv = find("NetworkPolicy", "naslos-apps-priv-allow")
 ipblock = [r for r in priv["spec"]["egress"] if "ipBlock" in r["to"][0]][0]["to"][0]["ipBlock"]
 assert "169.254.0.0/16" in ipblock.get("except", []), ipblock
+assert "100.64.0.0/10" in ipblock.get("except", []), ipblock
 ui_doc = find("Deployment", "naslos-ui")
 ui_pod = ui_doc["spec"]["template"]["spec"]
 assert ui_pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
